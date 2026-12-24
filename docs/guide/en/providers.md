@@ -481,6 +481,9 @@ timeout:
   the existing resolution is kept and `--doctor` says it was not reported.
 - An explicit `context_budget` (flag or preset) above the server capacity is
   refused with an error naming the capacity; it is never shrunk silently.
+  `context_budget` is one run-wide value: a clamp negotiated for a CommandInfer
+  role also applies to roles on other providers, and `--doctor` reports it as
+  `run-wide context_budget`.
 - A loopback CommandInfer provider defaults `chat_timeout_secs` to `600`;
   an explicit value wins. Remote hosts keep the remote default.
 - `--init-config`, `--init`, and `--doctor` detect CommandInfer from
@@ -501,6 +504,10 @@ provider = "commandinfer"
 base_url = "${COMMANDINFER_BASE_URL}"
 api_key_env = "VLLM_API_KEY"
 ```
+
+The `/v1/models` probe sends no credentials, so a server that requires
+authentication (401) is never negotiated; `api_key_env` applies only to later
+chat requests.
 
 ## Ollama host and models
 

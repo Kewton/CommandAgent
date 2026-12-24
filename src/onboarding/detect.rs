@@ -95,6 +95,9 @@ pub(crate) fn validated_env_url(env: &dyn EnvLookup, name: &str) -> Result<Optio
     let Some(raw) = env.get(name) else {
         return Ok(None);
     };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
     url_from_base(&raw).map(Some).ok_or_else(|| {
         format!("{name} must be an http(s) base URL without credentials, query, or fragment")
     })
@@ -454,7 +457,10 @@ fn fetch(kind: TargetKind, url: &str, timeout: Duration) -> Option<Answer> {
         ),
         _ => {
             let metadata = crate::providers::lm_studio::parse_models_metadata(text).ok()?;
-            let max_model_len = metadata.iter().find_map(|model| model.max_model_len);
+            let max_model_len = metadata
+                .iter()
+                .find(|model| model_id_writable(&model.id))
+                .and_then(|model| model.max_model_len);
             (
                 metadata
                     .into_iter()

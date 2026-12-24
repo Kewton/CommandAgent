@@ -10,12 +10,15 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::bail;
 
-use super::{Config, DEFAULT_CONTEXT_BUDGET, OpenAiCompatibleConfig, Sourced};
+use super::{
+    Config, DEFAULT_CONTEXT_BUDGET, OpenAiCompatibleConfig, PresetConfig, ProviderRole, Sourced,
+};
 use crate::onboarding::detect::{EnvLookup, ProcessEnv};
 
 pub const BASE_URL_ENV: &str = "COMMANDINFER_BASE_URL";
@@ -73,20 +76,73 @@ pub fn is_commandinfer(config: &Config) -> bool {
         .is_some_and(|compatible| compatible.commandinfer.declared)
 }
 
-/// Whether the resolved declaration is CommandInfer. Only the explicit
-/// provider value or the `COMMANDINFER_BASE_URL` origin qualifies.
-fn declaration(explicit_provider: bool, base_url: &str) -> bool {
-    explicit_provider || env_base_url_matches(base_url)
+/// Whether the resolved declaration is CommandInfer: the preset's raw
+/// `base_url` string references `${COMMANDINFER_BASE_URL}`, or a resolved
+/// preset role uses `provider = "commandinfer"`. Expanded values never decide it.
+fn declaration(root: &Path, preset: Option<&PresetConfig>, active_base_url: &str) -> bool {
+    preset_declares_provider(preset)
+        || preset_base_url_references_commandinfer(root, preset, active_base_url)
 }
 
-fn env_base_url_matches(base_url: &str) -> bool {
-    let raw = match ProcessEnv.get(BASE_URL_ENV) {
-        Some(raw) => raw,
-        None => return false,
+fn preset_declares_provider(preset: Option<&PresetConfig>) -> bool {
+    let Some(preset) = preset else {
+        return false;
     };
-    crate::onboarding::detect::validate_base_url(&raw).is_some_and(|normalized| {
-        normalized.trim_end_matches('/') == base_url.trim_end_matches('/')
-    })
+    [
+        preset.provider.as_ref(),
+        preset.planner_provider.as_ref(),
+        preset.classifier_provider.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|selection| selection.value == super::ProviderSelection::CommandInfer)
+}
+
+fn preset_base_url_references_commandinfer(
+    root: &Path,
+    preset: Option<&PresetConfig>,
+    active_base_url: &str,
+) -> bool {
+    let Some(preset) = preset else {
+        return false;
+    };
+    let Some(base) = preset.base_url.as_ref() else {
+        return false;
+    };
+    let active_matches_preset = super::normalize_openai_compatible_base_url(&base.value)
+        .ok()
+        .is_some_and(|normalized| normalized == active_base_url);
+    if !active_matches_preset {
+        return false;
+    }
+    let Some(name) = base.source.strip_prefix("preset:") else {
+        return false;
+    };
+    let needle = format!("${{{BASE_URL_ENV}}}");
+    for path in super::config_paths(root) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = text.parse::<toml::Value>() else {
+            continue;
+        };
+        let Some(raw) = value
+            .get("preset")
+            .and_then(toml::Value::as_table)
+            .and_then(|presets| presets.get(name))
+            .and_then(toml::Value::as_table)
+            .and_then(|preset| preset.get("base_url"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        return raw.contains(&needle);
+    }
+    false
+}
+
+fn is_default_model_source(source: &str) -> bool {
+    source == "default" || source == "default:planner"
 }
 
 /// Output-token headroom kept below `max_model_len`: a quarter of the window,
@@ -195,19 +251,22 @@ fn probe(base_url: &str) -> Result<Vec<crate::providers::lm_studio::ModelMetadat
 /// Applies CommandInfer defaults and negotiation to a resolved configuration.
 /// Probe failures keep today's resolution and only warn (once per process).
 #[allow(clippy::too_many_arguments, reason = "wires resolved config fields")]
-pub(crate) fn apply(
+pub(super) fn apply(
     compatible: &mut Option<OpenAiCompatibleConfig>,
-    explicit_provider: bool,
+    workspace_root: &Path,
+    preset: Option<&PresetConfig>,
     offline: bool,
     context_budget: &mut Sourced<usize>,
     model: &mut Sourced<String>,
+    planner_model: &mut Sourced<String>,
+    classifier_model: &mut Sourced<String>,
     chat_timeout_secs: &mut u64,
     chat_timeout_source: &mut String,
 ) -> anyhow::Result<()> {
     let Some(compatible) = compatible.as_mut() else {
         return Ok(());
     };
-    if !declaration(explicit_provider, &compatible.base_url) {
+    if !declaration(workspace_root, preset, &compatible.base_url) {
         return Ok(());
     }
     let normalized = super::normalize_openai_compatible_base_url(&compatible.base_url)?;
@@ -238,29 +297,45 @@ pub(crate) fn apply(
     }
     match cached_probe(&normalized, kind) {
         Ok(entries) => {
-            let model_is_default = model.source == "default";
-            let selected = if model_is_default {
-                entries
+            let configured = [
+                (ProviderRole::Executor, &*model),
+                (ProviderRole::Planner, &*planner_model),
+                (ProviderRole::Classifier, &*classifier_model),
+            ]
+            .into_iter()
+            .find_map(|(role, role_model)| {
+                (compatible.applies_to(role) && !is_default_model_source(&role_model.source))
+                    .then(|| role_model.value.clone())
+            });
+            let selected = match configured.as_deref() {
+                Some(id) => entries.iter().find(|entry| entry.id == id),
+                None => entries
                     .iter()
-                    .find(|entry| crate::onboarding::detect::model_id_writable(&entry.id))
-            } else {
-                entries
-                    .iter()
-                    .find(|entry| entry.id == model.value)
-                    .or_else(|| entries.first())
+                    .find(|entry| crate::onboarding::detect::model_id_writable(&entry.id)),
             };
             let Some(selected) = selected else {
                 status.outcome = Outcome::NotNegotiated {
-                    reason: "no usable model reported".to_string(),
+                    reason: if configured.is_some() {
+                        "configured model is not served".to_string()
+                    } else {
+                        "no usable model reported".to_string()
+                    },
                 };
                 compatible.commandinfer = status;
                 return Ok(());
             };
-            if model_is_default {
-                model.value = selected.id.clone();
-                model.source = "commandinfer:negotiated".to_string();
+            let negotiated = selected.id.clone();
+            for (role, role_model) in [
+                (ProviderRole::Executor, &mut *model),
+                (ProviderRole::Planner, &mut *planner_model),
+                (ProviderRole::Classifier, &mut *classifier_model),
+            ] {
+                if compatible.applies_to(role) && is_default_model_source(&role_model.source) {
+                    role_model.value = negotiated.clone();
+                    role_model.source = "commandinfer:negotiated".to_string();
+                }
             }
-            status.negotiated_model = Some(selected.id.clone());
+            status.negotiated_model = Some(negotiated);
             status.max_model_len = selected.max_model_len;
             status.outcome = Outcome::Negotiated;
             if let Some(max_len) = selected.max_model_len {
@@ -316,6 +391,9 @@ pub(crate) fn env_probe(offline: bool) -> EnvProbe {
     let Some(raw) = ProcessEnv.get(BASE_URL_ENV) else {
         return EnvProbe::Unset;
     };
+    if raw.trim().is_empty() {
+        return EnvProbe::Unset;
+    }
     let Some(normalized) = crate::onboarding::detect::validate_base_url(&raw) else {
         return EnvProbe::Invalid;
     };

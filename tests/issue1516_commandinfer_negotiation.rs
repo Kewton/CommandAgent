@@ -10,8 +10,14 @@ use std::time::Duration;
 use clap::Parser;
 use commandagent::cli::Cli;
 use commandagent::config::commandinfer::{HostKind, Outcome, is_commandinfer, safe_context_budget};
-use commandagent::config::{Config, ProviderRole};
+use commandagent::config::{Config, DEFAULT_MODEL, Provider, ProviderRole};
 use commandagent::doctor::{CheckStatus, diagnose_cli};
+use commandagent::provider_call::{
+    ProviderCallOverrides, ProviderCallScope, ProviderChatRequest,
+    chat_with_cancel_and_response_limit_and_overrides,
+};
+use commandagent::providers::client_from_config;
+use commandagent::state::ConversationMessage;
 
 struct MockServer {
     port: u16,
@@ -23,6 +29,13 @@ struct MockServer {
 impl MockServer {
     fn start(status: &'static str, body: impl Into<String>) -> Self {
         let body = body.into();
+        Self::start_responder(move |_| (status, body.clone()))
+    }
+
+    fn start_responder<F>(responder: F) -> Self
+    where
+        F: Fn(&str) -> (&'static str, String) + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().expect("mock address").port();
         listener.set_nonblocking(true).expect("nonblocking mock");
@@ -34,17 +47,14 @@ impl MockServer {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                        let mut buffer = [0_u8; 4096];
-                        let mut request = String::new();
-                        if let Ok(read) = stream.read(&mut buffer)
-                            && read > 0
-                        {
-                            request = String::from_utf8_lossy(&buffer[..read]).to_string();
-                        }
+                        let request = read_request(&mut stream);
                         if !request.is_empty() {
-                            requests_thread.lock().expect("requests lock").push(request);
+                            requests_thread
+                                .lock()
+                                .expect("requests lock")
+                                .push(request.clone());
                         }
+                        let (status, body) = responder(&request);
                         let response = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -83,6 +93,48 @@ impl Drop for MockServer {
             let _ = handle.join();
         }
     }
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let header_end = loop {
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&bytes).to_string(),
+            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+        }
+    };
+    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let total = header_end + content_length;
+    while bytes.len() < total {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+        }
+    }
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+fn stub_empty_local() -> MockServer {
+    MockServer::start_responder(|request| {
+        if request.starts_with("GET /api/tags ") {
+            ("200 OK", r#"{"models":[]}"#.to_string())
+        } else {
+            ("200 OK", r#"{"object":"list","data":[]}"#.to_string())
+        }
+    })
 }
 
 fn models_body(model: &str, max_model_len: Option<usize>) -> String {
@@ -152,7 +204,11 @@ fn negotiates_model_and_clamps_default_budget_on_loopback() {
     assert_eq!(config.chat_timeout_source, "default:commandinfer_loopback");
     assert_eq!(
         config.provider_label(ProviderRole::Executor),
-        "commandinfer"
+        "openai-compatible"
+    );
+    assert_eq!(
+        config.provider_label(ProviderRole::Planner),
+        "openai-compatible"
     );
     let compatible = config.openai_compatible.as_ref().unwrap();
     let status = &compatible.commandinfer;
@@ -392,15 +448,17 @@ fn init_config_and_doctor_report_negotiated_model_and_safe_budget() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
 
+    let local = stub_empty_local();
+    let local_url = local.base_url();
     let output = binary(
         &home,
         &workspace,
         &[
             "--init-config",
             "--ollama-host",
-            "http://127.0.0.1:1",
+            &local_url,
             "--lm-studio-host",
-            "http://127.0.0.1:1",
+            &local_url,
         ],
     )
     .env("COMMANDINFER_BASE_URL", server.base_url())
@@ -443,7 +501,7 @@ fn init_config_and_doctor_report_negotiated_model_and_safe_budget() {
         .iter()
         .find(|check| check["id"] == "config.provider")
         .unwrap();
-    assert_eq!(provider["details"]["value"], "commandinfer");
+    assert_eq!(provider["details"]["value"], "openai-compatible");
     let budget = checks
         .iter()
         .find(|check| check["id"] == "config.context_budget")
@@ -474,6 +532,8 @@ fn init_config_offline_skips_remote_commandinfer() {
     let workspace = root.path().join("workspace");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
+    let local = stub_empty_local();
+    let local_url = local.base_url();
     let output = binary(
         &home,
         &workspace,
@@ -481,9 +541,9 @@ fn init_config_offline_skips_remote_commandinfer() {
             "--init-config",
             "--offline",
             "--ollama-host",
-            "http://127.0.0.1:1",
+            &local_url,
             "--lm-studio-host",
-            "http://127.0.0.1:1",
+            &local_url,
         ],
     )
     .env("COMMANDINFER_BASE_URL", "http://192.0.2.10:8000")
@@ -624,7 +684,7 @@ fn env_built_openai_compatible_preset_is_recognized_as_commandinfer() {
         .iter()
         .find(|check| check["id"] == "config.provider")
         .unwrap();
-    assert_eq!(provider["details"]["value"], "commandinfer");
+    assert_eq!(provider["details"]["value"], "openai-compatible");
     let budget = checks
         .iter()
         .find(|check| check["id"] == "config.context_budget")
@@ -639,4 +699,394 @@ fn env_built_openai_compatible_preset_is_recognized_as_commandinfer() {
     assert_eq!(check["details"]["clamped"], true);
     assert_eq!(check["details"]["chat_timeout_secs"], 600);
     assert_eq!(check["details"]["model"], "ci-served");
+}
+
+#[test]
+fn preset_without_models_negotiates_every_commandinfer_role() {
+    let server = MockServer::start("200 OK", models_body("ci-served", Some(8_192)));
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(dir.path(), &commandinfer_preset(&server.base_url(), ""));
+    let config = config_from(dir.path(), &[]).expect("config resolves");
+    for (role, model, source) in [
+        (
+            ProviderRole::Executor,
+            config.model.as_str(),
+            config.field_sources.model.as_str(),
+        ),
+        (
+            ProviderRole::Planner,
+            config.planner_model.as_str(),
+            config.field_sources.planner_model.as_str(),
+        ),
+        (
+            ProviderRole::Classifier,
+            config.classifier_model.as_str(),
+            config.field_sources.classifier_model.as_str(),
+        ),
+    ] {
+        assert_eq!(model, "ci-served", "{role:?}");
+        assert_eq!(source, "commandinfer:negotiated", "{role:?}");
+        assert_eq!(config.provider_label(role), "openai-compatible", "{role:?}");
+    }
+}
+
+#[test]
+fn planner_only_commandinfer_keeps_executor_model_and_reports_run_wide_budget() {
+    let server = MockServer::start("200 OK", models_body("ci-served", Some(8_192)));
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &format!(
+            "default_preset = \"mixed\"\n\n[preset.mixed]\nprovider = \"ollama\"\nplanner_provider = \"commandinfer\"\nplanner_model = \"ci-served\"\nbase_url = \"{}\"\n",
+            server.base_url()
+        ),
+    );
+    let config = config_from(dir.path(), &[]).expect("mixed config resolves");
+    assert_eq!(config.provider, Provider::Ollama);
+    assert_eq!(config.model, DEFAULT_MODEL);
+    assert_eq!(config.field_sources.model, "default");
+    assert_eq!(config.planner_model, "ci-served");
+    assert_eq!(config.classifier_model, "ci-served");
+    assert_eq!(config.context_budget, 6_144);
+    assert_eq!(
+        config.field_sources.context_budget,
+        "default:commandinfer_clamped"
+    );
+
+    let cwd = dir.path().to_string_lossy().to_string();
+    let state = dir.path().join("state").to_string_lossy().to_string();
+    let cli = Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &cwd,
+        "--state-dir",
+        &state,
+        "--doctor",
+    ]);
+    let report = diagnose_cli(&cli).expect("doctor report");
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.id == "provider.commandinfer.negotiation")
+        .expect("commandinfer negotiation check");
+    assert!(
+        check.message.contains("run-wide context_budget=6144"),
+        "{}",
+        check.message
+    );
+    assert_eq!(check.details["context_budget_scope"], "run-wide");
+}
+
+#[test]
+fn classifier_request_on_commandinfer_config_uses_classifier_cap() {
+    let models = models_body("ci-served", None);
+    let server = MockServer::start_responder(move |request| {
+        if request.starts_with("GET /v1/models ") {
+            ("200 OK", models.clone())
+        } else if request.starts_with("POST /v1/chat/completions ") {
+            (
+                "200 OK",
+                r#"{"id":"chatcmpl-1","model":"ci-served","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#.to_string(),
+            )
+        } else {
+            ("404 Not Found", "{}".to_string())
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "num_predict = 4096\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("config resolves");
+    assert_eq!(config.num_predict, 4_096);
+    let mut planner = client_from_config(&config, true).expect("planner client");
+    let outcome = chat_with_cancel_and_response_limit_and_overrides(
+        planner.as_mut(),
+        &config,
+        ProviderChatRequest {
+            scope: ProviderCallScope::PlannerStep,
+            model: &config.classifier_model,
+            messages: &[ConversationMessage::user("classify")],
+            tools: &[],
+            native_tools_enabled: false,
+        },
+        || false,
+        512,
+        ProviderCallOverrides::classifier(&config),
+    );
+    if let Err(error) = outcome.result {
+        panic!(
+            "classifier reply failed: {error:#}\nrequests: {:?}",
+            server.requests()
+        );
+    }
+    let requests = server.requests();
+    let chat = requests
+        .iter()
+        .find(|request| request.starts_with("POST /v1/chat/completions "))
+        .expect("classifier request");
+    let body = chat.split_once("\r\n\r\n").expect("request body").1;
+    let json: serde_json::Value = serde_json::from_str(body).expect("request json");
+    assert_eq!(json["model"], "ci-served");
+    assert_eq!(json["max_tokens"], 64);
+}
+
+#[test]
+fn configured_model_not_served_reports_not_negotiated() {
+    let server = MockServer::start("200 OK", models_body("other-model", Some(8_192)));
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "model = \"configured-model\"\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("probe does not fail config");
+    assert_eq!(config.model, "configured-model");
+    assert_eq!(config.context_budget, 65_536);
+    assert_eq!(config.field_sources.context_budget, "default");
+    let status = &config.openai_compatible.as_ref().unwrap().commandinfer;
+    assert!(matches!(status.outcome, Outcome::NotNegotiated { .. }));
+    assert_eq!(status.max_model_len, None);
+
+    let cwd = dir.path().to_string_lossy().to_string();
+    let state = dir.path().join("state").to_string_lossy().to_string();
+    let cli = Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &cwd,
+        "--state-dir",
+        &state,
+        "--doctor",
+    ]);
+    let report = diagnose_cli(&cli).expect("doctor report");
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.id == "provider.commandinfer.negotiation")
+        .expect("commandinfer negotiation check");
+    assert_eq!(check.status, CheckStatus::Warn);
+    assert!(
+        check.message.contains("not negotiated"),
+        "{}",
+        check.message
+    );
+    assert!(!check.message.contains("other-model"), "{}", check.message);
+}
+
+fn run_child_test(name: &str, workspace: &Path, mode: &str, env: &[(&str, &str)]) {
+    let home = workspace.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("ISSUE1516_CHILD_MODE", mode)
+        .env("ISSUE1516_CHILD_WORKSPACE", workspace);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("spawn child test");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn openai_compatible_child() {
+    let Ok(mode) = std::env::var("ISSUE1516_CHILD_MODE") else {
+        return;
+    };
+    assert!(matches!(
+        mode.as_str(),
+        "vllm_same_value" | "literal_with_env" | "literal_no_env"
+    ));
+    let workspace = std::path::PathBuf::from(
+        std::env::var("ISSUE1516_CHILD_WORKSPACE").expect("child workspace"),
+    );
+    let config = config_from(&workspace, &[]).expect("config resolves");
+    assert!(!is_commandinfer(&config));
+    assert_eq!(config.context_budget, 65_536);
+    assert_eq!(config.field_sources.context_budget, "default");
+    assert_eq!(config.chat_timeout_secs, 180);
+    assert_eq!(config.chat_timeout_source, "default:remote_provider");
+    assert_eq!(config.model, "vllm-model");
+    let compatible = config.openai_compatible.as_ref().expect("compatible");
+    assert!(!compatible.commandinfer.declared);
+}
+
+#[test]
+fn vllm_preset_with_same_value_as_commandinfer_env_is_not_commandinfer() {
+    let server = MockServer::start("200 OK", models_body("ci-served", Some(8_192)));
+    let workspace = tempfile::tempdir().unwrap();
+    write_preset(
+        workspace.path(),
+        "default_preset = \"vllm\"\n\n[preset.vllm]\nprovider = \"openai-compatible\"\nbase_url = \"${VLLM_BASE_URL}\"\nmodel = \"vllm-model\"\n",
+    );
+    let mock = server.base_url();
+    run_child_test(
+        "openai_compatible_child",
+        workspace.path(),
+        "vllm_same_value",
+        &[
+            ("VLLM_BASE_URL", mock.as_str()),
+            ("COMMANDINFER_BASE_URL", mock.as_str()),
+        ],
+    );
+    assert!(
+        server.requests().is_empty(),
+        "unexpected probe: {:?}",
+        server.requests()
+    );
+}
+
+#[test]
+fn loopback_openai_compatible_without_declaration_probes_zero_times() {
+    for (mode, env_value) in [
+        ("literal_no_env", None),
+        ("literal_with_env", Some("literal_with_env")),
+    ] {
+        let server = MockServer::start("200 OK", models_body("ci-served", Some(8_192)));
+        let workspace = tempfile::tempdir().unwrap();
+        write_preset(
+            workspace.path(),
+            &format!(
+                "default_preset = \"vllm\"\n\n[preset.vllm]\nprovider = \"openai-compatible\"\nbase_url = \"{}\"\nmodel = \"vllm-model\"\n",
+                server.base_url()
+            ),
+        );
+        let mock = server.base_url();
+        let env: Vec<(&str, &str)> = match env_value {
+            Some(_) => vec![("COMMANDINFER_BASE_URL", mock.as_str())],
+            None => Vec::new(),
+        };
+        run_child_test("openai_compatible_child", workspace.path(), mode, &env);
+        assert!(
+            server.requests().is_empty(),
+            "{mode}: unexpected probe: {:?}",
+            server.requests()
+        );
+    }
+}
+
+#[test]
+fn init_config_treats_empty_commandinfer_base_url_as_unset() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let local = stub_empty_local();
+    let local_url = local.base_url();
+    let output = binary(
+        &home,
+        &workspace,
+        &[
+            "--init-config",
+            "--offline",
+            "--ollama-host",
+            &local_url,
+            "--lm-studio-host",
+            &local_url,
+        ],
+    )
+    .env("COMMANDINFER_BASE_URL", "")
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    let contents = std::fs::read_to_string(workspace.join(".commandagent/config.toml")).unwrap();
+    assert!(
+        contents.contains("No local Ollama or LM Studio model was detected."),
+        "{contents}"
+    );
+}
+
+#[test]
+fn doctor_treats_empty_commandinfer_base_url_as_unset() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    let state = workspace.join("state");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+        .env("HOME", &home)
+        .env("PATH", "")
+        .env_remove("VLLM_BASE_URL")
+        .env("COMMANDINFER_BASE_URL", "")
+        .args([
+            "--doctor",
+            "--json",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "doctor json: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let checks = report["checks"].as_array().unwrap();
+    assert!(
+        checks.iter().all(|check| !check["id"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("provider.commandinfer")),
+        "{checks:?}"
+    );
+}
+
+#[test]
+fn init_config_uses_max_model_len_of_chosen_model_only() {
+    let body = serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "bad id", "max_model_len": 32768 },
+            { "id": "ci-good", "max_model_len": 8192 }
+        ]
+    })
+    .to_string();
+    let server = MockServer::start("200 OK", body);
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let local = stub_empty_local();
+    let local_url = local.base_url();
+    let output = binary(
+        &home,
+        &workspace,
+        &[
+            "--init-config",
+            "--ollama-host",
+            &local_url,
+            "--lm-studio-host",
+            &local_url,
+        ],
+    )
+    .env("COMMANDINFER_BASE_URL", server.base_url())
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("model=ci-good; safe context_budget=6144"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("24576"), "{stdout}");
+    let contents = std::fs::read_to_string(workspace.join(".commandagent/config.toml")).unwrap();
+    assert!(contents.contains("model = \"ci-good\""), "{contents}");
+    assert!(contents.contains("context_budget = 6144"), "{contents}");
 }

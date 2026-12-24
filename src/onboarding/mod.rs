@@ -1139,6 +1139,37 @@ mod issue1516_tests {
     }
 
     #[test]
+    fn wizard_treats_empty_commandinfer_base_url_as_unset() {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            String::new(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: true,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_millis(50),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let endpoints = wizard_endpoints(&ctx).expect("empty env is unset");
+        assert!(endpoints.commandinfer.is_none());
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[]);
+        let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
+            .expect("empty env does not refuse init");
+        assert!(exit);
+    }
+
+    #[test]
     fn wizard_refuses_credential_bearing_commandinfer_env_without_echo() {
         let home = tempfile::tempdir().expect("home");
         let workspace = tempfile::tempdir().expect("workspace");

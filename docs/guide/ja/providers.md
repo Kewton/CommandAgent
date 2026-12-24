@@ -410,7 +410,9 @@ URL の形や model 名からは判定しません。CommandInfer の宣言は�
   `min(65536, max_model_len - headroom)` です。`max_model_len` がない場合は従来の解決を
   維持し、`--doctor` が未報告と表示します。
 - 明示した `context_budget`（flag または preset）が server の容量を超える場合は、容量を
-  名指しした error で拒否します。暗黙に縮小することはありません。
+  名指しした error で拒否します。暗黙に縮小することはありません。`context_budget` は
+  run 全体で 1 つの値であり、CommandInfer role で交渉した clamp は別 provider の role にも
+  適用されます。`--doctor` は `run-wide context_budget` として報告します。
 - loopback の CommandInfer provider は `chat_timeout_secs` の既定値を `600` にします。
   明示値が優先です。remote host は remote の既定値のままです。
 - `--init-config`、`--init`、`--doctor` は `COMMANDINFER_BASE_URL` から CommandInfer を
@@ -429,6 +431,9 @@ provider = "commandinfer"
 base_url = "${COMMANDINFER_BASE_URL}"
 api_key_env = "VLLM_API_KEY"
 ```
+
+`/v1/models` の probe は認証情報を送らないため、認証を要求する server（401）は交渉されません。
+`api_key_env` は後続の chat request にだけ適用されます。
 
 ## Ollama のホストとモデル
 

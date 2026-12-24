@@ -1188,10 +1188,11 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
 /// names `COMMANDINFER_BASE_URL`.
 fn commandinfer_checks(config: &Config) -> Vec<DoctorCheck> {
     use crate::config::commandinfer::{EnvProbe, Outcome};
-    if let Some(compatible) = &config.openai_compatible
-        && compatible.commandinfer.declared
-    {
-        return vec![commandinfer_status_check(config, &compatible.commandinfer)];
+    if let Some(compatible) = &config.openai_compatible {
+        if compatible.commandinfer.declared {
+            return vec![commandinfer_status_check(config, &compatible.commandinfer)];
+        }
+        return Vec::new();
     }
     match crate::config::commandinfer::env_probe(config.offline) {
         EnvProbe::Unset => Vec::new(),
@@ -1304,7 +1305,7 @@ fn commandinfer_status_check(
             (
                 CheckStatus::Pass,
                 format!(
-                    "host={host}; model={model}; {max_detail}; context_budget={budget} (source={source})"
+                    "host={host}; model={model}; {max_detail}; run-wide context_budget={budget} (source={source})"
                 ),
                 None,
             )
@@ -1344,6 +1345,7 @@ fn commandinfer_status_check(
             "max_model_len": status.max_model_len,
             "headroom": status.headroom,
             "context_budget": budget,
+            "context_budget_scope": "run-wide",
             "context_budget_source": source,
             "clamped": status.budget_clamped,
             "chat_timeout_secs": config.chat_timeout_secs,

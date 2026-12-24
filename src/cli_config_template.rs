@@ -23,11 +23,12 @@ pub(crate) const TEMPLATE: &str = r#"# CommandAgent workspace configuration.
 "#;
 
 pub(crate) fn create(cli: &Cli) -> anyhow::Result<PathBuf> {
-    create_with(cli, &detect::probe)
+    create_with(cli, &detect::ProcessEnv, &detect::probe)
 }
 
 fn create_with(
     cli: &Cli,
+    env: &dyn detect::EnvLookup,
     probe: &dyn Fn(&detect::ProbeEndpoints, Duration) -> detect::Detection,
 ) -> anyhow::Result<PathBuf> {
     let workspace = match cli.cwd.as_deref() {
@@ -46,7 +47,7 @@ fn create_with(
                 .with_context(|| format!("failed to inspect config file {}", path.display()));
         }
     }
-    let (template, summary) = render_template(cli, probe)?;
+    let (template, summary) = render_template(cli, env, probe)?;
     fs::create_dir_all(&directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
 
@@ -86,9 +87,10 @@ fn existing_config(path: &Path) -> anyhow::Error {
 
 fn render_template(
     cli: &Cli,
+    env: &dyn detect::EnvLookup,
     probe: &dyn Fn(&detect::ProbeEndpoints, Duration) -> detect::Detection,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let endpoints = probe_endpoints(cli)?;
+    let endpoints = probe_endpoints(cli, env)?;
     let detection = probe(&endpoints, detect::PROBE_DEADLINE);
     if let Some(preset) = detected_preset(&detection) {
         return Ok((
@@ -151,16 +153,16 @@ fn detected_commandinfer_preset(detection: &detect::Detection) -> Option<(String
     Some((text, summary))
 }
 
-fn probe_endpoints(cli: &Cli) -> anyhow::Result<detect::ProbeEndpoints> {
+fn probe_endpoints(
+    cli: &Cli,
+    env: &dyn detect::EnvLookup,
+) -> anyhow::Result<detect::ProbeEndpoints> {
     let ollama_host = cli
         .ollama_host
         .as_deref()
         .unwrap_or(crate::config::ollama_host::DEFAULT_OLLAMA_HOST);
-    let commandinfer = detect::validated_env_url(
-        &detect::ProcessEnv,
-        crate::config::commandinfer::BASE_URL_ENV,
-    )
-    .map_err(anyhow::Error::msg)?;
+    let commandinfer = detect::validated_env_url(env, crate::config::commandinfer::BASE_URL_ENV)
+        .map_err(anyhow::Error::msg)?;
     Ok(detect::ProbeEndpoints {
         ollama: host_url("--ollama-host", ollama_host)?,
         lm_studio: host_url("--lm-studio-host", &cli.lm_studio_host)?,
@@ -235,6 +237,14 @@ mod tests {
     use crate::config::{Config, Provider};
     use crate::onboarding::detect::{Detection, ProbedModel};
 
+    struct EmptyEnv;
+
+    impl detect::EnvLookup for EmptyEnv {
+        fn get(&self, _name: &str) -> Option<String> {
+            None
+        }
+    }
+
     fn parse_cli(directory: &std::path::Path) -> Cli {
         Cli::parse_from([
             "commandagent",
@@ -245,7 +255,7 @@ mod tests {
     }
 
     fn create_with_detection(cli: &Cli, detection: Detection) -> anyhow::Result<PathBuf> {
-        create_with(cli, &|_, _| detection.clone())
+        create_with(cli, &EmptyEnv, &|_, _| detection.clone())
     }
 
     fn strict_parser(directory: &std::path::Path, extra: &[&str]) -> Config {
@@ -531,10 +541,14 @@ mod tests {
                 value,
             ]);
             let probe_calls = AtomicUsize::new(0);
-            let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
-                probe_calls.fetch_add(1, Ordering::SeqCst);
-                Detection::empty()
-            })
+            let error = create_with(
+                &cli,
+                &EmptyEnv,
+                &|_: &detect::ProbeEndpoints, _: Duration| {
+                    probe_calls.fetch_add(1, Ordering::SeqCst);
+                    Detection::empty()
+                },
+            )
             .unwrap_err()
             .to_string();
             assert!(error.contains(flag), "{error}");
@@ -554,7 +568,7 @@ mod tests {
             "--lm-studio-host",
             "http://127.0.0.1:1234/v1",
         ]);
-        let endpoints = probe_endpoints(&cli).unwrap();
+        let endpoints = probe_endpoints(&cli, &EmptyEnv).unwrap();
         assert_eq!(endpoints.ollama.as_str(), "http://127.0.0.1:11434/");
         assert_eq!(endpoints.lm_studio.as_str(), "http://127.0.0.1:1234/");
         assert!(endpoints.commandinfer.is_none());
@@ -563,7 +577,7 @@ mod tests {
         assert!(endpoints.offline);
 
         let online = Cli::parse_from(["commandagent", "--init-config"]);
-        let endpoints = probe_endpoints(&online).unwrap();
+        let endpoints = probe_endpoints(&online, &EmptyEnv).unwrap();
         assert_eq!(endpoints.ollama.as_str(), "http://localhost:11434/");
         assert_eq!(endpoints.lm_studio.as_str(), "http://localhost:1234/");
         assert!(endpoints.commandinfer.is_none());
@@ -580,10 +594,14 @@ mod tests {
         fs::write(&path, "existing = true\n").unwrap();
         let cli = parse_cli(directory.path());
         let probe_calls = AtomicUsize::new(0);
-        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
-            probe_calls.fetch_add(1, Ordering::SeqCst);
-            Detection::empty()
-        })
+        let error = create_with(
+            &cli,
+            &EmptyEnv,
+            &|_: &detect::ProbeEndpoints, _: Duration| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Detection::empty()
+            },
+        )
         .unwrap_err()
         .to_string();
         assert!(error.contains("refusing to overwrite"), "{error}");
@@ -613,10 +631,14 @@ mod tests {
         symlink(&target, &path).unwrap();
         let cli = parse_cli(directory.path());
         let probe_calls = AtomicUsize::new(0);
-        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
-            probe_calls.fetch_add(1, Ordering::SeqCst);
-            Detection::empty()
-        })
+        let error = create_with(
+            &cli,
+            &EmptyEnv,
+            &|_: &detect::ProbeEndpoints, _: Duration| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Detection::empty()
+            },
+        )
         .unwrap_err()
         .to_string();
         assert!(error.contains("refusing to overwrite"), "{error}");
@@ -635,10 +657,14 @@ mod tests {
         symlink(&target, &path).unwrap();
         let cli = parse_cli(directory.path());
         let probe_calls = AtomicUsize::new(0);
-        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
-            probe_calls.fetch_add(1, Ordering::SeqCst);
-            Detection::empty()
-        })
+        let error = create_with(
+            &cli,
+            &EmptyEnv,
+            &|_: &detect::ProbeEndpoints, _: Duration| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Detection::empty()
+            },
+        )
         .unwrap_err()
         .to_string();
         assert!(error.contains("refusing to overwrite"), "{error}");
@@ -655,12 +681,16 @@ mod tests {
         let path = directory.path().join(".commandagent/config.toml");
         let cli = parse_cli(directory.path());
         let probe_calls = AtomicUsize::new(0);
-        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
-            probe_calls.fetch_add(1, Ordering::SeqCst);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            symlink(&target, &path).unwrap();
-            Detection::empty()
-        })
+        let error = create_with(
+            &cli,
+            &EmptyEnv,
+            &|_: &detect::ProbeEndpoints, _: Duration| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                symlink(&target, &path).unwrap();
+                Detection::empty()
+            },
+        )
         .unwrap_err()
         .to_string();
         assert!(error.contains("refusing to overwrite"), "{error}");

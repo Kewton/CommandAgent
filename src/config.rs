@@ -583,14 +583,12 @@ pub(crate) struct ConfigInspection {
 
 impl Config {
     pub fn provider_label(&self, role: ProviderRole) -> &'static str {
-        if let Some(compatible) = self.openai_compatible.as_ref()
-            && compatible.applies_to(role)
+        if self
+            .openai_compatible
+            .as_ref()
+            .is_some_and(|config| config.applies_to(role))
         {
-            if compatible.commandinfer.declared {
-                "commandinfer"
-            } else {
-                "openai-compatible"
-            }
+            "openai-compatible"
         } else {
             match role {
                 ProviderRole::Executor => self.provider.as_str(),
@@ -699,11 +697,11 @@ impl Config {
             openai_api,
             tool_protocol,
             planner_provider,
-            planner_model,
+            mut planner_model,
             planner_think,
             ollama_think,
             classifier_provider,
-            classifier_model,
+            mut classifier_model,
             mut openai_compatible,
         } = resolve_providers(&cli, &preset, &provider_options)
             .map_err(|error| default_preset::add_hint(error, default_preset_active))?;
@@ -745,15 +743,15 @@ impl Config {
                 classifier_provider.value,
             ),
         };
-        let explicit_commandinfer = provider.value == ProviderSelection::CommandInfer
-            || planner_provider.value == ProviderSelection::CommandInfer
-            || classifier_provider.value == ProviderSelection::CommandInfer;
         commandinfer::apply(
             &mut openai_compatible,
-            explicit_commandinfer,
+            &workspace_root,
+            preset.as_ref(),
             cli.offline,
             &mut context_budget,
             &mut model,
+            &mut planner_model,
+            &mut classifier_model,
             &mut chat_timeout_secs,
             &mut chat_timeout_source,
         )?;
