@@ -2518,7 +2518,10 @@ mod tests {
             Duration::from_secs(30),
             || false,
             || false,
-            BoundedProcessOptions::default(),
+            BoundedProcessOptions {
+                timeout_kill_grace: Duration::from_secs(5),
+                ..BoundedProcessOptions::default()
+            },
         )
         .unwrap();
 
