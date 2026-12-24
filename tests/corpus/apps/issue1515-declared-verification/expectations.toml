@@ -22,5 +22,5 @@ expected-results.json = [
   "\"status\": \"passed\"",
   "\"status\": \"failed\"",
   "\"status\": \"not_recorded\"",
-  "\"source\": \"declared\"",
+  "\"source\": \"declared\""
 ]
