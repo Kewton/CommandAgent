@@ -1807,6 +1807,30 @@ mod tests {
     }
 
     #[test]
+    fn preflight_busy_port_stop_reason_projects_actionable_infrastructure_message() {
+        let reason = "preflight: port 3011 is busy: unknown owner; stop the process using port 3011 or use a different port, then retry";
+        let events = vec![failed_terminal(reason)];
+        let projection = project(
+            &events,
+            ProjectionContext::new(1, WorkspaceState::Available),
+        )
+        .unwrap();
+
+        assert_eq!(projection.category, FailureCategory::Infrastructure);
+        assert_eq!(projection.primary.summary.value, reason);
+        assert!(
+            projection
+                .primary
+                .summary
+                .value
+                .contains("stop the process using port 3011")
+        );
+        for forbidden in ["no TTY", "[k]ill", "[a]bort"] {
+            assert!(!projection.primary.summary.value.contains(forbidden));
+        }
+    }
+
+    #[test]
     fn every_text_and_list_is_bounded_and_redactable() {
         let long = format!("/private/secret/{}", "x".repeat(MAX_TEXT_CHARS + 100));
         let missing = (0..32)

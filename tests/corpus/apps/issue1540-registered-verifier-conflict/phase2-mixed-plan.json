@@ -1,0 +1,18 @@
+{
+  "goal": "Implement the memo behavior and its checks.",
+  "steps": [
+    {
+      "id": "update-app-and-smoke-check",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Update script.js for memo persistence and rewrite smoke-check.js with different checks in the same step.",
+      "expected_paths": [
+        "script.js",
+        "smoke-check.js"
+      ],
+      "verify": [
+        "node smoke-check.js"
+      ]
+    }
+  ]
+}

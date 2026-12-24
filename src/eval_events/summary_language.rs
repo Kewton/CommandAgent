@@ -143,6 +143,27 @@ impl SummaryLanguage {
         }
     }
 
+    pub(crate) fn not_recorded(self) -> &'static str {
+        match self {
+            Self::English => "not recorded",
+            Self::Japanese => "未記録",
+        }
+    }
+
+    pub(crate) fn changed_files_lower_bound(self, count: usize) -> String {
+        match self {
+            Self::English => format!("at least {count}"),
+            Self::Japanese => format!("{count} 件以上"),
+        }
+    }
+
+    pub(crate) fn changed_files_more(self) -> &'static str {
+        match self {
+            Self::English => "There are more changed files.",
+            Self::Japanese => "他にも変更ファイルがあります。",
+        }
+    }
+
     pub(crate) fn unavailable(self) -> &'static str {
         match self {
             Self::English => "unavailable",

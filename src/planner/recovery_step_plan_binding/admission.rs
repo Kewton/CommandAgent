@@ -275,6 +275,11 @@ impl Admission {
                 .and_then(|()| {
                     crate::planner::profiles::python_cli::entry_identity::admit(config, phase, plan)
                 })
+                .and_then(|()| {
+                    crate::planner::recovery_contract_authority::registered_verifier_admission::admit(
+                        config, phase, plan, attempt,
+                    )
+                })
                 .and_then(|()| self.form(config, plan, attempt))
                 .map(|()| false)
         };

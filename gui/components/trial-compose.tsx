@@ -3,10 +3,16 @@
 import { useEffect, useState } from "react";
 
 import type { TrialRunState } from "../hooks/use-trial-run";
+import { unsupportedPairGuidance } from "../hooks/use-trial-compose";
 import { apiPath } from "../lib/base-path";
 import type { OllamaThink, TrialIntent, TrialWorkspaceLease } from "../lib/types";
+import { useShellRuntimeStatus } from "./shell";
 
 const localModelProviders = new Set(["ollama", "lm-studio"]);
+const OPENAI_COMPATIBLE_PROVIDER = "openai-compatible";
+const OPENAI_COMPATIBLE_LABEL = "OpenAI-compatible (vLLM / CommandInfer)";
+export const OPENAI_COMPATIBLE_DISABLED_MESSAGE =
+  "OpenAI-compatible (vLLM / CommandInfer) はサーバーで --openai-compatible-base-url を設定するまで選択できません。";
 
 export function TrialCompose({ run }: { run: TrialRunState }) {
   const {
@@ -18,6 +24,8 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
     trialAccessReady, trialOptions, trialToken, trialTokenAuthEnabled, update, updateTrialToken,
     workspaceLease,
   } = run;
+  const runtime = useShellRuntimeStatus();
+  const openaiCompatibleConfigured = runtime?.data?.openai_compatible_configured === true;
   const executorProviderModels = useProviderModels(spec.provider);
   const plannerProviderModels = useProviderModels(spec.planner_provider);
   const [requestedPack, setRequestedPack] = useState<string | null>(null);
@@ -26,6 +34,7 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
   const ollamaRoleSelected = spec.provider === "ollama" || spec.planner_provider === "ollama";
   const packPreselectionWarning =
     requestedPack !== null && trialOptions !== null && spec.pack !== requestedPack;
+  const pairGuidance = unsupportedPairGuidance(trialOptions, spec.profile, spec.intent);
 
   useEffect(() => {
     setRequestedPack(new URLSearchParams(window.location.search).get("pack"));
@@ -176,6 +185,11 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
           <small className="trial-field-hint">
             自動判定は依頼文から推論します。明示した目的は Gate 1 で固定されます。
           </small>
+          {pairGuidance !== null && (
+            <small className="trial-model-warning" data-testid="trial-pair-guidance" role="status">
+              {pairGuidance}
+            </small>
+          )}
         </label>
         <label>
           検証パック
@@ -231,9 +245,30 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
                 {trialOptions === null ? (
                   <option value={spec.provider}>プロバイダーを読み込み中…</option>
                 ) : (
-                  trialOptions.providers.map((option) => (
-                    <option key={option.id} value={option.id}>{option.label}</option>
-                  ))
+                  <>
+                    {trialOptions.providers.map((option) => (
+                      <option
+                        disabled={
+                          option.id === OPENAI_COMPATIBLE_PROVIDER &&
+                          !openaiCompatibleConfigured
+                        }
+                        key={option.id}
+                        value={option.id}
+                      >
+                        {option.label}
+                      </option>
+                    ))}
+                    {!trialOptions.providers.some(
+                      (option) => option.id === OPENAI_COMPATIBLE_PROVIDER,
+                    ) && (
+                      <option
+                        disabled={!openaiCompatibleConfigured}
+                        value={OPENAI_COMPATIBLE_PROVIDER}
+                      >
+                        {OPENAI_COMPATIBLE_LABEL}
+                      </option>
+                    )}
+                  </>
                 )}
               </select>
             </label>
@@ -288,9 +323,30 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
                 {trialOptions === null ? (
                   <option value={spec.planner_provider}>プロバイダーを読み込み中…</option>
                 ) : (
-                  trialOptions.providers.map((option) => (
-                    <option key={option.id} value={option.id}>{option.label}</option>
-                  ))
+                  <>
+                    {trialOptions.providers.map((option) => (
+                      <option
+                        disabled={
+                          option.id === OPENAI_COMPATIBLE_PROVIDER &&
+                          !openaiCompatibleConfigured
+                        }
+                        key={option.id}
+                        value={option.id}
+                      >
+                        {option.label}
+                      </option>
+                    ))}
+                    {!trialOptions.providers.some(
+                      (option) => option.id === OPENAI_COMPATIBLE_PROVIDER,
+                    ) && (
+                      <option
+                        disabled={!openaiCompatibleConfigured}
+                        value={OPENAI_COMPATIBLE_PROVIDER}
+                      >
+                        {OPENAI_COMPATIBLE_LABEL}
+                      </option>
+                    )}
+                  </>
                 )}
               </select>
             </label>
@@ -318,6 +374,15 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
             </label>
           </div>
         </fieldset>
+        {!openaiCompatibleConfigured && (
+          <small
+            className="trial-field-hint"
+            data-testid="trial-openai-compatible-status"
+            role="status"
+          >
+            {OPENAI_COMPATIBLE_DISABLED_MESSAGE}
+          </small>
+        )}
         <label>
           Ollama thinking
           <select

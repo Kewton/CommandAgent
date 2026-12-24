@@ -2,12 +2,14 @@ import { apiPath } from "./base-path";
 import { responseError } from "./errors";
 import { responseFailure, thrownFailure, type MonitorFailure } from "./trial-monitor";
 import type {
+  CheckAgainResponse,
   CreatedSession,
   ConfirmedRecoveryRun,
   ConfirmedContinuation,
   DirectiveProposal,
   DocumentRecord,
   DocumentSummary,
+  FollowUpPermission,
   PolledSession,
   RecoveryRunProposal,
   PackOptions,
@@ -91,13 +93,19 @@ export async function createDirective(
   token: string,
   sessionId: string,
   directive: string,
+  selection?: { permission: FollowUpPermission; targets: string[] },
 ): Promise<DirectiveProposal> {
   return fetchJson<DirectiveProposal>(
     apiPath(`sessions/${encodeURIComponent(sessionId)}/directives`),
     {
       method: "POST",
       headers: trialAuthorizationHeaders(token, true),
-      body: JSON.stringify({ directive }),
+      body: JSON.stringify({
+        directive,
+        ...(selection === undefined
+          ? {}
+          : { permission: selection.permission, targets: selection.targets }),
+      }),
     },
   );
 }
@@ -106,11 +114,29 @@ export async function confirmDirective(
   token: string,
   sessionId: string,
   directiveHash: string,
+  selection?: { permission: FollowUpPermission; targets: string[] },
 ): Promise<ConfirmedContinuation> {
   return fetchJson<ConfirmedContinuation>(
     apiPath(
       `sessions/${encodeURIComponent(sessionId)}/directives/${encodeURIComponent(directiveHash)}`,
     ),
+    {
+      method: "POST",
+      headers: trialAuthorizationHeaders(token, true),
+      body:
+        selection === undefined
+          ? "{}"
+          : JSON.stringify({ permission: selection.permission, targets: selection.targets }),
+    },
+  );
+}
+
+export async function checkAgainDirective(
+  token: string,
+  sessionId: string,
+): Promise<CheckAgainResponse> {
+  return fetchJson<CheckAgainResponse>(
+    apiPath(`sessions/${encodeURIComponent(sessionId)}/directives/check-again`),
     {
       method: "POST",
       headers: trialAuthorizationHeaders(token, true),
@@ -236,17 +262,24 @@ export async function fetchSessionIndex(token: string): Promise<TrialSessionInde
   });
 }
 
-export async function fetchSession(id: string, token: string): Promise<PolledSession> {
+export type FetchedSession = {
+  etag: string | null;
+  value: PolledSession;
+};
+
+export async function fetchSession(id: string, token: string): Promise<FetchedSession> {
   const result = await fetchSessionPoll(id, token, null);
-  if (result.value !== null) return result.value;
-  throw {
-    status: 304,
-    code: "unexpected_not_modified",
-    guidance:
-      "監視が初回取得で304応答を受信しました。プロキシのキャッシュ設定を確認してから再接続してください。",
-    summary: "初回のセッション状態がありません",
-    terminal: true,
-  } satisfies MonitorFailure;
+  if (result.value === null) {
+    throw {
+      status: 304,
+      code: "unexpected_not_modified",
+      guidance:
+        "監視が初回取得で304応答を受信しました。プロキシのキャッシュ設定を確認してから再接続してください。",
+      summary: "初回のセッション状態がありません",
+      terminal: true,
+    } satisfies MonitorFailure;
+  }
+  return { etag: result.etag, value: result.value };
 }
 
 export async function fetchSessionPoll(

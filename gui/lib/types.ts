@@ -101,6 +101,7 @@ export type TrialOptions = {
     label: string;
     model_hint: string;
   }>;
+  supported_intents?: Record<string, TrialIntent[]>;
 };
 
 export type ConfirmationIdentity = {
@@ -134,6 +135,8 @@ export type ConfirmationIdentity = {
     executor_model: string;
     preset: string;
     think?: OllamaThink;
+    openai_compatible_base_url?: string;
+    openai_compatible_context_budget?: number;
   };
   pack:
     | { selection: "none" }
@@ -203,6 +206,11 @@ export type TrialWorkspaceLease =
   | { status: "running"; session_id: string }
   | { status: "recovery_required"; session_id: string };
 
+export type TrialSessionSegment = {
+  gate: "gate_2" | "gate_3" | "gate_4" | null;
+  status: string;
+};
+
 export type TrialSessionSummary = {
   id: string;
   started_epoch_seconds: number;
@@ -219,6 +227,7 @@ export type TrialSessionSummary = {
     source: "admitted" | "repository" | "local";
     source_label: string;
   } | null;
+  segments?: TrialSessionSegment[];
 };
 
 export type TrialSessionIndex = {
@@ -387,6 +396,7 @@ export type PolledSession = {
   failure_explanation?: FailureExplanation | null;
   next_action: string | null;
   phases: PhaseStatus[];
+  /** Sum of the recorded processing breakdown; preserves its existing meaning. */
   total_processing_duration_ms?: number | null;
   task_progress: TaskProgress;
   event_count: number;
@@ -400,14 +410,86 @@ export type PolledSession = {
     limit: number;
     stop_reason: string | null;
   };
+  /** Wall time (from the first recorded point to the end) within the displayed segment; null when either timestamp is missing. */
+  wall_duration_ms?: number | null;
+  recovery_manual_run?: {
+    count: number;
+  };
+  recovery_plan?: {
+    runnable: boolean;
+    path: BoundedText | null;
+    from_previous_run: boolean;
+    previous_run_notice: {
+      ja: string;
+      en: string;
+    } | null;
+  };
+  follow_up?: FollowUpSummary | null;
+};
+
+export type FollowUpPermission = "only_these_files" | "any_file";
+
+export type FollowUpChangeSummary = {
+  path: string;
+  change: string;
+  previous_path?: string | null;
+};
+
+export type FollowUpCheckResult = {
+  id: string;
+  result: string;
+};
+
+export type FollowUpSummary = {
+  state: "running" | "verdict_pending" | "passed" | "failed";
+  permission: FollowUpPermission;
+  targets: string[];
+  changed_files: string[];
+  changed_file_count: number;
+  changes: FollowUpChangeSummary[];
+  out_of_target_files: string[];
+  out_of_target_count: number;
+  excluded_locations: string[];
+  check_results: FollowUpCheckResult[];
+  stop_reason: string | null;
+  confirmed: boolean;
+  inspection_incomplete: boolean;
+  confirmation_source?: string | null;
 };
 
 export type DirectiveProposal = {
-  directive_hash: string;
+  directive_hash: string | null;
   directive_round: number;
   issued_gate: "gate_3" | "gate_4";
   scrubbed_directive: string;
   confirmation_required: boolean;
+  proposal_version?: number | null;
+  target_run_id?: string | null;
+  selection_required?: boolean | null;
+  permission_options?: FollowUpPermission[];
+  suggested_targets?: string[];
+  permission?: FollowUpPermission | null;
+  targets?: string[];
+};
+
+export type CheckAgainResponse = {
+  directive_hash: string;
+  directive_round: number;
+  target_run_id: string;
+  state: "passed" | "failed" | "verdict_pending";
+  confirmed: boolean;
+  inspection_incomplete: boolean;
+  confirmation_source?: string | null;
+  stop_reason: string;
+  changed_files: string[];
+  changed_file_count: number;
+  changes: FollowUpChangeSummary[];
+  out_of_target_files: string[];
+  out_of_target_count: number;
+  excluded_locations: string[];
+  permission: FollowUpPermission;
+  targets: string[];
+  check_results: FollowUpCheckResult[];
 };
 
 export type RecoveryRunProposal = {
@@ -437,6 +519,8 @@ export type RuntimeStatus = {
   gui_contract_version?: string;
   trial_available: boolean;
   trial_token_auth_enabled: boolean;
+  openai_compatible_configured?: boolean;
+  openai_compatible_key_present?: boolean;
   prerequisites: {
     execution_root: RuntimePrerequisite;
     extension_root: RuntimePrerequisite;

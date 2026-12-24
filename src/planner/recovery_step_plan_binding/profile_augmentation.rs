@@ -32,9 +32,16 @@ pub(crate) fn strengthen_step_plan_for_profile(
                     .rposition(|step| step.step_kind() == StepKind::Report)
             })?
         })?;
+    let package_owned = plan.steps.iter().any(|step| {
+        owns_scope(step)
+            && step
+                .expected_paths
+                .iter()
+                .any(|p| p.ends_with("package.json"))
+    });
     let target = &mut plan.steps[target_index];
     let model = target.clone();
-    if is_scaffold {
+    if is_scaffold && !package_owned {
         for path in runtime.expected_scaffold_paths(&config.workspace_root, &plan.goal) {
             if path.ends_with("package.json") && !target.expected_paths.contains(&path) {
                 target.expected_paths.push(path);

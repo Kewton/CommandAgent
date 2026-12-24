@@ -26,6 +26,10 @@ pub struct ExecutionPins {
     pub preset: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub think: Option<OllamaThink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_compatible_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_compatible_context_budget: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +505,9 @@ fn identity_fields(identity: &ConfirmationIdentity) -> Vec<(String, &str)> {
         ),
         ("pins.preset".to_string(), identity.pins.preset.as_str()),
     ];
+    if let Some(base_url) = identity.pins.openai_compatible_base_url.as_deref() {
+        fields.push(("pins.openai_compatible_base_url".to_string(), base_url));
+    }
     for (index, value) in identity.route_bases.iter().enumerate() {
         fields.push((format!("route_bases[{index}]"), value.as_str()));
     }
@@ -634,6 +641,8 @@ mod tests {
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             pack: PackSelection::Pinned {
                 id: "cli-assist".to_string(),

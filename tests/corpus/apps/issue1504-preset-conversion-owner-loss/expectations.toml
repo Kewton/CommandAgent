@@ -1,0 +1,28 @@
+case_id = "issue1504-preset-conversion-owner-loss"
+source = "Issue #1504 recorded admission attempts 2 and 3: the model owned postcss.config.js and the host conversion to package_manifest kept only package.json; replay is driven by src/planner/recovery_step_plan_binding/issue1504_tests.rs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+recorded/admission-attempt-2.json = [
+  "\"planner_attempt\": 2",
+  "\"id\": \"setup-toolchain\"",
+  "\"postcss.config.js\"",
+  "\"tailwind.config.ts\""
+]
+recorded/admission-attempt-3.json = [
+  "\"planner_attempt\": 3",
+  "\"id\": \"setup-toolchain\"",
+  "\"postcss.config.js\"",
+  "formation dropped original required output owner postcss.config.js"
+]

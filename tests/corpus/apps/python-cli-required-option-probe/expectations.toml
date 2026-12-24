@@ -1,0 +1,41 @@
+case_id = "python-cli-required-option-probe"
+source = "Issue #1503 (2026-12-23) python-cli behaviour probe supplies a required option named in the request; synthetic required-option CLI fixtures"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["python-cli", "required option"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/working_cli.py = [
+  "parser.add_argument(\"file\")",
+  "parser.add_argument(\"--pattern\", required=True)",
+  "if args.pattern in line:"
+]
+fixtures/ignores_pattern_cli.py = [
+  "parser.add_argument(\"--pattern\", required=True)",
+  "Ignore the pattern and print every line.",
+  "for line in handle:"
+]
+fixtures/broken_cli.py = [
+  "parser.add_argument(\"--pattern\", required=True)",
+  "print(\"broken\", file=sys.stderr)",
+  "return 1"
+]

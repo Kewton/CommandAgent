@@ -300,12 +300,12 @@
     {
       "id": "unbound-cat-then-write-1",
       "kind": "synthetic",
-      "test": "without_a_binding_the_session_ends_as_before",
-      "change": "control: the receipt stops at the tooling pin and names nothing; a cat, then the Write",
+      "test": "without_a_binding_read_only_cat_continues_to_the_write",
+      "change": "control: the receipt stops at the tooling pin and names nothing; since #1551 the cat no longer ends the repair, so it reaches the Write, which the snapshot does not watch",
       "outcome": "failed",
       "receipts": 0,
       "adapter_calls": 0,
-      "executor_calls": 3,
+      "executor_calls": 4,
       "base_executor_calls": 3,
       "base_sequence": [
         "repair_start:max=2",
@@ -318,6 +318,7 @@
       "sequence": [
         "repair_start:max=2",
         "tool:Bash:ok",
+        "tool:Write:ok",
         "repair_complete:1:[]",
         "no_source_change:1",
         "exhausted:final_acceptance_repair_no_source_change",

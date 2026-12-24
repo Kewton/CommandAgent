@@ -99,13 +99,38 @@ exposed by the server. The delegate uses the CLI's host option and inherits
    until this explicit action, and the API independently requires the exact
    card hash. An accepted launch moves to that session's **実行状況** page.
 
-For the admitted Next.js profile with the effective `create` intent, a request
-that contains no recognized family term is still eligible for Gate 1. Its
-family is shown as `unknown`, and both comparable-run results and the estimate
-are labeled **未計測**; confirmation still launches the CLI with
-`--profile nextjs --intent create`. A recognized family such as `Quiz` keeps
-its measured family band. Multiple family terms and other ambiguous or typed
-unknown routes continue to be rejected rather than guessed.
+For the six registered profile × intent pairs with real acceptance checks,
+a request that contains no recognized family term is still eligible for
+Gate 1. Its family is shown as `unknown (unknown)`, and both comparable-run
+results and the estimate are labeled **未計測**:
+
+- Next.js × 作成 (`nextjs × create`)
+- Next.js × 修正 (`nextjs × fix`)
+- 表形式データパイプライン × 作成 (`data × create`)
+- 表形式データパイプライン × 調査 (`data × investigate`)
+- Python CLI × 作成 (`python-cli × create`)
+- スナップショット取り込みパイプライン × 作成 (`ingest × create`)
+
+**未計測** means no comparable measured run exists yet for that
+profile × intent × `unknown` band: the card shows `0件中0件 (未計測)` rather
+than inventing a rate, mean, or cost. Confirmation still launches the CLI
+with the selected profile and intent (for example
+`--profile nextjs --intent create`). A recognized family term such as `Quiz`
+or `移動平均` keeps its measured family band, and that band can itself be
+unmeasured when its recorded sample denominator is zero.
+
+The other pairs are not admitted as `unknown` and stay as before: examples
+include `python-cli × fix`, `data × fix`, `generic`, and `community-mini-app`.
+`GET api/trial-options` publishes the supported intents
+per registered profile in its additive `supported_intents` field. The form
+keeps all four intent choices (自動判定, 作成, 修正, 調査) selectable, shows
+plain guidance before submission when the selected profile and intent pair is
+unsupported, and does not send the proposal. Multiple family terms, for
+example a request that names two families, are still rejected rather than
+guessed. A rejected proposal now explains in plain words how to change the
+request or the selection and never ends with an empty `candidates:` list; the
+rejection code `trial_request_invalid` and the `trial_intent_ambiguous`
+message are unchanged.
 
 GUI confirmation never lowers, replaces, or satisfies a required check.
 
@@ -205,11 +230,34 @@ card repeats the run's confirmed goal, profile, model pins, and pack so the
 outcome remains bound to the execution it describes.
 
 The result card also shows a **フェーズ別タイムライン** with each recorded
-phase's start time, end time, and duration, plus the terminal command's total
-processing duration. Boundary timestamps are recorded for new runs. Older
-sessions keep unavailable boundary values as **未記録** rather than inferring
-times from file metadata or event order; their total is still shown when the
-terminal time profile recorded it.
+phase's start time, end time, and duration, plus the recorded wall time and the
+terminal command's total processing duration. Wall time is shown first as
+**実時間（最初の記録から終了まで）** (English: **Wall time (from the first
+recorded point to the end)**). It starts at the first event inside the displayed
+segment that carries a recorded timestamp (the plan start or first phase start)
+and ends at the terminal stop, so it never reuses a timestamp from an earlier
+segment or derives one from the run ID. Older sessions without either timestamp
+keep it as **未記録** rather than guessing. The processing total keeps its
+existing value and meaning and is labeled as the sum of the processing
+breakdown. Boundary timestamps are recorded for new runs without changing the
+CLI `run_start` record shape. Older sessions keep unavailable boundary values
+as **未記録** rather than inferring times from file metadata or event order;
+their total is still shown when the terminal time profile recorded it. The
+timeline fits the result card at 1500 px so the duration column stays visible.
+
+Passing probe results in 検証結果 use a success or neutral style, while any
+failing probe among the results keeps the failure style. When a
+`profile_behavior_probe` has `failed` status, the result cause says the probe
+ran, failed, and why, instead of claiming the CLI probe did not run; `partial`
+and `static` keep their existing wording. The text
+**独立した CLI 動作プローブは実行されていません。** remains for a probe that
+really did not run. Changed files come from Git when it is readable, otherwise
+from recorded `changed_paths` events; when neither exists the summary says
+**未記録**, while a successful Git check with no files keeps `0`. When an event
+marks `changed_paths_truncated`, the count is shown as a lower bound such as
+**16 件以上**, and the changed-files list ends with **他にも変更ファイルがあります。**
+(English: **There are more changed files.**). Collected paths still pass the
+existing redaction.
 
 The result detail lists every task represented by a typed lifecycle interval.
 `completed`, `short-circuited`, `FAILED`, and `interrupted` each have a symbol
@@ -284,6 +332,23 @@ starting a process. Creating or confirming a Recovery Run does not rewrite the
 additional-request artifact, Gate 1 identity, prior events, or source Recovery
 Plan.
 
+A `run_start` after a terminal event begins a new display segment. While that
+process runs, the status and history views show the running recovery instead of
+the previous terminal's phases or failed Gate 4 result, and the status response
+ETag includes the process generation. The manual Recovery run count is read from
+the existing Recovery Run confirmation records and shown apart from the
+automatic Recovery count.
+
+The failure explanation, phase, state, and timing stay on that display segment.
+Runnable Recovery Plan information comes from the interval used by the Recovery
+permission checks. When the runnable plan comes from an earlier execution, the
+status keeps the current failure cause and shows both
+**この Recovery Plan は前回の実行で記録されたものです。** and
+**This Recovery Plan was recorded by a previous execution, not the current execution interval.**
+A recorded plan path remains visible and **Recovery Plan を開く** stays available
+when the proposal would be refused; only the **Recovery Plan を実行する** button
+is disabled.
+
 Inspect `summary.md`, the event tail, and acceptance-related text artifacts.
 You may **追加の依頼を確認用に準備**; the directive is credential-scrubbed,
 exact-byte hashed, displayed, and separately confirmed, and cannot lower fixed
@@ -293,6 +358,52 @@ proposal/session/directive is cleared while tab-scoped launch inputs remain.
 Gate 4 is an honest failure or missing-evidence outcome. Preserve its evidence
 and follow a displayed recovery path; do not weaken verification to turn it
 into Gate 3.
+
+## Follow-up requests and host verdicts
+
+After a terminal result, a Gate 3 follow-up directive asks the person to press a
+permission choice before the proposal receipt can be prepared:
+**指定したファイルだけ変更を許可** (`only_these_files`) with an explicit target
+list, or **作業フォルダー内の任意のファイル変更を許可** (`any_file`, whose
+targets are `[]`). Suggested existing paths may be shown preselected, but the
+permission itself is never preselected. Text typed into the target field without
+pressing **対象に追加** keeps **選択内容で確認用に準備** disabled when
+**指定したファイルだけ変更を許可** is selected; with
+**作業フォルダー内の任意のファイル変更を許可** the button stays enabled. The chosen
+permission and targets are bound into the proposal and sent again on
+confirmation. Gate 4 directives require no selection, so their confirmation
+body remains `{}`. A stale `412 trial_confirmation_stale` clears the receipt so
+the person can prepare the directive again.
+
+When the follow-up child ends, the host verdict compares the confirmed scope
+and the workspace snapshot against the pinned checks. It reports changed files,
+out-of-target files, excluded locations, check results, the stop reason, and
+whether confirmation actually ran (the confirmation source). A failed or
+pending child never reports success. The result shows at most one
+**もう一度確認** button, with no progress display and no cancel button. Check
+again sends an empty JSON object; when confirmation cannot run it records an
+explicit failed verdict, and when it passes it reloads the session so the upper
+result and title show the same passing verdict. `verdict_pending` is labeled
+**判定待ち** (English: **Verdict pending**) in the session list, detail, and
+history segments.
+
+The TUI has no selection screen: a TUI directive continuation uses the
+`any_file` permission.
+
+Known limitations:
+
+- Changes between the child's acceptance and the end of its process are not
+  visible to the contract-free stand-in.
+- After a server restart, a workspace stopped in a follow-up needs the existing
+  [Workspace lease inspection and recovery](#workspace-lease-inspection-and-recovery)
+  procedure. That procedure allows moving the unfinished run out, then copying
+  the session artifacts (excluding `.commandagent/` and `.anvil/`) into a new
+  folder for a new Trial; frozen checks and the last-success snapshot do not
+  carry over.
+- A successful later run while a follow-up is unconfirmed does not show
+  `completed` until the follow-up is confirmed.
+- If the follow-up child dies without an end record, the workspace needs the
+  Recovery procedure and the copy-to-a-new-Trial path, like a normal run.
 
 ## Reconnect monitoring
 
@@ -355,6 +466,13 @@ disappeared. Treat it as a possible live process:
 4. Restart with the same execution root, re-enter the token, and inspect the
    lease. It must report `Idle` before another Trial is launched. Repeat for
    any other exact unfinished session instead of bypassing the lease.
+5. To continue after the procedure, copy the artifacts of `sessions/<session-id>`
+   into an ordinary folder inside the execution root (for example
+   `recovered-<session-id>`), then choose that folder as the work folder of a
+   new Trial. A Trial with a person-chosen work folder has its artifacts in that
+   folder. Leave the original in place. Copy artifacts only: exclude
+   `.commandagent/` and the old-name host-managed `.anvil/` folder. Frozen
+   checks and the last-success snapshot do not carry over.
 
 The archive remains evidence for the incomplete run. Restoring it under
 `.commandagent/runs` intentionally makes startup require recovery again. A

@@ -29,12 +29,17 @@ mod csv_value_binding;
 mod csv_value_binding_tests;
 mod entry_cardinality;
 pub mod entry_identity;
+pub(crate) mod failure_detail;
 pub mod help_binding;
+pub(crate) mod launch_form;
 pub mod manifest;
+pub mod program_location;
 pub(crate) mod readme_verify;
+mod required_option_probe;
+#[cfg(test)]
+mod required_option_probe_tests;
 pub mod runtime;
 
-const DEFAULT_PACKAGE: &str = "app";
 pub(crate) const COMPILE_COMMAND: &str = "python3 -m compileall -q src";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,8 +67,9 @@ impl DomainProfile for PythonCliProfile {
     }
 
     fn before_phase(&self, root: &Path) -> anyhow::Result<ProfileSnapshot> {
-        if let Some(package) = first_src_package(root) {
-            let _ = write_absent(&root.join("pyproject.toml"), &canonical_pyproject(&package))?;
+        let packages = program_location::existing_src_packages(root);
+        if let [package] = packages.as_slice() {
+            let _ = write_absent(&root.join("pyproject.toml"), &canonical_pyproject(package))?;
         }
         Ok(ProfileSnapshot::None)
     }
@@ -101,7 +107,7 @@ impl DomainProfile for PythonCliProfile {
     }
 
     fn guidance(&self, goal: &str) -> Option<String> {
-        let entrypoint = explicit_goal_package(goal)
+        let entrypoint = program_location::explicit_goal_package(goal)
             .map(|package| format!("src/{package}/main.py"))
             .unwrap_or_else(|| "src/<package>/main.py".to_string());
         let mut guidance = format!(
@@ -264,6 +270,9 @@ impl DomainProfile for PythonCliProfile {
         if goal_requests_csv_file_probe(goal) {
             return run_csv_file_behavior_probe(root, &entrypoint);
         }
+        if let Some(report) = required_option_probe::probe(root, &entrypoint, goal)? {
+            return Ok(report);
+        }
         let first = run_cli(root, &entrypoint, &[], "anvil\n")?;
         let second = run_cli(root, &entrypoint, &[], "profile\n")?;
         let mut reasons = Vec::new();
@@ -292,8 +301,8 @@ impl DomainProfile for PythonCliProfile {
             "second_exit_code": second.exit_code,
             "first_stdout": eval_events::body_snippet(&first.stdout),
             "second_stdout": eval_events::body_snippet(&second.stdout),
-            "first_stderr": eval_events::body_snippet(&first.stderr),
-            "second_stderr": eval_events::body_snippet(&second.stderr),
+            "first_stderr": eval_events::body_tail_snippet(&first.stderr),
+            "second_stderr": eval_events::body_tail_snippet(&second.stderr),
             "changed_by_input": first.stdout != second.stdout,
         });
         if reasons.is_empty() {
@@ -401,8 +410,8 @@ fn run_csv_file_behavior_probe(
         "second_exit_code": second.exit_code,
         "first_stdout": eval_events::body_snippet(&first.stdout),
         "second_stdout": eval_events::body_snippet(&second.stdout),
-        "first_stderr": eval_events::body_snippet(&first.stderr),
-        "second_stderr": eval_events::body_snippet(&second.stderr),
+        "first_stderr": eval_events::body_tail_snippet(&first.stderr),
+        "second_stderr": eval_events::body_tail_snippet(&second.stderr),
         "changed_by_input": first.stdout != second.stdout,
         "argv_invocation": true,
     });
@@ -464,10 +473,10 @@ fn contains_any_aggregate_label(stdout: &str) -> bool {
 }
 
 fn scaffold_paths(root: &Path, goal: Option<&str>) -> Vec<String> {
-    vec![
-        "pyproject.toml".to_string(),
-        format!("src/{}/main.py", package_name(root, goal)),
-    ]
+    match program_location::resolve(root, goal.unwrap_or("")) {
+        Ok(location) => vec!["pyproject.toml".to_string(), location.entrypoint],
+        Err(_) => Vec::new(),
+    }
 }
 
 pub(crate) fn contract_scaffold_paths(root: &Path, goal: &str) -> Vec<String> {
@@ -480,12 +489,16 @@ pub fn complete_scaffold(root: &Path, missing_paths: &[String]) -> anyhow::Resul
         .iter()
         .find(|path| python_entrypoint_rel(path))
         .cloned()
-        .unwrap_or_else(|| format!("src/{}/main.py", package_name(root, None)));
+        .unwrap_or_else(|| {
+            program_location::resolve(root, "")
+                .map(|location| location.entrypoint)
+                .unwrap_or_else(|_| format!("src/{}/main.py", program_location::DEFAULT_PACKAGE))
+        });
     let package = entrypoint_rel
         .strip_prefix("src/")
         .and_then(|tail| tail.strip_suffix("/main.py"))
         .filter(|name| safe_python_package_name(name))
-        .unwrap_or(DEFAULT_PACKAGE);
+        .unwrap_or(program_location::DEFAULT_PACKAGE);
 
     for rel in missing_paths {
         if rel == "pyproject.toml" {
@@ -514,11 +527,7 @@ fn python_entrypoint_rel(path: &str) -> bool {
 }
 
 fn safe_python_package_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        && !name.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+    program_location::safe_python_package_name(name)
 }
 
 fn write_absent(path: &Path, content: &str) -> anyhow::Result<bool> {
@@ -563,17 +572,19 @@ fn verify_invariant_contract(root: &Path, goal: Option<&str>) -> VerificationRep
     if !root.join("pyproject.toml").is_file() {
         return profile_failure("pyproject.toml missing");
     }
-    let Some(entrypoint) = entrypoint_path(root, goal) else {
+    let location = match program_location::resolve(root, goal.unwrap_or("")) {
+        Ok(location) => location,
+        Err(issue) if issue.is_multiple_existing_entries() => {
+            return VerificationReport::pass();
+        }
+        Err(issue) => return profile_failure(issue.reason()),
+    };
+    let entrypoint = root.join(&location.entrypoint);
+    if !entrypoint.is_file() {
         return profile_failure(format!(
             "Python CLI entrypoint missing: expected {}",
-            scaffold_paths(root, goal)
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "src/<package>/main.py".to_string())
+            location.entrypoint
         ));
-    };
-    if !entrypoint.is_file() {
-        return profile_failure("Python CLI entrypoint missing");
     }
     #[cfg(unix)]
     {
@@ -613,10 +624,24 @@ fn compile_report(root: &Path) -> VerificationReport {
 }
 
 fn make_entrypoint_executable(root: &Path, goal: Option<&str>) -> anyhow::Result<bool> {
-    let Some(entrypoint) = entrypoint_path(root, goal) else {
-        return Ok(false);
-    };
-    make_path_executable(&entrypoint)
+    match program_location::resolve(root, goal.unwrap_or("")) {
+        Ok(location) => {
+            let path = root.join(location.entrypoint);
+            if !path.is_file() {
+                return Ok(false);
+            }
+            make_path_executable(&path)
+        }
+        Err(issue) if issue.is_multiple_existing_entries() => {
+            let mut changed = false;
+            for package in program_location::existing_src_packages(root) {
+                let path = root.join("src").join(package).join("main.py");
+                changed |= make_path_executable(&path)?;
+            }
+            Ok(changed)
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 fn make_path_executable(path: &Path) -> anyhow::Result<bool> {
@@ -640,123 +665,10 @@ fn make_path_executable(path: &Path) -> anyhow::Result<bool> {
     }
 }
 
-fn package_name(root: &Path, goal: Option<&str>) -> String {
-    goal.and_then(explicit_goal_package)
-        .or_else(|| workspace_package_name(root))
-        .unwrap_or_else(|| DEFAULT_PACKAGE.to_string())
-}
-
-fn workspace_package_name(root: &Path) -> Option<String> {
-    pyproject_name(root)
-        .map(|name| python_package_from_project_name(&name))
-        .or_else(|| first_src_package(root))
-}
-
-fn explicit_goal_package(goal: &str) -> Option<String> {
-    goal.split(|ch: char| {
-        !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\'))
-    })
-    .find_map(package_from_python_path)
-}
-
-fn package_from_python_path(token: &str) -> Option<String> {
-    let token = token.trim_matches('.');
-    if token.is_empty()
-        || token.contains(['<', '>'])
-        || !token
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\'))
-    {
-        return None;
-    }
-    let normalized = token.replace('\\', "/");
-    let path = Path::new(&normalized);
-    if !path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("py"))
-    {
-        return None;
-    }
-    let stem = path.file_stem()?.to_str()?;
-    let candidate = if stem.eq_ignore_ascii_case("main") {
-        let parent = path.parent()?.file_name()?.to_str()?;
-        (!parent.eq_ignore_ascii_case("src")).then_some(parent)?
-    } else {
-        stem
-    };
-    let package = python_package_from_project_name(candidate);
-    safe_python_package_name(&package).then_some(package)
-}
-
-fn pyproject_name(root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(root.join("pyproject.toml")).ok()?;
-    let mut in_project = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_project = trimmed == "[project]";
-            continue;
-        }
-        if in_project
-            && trimmed.starts_with("name")
-            && let Some((_, value)) = trimmed.split_once('=')
-        {
-            let name = value.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn python_package_from_project_name(name: &str) -> String {
-    let mut out = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-        out.insert(0, '_');
-    }
-    if out.is_empty() {
-        DEFAULT_PACKAGE.to_string()
-    } else {
-        out
-    }
-}
-
-fn first_src_package(root: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(root.join("src")).ok()?;
-    let mut packages = entries
-        .flatten()
-        .filter(|entry| entry.path().join("main.py").is_file())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .collect::<Vec<_>>();
-    packages.sort();
-    packages.into_iter().next()
-}
-
 fn entrypoint_path(root: &Path, goal: Option<&str>) -> Option<PathBuf> {
-    let goal_names_entrypoint = goal.and_then(explicit_goal_package).is_some();
-    let expected = root
-        .join("src")
-        .join(package_name(root, goal))
-        .join("main.py");
-    if expected.is_file() {
-        return Some(expected);
-    }
-    if goal_names_entrypoint {
-        return None;
-    }
-    let package = first_src_package(root)?;
-    Some(root.join("src").join(package).join("main.py"))
+    let location = program_location::resolve(root, goal.unwrap_or("")).ok()?;
+    let path = root.join(&location.entrypoint);
+    path.is_file().then_some(path)
 }
 
 fn parse_python_compile_errors(output: &str) -> Vec<CompileError> {
@@ -1017,8 +929,14 @@ SyntaxError: invalid syntax
 
     #[test]
     fn package_name_normalizes_project_name() {
-        assert_eq!(python_package_from_project_name("hello-cli"), "hello_cli");
-        assert_eq!(python_package_from_project_name("7-tool"), "_7_tool");
+        assert_eq!(
+            program_location::python_package_from_project_name("hello-cli"),
+            "hello_cli"
+        );
+        assert_eq!(
+            program_location::python_package_from_project_name("7-tool"),
+            "_7_tool"
+        );
     }
 
     #[test]
@@ -1207,6 +1125,41 @@ SyntaxError: invalid syntax
     }
 
     #[test]
+    fn behavior_probe_stderr_snippet_keeps_last_traceback_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["pyproject.toml".to_string(), "src/app/main.py".to_string()];
+        complete_scaffold(dir.path(), &paths).unwrap();
+        std::fs::write(
+            dir.path().join("src/app/main.py"),
+            "def fail(n):\n    if n == 0:\n        raise TypeError('unsupported operand type(s) for |: ' + 'x' * 400)\n    fail(n - 1)\n\nfail(20)\n",
+        )
+        .unwrap();
+
+        let report = PythonCliProfile
+            .behavior_probe(dir.path(), "Build a small CLI", &[], false)
+            .unwrap();
+
+        assert_eq!(report.status, "failed", "{report:?}");
+        let evidence = std::fs::read_to_string(
+            dir.path()
+                .join(".commandagent/evidence/python-cli-behavior.json"),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+        let stderr = value["details"]["first_stderr"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            stderr.contains("TypeError: unsupported operand type(s)"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.chars().count() <= eval_events::SNIPPET_LIMIT,
+            "{stderr}"
+        );
+    }
+
+    #[test]
     fn complete_scaffold_creates_python_cli_pyproject_and_entrypoint() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -1295,6 +1248,41 @@ SyntaxError: invalid syntax
         assert!(dir.path().join("src/wc/main.py").is_file());
         assert!(!dir.path().join("src/anvil_app").exists());
         assert!(!dir.path().join("src/app").exists());
+    }
+
+    #[test]
+    fn before_phase_two_source_entries_continues_without_creating_pyproject() {
+        let dir = tempfile::tempdir().unwrap();
+        for package in ["alpha", "beta"] {
+            std::fs::create_dir_all(dir.path().join("src").join(package)).unwrap();
+            std::fs::write(
+                dir.path().join("src").join(package).join("main.py"),
+                "print('ok')\n",
+            )
+            .unwrap();
+        }
+
+        let snapshot = crate::planner::profile::profile_before_phase(dir.path(), "python-cli")
+            .expect("two entries must not stop before the phase");
+
+        assert!(matches!(snapshot, ProfileSnapshot::None));
+        assert!(!dir.path().join("pyproject.toml").exists());
+        assert!(dir.path().join("src/alpha/main.py").is_file());
+        assert!(dir.path().join("src/beta/main.py").is_file());
+
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let report = PythonCliProfile.verify_final(dir.path(), "Build a CLI");
+        let reason = report.primary_reason();
+        assert!(reason.contains("src/alpha/main.py"), "{reason}");
+        assert!(reason.contains("src/beta/main.py"), "{reason}");
+        assert!(
+            reason.contains("must have exactly one src/<package>/main.py"),
+            "{reason}"
+        );
     }
 
     #[test]

@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use super::confirmation::ConfirmationIdentity;
 use super::directive::DirectiveContinuation;
+use super::directive::follow_up_scope::{
+    FollowUpProjection, FollowUpVerdictState, project_follow_up_from_path,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedSheet {
@@ -20,6 +23,31 @@ pub fn generate(
 ) -> anyhow::Result<GeneratedSheet> {
     generate_with_outcome(identity, events_path, command_succeeded)
         .map(|(sheet, _unmeasured_complete)| sheet)
+}
+
+pub fn generate_or_failed_fallback(
+    identity: &ConfirmationIdentity,
+    events_path: Option<&Path>,
+    command_succeeded: bool,
+    allow_failed_fallback: bool,
+) -> anyhow::Result<(GeneratedSheet, bool)> {
+    match generate_with_outcome(identity, events_path, command_succeeded) {
+        Ok(generated) => Ok(generated),
+        Err(error) if allow_failed_fallback => {
+            let reason = error.to_string();
+            Ok((
+                GeneratedSheet {
+                    markdown: format!(
+                        "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\n{reason}\n"
+                    ),
+                    full: false,
+                    section5: Some(reason),
+                },
+                false,
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// [`generate`] plus the structured unmeasured-completion outcome, so callers
@@ -54,18 +82,53 @@ pub fn generate_with_outcome(
             "unknown failure"
         });
     let generic_profile = super::generic_route::is_generic_profile(&identity.profile);
-    let full = !generic_profile
+    let follow_up = project_follow_up_from_path(events_path);
+    let follow_up_state = follow_up.as_ref().map(|projection| projection.state);
+    let mut full = !generic_profile
         && command_succeeded
         && assurance == "full"
         && matches!(final_acceptance, "full" | "full_success" | "completed")
         && status == "completed";
     let unmeasured_complete =
-        super::generic_route::event_unmeasured_complete(identity, command_succeeded, full, &event);
-    let assurance_display = if generic_profile && assurance == "full" {
-        "static"
+        super::generic_route::event_unmeasured_complete(identity, command_succeeded, full, &event)
+            && follow_up_state.is_none_or(|state| matches!(state, FollowUpVerdictState::Passed));
+    let mut command_display = command_succeeded;
+    let mut status_display = status.to_string();
+    let mut assurance_display = if generic_profile && assurance == "full" {
+        "static".to_string()
     } else {
-        assurance
+        assurance.to_string()
     };
+    let mut runtime_display = runtime.to_string();
+    let mut final_acceptance_display = final_acceptance.to_string();
+    let mut release_gate_display = release_gate.to_string();
+    let mut stop_reason_display = stop_reason.to_string();
+    if let Some(projection) = &follow_up {
+        match projection.state {
+            FollowUpVerdictState::Running | FollowUpVerdictState::Pending => {
+                full = false;
+                command_display = false;
+                status_display = "verdict_pending".to_string();
+                assurance_display = "pending".to_string();
+                runtime_display = "pending".to_string();
+                final_acceptance_display = "pending".to_string();
+                release_gate_display = "pending".to_string();
+                stop_reason_display = "verdict_pending".to_string();
+            }
+            FollowUpVerdictState::Failed => {
+                full = false;
+                command_display = false;
+                status_display = "failed".to_string();
+                assurance_display = "failed".to_string();
+                final_acceptance_display = "failed".to_string();
+                stop_reason_display = projection
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "follow-up host verdict failed".to_string());
+            }
+            FollowUpVerdictState::Passed => {}
+        }
+    }
     let events_display = events_path
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "not_recorded".to_string());
@@ -73,7 +136,7 @@ pub fn generate_with_outcome(
         .and_then(Path::parent)
         .map(|parent| parent.join("summary.md").display().to_string())
         .unwrap_or_else(|| "not_recorded".to_string());
-    let section5 = (!full).then(|| stop_reason.to_string());
+    let section5 = (!full).then(|| stop_reason_display.clone());
     let mut markdown = format!(
         "# D-3c acceptance sheet\n\n\
          ## 1. Confirmed identity\n\n\
@@ -111,23 +174,26 @@ pub fn generate_with_outcome(
         identity.band_full,
         identity.band_denominator,
         identity.band_arm,
-        command_succeeded,
-        status,
+        command_display,
+        status_display,
         assurance_display,
         if assurance_reason.is_empty() {
             String::new()
         } else {
             format!(" ({assurance_reason})")
         },
-        runtime,
-        final_acceptance,
-        release_gate,
+        runtime_display,
+        final_acceptance_display,
+        release_gate_display,
         identity.contract_checks.join(", "),
         pack_lines(identity),
         events_display,
         summary_display,
-        stop_reason,
+        stop_reason_display,
     );
+    if let Some(projection) = &follow_up {
+        markdown.push_str(&follow_up_section(projection));
+    }
     if let Some(manifest) = identity.draft_manifest.as_ref() {
         let route_line = format!(
             "- Route: {} × {} × {}\n",
@@ -238,6 +304,73 @@ fn string<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
     event.get(key).and_then(Value::as_str)
 }
 
+fn follow_up_section(projection: &FollowUpProjection) -> String {
+    let changes = if projection.changes.is_empty() {
+        "  none".to_string()
+    } else {
+        projection
+            .changes
+            .iter()
+            .map(|change| match change.previous_path.as_deref() {
+                Some(previous) => format!(
+                    "  - {previous} -> {} ({})",
+                    change.path,
+                    change.change.as_str()
+                ),
+                None => format!("  - {} ({})", change.path, change.change.as_str()),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let list = |values: &[String]| {
+        if values.is_empty() {
+            "none".to_string()
+        } else {
+            values.join(", ")
+        }
+    };
+    let checks = if projection.check_results.is_empty() {
+        "none".to_string()
+    } else {
+        projection
+            .check_results
+            .iter()
+            .map(|check| format!("{}={}", check.id, check.result))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let confirmation_source = projection
+        .confirmation_source
+        .as_deref()
+        .map(|source| format!("- Confirmation source: {source}\n"))
+        .unwrap_or_default();
+    format!(
+        "\n\n## 6. Follow-up host verdict\n\n\
+         - Verdict: {}\n\
+         - Confirmed: {}\n\
+         {confirmation_source}\
+         - Inspection incomplete: {}\n\
+         - Permission: {}\n\
+         - Targets: {}\n\
+         - Changed files ({}): {}\n\
+         - Changes:\n{changes}\n\
+         - Out-of-target files ({}): {}\n\
+         - Excluded locations ({}): {}\n\
+         - Check results: {checks}\n",
+        projection.state.as_str(),
+        projection.confirmed,
+        projection.inspection_incomplete,
+        projection.permission.as_str(),
+        list(&projection.targets),
+        projection.changed_file_count,
+        list(&projection.changed_files),
+        projection.out_of_target_count,
+        list(&projection.out_of_target_files),
+        projection.excluded_locations.len(),
+        list(&projection.excluded_locations),
+    )
+}
+
 fn canonical_profile(profile: &str) -> &str {
     match profile {
         "cli" => "python-cli",
@@ -300,6 +433,8 @@ mod tests {
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::None,
         )

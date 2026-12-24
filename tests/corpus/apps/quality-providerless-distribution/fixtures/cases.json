@@ -388,7 +388,7 @@
     {
       "id": "BB-DOCS-017",
       "area": "docs",
-      "purpose": "Troubleshooting: busy port without TTY fails with the exact no-TTY text",
+      "purpose": "Troubleshooting: busy port without TTY fails with the exact actionable no-terminal-key text",
       "source": "docs/guide/ja/troubleshooting.md#preflight-port-n-is-busy",
       "setup": [
         "exec 3< <(python3 -I -c '\nimport os, signal, socket, sys\n\nhits = 0\n\ndef stop(*_):\n    raise SystemExit\n\nsignal.signal(signal.SIGTERM, stop)\nserver = socket.socket()\nserver.bind((\"127.0.0.1\", 0))\nserver.listen(8)\nserver.settimeout(float(sys.argv[1]))\nprint(server.getsockname()[1], os.getpid(), flush=True)\ntry:\n    while True:\n        conn, _ = server.accept()\n        hits += 1\n        conn.close()\nexcept (SystemExit, socket.timeout):\n    pass\nfinally:\n    print(\"hits=%d\" % hits, flush=True)\n' 60)\nread -r -t 20 -u 3 PORT MPID || { echo MOCK_NOT_READY; exit 1; }"
@@ -401,7 +401,8 @@
         "stderr_contains": [
           "preflight: port ",
           " is busy",
-          "no TTY available for [k]ill/[a]bort"
+          "stop the process using port ",
+          " or use a different port, then retry"
         ],
         "must_not_contain": [
           "panicked at",

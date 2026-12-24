@@ -46,6 +46,11 @@ try {
     const browser = await chromium.launch({ headless: true });
     try {
       const lifecycle = await probeLifecycle(browser, server.origin, smokeCase.serverBasePath);
+      const resultDisplays = await probeTrialResultDisplays(
+        browser,
+        server.origin,
+        smokeCase.serverBasePath,
+      );
       const authDisabledPaths = await probeAuthDisabledSessionPaths(
         browser,
         server.origin,
@@ -61,18 +66,27 @@ try {
         server.origin,
         smokeCase.serverBasePath,
       );
+      const stage4Screens = await probeStage4FollowUpScreens(
+        browser,
+        server.origin,
+        smokeCase.serverBasePath,
+      );
       results.push({
         id: smokeCase.id,
         base_path: smokeCase.buildBasePath,
         auth_disabled_paths: authDisabledPaths,
         lifecycle,
+        result_displays: resultDisplays,
         resource_revalidation: resourceRevalidation,
         source_matrix: sourceMatrix,
+        stage4_screens: stage4Screens,
         ok:
           authDisabledPaths.ok &&
           lifecycle.ok &&
+          resultDisplays.ok &&
           resourceRevalidation.ok &&
-          sourceMatrix.ok,
+          sourceMatrix.ok &&
+          stage4Screens.ok,
       });
     } finally {
       await browser.close();
@@ -455,6 +469,46 @@ async function probeLifecycle(browser, origin, basePath) {
       phaseTimingText.includes("トータル処理時間") &&
       phaseTimingText.includes("00:01:05") &&
       (await phaseTiming.locator("time").count()) === 2;
+    const wallDurationAndLabel = await phaseTiming.locator("header").evaluate((header) => {
+      const wall = header.querySelector("[data-testid='trial-wall-duration']");
+      const total = header.querySelector("[data-testid='trial-total-processing-duration']");
+      if (!wall || !total) return false;
+      const wallBeforeTotal =
+        (wall.compareDocumentPosition(total) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+      return wallBeforeTotal &&
+        (wall.textContent ?? "").includes("00:00:46") &&
+        (total.textContent ?? "").includes("トータル処理時間") &&
+        (total.textContent ?? "").includes("処理内訳");
+    });
+    assert(wallDurationAndLabel, "wall duration was not shown before the labeled processing total");
+    await page.setViewportSize({ width: 1500, height: 1000 });
+    const phaseTimingFitsAt1500 = await phaseTiming.evaluate((section) => {
+      const wrapper = section.querySelector(".trial-phase-timing-table");
+      const lastHeader = wrapper?.querySelector("thead th:last-child");
+      if (!wrapper || !lastHeader) return false;
+      const wrapperRect = wrapper.getBoundingClientRect();
+      const headerRect = lastHeader.getBoundingClientRect();
+      return headerRect.right <= wrapperRect.right + 0.5 &&
+        headerRect.left >= wrapperRect.left - 0.5 &&
+        wrapper.scrollWidth <= wrapper.clientWidth + 0.5;
+    });
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    assert(phaseTimingFitsAt1500, "the duration column was hidden at 1500 px");
+    const terminalAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const probeFailureExplained =
+      terminalAssurance.includes("独立した動作プローブは実行され") &&
+      terminalAssurance.includes("失敗しました") &&
+      terminalAssurance.includes("unavailable pack source") &&
+      !terminalAssurance.includes("CLI 動作プローブは実行され") &&
+      !terminalAssurance.includes("実行されていません");
+    assert(probeFailureExplained, `probe failure was hidden: ${terminalAssurance}`);
+    const manualRecovery = page.locator("[data-testid='trial-run-identity-recovery-manual']");
+    const automaticRecovery = page.locator("[data-testid='trial-run-identity-recovery-status']");
+    const recoveryManualApart =
+      (await manualRecovery.innerText()).includes("2 回") &&
+      (await automaticRecovery.innerText()).includes("現在 0 回目");
     assertIncludes(
       await page
         .locator("[data-testid='task-failed'] [data-testid='task-failure-reason']")
@@ -697,6 +751,17 @@ async function probeLifecycle(browser, origin, basePath) {
     );
     const terminalText = await launchedRow.innerText();
     assertIncludes(terminalText, "GATE 4（要対応） / 失敗", "terminal history state");
+    const segmentTexts = await launchedRow
+      .locator("[data-testid='session-segment']")
+      .allInnerTexts();
+    const segmentHistoryExplicit =
+      segmentTexts.length === 2 &&
+      includesAll(segmentTexts[0], ["初回", "Gate 3（完了） / 完了"]) &&
+      includesAll(segmentTexts[1], ["追加依頼 1", "Gate 4（要対応） / 失敗"]);
+    assert(
+      segmentHistoryExplicit,
+      `history row did not expose per-segment results: ${JSON.stringify(segmentTexts)}`,
+    );
 
     assert(
       new URL(page.url()).hash === `#trial-session-${createdSessionId}`,
@@ -884,6 +949,8 @@ async function probeLifecycle(browser, origin, basePath) {
       no_periodic_index_polling: noPeriodicIndexPolling,
       optimistic_starting_text: startingText,
       terminal_text: terminalText,
+      segment_history_explicit: segmentHistoryExplicit,
+      segment_texts: segmentTexts,
       runtime_live_region: runtimeLiveRegion,
       terminal_row_targeted: terminalRowSelection.targeted,
       terminal_row_compact: terminalDiagnosticsCount === 0,
@@ -930,6 +997,10 @@ async function probeLifecycle(browser, origin, basePath) {
       rejected_treatment_explained: rejectedTreatmentExplained,
       rejected_recovery_plan_disabled: rejectedRecoveryPlanDisabled,
       phase_timing_visible: phaseTimingVisible,
+      wall_duration_and_label: wallDurationAndLabel,
+      phase_timing_fits_at_1500: phaseTimingFitsAt1500,
+      probe_failure_explained: probeFailureExplained,
+      recovery_manual_apart: recoveryManualApart,
       time_labels_use_shared_ja_jp_format: timeLabelsUseSharedJaJpFormat,
       refresh_error_retained_last_success: refreshErrorRetainedLastSuccess,
       focus_revalidated: focusRevalidated,
@@ -970,6 +1041,8 @@ async function probeLifecycle(browser, origin, basePath) {
         terminalRuntimeRefreshedWithinOneSecond &&
         runtimeLiveRegionIsPoliteAtomic &&
         terminalRowSelection.targeted &&
+        terminalRowSelection.terminal === "true" &&
+        segmentHistoryExplicit &&
         terminalDiagnosticsCount === 0 &&
         unmeasuredPriceVisible &&
         launchNavigatedToStatus &&
@@ -1008,12 +1081,954 @@ async function probeLifecycle(browser, origin, basePath) {
         rejectedTreatmentExplained &&
         rejectedRecoveryPlanDisabled &&
         phaseTimingVisible &&
+        wallDurationAndLabel &&
+        phaseTimingFitsAt1500 &&
+        probeFailureExplained &&
+        recoveryManualApart &&
         timeLabelsUseSharedJaJpFormat &&
         refreshErrorRetainedLastSuccess &&
         focusRevalidated &&
         visibilityRevalidated &&
         runtimeBadgeReconnect.ok &&
         routeOwnership.ok,
+    };
+  } finally {
+    await page.close();
+  }
+}
+
+async function probeStage4FollowUpScreens(browser, origin, basePath) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
+  const id = existingSessionId;
+  const selectedHash = `sha256:${"a".repeat(64)}`;
+  const followUp = {
+    state: "failed",
+    permission: "only_these_files",
+    targets: ["cli/main.py"],
+    changed_files: ["cli/main.py"],
+    changed_file_count: 1,
+    changes: [{ path: "cli/main.py", change: "modified" }],
+    out_of_target_files: ["notes.txt"],
+    out_of_target_count: 1,
+    excluded_locations: [".commandagent"],
+    check_results: [{ id: "verify:npm test", result: "failed" }],
+    stop_reason: "follow-up confirmation still pending: notes.txt [out-of-target]",
+    confirmed: false,
+    inspection_incomplete: false,
+  };
+  const pendingSession = {
+    ...terminalSession(id),
+    gate: "gate_2",
+    status: "verdict_pending",
+    verdict: null,
+    follow_up: {
+      ...followUp,
+      state: "verdict_pending",
+    },
+  };
+  const passedFollowUp = {
+    ...followUp,
+    state: "passed",
+    changed_files: [],
+    changed_file_count: 0,
+    changes: [],
+    out_of_target_files: [],
+    out_of_target_count: 0,
+    excluded_locations: [],
+    check_results: [{ id: "pinned_contract", result: "passed" }],
+    stop_reason: "completed",
+    confirmed: true,
+  };
+  const passedSession = {
+    ...terminalSession(id),
+    gate: "gate_3",
+    status: "completed",
+    verdict: "full_success",
+    assurance: "full",
+    assurance_reason: null,
+    stop_reason: "completed",
+    next_action: "none",
+    failure_explanation: null,
+    failure_diagnostics: { stop_reason: null, release_gate_reasons: [], probe_findings: [] },
+    follow_up: passedFollowUp,
+  };
+  const terminal = { ...terminalSession(id), follow_up: followUp };
+  let currentSession = terminal;
+  let checkAgainMode = "failed";
+  let confirmationStatus = 202;
+  let proposalGate = "gate_3";
+  const directiveRequests = [];
+  const confirmationRequests = [];
+  const checkAgainBodies = [];
+  let checkAgainRequests = 0;
+  try {
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      const method = request.method();
+      if (pathname.endsWith("/api/runtime-status") && method === "GET") {
+        await json(route, 200, {
+          trial_available: true,
+          trial_token_auth_enabled: false,
+          session: null,
+        });
+      } else if (pathname.endsWith("/api/trial-options") && method === "GET") {
+        await json(route, 200, syntheticOptions());
+      } else if (pathname.endsWith(`/api/sessions/${id}`) && method === "GET") {
+        await json(route, 200, currentSession);
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/paths`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, sessionPaths(id, "available"));
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/artifacts`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, []);
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/directives/check-again`) &&
+        method === "POST"
+      ) {
+        checkAgainRequests += 1;
+        const body = request.postDataJSON();
+        checkAgainBodies.push(body);
+        if (checkAgainMode === "passed") {
+          currentSession = passedSession;
+          await json(route, 200, {
+            directive_hash: selectedHash,
+            directive_round: 1,
+            target_run_id: id,
+            state: "passed",
+            confirmed: true,
+            inspection_incomplete: false,
+            confirmation_source: "confirmed by the child's last acceptance",
+            stop_reason: "completed",
+            changed_files: [],
+            changed_file_count: 0,
+            changes: [],
+            out_of_target_files: [],
+            out_of_target_count: 0,
+            excluded_locations: [],
+            permission: "only_these_files",
+            targets: ["cli/main.py"],
+            check_results: [{ id: "pinned_contract", result: "passed" }],
+          });
+        } else {
+          await json(route, 200, {
+            directive_hash: selectedHash,
+            directive_round: 1,
+            target_run_id: id,
+            state: "failed",
+            confirmed: false,
+            inspection_incomplete: false,
+            stop_reason: "could not confirm. Make another follow-up request.",
+            changed_files: ["cli/main.py"],
+            changed_file_count: 1,
+            changes: [{ path: "cli/main.py", change: "modified" }],
+            out_of_target_files: [],
+            out_of_target_count: 0,
+            excluded_locations: [],
+            permission: "only_these_files",
+            targets: ["cli/main.py"],
+            check_results: [{ id: "child_last_acceptance", result: "not run" }],
+          });
+        }
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/directives`) &&
+        method === "POST"
+      ) {
+        const body = request.postDataJSON();
+        directiveRequests.push(body);
+        if (body.permission === undefined) {
+          if (proposalGate === "gate_4") {
+            await json(route, 200, {
+              directive_hash: selectedHash,
+              directive_round: 1,
+              issued_gate: "gate_4",
+              scrubbed_directive: body.directive,
+              confirmation_required: true,
+            });
+          } else {
+            await json(route, 200, {
+              directive_hash: null,
+              directive_round: 2,
+              issued_gate: "gate_3",
+              scrubbed_directive: body.directive,
+              confirmation_required: false,
+              proposal_version: 2,
+              target_run_id: id,
+              selection_required: true,
+              permission_options: ["only_these_files", "any_file"],
+              suggested_targets: ["cli/main.py"],
+              permission: null,
+              targets: [],
+            });
+          }
+        } else {
+          await json(route, 200, {
+            directive_hash: selectedHash,
+            directive_round: 2,
+            issued_gate: "gate_3",
+            scrubbed_directive: body.directive,
+            confirmation_required: true,
+            proposal_version: 2,
+            target_run_id: id,
+            selection_required: false,
+            permission_options: ["only_these_files", "any_file"],
+            suggested_targets: ["cli/main.py"],
+            permission: body.permission,
+            targets: body.targets,
+          });
+        }
+      } else if (
+        pathname.includes(`/api/sessions/${id}/directives/`) &&
+        !pathname.endsWith("/check-again") &&
+        method === "POST"
+      ) {
+        const body = request.postDataJSON();
+        confirmationRequests.push(body);
+        if (confirmationStatus === 412) {
+          await json(route, 412, {
+            code: "trial_confirmation_stale",
+            error: "confirmation is stale; prepare the directive again",
+          });
+        } else {
+          await json(route, 202, {
+            directive_hash: selectedHash,
+            directive_round: proposalGate === "gate_4" ? 1 : 2,
+            target_run_id: id,
+            continuation_plan: ".commandagent/plans/round2.yaml",
+            process_generation: processGeneration,
+            status: "starting",
+          });
+        }
+      } else {
+        await json(route, 404, {
+          error: `unexpected stage-4 API: ${method} ${pathname}`,
+        });
+      }
+    });
+
+    const prefix = displayBasePath(basePath);
+    const detailUrl = new URL(`${prefix}try/history/detail/?session=${id}`, origin).href;
+    const statusUrl = new URL(`${prefix}try/status/?session=${id}`, origin).href;
+    const gotoDetail = async (session) => {
+      currentSession = session;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await page.goto(detailUrl, { waitUntil: "networkidle" });
+          break;
+        } catch (reason) {
+          if (attempt >= 2 || !String(reason).includes("ERR_ABORTED")) throw reason;
+          await page.waitForTimeout(50);
+        }
+      }
+      await page.locator("[data-testid='terminal-gate']").waitFor();
+    };
+    const waitForConfirmationResponse = () => page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.request().method() === "POST" &&
+        url.pathname.includes(`/api/sessions/${id}/directives/`) &&
+        !url.pathname.endsWith("/check-again");
+    });
+
+    await gotoDetail(terminal);
+    const summary = page.locator("[data-testid='follow-up-summary']");
+    await summary.waitFor();
+    const stateBefore = await page.locator("[data-testid='follow-up-state']").innerText();
+    const stopBefore = await page.locator("[data-testid='follow-up-stop-reason']").innerText();
+    const changedBefore = await page.locator("[data-testid='follow-up-changed-files']").innerText();
+    const outOfTargetBefore = await page
+      .locator("[data-testid='follow-up-out-of-target-files']")
+      .innerText();
+    const singleButton = (await page.locator("[data-testid='follow-up-check-again']").count()) === 1;
+    const noProgressOrCancel =
+      (await summary.locator("[role='progressbar']").count()) === 0 &&
+      (await summary.getByRole("button", { name: /キャンセル|中止/ }).count()) === 0;
+    await page.locator("[data-testid='follow-up-check-again']").click();
+    await page.waitForFunction(() =>
+      document.querySelector("[data-testid='follow-up-stop-reason']")?.textContent?.includes(
+        "could not confirm. Make another follow-up request.",
+      ));
+    const stateAfter = await page.locator("[data-testid='follow-up-state']").innerText();
+    const stopAfter = await page.locator("[data-testid='follow-up-stop-reason']").innerText();
+    const checkAgainRequestOk = checkAgainRequests === 1 &&
+      checkAgainBodies[0] !== null && Object.keys(checkAgainBodies[0]).length === 0;
+
+    await page.locator("[data-testid='directive-input']").fill("update cli/main.py");
+    await page.getByRole("button", { name: "追加の依頼を確認用に準備" }).click();
+    const onlyButton = page.locator("[data-testid='directive-permission-only-these-files']");
+    const anyButton = page.locator("[data-testid='directive-permission-any-file']");
+    await onlyButton.waitFor();
+    const suggestionRequest = directiveRequests[0] ?? {};
+    const suggestionOnlyRequest =
+      suggestionRequest.directive === "update cli/main.py" &&
+      !("permission" in suggestionRequest) && !("targets" in suggestionRequest);
+    const permissionNeverPreselected =
+      (await onlyButton.getAttribute("aria-pressed")) === "false" &&
+      (await anyButton.getAttribute("aria-pressed")) === "false";
+    const suggestionPreselected = await page
+      .locator("[data-testid='directive-suggested-target']")
+      .isChecked();
+    const noReceiptBeforePermission =
+      (await page.locator("[data-testid='directive-receipt']").count()) === 0;
+    await onlyButton.click();
+    const permissionPressed =
+      (await onlyButton.getAttribute("aria-pressed")) === "true" &&
+      (await anyButton.getAttribute("aria-pressed")) === "false";
+    const targetVisible = (await page.locator("[data-testid='directive-targets']").innerText())
+      .includes("cli/main.py");
+    const targetDraftInput = page.locator("[data-testid='directive-target-input']");
+    const prepareSelection = page.locator("[data-testid='directive-selection-prepare']");
+    await targetDraftInput.fill("cli/extra.py");
+    const draftDisablesPrepare = await prepareSelection.isDisabled();
+    await targetDraftInput.fill("");
+    const clearedDraftEnablesPrepare = !(await prepareSelection.isDisabled());
+    await prepareSelection.click();
+    await page.locator("[data-testid='directive-receipt']").waitFor();
+    const selectionRequest = directiveRequests[1] ?? {};
+    const selectionBoundRequest =
+      selectionRequest.directive === "update cli/main.py" &&
+      selectionRequest.permission === "only_these_files" &&
+      Array.isArray(selectionRequest.targets) &&
+      selectionRequest.targets.length === 1 &&
+      selectionRequest.targets[0] === "cli/main.py";
+    const receiptText = await page.locator("[data-testid='directive-receipt']").innerText();
+    const receiptShowsSelection =
+      receiptText.includes(selectedHash) &&
+      receiptText.includes("only_these_files") &&
+      receiptText.includes("cli/main.py") &&
+      !(await page.getByRole("button", { name: "確認して追加の依頼を実行" }).isDisabled());
+    const onlyConfirmationResponse = waitForConfirmationResponse();
+    await page.getByRole("button", { name: "確認して追加の依頼を実行" }).click();
+    await onlyConfirmationResponse;
+    const onlyConfirmation = confirmationRequests[0] ?? {};
+    const onlyConfirmationBodyOk =
+      onlyConfirmation.permission === "only_these_files" &&
+      Array.isArray(onlyConfirmation.targets) &&
+      onlyConfirmation.targets.length === 1 &&
+      onlyConfirmation.targets[0] === "cli/main.py" &&
+      Object.keys(onlyConfirmation).length === 2;
+
+    await gotoDetail(terminal);
+    await page.locator("[data-testid='directive-input']").fill("update notes");
+    await page.getByRole("button", { name: "追加の依頼を確認用に準備" }).click();
+    await onlyButton.waitFor();
+    await anyButton.click();
+    const anyFileSuggestion = directiveRequests[2] ?? {};
+    const anyFileSuggestionOk =
+      anyFileSuggestion.directive === "update notes" &&
+      !("permission" in anyFileSuggestion) &&
+      !("targets" in anyFileSuggestion);
+    await page.locator("[data-testid='directive-selection-prepare']").click();
+    await page.locator("[data-testid='directive-receipt']").waitFor();
+    const anyFileRequest = directiveRequests[3] ?? {};
+    const anyFileSelectionOk =
+      anyFileSuggestionOk &&
+      anyFileRequest.directive === "update notes" &&
+      anyFileRequest.permission === "any_file" &&
+      Array.isArray(anyFileRequest.targets) &&
+      anyFileRequest.targets.length === 0;
+    const anyFileRequestOk =
+      anyFileRequest.permission === "any_file" &&
+      Array.isArray(anyFileRequest.targets) &&
+      anyFileRequest.targets.length === 0;
+    const anyConfirmationResponse = waitForConfirmationResponse();
+    await page.getByRole("button", { name: "確認して追加の依頼を実行" }).click();
+    await anyConfirmationResponse;
+    const anyConfirmation = confirmationRequests[1] ?? {};
+    const anyConfirmationBodyOk =
+      anyConfirmation.permission === "any_file" &&
+      Array.isArray(anyConfirmation.targets) &&
+      anyConfirmation.targets.length === 0 &&
+      Object.keys(anyConfirmation).length === 2;
+
+    await gotoDetail(terminal);
+    checkAgainMode = "passed";
+    await page.locator("[data-testid='follow-up-check-again']").click();
+    await page.waitForFunction(() =>
+      document.querySelector("[data-testid='terminal-result-heading']")?.textContent ===
+        "すべての必須チェックに合格しました" &&
+      document.title === "✔ すべての必須チェックに合格しました | CommandAgent");
+    const passedHeading = await page.locator("[data-testid='terminal-result-heading']").innerText();
+    const passedSummary = await page.locator("[data-testid='terminal-verdict-summary']").innerText();
+    const passedFollowUpState = await page.locator("[data-testid='follow-up-state']").innerText();
+    const passedTitle = await page.title();
+    const passedCheckAgain = checkAgainBodies[1] ?? {};
+    const passedCheckAgainOk =
+      passedHeading === "すべての必須チェックに合格しました" &&
+      passedSummary.includes("実行は完了しました") &&
+      passedSummary.includes("合格") &&
+      passedTitle === "✔ すべての必須チェックに合格しました | CommandAgent" &&
+      passedFollowUpState === "passed" &&
+      Object.keys(passedCheckAgain).length === 0;
+
+    currentSession = pendingSession;
+    checkAgainMode = "passed";
+    await page.goto(statusUrl, { waitUntil: "networkidle" });
+    await page.locator("[data-testid='session-progress']").waitFor();
+    await summary.waitFor();
+    const pendingLiveStyle = await page.evaluate(() => {
+      const live = document.querySelector("[data-testid='session-progress'] .live-label");
+      const dot = live?.querySelector("i");
+      const colorProbe = (value) => {
+        const node = document.createElement("span");
+        node.style.color = value;
+        document.body.append(node);
+        const color = getComputedStyle(node).color;
+        node.remove();
+        return color;
+      };
+      const running = document.createElement("span");
+      running.className = "live-label connected";
+      const runningDot = document.createElement("i");
+      running.append(runningDot);
+      document.body.append(running);
+      const runningColor = getComputedStyle(runningDot).backgroundColor;
+      running.remove();
+      return {
+        text: live?.innerText ?? "",
+        labelColor: live ? getComputedStyle(live).color : "",
+        markColor: dot ? getComputedStyle(dot).backgroundColor : "",
+        marker: live ? getComputedStyle(live, "::before").content : "",
+        warning: colorProbe("var(--warning)"),
+        success: colorProbe("var(--success)"),
+        runningColor,
+      };
+    });
+    const pendingStatusLabel = pendingLiveStyle.text;
+    const pendingLiveColorsOk =
+      pendingLiveStyle.markColor === pendingLiveStyle.warning &&
+      pendingLiveStyle.labelColor === pendingLiveStyle.warning &&
+      pendingLiveStyle.markColor !== pendingLiveStyle.runningColor &&
+      pendingLiveStyle.markColor !== pendingLiveStyle.success &&
+      pendingLiveStyle.marker.includes("!");
+    const pendingStateField = await page.locator("[data-testid='follow-up-state']").innerText();
+    const pendingCheckAgain = page.locator("[data-testid='follow-up-check-again']");
+    const pendingSingleButton = (await pendingCheckAgain.count()) === 1;
+    const pendingCheckAgainEnabled = !(await pendingCheckAgain.isDisabled());
+    await pendingCheckAgain.click();
+    await page.waitForFunction(() =>
+      window.location.pathname.includes("/try/history/detail/") &&
+      document.querySelector("[data-testid='terminal-result-heading']")?.textContent ===
+        "すべての必須チェックに合格しました");
+    const pendingBody = checkAgainBodies[2] ?? {};
+    const pendingCheckAgainBodyOk = Object.keys(pendingBody).length === 0;
+    const pendingMovedToDetail =
+      new URL(page.url()).pathname.includes("/try/history/detail/") &&
+      (await page.locator("[data-testid='terminal-result-heading']").innerText()) ===
+        "すべての必須チェックに合格しました";
+
+    currentSession = terminal;
+    proposalGate = "gate_4";
+    confirmationStatus = 412;
+    checkAgainMode = "failed";
+    await gotoDetail(terminal);
+    await page.locator("[data-testid='directive-input']").fill("gate four follow up");
+    await page.getByRole("button", { name: "追加の依頼を確認用に準備" }).click();
+    await page.locator("[data-testid='directive-receipt']").waitFor();
+    const gateFourNoSelection =
+      (await page.locator("[data-testid='directive-permission-options']").count()) === 0;
+    const staleConfirmationResponse = waitForConfirmationResponse();
+    await page.getByRole("button", { name: "確認して追加の依頼を実行" }).click();
+    await staleConfirmationResponse;
+    const gateFourConfirmation = confirmationRequests[2] ?? {};
+    const gateFourConfirmationBodyOk = Object.keys(gateFourConfirmation).length === 0;
+    await page.waitForFunction(() =>
+      document.querySelector("[data-testid='directive-receipt']") === null && [
+        ...document.querySelectorAll("button"),
+      ].some((button) =>
+        button.textContent?.includes("追加の依頼を確認用に準備") && !button.disabled));
+    const staleClearsReceipt =
+      (await page.locator("[data-testid='directive-receipt']").count()) === 0;
+
+    return {
+      ok:
+        stateBefore === "failed" &&
+        stopBefore.includes("follow-up confirmation still pending") &&
+        changedBefore.includes("cli/main.py") &&
+        outOfTargetBefore.includes("notes.txt") &&
+        singleButton &&
+        noProgressOrCancel &&
+        checkAgainRequestOk &&
+        stopAfter.includes("could not confirm. Make another follow-up request.") &&
+        stateAfter === "failed" &&
+        suggestionOnlyRequest &&
+        permissionNeverPreselected &&
+        suggestionPreselected &&
+        noReceiptBeforePermission &&
+        permissionPressed &&
+        targetVisible &&
+        draftDisablesPrepare &&
+        clearedDraftEnablesPrepare &&
+        selectionBoundRequest &&
+        receiptShowsSelection &&
+        onlyConfirmationBodyOk &&
+        anyFileSelectionOk &&
+        anyFileRequestOk &&
+        anyConfirmationBodyOk &&
+        passedCheckAgainOk &&
+        pendingStatusLabel.includes("判定待ち") &&
+        pendingLiveColorsOk &&
+        pendingStateField === "verdict_pending" &&
+        pendingSingleButton &&
+        pendingCheckAgainEnabled &&
+        pendingCheckAgainBodyOk &&
+        pendingMovedToDetail &&
+        gateFourNoSelection &&
+        gateFourConfirmationBodyOk &&
+        staleClearsReceipt,
+      state_before: stateBefore,
+      stop_before: stopBefore,
+      changed_before: changedBefore,
+      out_of_target_before: outOfTargetBefore,
+      single_button: singleButton,
+      no_progress_or_cancel: noProgressOrCancel,
+      check_again_request_ok: checkAgainRequestOk,
+      state_after: stateAfter,
+      stop_after: stopAfter,
+      suggestion_only_request: suggestionOnlyRequest,
+      permission_never_preselected: permissionNeverPreselected,
+      suggestion_preselected: suggestionPreselected,
+      no_receipt_before_permission: noReceiptBeforePermission,
+      permission_pressed: permissionPressed,
+      target_visible: targetVisible,
+      draft_disables_prepare: draftDisablesPrepare,
+      cleared_draft_enables_prepare: clearedDraftEnablesPrepare,
+      selection_bound_request: selectionBoundRequest,
+      receipt_shows_selection: receiptShowsSelection,
+      only_confirmation_body_ok: onlyConfirmationBodyOk,
+      any_file_selection_ok: anyFileSelectionOk,
+      any_file_request_ok: anyFileRequestOk,
+      any_file_confirmation_body_ok: anyConfirmationBodyOk,
+      passed_check_again_ok: passedCheckAgainOk,
+      pending_status_label: pendingStatusLabel,
+      pending_live_colors_ok: pendingLiveColorsOk,
+      pending_live_colors: pendingLiveStyle,
+      pending_state_field: pendingStateField,
+      pending_single_button: pendingSingleButton,
+      pending_check_again_enabled: pendingCheckAgainEnabled,
+      pending_check_again_body_ok: pendingCheckAgainBodyOk,
+      pending_moved_to_detail: pendingMovedToDetail,
+      gate_four_no_selection: gateFourNoSelection,
+      gate_four_confirmation_body_ok: gateFourConfirmationBodyOk,
+      stale_clears_receipt: staleClearsReceipt,
+      passed_heading: passedHeading,
+      passed_title: passedTitle,
+      directive_requests: directiveRequests,
+      confirmation_requests: confirmationRequests,
+      check_again_bodies: checkAgainBodies,
+    };
+  } finally {
+    await page.close();
+  }
+}
+
+async function probeTrialResultDisplays(browser, origin, basePath) {
+  const page = await browser.newPage({ viewport: { width: 1500, height: 1000 } });
+  const displaySessionId = "0198b9c8-fab8-7000-8000-000000000142";
+  const base = terminalSession(displaySessionId);
+  const passingPayload = {
+    ...base,
+    gate: "gate_3",
+    status: "completed",
+    verdict: "full_success",
+    assurance: "full",
+    assurance_reason: null,
+    stop_reason: "completed",
+    next_action: "none",
+    failure_explanation: null,
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "pass",
+          reasons: [],
+          evidence_path: ".commandagent/evidence/cli-probe.json",
+        },
+        {
+          name: "browser_readiness",
+          status: "passed",
+          reasons: [],
+          evidence_path: ".commandagent/evidence/browser-readiness.json",
+        },
+      ],
+    },
+    task_progress: { status: "unsupported", executions: [] },
+    recovery_auto_run: { current: 0, used: 0, limit: 0, stop_reason: null },
+    recovery_manual_run: { count: 1 },
+    wall_duration_ms: 46_000,
+  };
+  const failingPayload = {
+    ...passingPayload,
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        ...passingPayload.failure_diagnostics.probe_findings,
+        {
+          name: "interaction_evidence",
+          status: "failed",
+          reasons: ["missing interaction evidence"],
+          evidence_path: ".commandagent/evidence/interaction.json",
+        },
+      ],
+    },
+  };
+  const probeNotRunPayload = {
+    ...base,
+    failure_explanation: null,
+    assurance_reason: "cli_probe_not_run",
+    stop_reason: "release_gate_failed",
+    next_action: "repair_release_gate_failure",
+    failure_diagnostics: {
+      stop_reason: "release_gate_failed",
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "browser_readiness",
+          status: "failed",
+          reasons: ["route returned 500"],
+          evidence_path: ".commandagent/evidence/browser-readiness.json",
+        },
+      ],
+    },
+    task_progress: { status: "unsupported", executions: [] },
+  };
+  const probePartialPayload = {
+    ...passingPayload,
+    gate: "gate_4",
+    status: "failed",
+    verdict: "partial",
+    assurance: "partial",
+    assurance_reason: null,
+    stop_reason: null,
+    next_action: "none",
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "partial",
+          reasons: ["partial behavior evidence"],
+          evidence_path: ".commandagent/evidence/cli-probe.json",
+        },
+      ],
+    },
+  };
+  const probeStaticPayload = {
+    ...probePartialPayload,
+    verdict: "static",
+    assurance: "static",
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "static",
+          reasons: ["static behavior evidence"],
+          evidence_path: ".commandagent/evidence/cli-probe.json",
+        },
+      ],
+    },
+  };
+  const previousPlanNotice = {
+    ja: "この Recovery Plan は前回の実行で記録されたものです。",
+    en: "This Recovery Plan was recorded by a previous execution, not the current execution interval.",
+  };
+  const previousRunRecoveryPlan = (runnable) => ({
+    runnable,
+    path: bounded(".commandagent/plans/recovery.yaml"),
+    from_previous_run: true,
+    previous_run_notice: previousPlanNotice,
+  });
+  const forceStoppedRecoveryPayload = {
+    ...base,
+    gate: "gate_4",
+    status: "interrupted",
+    verdict: null,
+    assurance: null,
+    assurance_reason: null,
+    stop_reason: "GUI stop grace period expired; the delegated process group was forcibly terminated",
+    next_action: null,
+    failure_diagnostics: { stop_reason: null, release_gate_reasons: [], probe_findings: [] },
+    failure_explanation: failureExplanationWithCurrentCause(
+      "GUI stop grace period expired; the delegated process group was forcibly terminated",
+      "interrupted",
+    ),
+    recovery_plan: previousRunRecoveryPlan(true),
+  };
+  const noNewPlanFailurePayload = {
+    ...base,
+    gate: "gate_4",
+    status: "failed",
+    verdict: "incomplete",
+    assurance: "partial",
+    assurance_reason: null,
+    stop_reason: "recovery attempt failed",
+    next_action: "fix_command_failure",
+    failure_diagnostics: {
+      stop_reason: "recovery attempt failed",
+      release_gate_reasons: [],
+      probe_findings: [],
+    },
+    failure_explanation: failureExplanationWithCurrentCause(
+      "recovery attempt failed",
+      "verification",
+    ),
+    recovery_plan: previousRunRecoveryPlan(true),
+  };
+  const refusedExplanation = supportedFailureExplanation();
+  const refusedRecoveryPayload = {
+    ...base,
+    failure_explanation: {
+      ...refusedExplanation,
+      recovery: {
+        ...refusedExplanation.recovery,
+        recovery_plan_path: bounded(".commandagent/plans/recovery.yaml"),
+        resolution: {
+          ...refusedExplanation.recovery.resolution,
+          treatment_promotion_status: "not_attempted",
+          treatment_rejection_reason: null,
+          control_retained: false,
+          effective_artifact_source: "control",
+        },
+      },
+    },
+    recovery_plan: {
+      runnable: false,
+      path: bounded(".commandagent/plans/recovery.yaml"),
+      from_previous_run: false,
+      previous_run_notice: null,
+    },
+  };
+  const successfulStaticPreviousPlanPayload = {
+    ...base,
+    gate: "gate_4",
+    status: "completed",
+    verdict: "static",
+    assurance: "static",
+    assurance_reason: null,
+    stop_reason: "completed",
+    next_action: "none",
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [],
+    },
+    failure_explanation: null,
+    recovery_plan: {
+      runnable: false,
+      path: bounded(".commandagent/plans/recovery.yaml"),
+      from_previous_run: true,
+      previous_run_notice: previousPlanNotice,
+    },
+  };
+  let payload = passingPayload;
+  try {
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      const method = request.method();
+      if (pathname.endsWith("/api/runtime-status") && method === "GET") {
+        await json(route, 200, {
+          trial_available: true,
+          trial_token_auth_enabled: false,
+          session: null,
+        });
+      } else if (pathname.endsWith("/api/trial-options") && method === "GET") {
+        await json(route, 200, syntheticOptions());
+      } else if (pathname.endsWith(`/api/sessions/${displaySessionId}`) && method === "GET") {
+        await json(route, 200, payload);
+      } else if (
+        pathname.endsWith(`/api/sessions/${displaySessionId}/paths`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, sessionPaths(displaySessionId, "available"));
+      } else if (
+        pathname.endsWith(`/api/sessions/${displaySessionId}/artifacts`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, []);
+      } else {
+        await json(route, 404, {
+          error: `unexpected result display API: ${method} ${pathname}`,
+        });
+      }
+    });
+
+    const prefix = displayBasePath(basePath);
+    const detailUrl = new URL(
+      `${prefix}try/history/detail/?session=${displaySessionId}`,
+      origin,
+    ).href;
+    await page.goto(detailUrl, { waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const verification = page.locator("[data-testid='terminal-verification-results']");
+    await verification.waitFor();
+    const passingState = await verification.evaluate((node) => ({
+      mode: node.getAttribute("data-mode"),
+      outcome: node.getAttribute("data-outcome"),
+      background: getComputedStyle(node).backgroundColor,
+      heading_color: getComputedStyle(node.querySelector("h3")).color,
+      statuses: Array.from(node.querySelectorAll("li")).map((item) =>
+        item.getAttribute("data-status")
+      ),
+    }));
+    const manualRecovery = page.locator("[data-testid='trial-run-identity-recovery-manual']");
+    const automaticRecovery = page.locator("[data-testid='trial-run-identity-recovery-status']");
+    const manualRecoveryApart =
+      (await manualRecovery.innerText()).includes("1 回") &&
+      (await automaticRecovery.innerText()).includes("現在 0 回目") &&
+      (await page.locator("[data-testid='trial-run-identity'] > div").count()) >= 2;
+
+    payload = failingPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const failingVerification = page.locator("[data-testid='terminal-verification-results']");
+    await failingVerification.waitFor();
+    const failingState = await failingVerification.evaluate((node) => ({
+      mode: node.getAttribute("data-mode"),
+      outcome: node.getAttribute("data-outcome"),
+      background: getComputedStyle(node).backgroundColor,
+      heading_color: getComputedStyle(node.querySelector("h3")).color,
+      statuses: Array.from(node.querySelectorAll("li")).map((item) =>
+        item.getAttribute("data-status")
+      ),
+    }));
+    const verificationColours =
+      passingState.mode === "verification" &&
+      passingState.outcome === "success" &&
+      passingState.statuses.length === 2 &&
+      passingState.statuses.every((status) => status === "success") &&
+      failingState.mode === "verification" &&
+      failingState.outcome === "failure" &&
+      failingState.statuses.includes("success") &&
+      failingState.statuses.includes("failure") &&
+      passingState.background !== failingState.background &&
+      passingState.heading_color !== failingState.heading_color;
+
+    payload = probeNotRunPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const notRunAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const notRunTextKept = notRunAssurance.includes(
+      "独立した CLI 動作プローブは実行されていません。",
+    );
+
+    payload = probePartialPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const partialAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const partialWordingKept =
+      partialAssurance.includes("必要な実行証跡の一部だけが記録されています。") &&
+      !partialAssurance.includes("実行され、失敗しました");
+
+    payload = probeStaticPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const staticAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const staticWordingKept =
+      staticAssurance.includes("実行検証は完了しておらず、静的な証跡だけが記録されています。") &&
+      !staticAssurance.includes("実行され、失敗しました");
+
+    payload = forceStoppedRecoveryPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const forceStoppedCard = page.locator("[data-testid='terminal-failure-explanation']");
+    await forceStoppedCard.waitFor();
+    const forceStoppedButton = forceStoppedCard.locator("[data-testid='propose-recovery-run']");
+    const forceStoppedRecoveryButton =
+      (await forceStoppedButton.count()) === 1 &&
+      (await forceStoppedButton.isVisible()) &&
+      !(await forceStoppedButton.isDisabled());
+    const forceStoppedNoticeNode = page.locator("[data-testid='recovery-plan-previous-run']");
+    const forceStoppedNotice = (await forceStoppedNoticeNode.count()) === 1
+      ? await forceStoppedNoticeNode.innerText()
+      : "";
+    const forceStoppedRecoveryNotice =
+      forceStoppedNotice.includes(previousPlanNotice.ja) &&
+      forceStoppedNotice.includes(previousPlanNotice.en);
+
+    payload = noNewPlanFailurePayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const noNewPlanCard = page.locator("[data-testid='terminal-failure-explanation']");
+    await noNewPlanCard.waitFor();
+    const noNewPlanButton = noNewPlanCard.locator("[data-testid='propose-recovery-run']");
+    const noNewPlanRecoveryButton =
+      (await noNewPlanButton.count()) === 1 &&
+      (await noNewPlanButton.isVisible()) &&
+      !(await noNewPlanButton.isDisabled());
+    const noNewPlanPrimary = await noNewPlanCard
+      .locator("[data-testid='failure-primary-summary']")
+      .innerText();
+    const noNewPlanNoticeNode = page.locator("[data-testid='recovery-plan-previous-run']");
+    const noNewPlanNotice = (await noNewPlanNoticeNode.count()) === 1
+      ? await noNewPlanNoticeNode.innerText()
+      : "";
+    const noNewPlanRecoveryNotice = !noNewPlanPrimary.includes("initial failure cause") &&
+      noNewPlanNotice.includes(previousPlanNotice.ja) &&
+      noNewPlanNotice.includes(previousPlanNotice.en);
+
+    payload = refusedRecoveryPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const refusedCard = page.locator("[data-testid='terminal-failure-explanation']");
+    await refusedCard.waitFor();
+    const refusedButton = refusedCard.locator("[data-testid='propose-recovery-run']");
+    const refusedRecoveryButtonDisabled =
+      (await refusedButton.count()) === 1 && (await refusedButton.isDisabled());
+    const refusedOpenButton = refusedCard.locator("[data-testid='open-recovery-plan']");
+    const refusedOpenButtonVisible =
+      (await refusedOpenButton.count()) === 1 && (await refusedOpenButton.isVisible());
+
+    payload = successfulStaticPreviousPlanPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const successfulStaticNoFailureCard =
+      (await page.locator("[data-testid='terminal-failure-explanation']").count()) === 0 &&
+      (await page.locator("[data-testid='terminal-failure-diagnostics']").count()) === 0;
+
+    return {
+      verification_passing_state: passingState,
+      verification_failing_state: failingState,
+      verification_colours: verificationColours,
+      manual_recovery_apart: manualRecoveryApart,
+      not_run_text_kept: notRunTextKept,
+      partial_wording_kept: partialWordingKept,
+      static_wording_kept: staticWordingKept,
+      force_stopped_recovery_button: forceStoppedRecoveryButton,
+      force_stopped_recovery_notice: forceStoppedRecoveryNotice,
+      no_new_plan_recovery_button: noNewPlanRecoveryButton,
+      no_new_plan_recovery_notice: noNewPlanRecoveryNotice,
+      refused_recovery_button_disabled: refusedRecoveryButtonDisabled,
+      refused_open_button_visible: refusedOpenButtonVisible,
+      successful_static_no_failure_card: successfulStaticNoFailureCard,
+      ok:
+        verificationColours &&
+        manualRecoveryApart &&
+        notRunTextKept &&
+        partialWordingKept &&
+        staticWordingKept &&
+        forceStoppedRecoveryButton &&
+        forceStoppedRecoveryNotice &&
+        noNewPlanRecoveryButton &&
+        noNewPlanRecoveryNotice &&
+        refusedRecoveryButtonDisabled &&
+        refusedOpenButtonVisible &&
+        successfulStaticNoFailureCard,
     };
   } finally {
     await page.close();
@@ -1343,9 +2358,9 @@ async function probeSourceMatrix(browser, origin, basePath) {
   };
   const scenarios = [
     { id: "repository-only", repositoryRuns: [repositoryRun], trialSessions: [], authenticated: true },
-    { id: "trial-only", repositoryRuns: [], trialSessions: [terminalSummary(existingSessionId)], authenticated: true },
-    { id: "both", repositoryRuns: [repositoryRun], trialSessions: [terminalSummary(existingSessionId)], authenticated: true },
-    { id: "trial-unauthenticated", repositoryRuns: [repositoryRun], trialSessions: [terminalSummary(existingSessionId)], authenticated: false },
+    { id: "trial-only", repositoryRuns: [], trialSessions: [singleSegmentTerminalSummary(existingSessionId)], authenticated: true },
+    { id: "both", repositoryRuns: [repositoryRun], trialSessions: [singleSegmentTerminalSummary(existingSessionId)], authenticated: true },
+    { id: "trial-unauthenticated", repositoryRuns: [repositoryRun], trialSessions: [singleSegmentTerminalSummary(existingSessionId)], authenticated: false },
   ];
   const results = [];
 
@@ -1406,16 +2421,23 @@ async function probeSourceMatrix(browser, origin, basePath) {
       const trialText = await page.locator("[data-testid='trial-session-index']").innerText();
       const expectedRepositoryCount = scenario.repositoryRuns.length;
       const expectedTrialCount = scenario.authenticated ? scenario.trialSessions.length : 0;
+      const segmentBreakdownCount = await page.locator("[data-testid='session-segments']").count();
+      const singleSegmentDisplay =
+        !scenario.authenticated ||
+        expectedTrialCount === 0 ||
+        (segmentBreakdownCount === 0 && trialText.includes("GATE 4（要対応） / 失敗"));
       const stateOk =
         repositoryCount === expectedRepositoryCount &&
         trialCount === expectedTrialCount &&
         (expectedRepositoryCount > 0 || repositoryEmpty.includes("リポジトリ実行記録なし")) &&
-        (scenario.authenticated || (indexCalls === 0 && trialText.includes("認証待ち")));
+        (scenario.authenticated || (indexCalls === 0 && trialText.includes("認証待ち"))) &&
+        singleSegmentDisplay;
       results.push({
         id: scenario.id,
         repository_count: repositoryCount,
         trial_count: trialCount,
         trial_index_calls: indexCalls,
+        single_segment_display: singleSegmentDisplay,
         state_ok: stateOk,
       });
     } finally {
@@ -1574,6 +2596,17 @@ function terminalSummary(id) {
       source: "admitted",
       source_label: "承認済み",
     },
+    segments: [
+      { gate: "gate_3", status: "completed" },
+      { gate: "gate_4", status: "failed" },
+    ],
+  };
+}
+
+function singleSegmentTerminalSummary(id) {
+  return {
+    ...terminalSummary(id),
+    segments: [{ gate: "gate_4", status: "failed" }],
   };
 }
 
@@ -1587,6 +2620,7 @@ function runningSummary(id) {
     profile: "python-cli",
     intent: "create",
     pack: null,
+    segments: [{ gate: "gate_2", status: "running" }],
   };
 }
 
@@ -1615,13 +2649,20 @@ function terminalSession(id) {
     status: "failed",
     verdict: "incomplete",
     assurance: "partial",
-    assurance_reason: "verification_failed",
+    assurance_reason: "cli_probe_not_run",
     stop_reason: "build verification still fails after bounded repair",
     next_action: "fix_command_failure",
     failure_diagnostics: {
       stop_reason: "build verification still fails after bounded repair",
       release_gate_reasons: [],
-      probe_findings: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "failed",
+          reasons: ["unavailable pack source"],
+          evidence_path: "evidence/cli-probe.json",
+        },
+      ],
     },
     failure_explanation: supportedFailureExplanation(),
     phases: [{
@@ -1634,6 +2675,7 @@ function terminalSession(id) {
       ended_at_epoch_ms: 1_723_769_665_000,
       duration_ms: 65_000,
     }],
+    wall_duration_ms: 46_000,
     total_processing_duration_ms: 65_000,
     task_progress: terminalTaskProgress(),
     event_count: 205,
@@ -1641,6 +2683,13 @@ function terminalSession(id) {
     section5: "PASS",
     events_path: `.commandagent/runs/${id}/events.jsonl`,
     identity: syntheticProposal().identity,
+    recovery_auto_run: {
+      current: 0,
+      used: 0,
+      limit: 0,
+      stop_reason: null,
+    },
+    recovery_manual_run: { count: 2 },
   };
 }
 
@@ -1750,6 +2799,37 @@ function fallbackFailureExplanation() {
       suggested_yaml_command: null,
       continuation_eligible: false,
       continuation_reason: bounded("no_structured_recovery"),
+    },
+  };
+}
+
+function failureExplanationWithCurrentCause(summary, category) {
+  const explanation = fallbackFailureExplanation();
+  return {
+    ...explanation,
+    category,
+    primary: {
+      ...explanation.primary,
+      summary: bounded(summary),
+      failure_kind: null,
+      reason_code: null,
+    },
+    recovery: {
+      ...explanation.recovery,
+      recovery_plan_path: null,
+      repair_prompt_path: null,
+      suggested_command: null,
+      suggested_yaml_command: null,
+      viable_actions: boundedList([]),
+      continuation_eligible: false,
+      continuation_reason: bounded("no_structured_recovery"),
+      resolution: {
+        ...explanation.recovery.resolution,
+        treatment_promotion_status: "not_attempted",
+        treatment_rejection_reason: null,
+        control_retained: false,
+        effective_artifact_source: "control",
+      },
     },
   };
 }
@@ -1977,6 +3057,10 @@ function assert(condition, message) {
 
 function assertIncludes(value, expected, label) {
   assert(value.includes(expected), `${label} did not include ${JSON.stringify(expected)}: ${value}`);
+}
+
+function includesAll(value, expectedValues) {
+  return expectedValues.every((expected) => value.includes(expected));
 }
 
 function displayBasePath(basePath) {

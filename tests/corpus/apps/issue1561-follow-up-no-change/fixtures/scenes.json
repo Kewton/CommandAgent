@@ -1,0 +1,61 @@
+{
+  "case": "issue1561-follow-up-no-change",
+  "mark": {
+    "header": "follow_up_confirmed_continuation: \"1\"",
+    "read_only_before_goal": true
+  },
+  "host_verdict": {
+    "only_these_files_unchanged": {
+      "verdict": "failed",
+      "reason": "follow_up_no_target_change",
+      "message": "No named file changed; the follow-up is not complete."
+    },
+    "only_these_files_changed": {
+      "verdict": "passed"
+    },
+    "any_file_unchanged": {
+      "verdict": "failed",
+      "reason": "follow_up_no_change",
+      "message": "Nothing changed in the work folder; the follow-up is not complete."
+    },
+    "any_file_changed": {
+      "verdict": "passed"
+    }
+  },
+  "runner": {
+    "marked_implement_step_unchanged": {
+      "result": "failed",
+      "blocking_reason": "follow_up_no_change"
+    },
+    "marked_implement_step_changed": {
+      "result": "passed"
+    },
+    "phase_boundary_unchanged": {
+      "result": "failed",
+      "stop_reason": "follow_up_no_change"
+    },
+    "unmarked_first_run": {
+      "result": "passed",
+      "early_end": "pre_satisfied_verified"
+    }
+  },
+  "check_again": {
+    "unchanged": {
+      "state": "failed",
+      "reason": "follow_up_no_change"
+    },
+    "changed": {
+      "state": "passed"
+    }
+  },
+  "second_phase": {
+    "instruction": "host re-runs the registered checks; do not create check files or substitute tests; if nothing fails, no edit is needed; only fix real regressions and restore out-of-scope changes"
+  },
+  "continued_follow_up": {
+    "earlier_round_changed_readme": "passed",
+    "this_round_changes_nothing": {
+      "result": "failed",
+      "stop_reason": "follow_up_no_change"
+    }
+  }
+}

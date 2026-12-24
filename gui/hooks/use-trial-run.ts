@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { PolledSession } from "../lib/types";
-import { trialRoutePath, withBasePath } from "../lib/base-path";
+import { trialRoutePath, withBasePath, type TrialRoute } from "../lib/base-path";
 import { useTrialCompose, type ScreenStage } from "./use-trial-compose";
 import { useTrialMonitor } from "./use-trial-monitor";
 import { useTrialTerminal } from "./use-trial-terminal";
@@ -12,7 +12,7 @@ export type { ScreenStage } from "./use-trial-compose";
 
 export function useTrialRun(
   terminalHeading: (session: PolledSession) => string,
-  { loadComposeOptions = true }: { loadComposeOptions?: boolean } = {},
+  { loadComposeOptions = true, surface }: { loadComposeOptions?: boolean; surface: TrialRoute },
 ) {
   const [stage, setStage] = useState<ScreenStage>("compose");
   const priorStageRef = useRef<ScreenStage>(stage);
@@ -26,11 +26,13 @@ export function useTrialRun(
     setReconnectSessionId: compose.setReconnectSessionId,
     setStage,
     stage,
+    surface,
     trialAccessReady: compose.trialAccessReady,
     trialToken: compose.trialToken,
   });
   const terminal = useTrialTerminal({
     created: monitor.created,
+    reconnectExisting: monitor.reconnectExisting,
     recordError: compose.recordError,
     rejectTrialToken: compose.rejectTrialToken,
     resumeForDirective: monitor.resumeForDirective,
@@ -106,6 +108,8 @@ export function useTrialRun(
   return {
     artifacts: terminal.artifacts,
     busy: compose.busy,
+    checkAgainResult: terminal.checkAgainResult,
+    checkingAgain: terminal.checkingAgain,
     checkContract: compose.checkContract,
     cancelStop: monitor.cancelStop,
     composeRef: compose.composeRef,
@@ -116,6 +120,8 @@ export function useTrialRun(
     created: monitor.created,
     currentPhase: monitor.currentPhase,
     directive: terminal.directive,
+    directivePermission: terminal.directivePermission,
+    directiveTargets: terminal.directiveTargets,
     directiveText: terminal.directiveText,
     elapsedSeconds: monitor.elapsedSeconds,
     editProposal: compose.editProposal,
@@ -138,6 +144,7 @@ export function useTrialRun(
     optionsError: compose.optionsError,
     compatiblePacks: compose.compatiblePacks,
     persistDirective: terminal.persistDirective,
+    persistDirectiveSelection: terminal.persistDirectiveSelection,
     priceCost,
     priceDuration,
     proposal: compose.proposal,
@@ -151,6 +158,8 @@ export function useTrialRun(
     recoveryRun: terminal.recoveryRun,
     recoveryRunAcknowledged: terminal.recoveryRunAcknowledged,
     rejectTrialToken: compose.rejectTrialToken,
+    runCheckAgain: terminal.runCheckAgain,
+    selectDirectivePermission: terminal.selectDirectivePermission,
     selectedProfile: compose.selectedProfile,
     selectedProvider: compose.selectedProvider,
     selectedPack: compose.selectedPack,
@@ -158,6 +167,8 @@ export function useTrialRun(
     sessionIndexRevision: monitor.sessionIndexRevision,
     setConfirmed: compose.setConfirmed,
     setDirective: terminal.setDirective,
+    setDirectivePermission: terminal.setDirectivePermission,
+    setDirectiveTargets: terminal.setDirectiveTargets,
     setDirectiveText: terminal.setDirectiveText,
     setProposal: compose.setProposal,
     setProviderChanged: compose.setProviderChanged,

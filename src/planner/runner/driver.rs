@@ -23,6 +23,12 @@ use super::{
     scan_relative_imports, signals, step_plan_quality_report, step_plan_quality_warnings,
     ultra_plan_phase_signal_text, workspace_relative_handoff_path,
 };
+use crate::planner::lint::lint_template_contract;
+use crate::planner::python_cli_plan_synthesis::{
+    SHAPING_OWNER_LOSS_CATEGORY, append_profile_contract, push_shaping_owner_loss,
+};
+use crate::planner::ultra_plan::follow_up_continuation;
+use crate::planner::verify_phase_admission::append_phase_verify_refusals;
 
 pub(super) const STEP_TURN_MAX_ITERATIONS: usize = 8;
 pub(super) const STEP_REPAIR_MAX_ITERATIONS: usize = 6;
@@ -388,13 +394,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
         return Ok(plan);
     }
     let mut prompt = build_step_plan_user_prompt(goal, config);
-    if let Some(guidance) = resolve_profile_runtime(&config.profile).guidance(goal) {
-        prompt.push_str("\n\nProfile contract:\n");
-        prompt.push_str(&guidance);
-        prompt.push_str(
-            "\nInclude expected_paths on the final step so deterministic verification can catch missing artifacts.",
-        );
-    }
+    append_profile_contract(&mut prompt, goal, &config.profile, false);
     let mut last_error = None;
     let mut last_lint_report = None;
     let mut last_valid_plan: Option<StepPlan> = None;
@@ -470,15 +470,15 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     &verify_before_repair,
                     &verify_after_repair,
                 );
-                admission.strengthen(config, &mut plan);
-                let python_cli_canonicalized =
-                    crate::planner::python_cli_plan_synthesis::canonicalize_implementation_plan(
+                let python_cli_shaping =
+                    crate::planner::python_cli_plan_synthesis::shape_implementation_plan(
                         &mut plan,
                         &config.workspace_root,
                         &config.profile,
                         config.resolved_run_intent() == IntentId::Create,
                         config.eval_events_path.as_deref(),
                     );
+                admission.strengthen(config, &mut plan);
                 repair_generated_step_plan_contract(&mut plan);
                 let runtime = resolve_profile_runtime(&config.profile);
                 let step_checks_converted = runtime.canonicalize_create_plan(
@@ -523,7 +523,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     || !sanitizer_report.is_empty()
                     || step_checks_converted > 0
                     || preset_converted > 0
-                    || python_cli_canonicalized > 0
+                    || python_cli_shaping.changes > 0
                     || recovery_contract_bound;
                 emit_planner_plan_sanitized(
                     config,
@@ -532,10 +532,8 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     attempt,
                     &sanitizer_report,
                 );
-                let mut lint_report = crate::planner::lint::lint_template_contract(
-                    &plan,
-                    Some(&config.workspace_root),
-                );
+                let mut lint_report = lint_template_contract(&plan, Some(&config.workspace_root));
+                append_phase_verify_refusals(&mut lint_report, &plan, config);
                 sanitizer_report.append_policy_errors(&mut lint_report);
                 crate::planner::python_cli_plan_synthesis::append_entrypoint_placement_lint(
                     &mut lint_report,
@@ -544,6 +542,14 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     &config.profile,
                     config.resolved_run_intent() == IntentId::Create,
                 );
+                for loss in &python_cli_shaping.losses {
+                    push_shaping_owner_loss(
+                        &mut lint_report,
+                        &loss.step_id,
+                        &loss.path,
+                        &loss.reason,
+                    );
+                }
                 if lint_report.is_pass() {
                     let quality_context = plan_quality_context(config, goal);
                     let quality_report = step_plan_quality_report(&plan, &quality_context);
@@ -607,6 +613,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     }
                     prompt =
                         build_lint_retry_prompt(goal, &lint_report, attempt, &lint_categories_seen);
+                    append_profile_contract(&mut prompt, goal, &config.profile, true);
                     admission.append_retry_context(&mut prompt)?;
                     session_mode = PlannerSessionMode::Standard;
                     continue;
@@ -620,6 +627,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                 }
                 prompt =
                     build_lint_retry_prompt(goal, &lint_report, attempt, &lint_categories_seen);
+                append_profile_contract(&mut prompt, goal, &config.profile, true);
                 admission.append_retry_context(&mut prompt)?;
                 session_mode = PlannerSessionMode::Standard;
             }
@@ -1947,21 +1955,6 @@ pub(super) fn fallback_step_plan_for_setup_phase(goal: &str, config: &Config) ->
         .then_some(plan)
 }
 
-pub(super) fn phase_id_and_task_text(goal: &str) -> Option<String> {
-    let mut out = Vec::new();
-    for line in goal.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("Phase id:") || trimmed.starts_with("Phase task:") {
-            out.push(trimmed.to_string());
-        }
-    }
-    (!out.is_empty()).then(|| out.join("\n"))
-}
-
-pub(super) fn compact_single_line(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 pub(super) fn emit_ultra_plan_raw_output_shape(
     config: &Config,
     provider: &str,
@@ -2289,12 +2282,7 @@ pub(super) fn schema_retry_issue_hints(error: &str) -> Vec<&'static str> {
 }
 
 pub(super) fn build_empty_step_plan_compact_prompt(goal: &str, attempt: usize) -> String {
-    let minimal_context = phase_id_and_task_text(goal).unwrap_or_else(|| {
-        compact_single_line(goal)
-            .chars()
-            .take(600)
-            .collect::<String>()
-    });
+    let minimal_context = follow_up_continuation::compact_retry_minimal_context(goal);
     format!(
         "Compact StepPlan recovery after empty planner output on attempt {attempt}/3.\n\
 Do not use prior chat history. Return only one JSON object and no markdown fences.\n\n\
@@ -2414,6 +2402,9 @@ pub(super) fn lint_retry_hard_constraints(
     }
     if categories.contains("path_ownership") {
         out.push("- Do not duplicate expected_paths across steps; move shared validation into verify commands instead.");
+    }
+    if categories.contains(SHAPING_OWNER_LOSS_CATEGORY) {
+        out.push("- Keep every required output, change and needed check from a removed non-implement step on an implement step; do not drop them when returning implement steps only.");
     }
     if categories.contains("dependency_order") {
         out.push("- Put package manifest and dependency setup before npm/pnpm/yarn build or test verification.");

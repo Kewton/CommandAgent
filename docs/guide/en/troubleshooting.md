@@ -55,10 +55,16 @@ Choose [k]ill / [a]bort:
   PID was detected, the kill choice fails safely.
 - Any other answer aborts with `preflight aborted: port N is busy`.
 - With `--yes`, CommandAgent fails with `--yes never auto-kills processes`.
-- Without a TTY, it fails with `no TTY available for [k]ill/[a]bort`.
+- Without a TTY (for example from the GUI), it fails with
+  `preflight: port N is busy: <owner>; stop the process using port N or use a
+  different port, then retry`.
 
 Prefer stopping or reconfiguring the known service yourself, or change the
 requested port in the goal. Never kill an unknown PID without identifying it.
+
+When a command run by CommandAgent stops, it stops the process group of the
+command it started. A descendant that leaves that group is not chased; this is
+a known limit.
 
 ## `preflight: interaction probe unavailable`
 

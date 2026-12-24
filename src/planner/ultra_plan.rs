@@ -2,6 +2,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::planner::plan_yaml_extract::extract_yaml;
 
+#[path = "runner/phase/follow_up_continuation.rs"]
+pub(crate) mod follow_up_continuation;
+
+/// Issue #1561: the header key a gate-3 modification plan carries before `goal:`.
+pub const CONFIRMED_CONTINUATION_HEADER: &str = "follow_up_confirmed_continuation";
+
+/// Issue #1561: whether the plan text's header (the lines before `goal:`) marks a
+/// confirmed continuation. Only the header is read; a mark anywhere else is ignored.
+pub fn parse_confirmed_continuation_mark(text: &str) -> bool {
+    for raw in extract_yaml(text).lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("goal:") {
+            return false;
+        }
+        if let Some(rest) = trimmed.strip_prefix(CONFIRMED_CONTINUATION_HEADER)
+            && let Some(value) = rest.trim_start().strip_prefix(':')
+            && matches!(unquote(value.trim()).as_str(), "1" | "true")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UltraPlan {
     pub goal: String,

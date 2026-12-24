@@ -447,6 +447,19 @@ fn session_01a06793_api_method_mismatch_fails_profile_acceptance() {
 }
 
 #[test]
+fn issue1549_api_route_precedence_passes_profile_invariant() {
+    let root = Path::new("tests/corpus/apps/issue1549-api-route-precedence");
+    let report = verify_profile_invariant(
+        root,
+        "nextjs",
+        "Create a simple ToDo app on port 3011",
+        &ProfileSnapshot::None,
+    );
+
+    assert!(report.is_pass(), "{report:?}");
+}
+
+#[test]
 fn issue430_utf8_response_window_reports_honest_api_failure() {
     let root = Path::new("tests/corpus/apps/issue430-nextjs-utf8-response-window");
     let source = std::fs::read_to_string(root.join("src/app/page.tsx")).unwrap();

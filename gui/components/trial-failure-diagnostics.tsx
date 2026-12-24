@@ -17,9 +17,18 @@ export function TrialFailureDiagnostics({
   const releaseReasons = diagnostics?.release_gate_reasons ?? [];
   const probeFindings = diagnostics?.probe_findings ?? [];
   const hasDetails = hasFailureDiagnostics(diagnostics, fallbackStopReason);
+  const failedProbe = probeFindings.some(
+    (finding) => probeFindingState(finding) === "failure",
+  );
+  const outcome = mode === "failure" || failedProbe ? "failure" : "success";
 
   return (
-    <section className="trial-failure-diagnostics" data-testid={testId}>
+    <section
+      className="trial-failure-diagnostics"
+      data-mode={mode}
+      data-outcome={outcome}
+      data-testid={testId}
+    >
       <h3>{mode === "failure" ? "FAILED の原因" : "検証結果"}</h3>
       {mode === "failure" && !hasDetails && (
         <p>
@@ -43,7 +52,7 @@ export function TrialFailureDiagnostics({
           <strong>{mode === "failure" ? "プローブ所見" : "プローブ結果"}</strong>
           <ul>
             {probeFindings.map((finding) => (
-              <li key={finding.name}>
+              <li data-status={probeFindingState(finding)} key={finding.name}>
                 <code>{finding.name}</code>
                 {nonEmpty(finding.status) && <span> — {finding.status}</span>}
                 {finding.reasons.length > 0 && <small>{finding.reasons.join(" / ")}</small>}
@@ -98,4 +107,14 @@ function isSuccessfulStatus(status: string): boolean {
 
 function isNotApplicableStatus(status: string): boolean {
   return ["not_applicable", "not_required"].includes(status.trim().toLowerCase());
+}
+
+function probeFindingState(
+  finding: FailureDiagnostics["probe_findings"][number],
+): "success" | "failure" | "neutral" {
+  const status = finding.status?.trim() ?? "";
+  if (status === "") return finding.reasons.length > 0 ? "failure" : "neutral";
+  if (isSuccessfulStatus(status)) return "success";
+  if (isNotApplicableStatus(status)) return "neutral";
+  return "failure";
 }

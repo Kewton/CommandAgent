@@ -26,9 +26,11 @@ use std::path::Path;
 
 use serde_json::json;
 
+use crate::config::Config;
 use crate::eval_events;
 use crate::tools::path_guard::resolve_existing;
 
+use super::implementation_completion::ImplementationCompletion;
 use super::{RunSessionOptions, RunSessionOutcome, RunSessionScope, RunStopReason, missing_paths};
 
 #[cfg(test)]
@@ -56,9 +58,40 @@ fn is_direct_prompt(options: &RunSessionOptions) -> bool {
 
 /// Whether satisfied required paths may end the run after a tool batch. A
 /// direct prompt may not, whether its required paths existed at the start or
-/// were created since.
-pub(super) fn after_tool_stop_allowed(options: &RunSessionOptions) -> bool {
-    !is_direct_prompt(options)
+/// were created since. A final acceptance repair may not end before a file was
+/// edited or changed in that repair.
+pub(super) fn after_tool_stop_allowed(
+    options: &RunSessionOptions,
+    edit_or_change_seen: bool,
+) -> bool {
+    if crate::planner::ultra_plan::follow_up_continuation::session_step_defers_early_ends() {
+        return false;
+    }
+    if is_direct_prompt(options) {
+        return false;
+    }
+    !is_final_acceptance_repair(options) || edit_or_change_seen
+}
+
+fn is_final_acceptance_repair(options: &RunSessionOptions) -> bool {
+    options.final_repair.is_some()
+}
+
+/// Issue #1551: whether this repair made a real change. By-products follow the
+/// existing workspace-progress rule; a bound target change uses the #956 check.
+pub(super) fn changed(
+    changed_paths: &[String],
+    config: &Config,
+    implementation_completion: &ImplementationCompletion,
+) -> bool {
+    implementation_completion.bound_target_changed(&config.workspace_root)
+        || changed_paths
+            .iter()
+            .any(|path| path_counts_as_change(&config.workspace_root, path))
+}
+
+pub(super) fn path_counts_as_change(root: &Path, path: &str) -> bool {
+    !super::workspace_progress::path_is_excluded(root, path)
 }
 
 pub(super) struct AfterToolStop {
@@ -72,9 +105,9 @@ pub(super) fn stop(
     eval_events_path: Option<&Path>,
     options: &RunSessionOptions,
     required_paths: &[String],
-    _initially_missing_paths: &[String],
+    edit_or_change_seen: bool,
 ) -> Option<AfterToolStop> {
-    if !after_tool_stop_allowed(options) {
+    if !after_tool_stop_allowed(options, edit_or_change_seen) {
         return None;
     }
     eval_events::emit(

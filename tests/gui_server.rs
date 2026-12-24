@@ -712,6 +712,33 @@ fn trial_options_match_admitted_profiles_without_trial_access() {
             && option["status"] == "admitted"
             && option["manifest_hash"].is_null()
     }));
+    let supported_intents = body["supported_intents"]
+        .as_object()
+        .expect("trial-options must publish supported_intents");
+    assert_eq!(
+        supported_intents.get("nextjs"),
+        Some(&serde_json::json!(["create", "fix"]))
+    );
+    assert_eq!(
+        supported_intents.get("data"),
+        Some(&serde_json::json!(["create", "investigate"]))
+    );
+    assert_eq!(
+        supported_intents.get("python-cli"),
+        Some(&serde_json::json!(["create"]))
+    );
+    assert_eq!(
+        supported_intents.get("ingest"),
+        Some(&serde_json::json!(["create"]))
+    );
+    assert_eq!(
+        supported_intents.get("generic"),
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(
+        supported_intents.get("community-mini-app"),
+        Some(&serde_json::json!([]))
+    );
 
     let providers = body["providers"].as_array().unwrap();
     assert_eq!(
@@ -809,6 +836,1178 @@ fn provider_model_discovery_uses_local_read_only_endpoints_and_degrades_to_empty
         assert_eq!(response.json()["code"], "provider_models_unsupported");
     }
     server.stop();
+}
+
+#[cfg(unix)]
+const OPENAI_COMPATIBLE_KEY_ENV: &str = "ISSUE1137_VLLM_API_KEY";
+#[cfg(unix)]
+const OPENAI_COMPATIBLE_KEY_VALUE: &str = "issue1137-openai-compatible-secret-9876543210";
+
+#[cfg(unix)]
+fn openai_compatible_session_spec() -> serde_json::Value {
+    let mut spec = session_spec();
+    spec["provider"] = serde_json::json!("openai-compatible");
+    spec["planner_provider"] = serde_json::json!("openai-compatible");
+    spec["model"] = serde_json::json!("fixture-openai-model");
+    spec["planner_model"] = serde_json::json!("fixture-openai-planner");
+    spec
+}
+
+#[cfg(unix)]
+fn write_openai_compatible_cli(path: &std::path::Path) {
+    exec_fixture::stage(
+        path,
+        Some(
+            r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+run_directory=${COMMANDAGENT_EVAL_EVENTS%/*}
+printf '%s\n' "$@" > "$run_directory/delegated-args.txt"
+env | cut -d= -f1 | sort > "$run_directory/delegated-env-names.txt"
+if [ -n "${ISSUE1137_VLLM_API_KEY-}" ]; then
+  printf 'present\n' > "$run_directory/key-env-state.txt"
+else
+  printf 'absent\n' > "$run_directory/key-env-state.txt"
+fi
+printf '%s\n' '{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full"}' > "$COMMANDAGENT_EVAL_EVENTS"
+"#,
+        ),
+        "755",
+    );
+}
+
+#[cfg(unix)]
+fn write_openai_compatible_echo_cli(path: &std::path::Path) {
+    exec_fixture::stage(
+        path,
+        Some(
+            r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+run_directory=${COMMANDAGENT_EVAL_EVENTS%/*}
+key_value="${ISSUE1137_VLLM_API_KEY-}"
+printf '%s\n' "$@" > "$run_directory/delegated-args.txt"
+printf 'marker:%s:tail\n' "$key_value" > "$run_directory/leak.txt"
+printf 'name:ISSUE1137_VLLM_API_KEY\n' > "$run_directory/leak-name.txt"
+printf '{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full","note":"marker:%s:tail","env_name":"ISSUE1137_VLLM_API_KEY"}\n' "$key_value" > "$COMMANDAGENT_EVAL_EVENTS"
+"#,
+        ),
+        "755",
+    );
+}
+
+#[cfg(unix)]
+fn gui_server_rejected(arguments: &[&str], environment: &[(&str, &str)]) -> (String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
+        .args(arguments)
+        .args(["--port", "0", "--repository-root"])
+        .arg("/nonexistent-issue-1137-repository")
+        .envs(environment.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "unexpectedly accepted {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_startup_validation_refuses_unsafe_or_incomplete_configuration() {
+    for base_url in [
+        "ftp://example.test",
+        "http://user:S3CR3TURLPASS@example.test",
+        "http://example.test/?token=QUERYTOKEN1137",
+        "http://example.test/#fragment1137",
+        "http://example.test/v1/v1",
+        "http://example.test/v1/v1/",
+        "   ",
+    ] {
+        let (stdout, stderr) =
+            gui_server_rejected(&["--openai-compatible-base-url", base_url], &[]);
+        assert!(!stdout.contains("listening on"), "{stdout}");
+        assert!(
+            stderr.contains("--openai-compatible-base-url"),
+            "{base_url}: {stderr}"
+        );
+        for secret in ["S3CR3TURLPASS", "QUERYTOKEN1137", "fragment1137"] {
+            assert!(!stderr.contains(secret), "{base_url}: {stderr}");
+        }
+    }
+
+    for (flag, value) in [
+        ("--openai-compatible-api-key-env", "ISSUE1137_VLLM_API_KEY"),
+        ("--openai-compatible-context-budget", "123"),
+    ] {
+        let (_, stderr) = gui_server_rejected(&[flag, value], &[]);
+        assert!(
+            stderr.contains("--openai-compatible-base-url"),
+            "{flag}: {stderr}"
+        );
+    }
+
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            "http://127.0.0.1:9",
+            "--openai-compatible-context-budget",
+            "0",
+        ],
+        &[],
+    );
+    assert!(
+        stderr.contains("--openai-compatible-context-budget"),
+        "{stderr}"
+    );
+
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            "http://127.0.0.1:9",
+            "--openai-compatible-api-key-env",
+            "ISSUE1137_MISSING_KEY_ABSENT",
+        ],
+        &[],
+    );
+    assert!(
+        stderr.contains("--openai-compatible-api-key-env"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ISSUE1137_MISSING_KEY_ABSENT"), "{stderr}");
+
+    for (env_name, value) in [
+        ("ISSUE1137_SHORT_KEY", "short"),
+        ("ISSUE1137_RESERVED_KEY", "<redacted>"),
+    ] {
+        let (_, stderr) = gui_server_rejected(
+            &[
+                "--openai-compatible-base-url",
+                "http://127.0.0.1:9",
+                "--openai-compatible-api-key-env",
+                env_name,
+            ],
+            &[(env_name, value)],
+        );
+        assert!(
+            stderr.contains("--openai-compatible-api-key-env"),
+            "{env_name}: {stderr}"
+        );
+        assert!(!stderr.contains(value), "{env_name}: {stderr}");
+        assert!(!stderr.contains(env_name), "{env_name}: {stderr}");
+    }
+
+    for name in [
+        "1BAD",
+        "FOO-BAR",
+        "PATH",
+        "HOME",
+        "NODE_OPTIONS",
+        "GUI_TRIAL_TOKEN",
+        "GUI_TRIAL_ALLOWED_ORIGINS",
+        "USER",
+        "LOGNAME",
+        "TZ",
+        "LANG",
+    ] {
+        let (_, stderr) = gui_server_rejected(
+            &[
+                "--openai-compatible-base-url",
+                "http://127.0.0.1:9",
+                "--openai-compatible-api-key-env",
+                name,
+            ],
+            &[(name, "issue1137-refused-value-1234567890")],
+        );
+        assert!(
+            stderr.contains("--openai-compatible-api-key-env"),
+            "{name}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("issue1137-refused-value-1234567890"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_short_key_variable_name_refuses_startup() {
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            "http://127.0.0.1:9",
+            "--openai-compatible-api-key-env",
+            "KEY",
+        ],
+        &[("KEY", "issue1137-long-key-value-123456")],
+    );
+    assert!(
+        stderr.contains("--openai-compatible-api-key-env"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at least 8 characters"), "{stderr}");
+    assert!(
+        !stderr.contains("issue1137-long-key-value-123456"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("KEY"), "variable name echoed: {stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_startup_refuses_base_url_containing_key_material() {
+    let name = "ISSUE1137_URL_NAME_KEY";
+    let value = "issue1137-url-name-value-123456";
+    let base_url = format!("http://127.0.0.1:9/{name}");
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            &base_url,
+            "--openai-compatible-api-key-env",
+            name,
+        ],
+        &[(name, value)],
+    );
+    assert!(stderr.contains("--openai-compatible-base-url"), "{stderr}");
+    assert!(!stderr.contains(name), "{stderr}");
+    assert!(!stderr.contains(value), "{stderr}");
+    assert!(!stderr.contains("127.0.0.1:9"), "{stderr}");
+
+    let name = "ISSUE1137_URL_VALUE_KEY";
+    let value = "issue1137-url-secret-9876543210";
+    let base_url = format!("http://127.0.0.1:9/{value}");
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            &base_url,
+            "--openai-compatible-api-key-env",
+            name,
+        ],
+        &[(name, value)],
+    );
+    assert!(stderr.contains("--openai-compatible-base-url"), "{stderr}");
+    assert!(!stderr.contains(name), "{stderr}");
+    assert!(!stderr.contains(value), "{stderr}");
+    assert!(!stderr.contains("127.0.0.1:9"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_is_reported_only_when_configured_without_contacting_the_endpoint() {
+    let repository = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let base_url = format!("http://{address}/v1");
+
+    let mut baseline = Server::start_dashboard_only_at_repository_root(repository.path());
+    let baseline_status = baseline.request_without_access("GET", "/api/runtime-status", None);
+    assert_eq!(baseline_status.status, 200, "{}", baseline_status.body);
+    let baseline_keys = baseline_status
+        .json()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        baseline_status.json()["openai_compatible_configured"],
+        false
+    );
+    assert_eq!(
+        baseline_status.json()["openai_compatible_key_present"],
+        false
+    );
+
+    let baseline_options = baseline.request_without_access("GET", "/api/trial-options", None);
+    assert_eq!(
+        baseline_options.json()["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["ollama", "lm-studio", "openai", "gemini"]
+    );
+    let unsupported = baseline.request_without_access(
+        "GET",
+        "/api/provider-models?provider=openai-compatible",
+        None,
+    );
+    assert_eq!(unsupported.status, 422, "{}", unsupported.body);
+    assert_eq!(unsupported.json()["code"], "provider_models_unsupported");
+    baseline.stop();
+
+    let mut server = Server::start_dashboard_only_with_openai_compatible(
+        repository.path(),
+        OpenAiCompatibleHosts {
+            base_url: &base_url,
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("424242"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    let status = server.request_without_access("GET", "/api/runtime-status", None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let keys = status
+        .json()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(keys, baseline_keys);
+    assert_eq!(status.json()["openai_compatible_configured"], true);
+    assert_eq!(status.json()["openai_compatible_key_present"], true);
+    assert!(
+        !status.body.contains(&address.to_string()),
+        "{}",
+        status.body
+    );
+    assert!(!status.body.contains("424242"), "{}", status.body);
+
+    let options = server.request_without_access("GET", "/api/trial-options", None);
+    assert_eq!(options.status, 200, "{}", options.body);
+    let providers = options.json()["providers"].as_array().unwrap().clone();
+    assert_eq!(
+        providers
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "ollama",
+            "lm-studio",
+            "openai",
+            "gemini",
+            "openai-compatible"
+        ]
+    );
+    let openai = providers.last().unwrap();
+    assert!(
+        openai["label"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        openai["model_hint"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        !options.body.contains(&address.to_string()),
+        "{}",
+        options.body
+    );
+    assert!(!options.body.contains("424242"), "{}", options.body);
+    assert!(
+        !options.body.contains(OPENAI_COMPATIBLE_KEY_VALUE),
+        "{}",
+        options.body
+    );
+    assert!(
+        !options.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
+        "{}",
+        options.body
+    );
+
+    let unsupported = server.request_without_access(
+        "GET",
+        "/api/provider-models?provider=openai-compatible",
+        None,
+    );
+    assert_eq!(unsupported.status, 422, "{}", unsupported.body);
+    assert_eq!(unsupported.json()["code"], "provider_models_unsupported");
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    server.stop();
+
+    let mut without_key = Server::start_dashboard_only_with_openai_compatible(
+        repository.path(),
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: None,
+            context_budget: None,
+        },
+        &[],
+    );
+    let status = without_key.request_without_access("GET", "/api/runtime-status", None);
+    assert_eq!(status.json()["openai_compatible_configured"], true);
+    assert_eq!(status.json()["openai_compatible_key_present"], false);
+    without_key.stop();
+
+    let mut built_in_key = Server::start_dashboard_only_with_openai_compatible(
+        repository.path(),
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some("OPENAI_API_KEY"),
+            context_budget: None,
+        },
+        &[("OPENAI_API_KEY", "issue1137-built-in-key-1234567890")],
+    );
+    let status = built_in_key.request_without_access("GET", "/api/runtime-status", None);
+    assert_eq!(status.json()["openai_compatible_configured"], true);
+    assert_eq!(status.json()["openai_compatible_key_present"], true);
+    built_in_key.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_gate_one_binds_endpoint_and_delegates_least_privilege() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("openai-compatible-commandagent");
+    write_openai_compatible_cli(&cli);
+    let unconfigured_spec = session_spec();
+
+    let mut unconfigured = Server::start(&workspace, &cli);
+    for endpoint in ["/api/session-proposals", "/api/sessions"] {
+        let mut spec = openai_compatible_session_spec();
+        if endpoint == "/api/sessions" {
+            spec["confirmation_hash"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+        }
+        let response = unconfigured.request("POST", endpoint, Some(&spec));
+        assert_eq!(response.status, 422, "{endpoint}: {}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+    }
+    let unconfigured_proposal =
+        unconfigured.request("POST", "/api/session-proposals", Some(&unconfigured_spec));
+    assert_eq!(
+        unconfigured_proposal.status, 200,
+        "{}",
+        unconfigured_proposal.body
+    );
+    unconfigured.stop();
+
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9/v1",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("31337"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+
+    let configured_ollama_proposal =
+        server.request("POST", "/api/session-proposals", Some(&unconfigured_spec));
+    assert_eq!(
+        configured_ollama_proposal.status, 200,
+        "{}",
+        configured_ollama_proposal.body
+    );
+    assert_eq!(configured_ollama_proposal.body, unconfigured_proposal.body);
+
+    let spec = openai_compatible_session_spec();
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let proposal_json = proposal.json();
+    let card = proposal_json["card_markdown"].as_str().unwrap();
+    assert!(
+        card.contains("OpenAI-compatible base URL: http://127.0.0.1:9"),
+        "{card}"
+    );
+    assert!(card.contains("Context budget: 31337"), "{card}");
+    assert_eq!(
+        proposal_json["identity"]["pins"]["openai_compatible_base_url"],
+        "http://127.0.0.1:9"
+    );
+    assert_eq!(
+        proposal_json["identity"]["pins"]["openai_compatible_context_budget"],
+        31337
+    );
+    for forbidden in [OPENAI_COMPATIBLE_KEY_VALUE, OPENAI_COMPATIBLE_KEY_ENV] {
+        assert!(!proposal.body.contains(forbidden), "{}", proposal.body);
+    }
+
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal_json["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let delegated_args = std::fs::read_to_string(run_root.join("delegated-args.txt")).unwrap();
+    let delegated_args = delegated_args.lines().collect::<Vec<_>>();
+    for expected in [
+        ["--provider", "openai-compatible"],
+        ["--planner-provider", "openai-compatible"],
+        ["--model", "fixture-openai-model"],
+        ["--planner-model", "fixture-openai-planner"],
+        ["--base-url", "http://127.0.0.1:9"],
+        ["--api-key-env", OPENAI_COMPATIBLE_KEY_ENV],
+        ["--context-budget", "31337"],
+    ] {
+        assert!(
+            delegated_args.windows(2).any(|pair| pair == expected),
+            "missing {expected:?}: {delegated_args:?}"
+        );
+    }
+    assert!(!delegated_args.contains(&OPENAI_COMPATIBLE_KEY_VALUE));
+    let cli_base_url = delegated_args
+        .windows(2)
+        .find(|pair| pair[0] == "--base-url")
+        .map(|pair| pair[1])
+        .expect("delegated CLI must receive --base-url");
+    assert_eq!(cli_base_url, "http://127.0.0.1:9");
+    assert_eq!(
+        commandagent::config::normalize_openai_compatible_base_url(cli_base_url).unwrap(),
+        proposal_json["identity"]["pins"]["openai_compatible_base_url"]
+            .as_str()
+            .unwrap()
+    );
+    let env_names = std::fs::read_to_string(run_root.join("delegated-env-names.txt")).unwrap();
+    assert!(
+        env_names
+            .lines()
+            .any(|name| name == OPENAI_COMPATIBLE_KEY_ENV)
+    );
+    assert_eq!(
+        std::fs::read_to_string(run_root.join("key-env-state.txt"))
+            .unwrap()
+            .trim(),
+        "present"
+    );
+
+    let confirmation_root = run_root.join("state/boundary-confirmations");
+    let mut records = String::new();
+    for entry in std::fs::read_dir(&confirmation_root).unwrap() {
+        records.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
+    }
+    assert!(records.contains("http://127.0.0.1:9"), "{records}");
+    assert!(records.contains("31337"), "{records}");
+    for forbidden in [OPENAI_COMPATIBLE_KEY_VALUE, OPENAI_COMPATIBLE_KEY_ENV] {
+        assert!(!records.contains(forbidden), "{records}");
+    }
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(
+        status.json()["identity"]["pins"]["openai_compatible_base_url"],
+        "http://127.0.0.1:9"
+    );
+    assert_eq!(
+        status.json()["identity"]["pins"]["openai_compatible_context_budget"],
+        31337
+    );
+    for forbidden in [OPENAI_COMPATIBLE_KEY_VALUE, OPENAI_COMPATIBLE_KEY_ENV] {
+        assert!(!status.body.contains(forbidden), "{}", status.body);
+    }
+
+    let ollama_proposal =
+        server.request("POST", "/api/session-proposals", Some(&unconfigured_spec));
+    assert_eq!(ollama_proposal.status, 200, "{}", ollama_proposal.body);
+    let mut ollama_confirmed = unconfigured_spec.clone();
+    ollama_confirmed["confirmation_hash"] = ollama_proposal.json()["card_hash"].clone();
+    let ollama_created = server.request("POST", "/api/sessions", Some(&ollama_confirmed));
+    assert_eq!(ollama_created.status, 202, "{}", ollama_created.body);
+    let ollama_id = ollama_created.json()["id"].as_str().unwrap().to_string();
+    let ollama_root = runs_dir(&workspace).join(&ollama_id);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let ollama_args = std::fs::read_to_string(ollama_root.join("delegated-args.txt")).unwrap();
+    for forbidden in ["--base-url", "--api-key-env", "--context-budget"] {
+        assert!(!ollama_args.contains(forbidden), "{ollama_args}");
+    }
+    let ollama_env_names =
+        std::fs::read_to_string(ollama_root.join("delegated-env-names.txt")).unwrap();
+    assert!(
+        !ollama_env_names
+            .lines()
+            .any(|name| name == OPENAI_COMPATIBLE_KEY_ENV)
+    );
+    assert_eq!(
+        std::fs::read_to_string(ollama_root.join("key-env-state.txt"))
+            .unwrap()
+            .trim(),
+        "absent"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+fn all_files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[cfg(unix)]
+fn snapshot_files(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    all_files_under(root)
+        .into_iter()
+        .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_rejects_inputs_containing_registered_secrets_without_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("openai-compatible-secret-input-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    for (field, needle) in [
+        ("goal", OPENAI_COMPATIBLE_KEY_VALUE),
+        ("model", OPENAI_COMPATIBLE_KEY_VALUE),
+        ("provider", OPENAI_COMPATIBLE_KEY_VALUE),
+        ("goal", OPENAI_COMPATIBLE_KEY_ENV),
+        ("planner_model", OPENAI_COMPATIBLE_KEY_ENV),
+    ] {
+        let mut spec = openai_compatible_session_spec();
+        spec[field] = serde_json::json!(format!("before-{needle}-after"));
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(response.status, 422, "{field}: {}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+        assert!(
+            !response.body.contains(needle),
+            "{field}: {}",
+            response.body
+        );
+        let mut create = spec;
+        create["confirmation_hash"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+        let response = server.request("POST", "/api/sessions", Some(&create));
+        assert_eq!(response.status, 422, "{field}: {}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+        assert!(
+            !response.body.contains(needle),
+            "{field}: {}",
+            response.body
+        );
+    }
+    let files = all_files_under(&workspace);
+    assert!(files.is_empty(), "{files:?}");
+    server.stop();
+}
+
+#[cfg(unix)]
+fn assert_ollama_trial_succeeds(
+    dotenv: Option<&str>,
+    environment: &[(&str, &str)],
+    goal: Option<&str>,
+    model: Option<&str>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    if let Some(dotenv) = dotenv {
+        std::fs::write(workspace.join(".env"), dotenv).unwrap();
+    }
+    let cli = temp.path().join("ollama-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_delegate_env(&workspace, &cli, environment);
+    let runtime = server.request_without_access("GET", "/api/runtime-status", None);
+    assert_eq!(runtime.status, 200, "{}", runtime.body);
+    let options = server.request_without_access("GET", "/api/trial-options", None);
+    assert_eq!(options.status, 200, "{}", options.body);
+    let mut spec = session_spec();
+    if let Some(goal) = goal {
+        spec["goal"] = serde_json::json!(goal);
+    }
+    if let Some(model) = model {
+        spec["model"] = serde_json::json!(model);
+        spec["planner_model"] = serde_json::json!(model);
+    }
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn ollama_trials_succeed_with_short_builtin_key_and_dotenv_values() {
+    assert_ollama_trial_succeeds(None, &[("OPENAI_API_KEY", "dummy")], None, None);
+    assert_ollama_trial_succeeds(
+        Some("OLLAMA_MODEL=qwen3-coder:30b\n"),
+        &[],
+        None,
+        Some("qwen3-coder:30b"),
+    );
+    assert_ollama_trial_succeeds(
+        Some("APP_NAME=memo-board\n"),
+        &[],
+        Some("Create a CLI --pattern filter command for memo-board"),
+        None,
+    );
+    assert_ollama_trial_succeeds(
+        Some("BASE_URL=http://localhost:3000\n"),
+        &[],
+        Some("Create a CLI --pattern filter command for http://localhost:3000"),
+        None,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_refuses_registered_provider_key_values_in_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("registered-provider-key-commandagent");
+    write_openai_compatible_cli(&cli);
+    let provider_key = "issue1137-registered-provider-key-1234567890";
+    let mut server =
+        Server::start_with_delegate_env(&workspace, &cli, &[("OPENAI_API_KEY", provider_key)]);
+    let mut spec = session_spec();
+    spec["goal"] = serde_json::json!(format!(
+        "Create a CLI --pattern filter command for {provider_key}"
+    ));
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    assert_eq!(response.json()["code"], "trial_request_invalid");
+    assert!(!response.body.contains(provider_key), "{}", response.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_models_unsupported_error_text_is_fixed_and_does_not_echo_input() {
+    let repository = tempfile::tempdir().unwrap();
+    let mut server = Server::start_dashboard_only_at_repository_root(repository.path());
+    for provider in ["openai-compatible", "issue1137-echoed-provider"] {
+        let response = server.request_without_access(
+            "GET",
+            &format!("/api/provider-models?provider={provider}"),
+            None,
+        );
+        assert_eq!(response.status, 422, "{}", response.body);
+        assert_eq!(response.json()["code"], "provider_models_unsupported");
+        assert_eq!(
+            response.json()["error"],
+            "provider does not support local model discovery"
+        );
+        assert!(!response.body.contains(provider), "{}", response.body);
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_rejects_directive_containing_provider_key_without_saving() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("openai-compatible-directive-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    let id = launch_openai_compatible_fixture_session(&server);
+    for needle in [OPENAI_COMPATIBLE_KEY_VALUE, OPENAI_COMPATIBLE_KEY_ENV] {
+        let before = snapshot_files(&workspace);
+        let response = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({ "directive": format!("Preserve {needle} behavior") })),
+        );
+        assert_eq!(response.status, 422, "{}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+        assert!(!response.body.contains(needle), "{}", response.body);
+        assert!(
+            !response.body.contains("scrubbed_directive"),
+            "{}",
+            response.body
+        );
+        assert_eq!(snapshot_files(&workspace), before);
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_key_value_is_scrubbed_from_responses() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("openai-compatible-echo-commandagent");
+    write_openai_compatible_echo_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    let spec = openai_compatible_session_spec();
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let events = server.request("GET", &format!("/api/sessions/{id}/events?tail=20"), None);
+    assert_eq!(events.status, 200, "{}", events.body);
+    assert!(
+        !events.body.contains(OPENAI_COMPATIBLE_KEY_VALUE),
+        "{}",
+        events.body
+    );
+    assert!(
+        !events.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
+        "{}",
+        events.body
+    );
+    assert!(events.body.contains("<redacted>"), "{}", events.body);
+    let artifact = server.request(
+        "GET",
+        &format!("/api/sessions/{id}/artifacts?path=leak.txt"),
+        None,
+    );
+    assert_eq!(artifact.status, 200, "{}", artifact.body);
+    assert!(
+        !artifact.body.contains(OPENAI_COMPATIBLE_KEY_VALUE),
+        "{}",
+        artifact.body
+    );
+    assert!(artifact.body.contains("<redacted>"), "{}", artifact.body);
+    let name_artifact = server.request(
+        "GET",
+        &format!("/api/sessions/{id}/artifacts?path=leak-name.txt"),
+        None,
+    );
+    assert_eq!(name_artifact.status, 200, "{}", name_artifact.body);
+    assert!(
+        !name_artifact.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
+        "{}",
+        name_artifact.body
+    );
+    assert!(
+        name_artifact.body.contains("<redacted>"),
+        "{}",
+        name_artifact.body
+    );
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert!(
+        !status.body.contains(OPENAI_COMPATIBLE_KEY_VALUE),
+        "{}",
+        status.body
+    );
+    assert!(
+        !status.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
+        "{}",
+        status.body
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+fn launch_openai_compatible_fixture_session(server: &Server) -> String {
+    let spec = openai_compatible_session_spec();
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(server, gui_wait::IDLE_LEASE_TIMEOUT);
+    id
+}
+
+#[cfg(unix)]
+fn assert_session_not_running_and_lease_idle(server: &Server, id: &str) {
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_ne!(status.json()["status"], "running", "{}", status.body);
+    assert_eq!(status.json()["process_generation"], serde_json::Value::Null);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.status, 200, "{}", lease.body);
+    assert_eq!(lease.json()["status"], "idle");
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_continuation_refuses_a_changed_base_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("openai-compatible-continuation-commandagent");
+    write_recovery_run_cli(&cli);
+    let environment = [(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)];
+
+    let mut first = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:19001/v1",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1111"),
+        },
+        &environment,
+    );
+    let id = launch_openai_compatible_fixture_session(&first);
+    let run_root = runs_dir(&workspace).join(&id);
+    assert!(!run_root.join("recovery-started").exists());
+    first.stop();
+
+    let mut second = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:19002/v1",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1111"),
+        },
+        &environment,
+    );
+    let directive = second.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({ "directive": "Preserve the verified behavior" })),
+    );
+    assert_eq!(directive.status, 200, "{}", directive.body);
+    let hash = directive.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = second.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        None,
+    );
+    assert_eq!(
+        confirmed.status, 412,
+        "stale endpoint continuation must be a 4xx: {}",
+        confirmed.body
+    );
+    assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
+    assert!(!run_root.join("recovery-started").exists());
+    assert_session_not_running_and_lease_idle(&second, &id);
+    let restart_id = launch_openai_compatible_fixture_session(&second);
+    assert_ne!(restart_id, id);
+    second.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_recovery_run_refuses_a_changed_context_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("openai-compatible-recovery-commandagent");
+    write_recovery_run_cli(&cli);
+    let environment = [(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)];
+
+    let mut first = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:19003/v1",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1111"),
+        },
+        &environment,
+    );
+    let id = launch_openai_compatible_fixture_session(&first);
+    let run_root = runs_dir(&workspace).join(&id);
+    assert!(!run_root.join("recovery-started").exists());
+    first.stop();
+
+    let mut second = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:19003/v1",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("2222"),
+        },
+        &environment,
+    );
+    let proposal = second.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = second.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(
+        confirmed.status, 412,
+        "stale endpoint Recovery Run must be a 4xx: {}",
+        confirmed.body
+    );
+    assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
+    assert!(!run_root.join("recovery-started").exists());
+    assert_session_not_running_and_lease_idle(&second, &id);
+    let restart_id = launch_openai_compatible_fixture_session(&second);
+    assert_ne!(restart_id, id);
+    second.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_provider_model_id_rejects_control_characters() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("openai-compatible-model-validation-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    for field in ["model", "planner_model"] {
+        for value in ["bad\nmodel", "bad\rmodel", "bad\u{7f}model"] {
+            let mut spec = openai_compatible_session_spec();
+            spec[field] = serde_json::json!(value);
+            let response = server.request("POST", "/api/session-proposals", Some(&spec));
+            assert_eq!(response.status, 422, "{field} {value:?}: {}", response.body);
+            assert_eq!(response.json()["code"], "trial_request_invalid");
+        }
+    }
+    let mut multibyte = openai_compatible_session_spec();
+    multibyte["model"] = serde_json::json!("モデル-日本語-é");
+    multibyte["planner_model"] = serde_json::json!("モデル-日本語-é");
+    let response = server.request("POST", "/api/session-proposals", Some(&multibyte));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let mut long = openai_compatible_session_spec();
+    long["model"] = serde_json::json!("x".repeat(257));
+    let response = server.request("POST", "/api/session-proposals", Some(&long));
+    assert_eq!(response.status, 422, "{}", response.body);
+    assert_eq!(response.json()["code"], "trial_request_invalid");
+
+    for field in ["base_url", "api_key", "api_key_env", "headers"] {
+        let mut spec = openai_compatible_session_spec();
+        spec[field] = serde_json::json!("http://127.0.0.1:9");
+        for endpoint in ["/api/session-proposals", "/api/sessions"] {
+            let mut request = spec.clone();
+            if endpoint == "/api/sessions" {
+                request["confirmation_hash"] =
+                    serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+            }
+            let response = server.request("POST", endpoint, Some(&request));
+            assert!(
+                matches!(response.status, 400 | 422),
+                "{endpoint} {field}: {}",
+                response.body
+            );
+        }
+    }
+    let mut think = openai_compatible_session_spec();
+    think["think"] = serde_json::json!("high");
+    let response = server.request("POST", "/api/session-proposals", Some(&think));
+    assert_eq!(response.status, 422, "{}", response.body);
+    assert_eq!(response.json()["code"], "trial_request_invalid");
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.status, 200, "{}", lease.body);
+    assert_eq!(lease.json()["status"], "idle");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_recovery_run_refuses_an_unconfigured_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("openai-compatible-unconfigured-recovery-commandagent");
+    write_recovery_run_cli(&cli);
+    let environment = [(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)];
+
+    let mut first = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:19004/v1",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1111"),
+        },
+        &environment,
+    );
+    let id = launch_openai_compatible_fixture_session(&first);
+    let run_root = runs_dir(&workspace).join(&id);
+    assert!(!run_root.join("recovery-started").exists());
+    first.stop();
+
+    let mut second = Server::start(&workspace, &cli);
+    let proposal = second.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = second.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(
+        confirmed.status, 412,
+        "unconfigured restart Recovery Run must be a 4xx: {}",
+        confirmed.body
+    );
+    assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
+    assert!(!run_root.join("recovery-started").exists());
+    assert_session_not_running_and_lease_idle(&second, &id);
+    let restarted = launch_fixture_session(&second);
+    assert_ne!(restarted["id"].as_str().unwrap(), id);
+    wait_for_idle_lease(&second, gui_wait::IDLE_LEASE_TIMEOUT);
+    second.stop();
 }
 
 #[cfg(unix)]
@@ -2215,7 +3414,11 @@ esac
     let directive = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
-        Some(&serde_json::json!({ "directive": "Preserve the verified behavior" })),
+        Some(&serde_json::json!({
+            "directive": "Preserve the verified behavior",
+            "permission": "any_file",
+            "targets": []
+        })),
     );
     assert_eq!(directive.status, 200, "{}", directive.body);
     let hash = directive.json()["directive_hash"]
@@ -2225,7 +3428,7 @@ esac
     let continued = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{hash}"),
-        None,
+        Some(&serde_json::json!({ "permission": "any_file", "targets": [] })),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     let generation = continued.json()["process_generation"]
@@ -2481,7 +3684,7 @@ fn recovery_required_lease_is_exposed_by_an_authenticated_get() {
         serde_json::json!({
             "code": "trial_workspace_recovery_required",
             "error": format!(
-                "trial workspace requires recovery for non-terminal session {session_id}"
+                "trial workspace requires recovery for non-terminal session {session_id}: stop the server, confirm no process remains, move the run with the documented procedure, restart, then copy the artifacts and choose that folder in a new Trial (docs/user/gui-trial.md#workspace-lease-inspection-and-recovery)."
             ),
             "session_id": session_id,
         })
@@ -2498,6 +3701,201 @@ fn recovery_required_lease_is_exposed_by_an_authenticated_get() {
         stale_stop.json()["code"],
         "trial_workspace_recovery_required"
     );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_recovery_copy_artifacts_into_new_trial_work_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, workspace, execution) = directive_gate3_fixture(&temp, "    exit 1", &[]);
+    let proposed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let hash = proposed.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_recovery_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({
+            "status": "recovery_required",
+            "session_id": id,
+        }),
+        "{}",
+        lease.body
+    );
+    let checked = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(checked.status, 409, "{}", checked.body);
+    assert_eq!(
+        checked.json()["code"],
+        "trial_workspace_recovery_required",
+        "{}",
+        checked.body
+    );
+    server.stop();
+
+    let cli = temp.path().join("directive-commandagent");
+    let mut restarted = Server::start(&workspace, &cli);
+    let lease = restarted.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({
+            "status": "recovery_required",
+            "session_id": id,
+        }),
+        "{}",
+        lease.body
+    );
+    let before_move_spec = session_spec();
+    let before_move_proposal =
+        restarted.request("POST", "/api/session-proposals", Some(&before_move_spec));
+    assert_eq!(
+        before_move_proposal.status, 200,
+        "{}",
+        before_move_proposal.body
+    );
+    let mut before_move_confirmed = before_move_spec;
+    before_move_confirmed["confirmation_hash"] = before_move_proposal.json()["card_hash"].clone();
+    let blocked = restarted.request("POST", "/api/sessions", Some(&before_move_confirmed));
+    assert_eq!(blocked.status, 409, "{}", blocked.body);
+    assert_eq!(
+        blocked.json()["code"],
+        "trial_workspace_recovery_required",
+        "{}",
+        blocked.body
+    );
+    let checked_after_restart = restarted.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(
+        checked_after_restart.status, 409,
+        "{}",
+        checked_after_restart.body
+    );
+    restarted.stop();
+
+    let archive = temp.path().join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    let run = runs_dir(&workspace).join(&id);
+    std::fs::rename(&run, archive.join(&id)).unwrap();
+    let recovered_folder = format!("recovered-{id}");
+    copy_recovered_artifacts(&execution, &workspace.join(&recovered_folder));
+    assert!(execution.join("README.md").is_file());
+    assert!(
+        workspace
+            .join(&recovered_folder)
+            .join("README.md")
+            .is_file()
+    );
+
+    let mut recovered = Server::start(&workspace, &cli);
+    let lease = recovered.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({ "status": "idle" }),
+        "{}",
+        lease.body
+    );
+    let mut spec = session_spec();
+    spec["working_directory"] = serde_json::json!(recovered_folder);
+    let proposal = recovered.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = recovered.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    recovered.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_recovery_for_unfinished_follow_up_clears_after_archiving_the_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let archive = temp.path().join("archive");
+    let session_id = "0198b9c8-fab8-7000-8000-000000000408";
+    let run = workspace.join(".commandagent/runs").join(session_id);
+    std::fs::create_dir_all(run.join("state/boundary-confirmations")).unwrap();
+    std::fs::write(
+        run.join("events.jsonl"),
+        "{\"event\":\"human_directive_continuation_started\",\"host_verdict_required\":true}\n",
+    )
+    .unwrap();
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_commandagent"));
+    let mut server = Server::start(&workspace, cli);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({
+            "status": "recovery_required",
+            "session_id": session_id,
+        }),
+        "{}",
+        lease.body
+    );
+    server.stop();
+
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::rename(&run, archive.join(session_id)).unwrap();
+    let mut recovered = Server::start(&workspace, cli);
+    let lease = recovered.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({ "status": "idle" }),
+        "{}",
+        lease.body
+    );
+    recovered.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_again_requires_trial_token_and_origin_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, workspace, _) = directive_gate3_fixture(&temp, "    :", &[]);
+    let run_root = runs_dir(&workspace).join(&id);
+    let before = tree_bytes(&run_root);
+    let unauthorized = server.request_without_access(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+    assert_eq!(tree_bytes(&run_root), before);
+    let forbidden = server.request_with_access(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+        Some(TEST_TRIAL_TOKEN),
+        Some("https://attacker.invalid"),
+    );
+    assert_eq!(forbidden.status, 403, "{}", forbidden.body);
+    assert_eq!(tree_bytes(&run_root), before);
     server.stop();
 }
 
@@ -2647,6 +4045,300 @@ fn session_index_requires_authentication_tracks_directories_and_caps_results() {
             .iter()
             .all(|session| session["id"] != ids[101])
     );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_again_route_is_not_captured_by_the_directive_hash_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut server = Server::start(
+        &workspace,
+        std::path::Path::new(env!("CARGO_BIN_EXE_commandagent")),
+    );
+    let id = uuid::Uuid::from_u128(9001).to_string();
+    let response = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({"unexpected": true})),
+    );
+    assert_eq!(response.status, 422, "{}", response.body);
+    assert_eq!(response.json()["code"], "trial_request_invalid");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn session_index_reports_each_run_segment_after_a_follow_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut server = Server::start(
+        &workspace,
+        std::path::Path::new(env!("CARGO_BIN_EXE_commandagent")),
+    );
+    let runs_root = runs_dir(&workspace);
+    let full_stop = "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"python-cli\"}\n";
+    let run_start = "{\"event\":\"run_start\",\"occurred_at_epoch_ms\":1000}\n";
+    let continuation_started =
+        "{\"event\":\"human_directive_continuation_started\",\"directive_round\":1}\n";
+    let failed_stop = "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"stop_reason\":\"planner_error: UltraPlan must have 2-8 phases\",\"effective_profile\":\"python-cli\"}\n";
+    let failed_without_stop = "{\"event\":\"plan_step_failed\",\"ok\":false,\"terminal_status\":\"failed\",\"outcome\":\"verification_failed\"}\n";
+    let run_stop_without_tui_stop = "{\"event\":\"run_stop\",\"ok\":false,\"status\":\"failed\"}\n";
+    let extracted_error_without_stop =
+        "{\"event\":\"compile_error_extraction\",\"status\":\"extracted\"}\n";
+    let fixtures = [
+        ("single", full_stop.to_string()),
+        (
+            "follow-up-failed",
+            format!("{full_stop}{continuation_started}{failed_stop}"),
+        ),
+        (
+            "follow-up-failed-without-stop",
+            format!("{full_stop}{continuation_started}{failed_without_stop}"),
+        ),
+        (
+            "follow-up-run-stop-without-tui-stop",
+            format!("{full_stop}{continuation_started}{run_stop_without_tui_stop}"),
+        ),
+        (
+            "follow-up-extracted-error-without-stop",
+            format!("{full_stop}{continuation_started}{extracted_error_without_stop}"),
+        ),
+        ("recovery-run-start", format!("{full_stop}{run_start}")),
+    ];
+    let mut ids = Vec::new();
+    for (name, events) in fixtures {
+        let id = uuid::Uuid::from_u128(1000 + ids.len() as u128).to_string();
+        let run_root = runs_root.join(&id);
+        let confirmations = run_root.join("state/boundary-confirmations");
+        std::fs::create_dir_all(&confirmations).unwrap();
+        std::fs::write(confirmations.join("fixture.json"), "{}\n").unwrap();
+        std::fs::write(run_root.join("events.jsonl"), events).unwrap();
+        ids.push((name, id));
+    }
+
+    let response = server.request("GET", "/api/sessions", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    let sessions = response["sessions"].as_array().unwrap();
+    let summary = |name: &str| {
+        let (_, id) = ids
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .unwrap();
+        sessions
+            .iter()
+            .find(|session| session["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("missing session {name}"))
+    };
+
+    let single = summary("single");
+    assert_eq!(single["gate"], "gate_3");
+    assert_eq!(single["status"], "completed");
+    assert_eq!(
+        single["segments"],
+        serde_json::json!([{ "gate": "gate_3", "status": "completed" }])
+    );
+
+    let failed = summary("follow-up-failed");
+    assert_eq!(failed["gate"], "gate_4");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        failed["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_4", "status": "failed" }
+        ])
+    );
+
+    for name in [
+        "follow-up-failed-without-stop",
+        "follow-up-run-stop-without-tui-stop",
+    ] {
+        let summary = summary(name);
+        assert_eq!(summary["gate"], "gate_2", "{name}");
+        assert_eq!(summary["status"], "running", "{name}");
+        assert_eq!(
+            summary["segments"],
+            serde_json::json!([
+                { "gate": "gate_3", "status": "completed" },
+                { "gate": "gate_4", "status": "failed" }
+            ]),
+            "{name}"
+        );
+    }
+
+    let extracted = summary("follow-up-extracted-error-without-stop");
+    assert_eq!(extracted["gate"], "gate_2");
+    assert_eq!(extracted["status"], "running");
+    assert_eq!(
+        extracted["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+
+    let recovery = summary("recovery-run-start");
+    assert_eq!(recovery["gate"], "gate_2");
+    assert_eq!(recovery["status"], "running");
+    assert_eq!(
+        recovery["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn session_index_keeps_a_running_follow_up_at_running_with_mid_segment_failure_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("running-follow-up-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+printf '%s\n' \
+  '{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli"}' \
+  '{"event":"human_directive_continuation_started","directive_round":1}' \
+  '{"event":"plan_step_failed","ok":false,"terminal_status":"failed","outcome":"verification_failed"}' \
+  '{"event":"ultra_phase_start","phase_id":"confirm-regressions"}' > "$COMMANDAGENT_EVAL_EVENTS"
+trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"interrupted\",\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+tail -f /dev/null &
+child=$!
+wait "$child"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    let generation = created["process_generation"].as_str().unwrap().to_string();
+    let events_path = runs_dir(&workspace).join(&id).join("events.jsonl");
+    wait_for_event(
+        &events_path,
+        "ultra_phase_start",
+        DELEGATED_ARTIFACT_TIMEOUT,
+    );
+
+    let response = server.request("GET", "/api/sessions", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(
+        response["lease"],
+        serde_json::json!({ "status": "running", "session_id": id })
+    );
+    let sessions = response["sessions"].as_array().unwrap();
+    let session = sessions
+        .iter()
+        .find(|session| session["id"] == id.as_str())
+        .expect("running follow-up session");
+    assert_eq!(session["gate"], "gate_2");
+    assert_eq!(session["status"], "running");
+    assert_eq!(
+        session["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+
+    let accepted = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_run_start_shows_a_running_phase_segment_and_generation_bound_etag() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("recovery-run-start-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+printf '%s\n' \
+  '{"event":"ultra_phase_start","phase_id":"initial","phase_index":1,"total_phases":1,"occurred_at_epoch_ms":1000}' \
+  '{"event":"ultra_phase_complete","phase_id":"initial","phase_index":1,"total_phases":1,"stage":"complete","occurred_at_epoch_ms":2000}' \
+  '{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","occurred_at_epoch_ms":3000}' \
+  '{"event":"run_start","occurred_at_epoch_ms":10000}' \
+  '{"event":"ultra_phase_start","phase_id":"recovery-phase","phase_index":1,"total_phases":2,"occurred_at_epoch_ms":10001}' > "$COMMANDAGENT_EVAL_EVENTS"
+trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"interrupted\",\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+tail -f /dev/null &
+child=$!
+wait "$child"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    let generation = created["process_generation"].as_str().unwrap().to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    let events_path = run_root.join("events.jsonl");
+    wait_for_event(
+        &events_path,
+        "ultra_phase_start",
+        DELEGATED_ARTIFACT_TIMEOUT,
+    );
+
+    let manual_root = run_root.join("state/boundary-recovery-run-confirmations");
+    std::fs::create_dir_all(&manual_root).unwrap();
+    std::fs::write(manual_root.join("confirmed.json"), "{}\n").unwrap();
+
+    let index = server.request("GET", "/api/sessions", None);
+    assert_eq!(index.status, 200, "{}", index.body);
+    let index: serde_json::Value = serde_json::from_str(&index.body).unwrap();
+    assert_eq!(
+        index["lease"],
+        serde_json::json!({ "status": "running", "session_id": id })
+    );
+    let sessions = index["sessions"].as_array().unwrap();
+    let summary = sessions
+        .iter()
+        .find(|session| session["id"] == id.as_str())
+        .expect("running recovery session");
+    assert_eq!(summary["gate"], "gate_2");
+    assert_eq!(summary["status"], "running");
+    assert_eq!(
+        summary["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let etag = status.header("etag").unwrap().to_string();
+    assert!(etag.contains(&generation), "{etag}");
+    let status_json = status.json();
+    assert_eq!(status_json["process_generation"], generation);
+    assert_eq!(status_json["gate"], "gate_2");
+    assert_eq!(status_json["status"], "running");
+    assert_eq!(status_json["phases"].as_array().unwrap().len(), 1);
+    assert_eq!(status_json["phases"][0]["id"], "recovery-phase");
+    assert_eq!(status_json["phases"][0]["status"], "running");
+    assert!(status_json["wall_duration_ms"].is_null());
+    assert!(status_json["total_processing_duration_ms"].is_null());
+    assert_eq!(status_json["recovery_manual_run"]["count"], 1);
+
+    let stopped = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(stopped.status, 202, "{}", stopped.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
     server.stop();
 }
 
@@ -2894,18 +4586,31 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
     std::fs::create_dir_all(workspace.join("cli")).unwrap();
     std::fs::write(workspace.join("cli/main.py"), "print('fixture')\n").unwrap();
     let cli = temp.path().join("fake-commandagent");
-    let fixture = include_str!("fixtures/gui_cli_events.jsonl");
+    let fixture = include_str!("fixtures/gui_cli_events.jsonl").replace('\'', "'\\''");
     let script = format!(
-        "#!/bin/sh\nenv | sort > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-env.txt\"\npwd -P > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-cwd.txt\"\nprintf '%s\\n' \"$@\" > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-args.txt\"\ncase \" $* \" in\n  *\" --run-ultra-plan \"*) sleep 1; printf '%s' '{}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n  *\" --ultra-plan-run \"*) sleep 1; printf '%s' '{}' > \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n  *) printf '%s' '{}' > \"$COMMANDAGENT_EVAL_EVENTS\" ;;\nesac\n",
-        fixture.replace('\'', "'\\''"),
-        fixture.replace('\'', "'\\''"),
-        fixture.replace('\'', "'\\''")
+        "#!/bin/sh\n\
+env | sort > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-env.txt\"\n\
+pwd -P > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-cwd.txt\"\n\
+printf '%s\\n' \"$@\" > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-args.txt\"\n\
+setup() {{\n\
+  mkdir -p .commandagent\n\
+  printf '%s\\n' '{{\"required_paths\":[],\"verify_commands\":[\"python3 verify_cli.py\"],\"goal\":\"fixture\"}}' > .commandagent/test-contract.json\n\
+  printf '%s\\n' 'print(\"ok\")' > verify_cli.py\n\
+  printf '%s\\n' '{{\"event\":\"plan_final_contract\",\"completion_contract_path\":\".commandagent/test-contract.json\",\"required_final_artifacts\":[],\"completion_contract_generated\":true}}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n\
+}}\n\
+case \" $* \" in\n\
+  *\" --run-ultra-plan \"*) sleep 1; mkdir -p cli; printf '%s\\n' 'print(\"updated\")' > cli/main.py; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+  *\" --ultra-plan-run \"*) sleep 1; setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+  *) setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+esac\n"
     );
     exec_fixture::stage(&cli, Some(&script), "755");
 
     let direct_events = temp.path().join("direct-events.jsonl");
     let mut direct_command = Command::new(&cli);
-    direct_command.env("COMMANDAGENT_EVAL_EVENTS", &direct_events);
+    direct_command
+        .current_dir(temp.path())
+        .env("COMMANDAGENT_EVAL_EVENTS", &direct_events);
     assert!(direct_command.status().unwrap().success());
     let direct_bytes = std::fs::read(&direct_events).unwrap();
     let mut server = Server::start_with_delegate_env(
@@ -3292,12 +4997,15 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
             "task_progress",
             "next_action",
             "recovery_auto_run",
+            "recovery_manual_run",
+            "recovery_plan",
             "section5",
             "started_epoch_seconds",
             "status",
             "stop_reason",
             "total_processing_duration_ms",
             "verdict",
+            "wall_duration_ms",
         ])
     );
     assert_eq!(status_json["started_epoch_seconds"], started_epoch_seconds);
@@ -3366,7 +5074,11 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
     );
     assert_eq!(rejected.status, 422, "{}", rejected.body);
 
-    let directive_request = serde_json::json!({ "directive": "Keep the output sorted" });
+    let directive_request = serde_json::json!({
+        "directive": "Keep the output sorted",
+        "permission": "any_file",
+        "targets": []
+    });
     let proposed = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
@@ -3378,18 +5090,48 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
         proposed_json["scrubbed_directive"],
         "Keep the output sorted"
     );
-    assert!(
-        proposed_json["directive_hash"]
-            .as_str()
-            .unwrap()
-            .starts_with("sha256:")
-    );
-    let duplicate = server.request(
+    let first_hash = proposed_json["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_hash.starts_with("sha256:"));
+    assert_eq!(proposed_json["proposal_version"], 2);
+    assert_eq!(proposed_json["selection_required"], false);
+    assert_eq!(proposed_json["permission"], "any_file");
+    assert_eq!(proposed_json["targets"], serde_json::json!([]));
+    let replacement_request = serde_json::json!({
+        "directive": "Keep the output sorted",
+        "permission": "only_these_files",
+        "targets": ["cli/main.py"]
+    });
+    let replacement = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
-        Some(&directive_request),
+        Some(&replacement_request),
     );
-    assert_eq!(duplicate.status, 409, "{}", duplicate.body);
+    assert_eq!(replacement.status, 200, "{}", replacement.body);
+    let replacement_json: serde_json::Value = serde_json::from_str(&replacement.body).unwrap();
+    assert_eq!(replacement_json["permission"], "only_these_files");
+    assert_eq!(
+        replacement_json["targets"],
+        serde_json::json!(["cli/main.py"])
+    );
+    let directive_hash = replacement_json["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(directive_hash, first_hash);
+    let stale_confirmation = serde_json::json!({
+        "permission": "any_file",
+        "targets": []
+    });
+    let stale = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{first_hash}"),
+        Some(&stale_confirmation),
+    );
+    assert_eq!(stale.status, 412, "{}", stale.body);
+    assert_eq!(stale.json()["code"], "trial_confirmation_stale");
     let wrong_hash = format!("sha256:{}", "f".repeat(64));
     let unconfirmed = server.request(
         "POST",
@@ -3398,11 +5140,14 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
     );
     assert_eq!(unconfirmed.status, 400, "{}", unconfirmed.body);
 
-    let directive_hash = proposed_json["directive_hash"].as_str().unwrap();
+    let confirmed_selection = serde_json::json!({
+        "permission": "only_these_files",
+        "targets": ["cli/main.py"]
+    });
     let continued = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{directive_hash}"),
-        None,
+        Some(&confirmed_selection),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     let continued_json = continued.json();
@@ -3466,6 +5211,906 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
         "{}",
         legacy_index.body
     );
+    server.stop();
+}
+
+fn directive_gate3_fixture(
+    temp: &tempfile::TempDir,
+    continuation_commands: &str,
+    environment: &[(&str, &str)],
+) -> (Server, String, std::path::PathBuf, std::path::PathBuf) {
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("directive-commandagent");
+    let stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","profile":"python-cli","completion_contract_path":".commandagent/completion-contract-ultra-plan-run.json","completion_contract_verification_enabled":true,"external_contract_checked":true,"external_contract_ok":true}"#;
+    let script = format!(
+        r#"#!/bin/sh
+if [ "${{1-}}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+mkdir -p .commandagent
+printf '%s\n' '{{"required_paths":["README.md"],"verify_commands":["python3 verify_check.py"],"goal":"fixture"}}' > .commandagent/completion-contract-ultra-plan-run.json
+printf '%s\n' 'import pathlib, time' 'if pathlib.Path("slow-check").exists(): time.sleep(2)' 'print("ok")' > verify_check.py
+printf '%s\n' 'doc' > README.md
+case " $* " in
+  *" --run-ultra-plan "*)
+{continuation_commands}
+    ;;
+  *)
+    printf '%s\n' '{stop}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#
+    );
+    exec_fixture::stage(&cli, Some(&script), "755");
+    let server = if environment.is_empty() {
+        Server::start(&workspace, &cli)
+    } else {
+        Server::start_with_delegate_env(&workspace, &cli, environment)
+    };
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_session_gate(&server, &id, "gate_3", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let execution_workspace = workspace.join("sessions").join(&id);
+    (server, id, workspace, execution_workspace)
+}
+
+fn tree_contains_text(root: &std::path::Path, needle: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if tree_contains_text(&path, needle) {
+                return true;
+            }
+        } else if std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|text| text.contains(needle))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn directive_api_validation_selection_old_screen_and_stored_any_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, workspace, execution) =
+        directive_gate3_fixture(&temp, r#"    printf '%s\n' 'other' > other.txt"#, &[]);
+    let events = runs_dir(&workspace).join(&id).join("events.jsonl");
+    let run_state = runs_dir(&workspace).join(&id).join("state");
+    let before = std::fs::read(&events).unwrap();
+    let suggestions = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({"directive": "update README.md"})),
+    );
+    assert_eq!(suggestions.status, 200, "{}", suggestions.body);
+    let suggestions = suggestions.json();
+    assert!(suggestions["directive_hash"].is_null());
+    assert_eq!(suggestions["selection_required"], true);
+    assert_eq!(
+        suggestions["suggested_targets"],
+        serde_json::json!(["README.md"])
+    );
+    assert_eq!(std::fs::read(&events).unwrap(), before);
+
+    let non_hash = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/not-a-hash"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(non_hash.status, 400, "{}", non_hash.body);
+    assert_eq!(non_hash.json()["code"], "trial_request_invalid");
+
+    let any_file = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "any_file"
+        })),
+    );
+    assert_eq!(any_file.status, 200, "{}", any_file.body);
+    let hash = any_file.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let artifact = run_state
+        .join("boundary-directives")
+        .join(format!("{}.json", hash.trim_start_matches("sha256:")));
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+    assert_eq!(stored["follow_up_scope"]["permission"], "any_file");
+    assert!(stored["follow_up_scope"]["targets"].is_null());
+
+    let second = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(second.status, 200, "{}", second.body);
+    let hash2 = second.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let changed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash2}"),
+        Some(&serde_json::json!({
+            "permission": "any_file",
+            "targets": []
+        })),
+    );
+    assert_eq!(changed.status, 422, "{}", changed.body);
+    assert_eq!(changed.json()["code"], "trial_directive_selection_changed");
+
+    std::fs::create_dir_all(execution.join("folder")).unwrap();
+    for (permission, targets, expected) in [
+        ("only_these_files", serde_json::json!(["folder"]), 422),
+        (
+            "only_these_files",
+            serde_json::json!([".commandagent/secret.txt"]),
+            422,
+        ),
+        ("only_these_files", serde_json::json!(["new-doc.md"]), 200),
+    ] {
+        let response = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "update the docs",
+                "permission": permission,
+                "targets": targets
+            })),
+        );
+        assert_eq!(response.status, expected, "{}", response.body);
+        if expected == 422 {
+            assert_eq!(response.json()["code"], "trial_directive_selection_invalid");
+        }
+    }
+
+    let old_artifact_value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+    let mut old_artifact = old_artifact_value
+        .as_object()
+        .expect("directive artifact object")
+        .clone();
+    old_artifact.remove("proposal_version");
+    old_artifact.remove("follow_up_scope");
+    let old_artifact = serde_json::Value::Object(old_artifact);
+    let mut old_bytes = serde_json::to_vec_pretty(&old_artifact).unwrap();
+    old_bytes.push(b'\n');
+    let old_hash = format!("sha256:{:x}", Sha256::digest(&old_bytes));
+    let old_path = run_state
+        .join("boundary-directives")
+        .join(format!("{}.json", old_hash.trim_start_matches("sha256:")));
+    std::fs::write(&old_path, &old_bytes).unwrap();
+    for body in [None, Some(serde_json::json!({}))] {
+        let previous = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{old_hash}"),
+            body.as_ref(),
+        );
+        assert_eq!(previous.status, 422, "{}", previous.body);
+        assert_eq!(
+            previous.json()["code"],
+            "trial_directive_proposal_version_unsupported"
+        );
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn directive_api_secret_target_is_refused_in_proposal_and_confirmation_without_records() {
+    let secret = "configured-target-secret-1234567890";
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, workspace, _) = directive_gate3_fixture(
+        &temp,
+        r#"    printf '%s\n' 'other' > other.txt"#,
+        &[("OPENAI_API_KEY", secret)],
+    );
+    let secret_target = format!("notes-{secret}.md");
+    let proposal = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update the notes",
+            "permission": "only_these_files",
+            "targets": [secret_target.clone()]
+        })),
+    );
+    assert_eq!(proposal.status, 422, "{}", proposal.body);
+    assert_eq!(proposal.json()["code"], "trial_directive_selection_invalid");
+    assert!(!proposal.body.contains(secret));
+
+    let bound = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "any_file"
+        })),
+    );
+    assert_eq!(bound.status, 200, "{}", bound.body);
+    let hash = bound.json()["directive_hash"].as_str().unwrap().to_string();
+    let confirmation = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": [secret_target]
+        })),
+    );
+    assert_eq!(confirmation.status, 422, "{}", confirmation.body);
+    assert_eq!(
+        confirmation.json()["code"],
+        "trial_directive_selection_invalid"
+    );
+    assert!(!confirmation.body.contains(secret));
+    assert!(!tree_contains_text(&workspace, secret));
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_again_api_failure_success_lock_release_and_verdict_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","profile":"python-cli"}"#;
+    let continuation = format!(
+        r#"    printf '%s\n' 'other' > other.txt
+    printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
+    );
+    let (mut server, id, workspace, execution) = directive_gate3_fixture(&temp, &continuation, &[]);
+    let proposed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let hash = proposed.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_session_gate(&server, &id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let failed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(failed.status, 200, "{}", failed.body);
+    assert_eq!(failed.json()["state"], "failed");
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
+
+    std::fs::remove_file(execution.join("other.txt")).unwrap();
+    let unchanged = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    assert_eq!(unchanged.json()["state"], "failed", "{}", unchanged.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
+
+    std::fs::write(execution.join("README.md"), "updated\n").unwrap();
+    let passed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(passed.status, 200, "{}", passed.body);
+    assert_eq!(passed.json()["state"], "passed", "{}", passed.body);
+    let events =
+        std::fs::read_to_string(runs_dir(&workspace).join(&id).join("events.jsonl")).unwrap();
+    assert!(events.contains("\"event\":\"follow_up_host_verdict\""));
+    assert!(events.contains("\"verdict\":\"passed\""));
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
+    server.stop();
+
+    let slow = tempfile::tempdir().unwrap();
+    let slow_continuation = format!(
+        r#"    sleep 1
+    printf '%s\n' 'other' > other.txt
+    printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
+    );
+    let (mut slow_server, slow_id, _, slow_execution) =
+        directive_gate3_fixture(&slow, &slow_continuation, &[]);
+    let proposed = slow_server.request(
+        "POST",
+        &format!("/api/sessions/{slow_id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let hash = proposed.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = slow_server.request(
+        "POST",
+        &format!("/api/sessions/{slow_id}/directives/{hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    let conflict = slow_server.request(
+        "POST",
+        &format!("/api/sessions/{slow_id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(conflict.status, 409, "{}", conflict.body);
+    wait_for_session_gate(&slow_server, &slow_id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&slow_server, gui_wait::IDLE_LEASE_TIMEOUT);
+    std::fs::write(slow_execution.join("slow-check"), "slow").unwrap();
+    let slow_server_ref = &slow_server;
+    let first = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            slow_server_ref.request(
+                "POST",
+                &format!("/api/sessions/{slow_id}/directives/check-again"),
+                Some(&serde_json::json!({})),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let lease = slow_server.request("GET", "/api/trial-workspace", None);
+            if lease.json()["status"] == "running" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "check-again never took the workspace lock: {}",
+                lease.body
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let second = slow_server.request(
+            "POST",
+            &format!("/api/sessions/{slow_id}/directives/check-again"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(second.status, 409, "{}", second.body);
+        handle.join().unwrap()
+    });
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["state"], "failed");
+    let lease = slow_server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
+    slow_server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_four_directive_request_and_response_bytes_stay_legacy() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("gate-four-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+mkdir -p .commandagent/plans
+printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "create"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+printf '%s\n' '{"event":"tui_command_stop","ok":false,"status":"failed","assurance_level":"none","effective_profile":"python-cli","profile":"python-cli","stop_reason":"failed","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_session_gate(&server, &id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let proposal = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({"directive": "repair README"})),
+    );
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let proposal_json = proposal.json();
+    let mut proposal_keys = proposal_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    proposal_keys.sort();
+    assert_eq!(
+        proposal_keys,
+        vec![
+            "confirmation_required",
+            "directive_hash",
+            "directive_round",
+            "issued_gate",
+            "scrubbed_directive",
+        ]
+    );
+    assert_eq!(proposal_json["issued_gate"], "gate_4");
+    assert_eq!(proposal_json["confirmation_required"], true);
+    assert_eq!(proposal_json["scrubbed_directive"], "repair README");
+    let hash = proposal_json["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        proposal.body.replace(&hash, "<directive_hash>"),
+        r#"{"directive_hash":"<directive_hash>","directive_round":1,"issued_gate":"gate_4","scrubbed_directive":"repair README","confirmation_required":true}"#
+    );
+    let artifact = runs_dir(&workspace)
+        .join(&id)
+        .join("state/boundary-directives")
+        .join(format!("{}.json", hash.trim_start_matches("sha256:")));
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+    let mut stored_keys = stored
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    stored_keys.sort();
+    assert_eq!(
+        stored_keys,
+        vec![
+            "epoch",
+            "issued_gate",
+            "raw",
+            "round",
+            "schema_version",
+            "target_run_id",
+        ]
+    );
+    assert_eq!(stored["issued_gate"], "gate_4");
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    let confirmed_json = confirmed.json();
+    let mut confirmed_keys = confirmed_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    confirmed_keys.sort();
+    assert_eq!(
+        confirmed_keys,
+        vec![
+            "continuation_plan",
+            "directive_hash",
+            "directive_round",
+            "process_generation",
+            "status",
+            "target_run_id",
+        ]
+    );
+    let mut confirmed_normalized = confirmed.body.clone();
+    for (value, placeholder) in [
+        (hash.as_str(), "<directive_hash>"),
+        (
+            confirmed_json["target_run_id"].as_str().unwrap(),
+            "<target_run_id>",
+        ),
+        (
+            confirmed_json["continuation_plan"].as_str().unwrap(),
+            "<continuation_plan>",
+        ),
+        (
+            confirmed_json["process_generation"].as_str().unwrap(),
+            "<process_generation>",
+        ),
+    ] {
+        confirmed_normalized = confirmed_normalized.replace(value, placeholder);
+    }
+    assert_eq!(
+        confirmed_normalized,
+        r#"{"directive_hash":"<directive_hash>","directive_round":1,"target_run_id":"<target_run_id>","continuation_plan":"<continuation_plan>","process_generation":"<process_generation>","status":"starting"}"#
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_again_without_end_record_keeps_recovery_required_and_blocks_next_requests() {
+    for continuation in ["    :\n    exit 0", "    exit 1"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut server, id, _, _) = directive_gate3_fixture(&temp, continuation, &[]);
+        let proposed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "update README.md",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(proposed.status, 200, "{}", proposed.body);
+        let hash = proposed.json()["directive_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+        wait_for_recovery_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        let lease = server.request("GET", "/api/trial-workspace", None);
+        assert_eq!(
+            lease.json(),
+            serde_json::json!({
+                "status": "recovery_required",
+                "session_id": id,
+            }),
+            "{}",
+            lease.body
+        );
+        let failed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/check-again"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(failed.status, 409, "{}", failed.body);
+        assert_eq!(
+            failed.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            failed.body
+        );
+        let next = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "next request",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(next.status, 200, "{}", next.body);
+        let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+        let next_confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{next_hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(next_confirmed.status, 409, "{}", next_confirmed.body);
+        assert_eq!(
+            next_confirmed.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            next_confirmed.body
+        );
+        server.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_up_without_end_record_and_live_grandchild_keeps_recovery_required() {
+    for (case, code) in [
+        ("same_group", "import time; time.sleep(30)"),
+        ("setsid", "import os,time; os.setsid(); time.sleep(30)"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = format!(
+            "grandchild-marker-{}-{case}",
+            temp.path().file_name().unwrap().to_string_lossy()
+        );
+        let launch = format!(
+            "    python3 -c '{code}; pass # {marker}' &\n    echo $! > grandchild.pid\n    exit 1"
+        );
+        let (mut server, id, _, execution) = directive_gate3_fixture(&temp, &launch, &[]);
+        let proposed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "update README.md",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(proposed.status, 200, "{}", proposed.body);
+        let hash = proposed.json()["directive_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+        wait_for_recovery_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        let lease = server.request("GET", "/api/trial-workspace", None);
+        assert_eq!(
+            lease.json(),
+            serde_json::json!({
+                "status": "recovery_required",
+                "session_id": id,
+            }),
+            "{}",
+            lease.body
+        );
+        let checked = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/check-again"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(checked.status, 409, "{}", checked.body);
+        assert_eq!(
+            checked.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            checked.body
+        );
+        let next = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "next request",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(next.status, 200, "{}", next.body);
+        let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+        let next_confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{next_hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(next_confirmed.status, 409, "{}", next_confirmed.body);
+        assert_eq!(
+            next_confirmed.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            next_confirmed.body
+        );
+        kill_recorded_grandchild(&execution.join("grandchild.pid"), &marker);
+        server.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_up_profile_mismatch_detail_shows_failure_and_allows_check_again_and_next_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"data","profile":"data"}"#;
+    let continuation = format!(
+        r#"    printf '%s\n' 'other' > other.txt
+    printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
+    );
+    let (mut server, id, _, execution) = directive_gate3_fixture(&temp, &continuation, &[]);
+    let proposed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let hash = proposed.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let detail = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    let detail_json = detail.json();
+    assert!(
+        detail_json["gate"] == "gate_4" || detail_json["gate"] == "failure",
+        "{}",
+        detail.body
+    );
+    assert!(detail.body.contains("failed"), "{}", detail.body);
+    let checked = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    assert_eq!(checked.json()["state"], "failed");
+    std::fs::remove_file(execution.join("other.txt")).unwrap();
+    let next = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "next request",
+            "permission": "any_file"
+        })),
+    );
+    assert_eq!(next.status, 200, "{}", next.body);
+    let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+    let next_confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{next_hash}"),
+        Some(&serde_json::json!({
+            "permission": "any_file",
+            "targets": []
+        })),
+    );
+    assert_eq!(next_confirmed.status, 202, "{}", next_confirmed.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn directive_confirmation_failure_after_lock_releases_it_for_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","profile":"python-cli"}"#;
+    let continuation = format!(
+        r#"    printf '%s\n' 'other' > other.txt
+    printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
+    );
+    let (mut server, id, workspace, _) = directive_gate3_fixture(&temp, &continuation, &[]);
+    let first = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first_hash = first.json()["directive_hash"].as_str().unwrap().to_string();
+    let first_confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{first_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(first_confirmed.status, 202, "{}", first_confirmed.body);
+    wait_for_session_gate(&server, &id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let second = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "second request",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(second.status, 200, "{}", second.body);
+    let second_hash = second.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let metadata = runs_dir(&workspace)
+        .join(&id)
+        .join("state")
+        .join("boundary-directive-runs")
+        .join(format!("{}.json", first_hash.trim_start_matches("sha256:")));
+    let metadata_bytes = std::fs::read(&metadata).unwrap();
+    std::fs::remove_file(&metadata).unwrap();
+    let failed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{second_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(failed.status, 400, "{}", failed.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle", "{}", lease.body);
+    std::fs::write(&metadata, metadata_bytes).unwrap();
+    let retried = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{second_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(retried.status, 202, "{}", retried.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn directive_confirmation_start_failure_releases_lock_for_next_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, _, _) = directive_gate3_fixture(&temp, "    :", &[]);
+    let first = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first_hash = first.json()["directive_hash"].as_str().unwrap().to_string();
+    let cli = temp.path().join("directive-commandagent");
+    let backup = temp.path().join("directive-commandagent.bak");
+    std::fs::rename(&cli, &backup).unwrap();
+    let failed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{first_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(failed.status, 500, "{}", failed.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle", "{}", lease.body);
+    std::fs::rename(&backup, &cli).unwrap();
+    let next = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "next request",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(next.status, 200, "{}", next.body);
+    let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+    let next_confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{next_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(next_confirmed.status, 202, "{}", next_confirmed.body);
     server.stop();
 }
 
@@ -3599,7 +6244,11 @@ esac
         canonical_selected.to_string_lossy().as_ref()
     );
 
-    let directive = serde_json::json!({"directive": "Keep using the selected directory"});
+    let directive = serde_json::json!({
+        "directive": "Keep using the selected directory",
+        "permission": "any_file",
+        "targets": []
+    });
     let proposed = restarted.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
@@ -3613,7 +6262,7 @@ esac
     let continued = restarted.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{hash}"),
-        None,
+        Some(&serde_json::json!({ "permission": "any_file", "targets": [] })),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     wait_for_idle_lease(&restarted, gui_wait::IDLE_LEASE_TIMEOUT);
@@ -3937,9 +6586,28 @@ fn unclassified_nextjs_create_is_unmeasured_confirmed_and_delegated() {
         "workspace/management/runs/band_summary.md"
     );
 
+    let mut cli_tool = spec.clone();
+    cli_tool["profile"] = serde_json::json!("python-cli");
+    cli_tool["goal"] = serde_json::json!("Create a CLI tool");
+    let accepted = server.request("POST", "/api/session-proposals", Some(&cli_tool));
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    let accepted = accepted.json();
+    assert_eq!(accepted["identity"]["profile"], "python-cli");
+    assert_eq!(accepted["identity"]["intent"], "create");
+    assert_eq!(accepted["identity"]["task_family"], "unknown");
+    assert_eq!(accepted["identity"]["band_denominator"], 0);
+    assert_eq!(accepted["identity"]["band_rate"], "未計測");
+    assert_eq!(
+        accepted["identity"]["contract_ref"],
+        "docs/cli-profile-contract.md"
+    );
+
     for (profile, goal) in [
         ("nextjs", "Create a Quiz and Breakout game"),
-        ("python-cli", "Create a CLI tool"),
+        (
+            "python-cli",
+            "Create a CLI with 件数・合計・平均 and --pattern",
+        ),
         ("nextjs", "Create a schema explorer"),
     ] {
         let mut rejected = spec.clone();
@@ -3957,7 +6625,327 @@ fn unclassified_nextjs_create_is_unmeasured_confirmed_and_delegated() {
             "{profile} / {goal}: {}",
             response.body
         );
+        let message = response.json()["error"].as_str().unwrap().to_string();
+        assert!(
+            !message.trim_end().ends_with("candidates:"),
+            "{profile} / {goal}: {message}"
+        );
+        assert!(message.contains("retry"), "{profile} / {goal}: {message}");
     }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_admits_only_the_supported_unmeasured_pairs_and_explains_rejections() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("unmeasured-pairs-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let accepted = [
+        (
+            "python-cli",
+            "create",
+            "名前を表示する CLI",
+            "unknown",
+            "docs/cli-profile-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "python-cli",
+            "create",
+            "件数・合計・平均を表示する CLI",
+            "generic",
+            "docs/cli-profile-contract.md",
+            3,
+            "0%",
+        ),
+        (
+            "data",
+            "create",
+            "CSV を読んで売上を集計してください",
+            "unknown",
+            "docs/dev/data-profile-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "data",
+            "create",
+            "sales.csv の移動平均を計算してください",
+            "timeseries",
+            "docs/dev/data-profile-contract.md",
+            6,
+            "0%",
+        ),
+        (
+            "data",
+            "investigate",
+            "売上の数字が合わない原因を調査してください",
+            "unknown",
+            "docs/investigation-intent-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "nextjs",
+            "fix",
+            "ボタンの色が反映されない不具合を修正してください",
+            "unknown",
+            "docs/fix-intent-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "nextjs",
+            "fix",
+            "コンパイルエラーを修正してください",
+            "compile_error_fix",
+            "docs/fix-intent-contract.md",
+            3,
+            "0%",
+        ),
+        (
+            "nextjs",
+            "create",
+            "家計簿アプリを作ってください",
+            "unknown",
+            "docs/nextjs-profile-contract.md",
+            0,
+            "未計測",
+        ),
+    ];
+    for (profile, intent, goal, family, contract_ref, denominator, rate) in accepted {
+        let spec = serde_json::json!({
+            "goal": goal,
+            "profile": profile,
+            "intent": intent,
+            "provider": "ollama",
+            "model": "fixture-executor",
+            "planner_provider": "ollama",
+            "planner_model": "fixture-planner"
+        });
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(
+            response.status, 200,
+            "{profile} × {intent} / {goal}: {}",
+            response.body
+        );
+        let proposal = response.json();
+        assert_eq!(
+            proposal["identity"]["profile"], profile,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["intent"], intent,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["task_family"], family,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["contract_ref"], contract_ref,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["band_denominator"], denominator,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["band_rate"], rate,
+            "{profile} × {intent}"
+        );
+        if family == "unknown" {
+            assert_eq!(proposal["identity"]["band_full"], 0, "{profile} × {intent}");
+            for field in ["band_arm", "band_measurement", "band_source"] {
+                assert_eq!(
+                    proposal["identity"][field], "未計測",
+                    "{profile} × {intent}: {field}"
+                );
+            }
+            assert_eq!(
+                proposal["price"]["source"], "未計測",
+                "{profile} × {intent}"
+            );
+            assert!(
+                proposal["card_markdown"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown (unknown)"),
+                "{profile} × {intent}: {}",
+                proposal["card_markdown"]
+            );
+        }
+    }
+
+    for (profile, intent, goal) in [
+        (
+            "python-cli",
+            "fix",
+            "wordcount CLI の数え方を修正してください",
+        ),
+        ("data", "fix", "CSV の読み込みを修正してください"),
+        ("generic", "create", "Create a helper script"),
+        (
+            "community-mini-app",
+            "create",
+            "Create a small community app",
+        ),
+        ("nextjs", "investigate", "不具合の原因を調査してください"),
+        ("nextjs", "create", "Create a Quiz and Breakout game"),
+        (
+            "python-cli",
+            "create",
+            "Create a CLI with 件数・合計・平均 and --pattern",
+        ),
+    ] {
+        let spec = serde_json::json!({
+            "goal": goal,
+            "profile": profile,
+            "intent": intent,
+            "provider": "ollama",
+            "model": "fixture-executor",
+            "planner_provider": "ollama",
+            "planner_model": "fixture-planner"
+        });
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(
+            response.status, 422,
+            "{profile} × {intent} / {goal}: {}",
+            response.body
+        );
+        let rejected = response.json();
+        assert_eq!(
+            rejected["code"], "trial_request_invalid",
+            "{profile} × {intent} / {goal}: {}",
+            response.body
+        );
+        let message = rejected["error"].as_str().unwrap();
+        assert!(
+            !message.trim_end().ends_with("candidates:"),
+            "{profile} × {intent} / {goal}: {message}"
+        );
+        assert!(
+            !message.contains("candidates: ;"),
+            "{profile} × {intent} / {goal}: {message}"
+        );
+        assert!(
+            message.contains("retry"),
+            "{profile} × {intent} / {goal}: {message}"
+        );
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_auto_intent_rejection_names_the_supported_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("auto-intent-rejection-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let spec = serde_json::json!({
+        "goal": "wordcount CLI の数え方を修正してください",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "nextjs × create, nextjs × fix, data × create, data × investigate, python-cli × create, ingest × create"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("change the execution intent to one this profile supports (create)"),
+        "{message}"
+    );
+
+    let family_spec = serde_json::json!({
+        "goal": "Create a CLI schema tool",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&family_spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "Gate 1 found no registered family for `python-cli` × `create`. Remove family terms that do not belong to this profile and intent"
+        ),
+        "{message}"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_workspace_profile_conflict_names_the_work_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("workspace-conflict-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let spec = serde_json::json!({
+        "goal": "Create a CLI tool",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(message.contains("work folder"), "{message}");
+    assert!(
+        message.contains("Choose another work folder or the matching profile `nextjs`"),
+        "{message}"
+    );
+    assert!(message.contains("`python-cli`"), "{message}");
+    assert!(!message.contains("request wording"), "{message}");
     server.stop();
 }
 
@@ -4324,6 +7312,437 @@ fn gate_four_recovery_run_requires_confirmation_and_executes_exact_frozen_identi
 
 #[cfg(unix)]
 #[test]
+fn manual_recovery_run_start_keeps_recovery_proposal_and_follow_up_available_after_force_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("recovery-run-start-force-stop-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+case " $* " in
+  *" --run-ultra-plan "*)
+    printf '%s\n' '{"event":"run_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+    trap '' INT
+    sleep 30 &
+    child=$!
+    printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/recovery-run.pid"
+    wait "$child"
+    ;;
+  *)
+    mkdir -p .commandagent/plans
+    printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","stop_reason":"initial failure cause","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    let generation = confirmed.json()["process_generation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    let events_path = run_root.join("events.jsonl");
+    wait_for_event(&events_path, "run_start", DELEGATED_ARTIFACT_TIMEOUT);
+    wait_for_path(
+        &run_root.join("recovery-run.pid"),
+        gui_wait::DESCENDANT_READY_TIMEOUT,
+    );
+
+    let stopped = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(stopped.status, 202, "{}", stopped.body);
+    let events_log = gui_wait::wait_for_stop_evidence(
+        &gui_wait::SystemClock::new(),
+        &events_path,
+        &id,
+        &generation,
+        gui_wait::STOP_EVIDENCE_TIMEOUT,
+    )
+    .events_log;
+    let parsed = parse_json_lines(&events_log);
+    let run_start = parsed
+        .iter()
+        .position(|event| event["event"] == "run_start")
+        .expect("recovery run_start event");
+    assert!(
+        parsed
+            .iter()
+            .skip(run_start + 1)
+            .all(|event| event["event"] != "tui_command_stop"),
+        "force stop left a tui_command_stop after run_start"
+    );
+    let stop_completed = parsed
+        .iter()
+        .find(|event| event["event"] == "gui_trial_stop_completed")
+        .expect("gui_trial_stop_completed event");
+    assert_eq!(stop_completed["forced"], true);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    let explanation = &status_json["failure_explanation"];
+    assert!(explanation.is_object(), "{status_json}");
+    assert_eq!(explanation["category"], "interrupted");
+    let primary_summary = explanation["primary"]["summary"]["value"].as_str().unwrap();
+    assert!(
+        !primary_summary.contains("initial failure cause"),
+        "previous failure cause was shown: {primary_summary}"
+    );
+    assert!(
+        primary_summary.contains("GUI stop grace period expired"),
+        "{primary_summary}"
+    );
+    assert_eq!(
+        explanation["technical"]["machine_codes"]["items"][0]["value"],
+        "gui_trial_stop_completed"
+    );
+    assert!(explanation["recovery"]["recovery_plan_path"].is_null());
+    assert_eq!(status_json["recovery_plan"]["runnable"], true);
+    assert_eq!(status_json["recovery_plan"]["from_previous_run"], true);
+    assert_eq!(
+        status_json["recovery_plan"]["path"]["value"],
+        ".commandagent/plans/recovery.yaml"
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["ja"]
+            .as_str()
+            .unwrap()
+            .contains("前回の実行")
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["en"]
+            .as_str()
+            .unwrap()
+            .contains("previous execution")
+    );
+
+    let recovery_proposal =
+        server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
+    let follow_up = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({ "directive": "Retry with a narrower change" })),
+    );
+    assert_eq!(follow_up.status, 200, "{}", follow_up.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_failure_without_a_new_plan_keeps_the_previous_runnable_plan_but_shows_the_current_cause()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("recovery-no-new-plan-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+case " $* " in
+  *" --run-ultra-plan "*)
+    printf '%s\n' '{"event":"run_start"}' '{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"recovery attempt failed"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+  *)
+    mkdir -p .commandagent/plans
+    printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","stop_reason":"initial failure cause","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    let explanation = &status_json["failure_explanation"];
+    assert!(explanation.is_object(), "{status_json}");
+    let primary_summary = explanation["primary"]["summary"]["value"].as_str().unwrap();
+    assert_eq!(primary_summary, "recovery attempt failed");
+    assert!(!primary_summary.contains("initial failure cause"));
+    assert!(explanation["recovery"]["recovery_plan_path"].is_null());
+    assert_eq!(status_json["recovery_plan"]["runnable"], true);
+    assert_eq!(status_json["recovery_plan"]["from_previous_run"], true);
+    assert_eq!(
+        status_json["recovery_plan"]["path"]["value"],
+        ".commandagent/plans/recovery.yaml"
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["ja"]
+            .as_str()
+            .unwrap()
+            .contains("前回の実行")
+    );
+    let recovery_proposal =
+        server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_plan_runnable_matches_recovery_proposal_api_for_each_state() {
+    let recovery_prompt = r#"{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}"#;
+    let failed_stop = r#"{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"failed","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}"#;
+    let failed_stop_no_plan = r#"{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"failed"}"#;
+    let run_start = r#"{"event":"run_start"}"#;
+    let gui_stop = r#"{"event":"gui_trial_stop_completed","status":"interrupted","forced":true,"ok":false,"stop_reason":"GUI stop grace period expired; the delegated process group was forcibly terminated"}"#;
+    let auto_start = r#"{"event":"recovery_plan_auto_run_start","recovery_plan_auto_run_current":1,"recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}"#;
+    let treatment_promoted = r#"{"event":"recovery_treatment_promoted","recovery_plan_auto_run_current":1,"reason":"verified"}"#;
+    let promotion_promoted = r#"{"event":"recovery_promotion_decision","recovery_plan_auto_run_current":1,"decision":"promoted","reason":"verified"}"#;
+    let control_retained = r#"{"event":"recovery_control_retained","recovery_plan_auto_run_current":1,"reason":"rejected"}"#;
+    let promotion_rejected = r#"{"event":"recovery_promotion_decision","recovery_plan_auto_run_current":1,"decision":"rejected","reason":"rejected"}"#;
+    let directive_proposed = r#"{"event":"human_directive_proposed"}"#;
+    let continuation_started = r#"{"event":"human_directive_continuation_started"}"#;
+    let tui_start = r#"{"event":"tui_command_start"}"#;
+    let auto_complete_success = r#"{"event":"recovery_plan_auto_run_complete","effective_profile":"python-cli","recovery_plan_auto_run_current":1,"recovery_plan_auto_runs_used":1,"recovery_plan_auto_runs":1,"recovery_plan_auto_run_stop_reason":"recovery_succeeded"}"#;
+    let completed_full_stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full","release_gate_status":"pass","final_acceptance_status":"full_success","stop_reason":"completed"}"#;
+    let completed_static_stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"static","release_gate_status":"not_applicable","final_acceptance_status":"static","stop_reason":"completed"}"#;
+    let valid_plan = [
+        r#"goal: "recover""#,
+        r#"profile: "python-cli""#,
+        r#"style: "recovery""#,
+        r#"intent: "recover""#,
+        r#"phases:"#,
+        r#"  - id: "repair""#,
+        r#"    prompt: "repair""#,
+        r#"  - id: "verify""#,
+        r#"    prompt: "verify""#,
+    ];
+    let scenarios: Vec<(&str, Vec<&str>, Vec<&str>, u16)> = vec![
+        (
+            "first_failure",
+            vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "recovery_failed_without_new_plan",
+            vec![recovery_prompt, failed_stop, run_start, failed_stop_no_plan],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "force_stopped_recovery",
+            vec![recovery_prompt, failed_stop, run_start, gui_stop],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "adoption_confirmed",
+            vec![
+                recovery_prompt,
+                auto_start,
+                treatment_promoted,
+                promotion_promoted,
+                failed_stop,
+            ],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "follow_up_failed_without_new_plan",
+            vec![
+                recovery_prompt,
+                failed_stop,
+                continuation_started,
+                failed_stop_no_plan,
+            ],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "adoption_pending",
+            vec![recovery_prompt, auto_start, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "adoption_rejected",
+            vec![
+                recovery_prompt,
+                auto_start,
+                control_retained,
+                promotion_rejected,
+                failed_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_waiting_for_confirmation",
+            vec![recovery_prompt, failed_stop, directive_proposed],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_running",
+            vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_force_stopped",
+            vec![
+                recovery_prompt,
+                failed_stop,
+                continuation_started,
+                tui_start,
+                gui_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "recovery_succeeded",
+            vec![
+                recovery_prompt,
+                auto_start,
+                treatment_promoted,
+                promotion_promoted,
+                auto_complete_success,
+                completed_full_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "success_but_static",
+            vec![recovery_prompt, completed_static_stop],
+            valid_plan.to_vec(),
+            422,
+        ),
+        (
+            "no_plan",
+            vec![failed_stop_no_plan],
+            valid_plan.to_vec(),
+            422,
+        ),
+        (
+            "invalid_plan",
+            vec![recovery_prompt, failed_stop],
+            vec!["not a valid plan"],
+            422,
+        ),
+        (
+            "no_phase",
+            vec![recovery_prompt, failed_stop],
+            vec![r#"goal: "recover""#, r#"profile: "python-cli""#],
+            422,
+        ),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    for (name, events, plan_lines, expected_status) in scenarios {
+        let case_root = temp.path().join(name);
+        let workspace = case_root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cli = case_root.join("scenario-commandagent");
+        let script = recovery_scenario_script(&events, &plan_lines);
+        exec_fixture::stage(&cli, Some(&script), "755");
+        let mut server = Server::start(&workspace, &cli);
+        let created = launch_fixture_session(&server);
+        let id = created["id"].as_str().unwrap().to_string();
+        wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        if name == "follow_up_running" {
+            let events_path = runs_dir(&workspace).join(&id).join("events.jsonl");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&events_path)
+                .unwrap();
+            writeln!(file, "{continuation_started}").unwrap();
+            writeln!(file, "{tui_start}").unwrap();
+        }
+        let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+        assert_eq!(status.status, 200, "{name}: {}", status.body);
+        let status_json = status.json();
+        let runnable = status_json["recovery_plan"]["runnable"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{name}: missing runnable in {status_json}"));
+        let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+        assert_eq!(
+            proposal.status, expected_status,
+            "{name}: {}",
+            proposal.body
+        );
+        assert_eq!(
+            runnable,
+            proposal.status == 200,
+            "{name}: runnable={runnable}, proposal={} {}",
+            proposal.status,
+            proposal.body
+        );
+        server.stop();
+    }
+}
+
+#[test]
+fn gui_run_record_summary_uses_the_known_workspace_and_reports_unrecorded_changed_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let events_path = runs_dir(&workspace)
+        .join("0198b9c8-fab8-7000-8000-000000000150")
+        .join("events.jsonl");
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &events_path,
+        "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\"}\n",
+    )
+    .unwrap();
+
+    commandagent::eval_events::write_run_summary(Some(&events_path), "Status: completed");
+
+    let summary =
+        std::fs::read_to_string(events_path.parent().unwrap().join("summary.md")).unwrap();
+    let unrecorded = summary.contains("- 変更ファイル: 未記録")
+        || summary.contains("- Changed files: not recorded");
+    assert!(unrecorded, "{summary}");
+    assert!(!summary.contains("- 変更ファイル: 0"), "{summary}");
+    assert!(!summary.contains("- Changed files: 0"), "{summary}");
+}
+
+#[cfg(unix)]
+#[test]
 fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
@@ -4425,7 +7844,8 @@ fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() 
     drop(file);
     let treatment_status = server.request("GET", &format!("/api/sessions/{treatment_id}"), None);
     assert_eq!(treatment_status.status, 200, "{}", treatment_status.body);
-    let resolution = &treatment_status.json()["failure_explanation"]["recovery"]["resolution"];
+    let treatment_json = treatment_status.json();
+    let resolution = &treatment_json["failure_explanation"]["recovery"]["resolution"];
     assert_eq!(resolution["treatment_promotion_status"], "rejected");
     assert_eq!(
         resolution["treatment_rejection_reason"]["value"],
@@ -4433,6 +7853,7 @@ fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() 
     );
     assert_eq!(resolution["control_retained"], true);
     assert_eq!(resolution["effective_artifact_source"], "control");
+    assert_eq!(treatment_json["recovery_plan"]["runnable"], false);
     let treatment_rejected = server.request(
         "POST",
         &format!("/api/sessions/{treatment_id}/recovery-runs"),
@@ -5542,6 +8963,15 @@ struct StaticExport<'a> {
     root: &'a std::path::Path,
     base_path: &'a str,
     provider_hosts: Option<ProviderHosts<'a>>,
+    openai_compatible: Option<OpenAiCompatibleHosts<'a>>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct OpenAiCompatibleHosts<'a> {
+    base_url: &'a str,
+    api_key_env: Option<&'a str>,
+    context_budget: Option<&'a str>,
 }
 
 #[cfg(unix)]
@@ -5558,11 +8988,17 @@ impl<'a> StaticExport<'a> {
             root,
             base_path,
             provider_hosts: None,
+            openai_compatible: None,
         }
     }
 
     fn with_provider_hosts(mut self, provider_hosts: ProviderHosts<'a>) -> Self {
         self.provider_hosts = Some(provider_hosts);
+        self
+    }
+
+    fn with_openai_compatible(mut self, hosts: OpenAiCompatibleHosts<'a>) -> Self {
+        self.openai_compatible = Some(hosts);
         self
     }
 }
@@ -5644,6 +9080,41 @@ impl Server {
             false,
             repository_root,
             StaticExport::new(&static_root, "/").with_provider_hosts(provider_hosts),
+            None,
+            environment,
+        )
+    }
+
+    fn start_dashboard_only_with_openai_compatible(
+        repository_root: &std::path::Path,
+        hosts: OpenAiCompatibleHosts<'_>,
+        environment: &[(&str, &str)],
+    ) -> Self {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
+        Self::start_with_repository_root_and_env(
+            None,
+            std::path::Path::new(env!("CARGO_BIN_EXE_commandagent")),
+            false,
+            repository_root,
+            StaticExport::new(&static_root, "/").with_openai_compatible(hosts),
+            None,
+            environment,
+        )
+    }
+
+    fn start_with_openai_compatible(
+        workspace: &std::path::Path,
+        cli: &std::path::Path,
+        hosts: OpenAiCompatibleHosts<'_>,
+        environment: &[(&str, &str)],
+    ) -> Self {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
+        Self::start_with_repository_root_and_env(
+            Some(workspace),
+            cli,
+            true,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            StaticExport::new(&static_root, "/").with_openai_compatible(hosts),
             None,
             environment,
         )
@@ -5780,6 +9251,7 @@ impl Server {
             root,
             base_path,
             provider_hosts,
+            openai_compatible,
         } = static_export;
         let mut command = Command::new(env!("CARGO_BIN_EXE_gui_server"));
         command
@@ -5797,6 +9269,15 @@ impl Server {
             command
                 .args(["--ollama-host", provider_hosts.ollama])
                 .args(["--lm-studio-host", provider_hosts.lm_studio]);
+        }
+        if let Some(hosts) = openai_compatible {
+            command.args(["--openai-compatible-base-url", hosts.base_url]);
+            if let Some(api_key_env) = hosts.api_key_env {
+                command.args(["--openai-compatible-api-key-env", api_key_env]);
+            }
+            if let Some(context_budget) = hosts.context_budget {
+                command.args(["--openai-compatible-context-budget", context_budget]);
+            }
         }
         if let Some(workspace) = workspace {
             command.arg("--execution-root").arg(workspace);
@@ -6042,6 +9523,33 @@ fn assert_error(response: &HttpResponse, code: &str, error: &str) {
 }
 
 #[cfg(unix)]
+fn shell_lines(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("'{}'", line.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(unix)]
+fn recovery_scenario_script(events: &[&str], plan_lines: &[&str]) -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nmkdir -p .commandagent/plans\n",
+    );
+    if !plan_lines.is_empty() {
+        script.push_str(&format!(
+            "printf '%s\\n' {} > .commandagent/plans/recovery.yaml\n",
+            shell_lines(plan_lines)
+        ));
+    }
+    script.push_str(&format!(
+        "printf '%s\\n' {} > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        shell_lines(events)
+    ));
+    script
+}
+
+#[cfg(unix)]
 fn launch_fixture_session(server: &Server) -> serde_json::Value {
     let spec = session_spec();
     let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
@@ -6116,6 +9624,31 @@ fn wait_for_idle_lease(server: &Server, timeout: Duration) {
     );
 }
 
+#[cfg(unix)]
+fn wait_for_recovery_lease(server: &Server, timeout: Duration) {
+    let clock = gui_wait::SystemClock::new();
+    gui_wait::wait_for(
+        &clock,
+        "the trial workspace lease to require recovery",
+        timeout,
+        || {
+            let lease = server.request("GET", "/api/trial-workspace", None);
+            if lease.status != 200 {
+                return gui_wait::Poll::Failed(format!(
+                    "the trial workspace probe failed with status {}",
+                    lease.status
+                ));
+            }
+            let status = lease.json()["status"].clone();
+            if status == "recovery_required" {
+                gui_wait::Poll::Ready(())
+            } else {
+                gui_wait::Poll::Pending(format!("the trial workspace lease is {status}"))
+            }
+        },
+    );
+}
+
 /// Wait until `GET /api/sessions/{id}` reports `expected` as the gate. The
 /// gate is only `gate_3` once the server has observed the delegated process
 /// generation end, so a single read right after the events can still see
@@ -6148,6 +9681,42 @@ fn wait_for_session_gate(server: &Server, id: &str, expected: &str, timeout: Dur
 }
 
 #[cfg(unix)]
+fn copy_recovered_artifacts(source: &std::path::Path, destination: &std::path::Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap().flatten() {
+        let name = entry.file_name();
+        if name == ".commandagent" || name == ".anvil" {
+            continue;
+        }
+        let from = entry.path();
+        let to = destination.join(name);
+        if from.is_dir() {
+            copy_recovered_artifacts(&from, &to);
+        } else {
+            exec_fixture::copy(&from, &to);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tree_bytes(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(tree_bytes(&path));
+        } else if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            files.insert(path, bytes);
+        }
+    }
+    files
+}
+
+#[cfg(unix)]
 fn parse_json_lines(text: &str) -> Vec<serde_json::Value> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -6156,13 +9725,42 @@ fn parse_json_lines(text: &str) -> Vec<serde_json::Value> {
 }
 
 #[cfg(unix)]
+fn signal_test_process(target: i32, signal: i32) -> i32 {
+    // SAFETY: callers only signal a process or process group created by this test suite.
+    unsafe { libc::kill(target, signal) }
+}
+
+#[cfg(unix)]
 fn assert_process_group_absent(process_group: i32) {
-    // SAFETY: signal 0 only probes whether the group exists; it delivers no signal.
-    assert_eq!(unsafe { libc::kill(-process_group, 0) }, -1);
+    // Signal 0 only probes whether the group exists; it delivers no signal.
+    assert_eq!(signal_test_process(-process_group, 0), -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
+}
+
+#[cfg(unix)]
+fn kill_recorded_grandchild(pid_file: &std::path::Path, marker: &str) {
+    let pid: i32 = std::fs::read_to_string(pid_file)
+        .expect("the fixture must record its grandchild PID")
+        .trim()
+        .parse()
+        .expect("the grandchild PID must be numeric");
+    assert!(
+        pid > 1 && pid != std::process::id() as i32,
+        "refusing to signal unrelated PID {pid}"
+    );
+    let inspection = Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("inspect the recorded grandchild");
+    let command = String::from_utf8_lossy(&inspection.stdout);
+    assert!(
+        inspection.status.success() && command.contains(marker),
+        "refusing to signal PID {pid}; it is not this test's grandchild: {command}"
+    );
+    assert_eq!(signal_test_process(pid, libc::SIGKILL), 0);
 }
 
 fn session_spec() -> serde_json::Value {

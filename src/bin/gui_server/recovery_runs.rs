@@ -9,7 +9,9 @@ use commandagent::tui::boundary_shell::{BoundaryShell, BoundaryState};
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use super::delegate::{DELEGATE_PERMISSION_POLICY, spawn_cli_recovery};
+use super::delegate::{
+    DELEGATE_PERMISSION_POLICY, require_confirmed_openai_compatible_endpoint, spawn_cli_recovery,
+};
 use super::error_response::GuiError;
 use super::session_paths::SessionPaths;
 use super::sessions::{
@@ -98,6 +100,7 @@ pub async fn confirm(
     require_current_terminal(&events_path).await?;
     require_no_pending_directive(&events_path).await?;
     let identity = gate_four_identity(&paths, &events_path)?;
+    require_confirmed_openai_compatible_endpoint(&state, &identity)?;
     let identity_hash = identity.card_hash().map_err(internal)?;
     let mut recovery = load(
         &paths,

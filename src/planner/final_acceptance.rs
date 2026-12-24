@@ -1,23 +1,21 @@
 use super::CompileRepairPromptProtection;
 use crate::tools::sensitive_path::path_is_sensitive;
-
-#[path = "final_acceptance/compile_rollback_verification.rs"]
-mod compile_rollback_verification;
-
-#[path = "final_acceptance/artifact_repair_paths.rs"]
-mod artifact_repair_paths;
-
 #[path = "final_acceptance/artifact_diagnostics.rs"]
 mod artifact_diagnostics;
-
-#[path = "final_acceptance/repair_workspace_snapshot.rs"]
-mod repair_workspace_snapshot;
-
-#[path = "final_acceptance/surface_fit.rs"]
-mod surface_fit;
-
+#[path = "final_acceptance/artifact_repair_paths.rs"]
+mod artifact_repair_paths;
+#[path = "final_acceptance/compile_rollback_verification.rs"]
+mod compile_rollback_verification;
+#[path = "final_acceptance/issue1541_program_location_tests.rs"]
+mod issue1541_program_location_tests;
+#[path = "final_acceptance/issue1551_tests.rs"]
+mod issue1551_tests;
 #[path = "runner/recovery_probe_context.rs"]
 mod recovery_probe_context;
+#[path = "final_acceptance/repair_workspace_snapshot.rs"]
+mod repair_workspace_snapshot;
+#[path = "final_acceptance/surface_fit.rs"]
+mod surface_fit;
 use super::{
     BTreeMap, BTreeSet, Cell, ChatClient, CompileError, CompletionContract, Config, Duration,
     InteractionUi, PROFILE_REPAIR_FILE_EXCERPT_MAX_CHARS, Path, PathBuf, PromptLayout,
@@ -37,23 +35,17 @@ use super::{
     ultra_final_acceptance_report_with_deterministic_remedies, verification_missing_signals,
     workspace_relative_handoff_path,
 };
-
+use crate::planner::profiles::python_cli::failure_detail;
 pub(super) const FINAL_ACCEPTANCE_REPAIR_MAX_ATTEMPTS: usize = 2;
-
 pub(super) const FINAL_ACCEPTANCE_COMPILE_NO_SNAPSHOT_EXTRA_ATTEMPTS: usize = 1;
-
 pub(super) const FINAL_ACCEPTANCE_EVIDENCE_NO_CHANGE_EXTRA_ATTEMPTS: usize = 2;
-
 pub(super) const FINAL_ACCEPTANCE_REPAIR_WALL_CLOCK_CAP: Duration = Duration::from_secs(240);
-
 thread_local! {
     static FINAL_ACCEPTANCE_CYCLE_INDEX: Cell<usize> = const { Cell::new(0) };
 }
-
 pub(super) fn current_final_acceptance_cycle_index() -> usize {
     FINAL_ACCEPTANCE_CYCLE_INDEX.with(Cell::get)
 }
-
 pub(super) fn with_final_acceptance_cycle<T>(cycle_index: usize, f: impl FnOnce() -> T) -> T {
     FINAL_ACCEPTANCE_CYCLE_INDEX.with(|cell| {
         let previous = cell.replace(cycle_index);
@@ -1321,7 +1313,7 @@ Missing paths:\n{missing}\n\n\
 Dependency failures:\n{dependencies}\n\n\
 Compile errors:\n{compile_errors}\n\n\
 Command failures:\n{command_failures}\n\n\
-Profile failures:\n{profile_failures}\n\n{artifact_diagnostics}\
+Profile failures:\n{profile_failures}\n\n{profile_behavior_detail}{artifact_diagnostics}\
 {behavioral_probe_context}\
 {restart_attachment_guidance}\
 {adherence_guidance}\
@@ -1347,6 +1339,7 @@ Final acceptance failure:\n\
         compile_errors = compile_errors,
         command_failures = command_failures,
         profile_failures = profile_failures,
+        profile_behavior_detail = failure_detail::prompt_section(root, report),
         artifact_diagnostics = artifact_diagnostics::repair_section(report),
         behavioral_probe_context = behavioral_probe_context,
         restart_attachment_guidance = restart_attachment_guidance,
@@ -1431,7 +1424,7 @@ Missing paths:\n{missing}\n\n\
 Dependency failures:\n{dependencies}\n\n\
 Compile errors:\n{compile_errors}\n\n\
 Command failures:\n{command_failures}\n\n\
-Profile failures:\n{profile_failures}\n\n{artifact_diagnostics}\
+Profile failures:\n{profile_failures}\n\n{profile_behavior_detail}{artifact_diagnostics}\
 {behavioral_probe_context}\
 {restart_attachment_guidance}\
 {adherence_guidance}\
@@ -1457,6 +1450,7 @@ Bounded repair rules:\n\
         compile_errors = compile_errors,
         command_failures = command_failures,
         profile_failures = profile_failures,
+        profile_behavior_detail = failure_detail::prompt_section(root, report),
         artifact_diagnostics = artifact_diagnostics::repair_section(report),
         behavioral_probe_context = behavioral_probe_context,
         restart_attachment_guidance = restart_attachment_guidance,
@@ -1760,7 +1754,7 @@ pub(super) fn final_acceptance_recovery_repair_targets(
     }
     targets
 }
-
+#[allow(dead_code, reason = "kept for runner tests and existing imports")]
 pub(super) fn final_acceptance_recovery_failure_evidence(
     profile: &str,
     goal: &str,
@@ -1778,6 +1772,21 @@ pub(super) fn final_acceptance_recovery_failure_evidence_with_context(
     reason: &str,
 ) -> Vec<String> {
     final_acceptance_recovery_failure_evidence_base(Some(root), profile, goal, report, reason)
+}
+
+pub(super) fn final_acceptance_recovery_failure_evidence_for_plan(
+    root: &Path,
+    plan: &UltraPlan,
+    report: &VerificationReport,
+    reason: &str,
+) -> Vec<String> {
+    final_acceptance_recovery_failure_evidence_with_context(
+        root,
+        &plan.profile,
+        &plan.goal,
+        report,
+        reason,
+    )
 }
 
 pub(super) fn final_acceptance_recovery_failure_evidence_base(
@@ -1818,6 +1827,7 @@ pub(super) fn final_acceptance_recovery_failure_evidence_base(
         capability_evidence_remedy_lines(&pending_keys)
     };
     merge_unique_strings(&mut evidence, &pending_evidence);
+    evidence.extend(root.and_then(|root| failure_detail::evidence_line(root, report)));
     evidence.extend(
         compile_error_repair_guidance(&report.compile_errors)
             .into_iter()

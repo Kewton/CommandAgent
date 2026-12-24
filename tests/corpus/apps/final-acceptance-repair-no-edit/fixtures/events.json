@@ -1,0 +1,51 @@
+{
+  "kind": "synthetic",
+  "issue": "#1551",
+  "note": "Shapes derived from the Issue's two recorded runs. Host, user, and personal paths were removed; the fixture is synthetic.",
+  "shapes": [
+    {
+      "id": "compile-only",
+      "before": [
+        "repair_start",
+        "tool:Bash:compileall",
+        "loop_stop:required_artifacts_satisfied_after_tool",
+        "repair_complete:changed=0",
+        "no_source_change:1"
+      ],
+      "after": [
+        "repair_start",
+        "tool:Bash:compileall",
+        "tool:Write:src/app/main.py",
+        "loop_stop:required_artifacts_satisfied_after_tool",
+        "repair_complete:changed=src/app/main.py",
+        "acceptance:pass"
+      ]
+    },
+    {
+      "id": "edit-then-second-repair-no-edit",
+      "before": [
+        "repair_start:1",
+        "tool:Write:smoke-check.mjs",
+        "loop_stop:required_artifacts_satisfied_after_tool",
+        "repair_complete:changed=smoke-check.mjs",
+        "repair_start:2",
+        "tool:Read:smoke-check.mjs",
+        "tool:Bash:cat",
+        "loop_stop:required_artifacts_satisfied_after_tool",
+        "no_source_change:2"
+      ],
+      "after": [
+        "repair_start:1",
+        "tool:Write:smoke-check.mjs",
+        "loop_stop:required_artifacts_satisfied_after_tool",
+        "repair_complete:changed=smoke-check.mjs",
+        "repair_start:2",
+        "tool:Read:smoke-check.mjs",
+        "tool:Bash:cat",
+        "tool:Write:src/app/main.py",
+        "loop_stop:required_artifacts_satisfied_after_tool",
+        "acceptance:pass"
+      ]
+    }
+  ]
+}

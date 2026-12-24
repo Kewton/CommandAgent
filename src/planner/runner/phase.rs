@@ -74,6 +74,7 @@ use super::{
     verify_step_with_profile_setup_observed_with_offline, writable_workspace_source_path,
 };
 use crate::planner::recovery_contract_authority::handoff_commands;
+use crate::planner::ultra_plan::follow_up_continuation;
 #[path = "phase/compile_snapshot.rs"]
 mod compile_snapshot;
 #[path = "phase/effects.rs"]
@@ -94,6 +95,8 @@ pub(super) mod recovery_fix;
 pub(super) mod repair_session_policy;
 #[path = "phase/state.rs"]
 mod state;
+#[path = "phase/step_expected_paths.rs"]
+mod step_expected_paths;
 #[path = "phase/step_failure_handoff.rs"]
 mod step_failure_handoff;
 use step_failure_handoff::StepFailureHandoff;
@@ -1176,9 +1179,15 @@ pub(super) fn run_step(
     let step_options = recovery_fix.configure(plan, step, step_options, synthesized_precheck)?;
     let data_pre_satisfied =
         runtime.pre_satisfied_verify_first(&config.workspace_root, &runtime_step);
-    let verify_first_applicable = host_owned_recovery_verify
-        || data_pre_satisfied
-            .unwrap_or_else(|| runtime.step_short_circuit_precheck_applicable(&runtime_step));
+    let follow_up_defers_early_ends = follow_up_continuation::implement_step_defers_early_ends(
+        &config.workspace_root,
+        phase_scope,
+        Some(run_session_step_kind(step)),
+    );
+    let verify_first_applicable = !follow_up_defers_early_ends
+        && (host_owned_recovery_verify
+            || data_pre_satisfied
+                .unwrap_or_else(|| runtime.step_short_circuit_precheck_applicable(&runtime_step)));
     if verify_first_applicable {
         let (mut report, build_lifecycles) = verify_step_completion_observed(
             config,
@@ -2377,24 +2386,9 @@ pub(super) fn step_run_session_options(
         phase_scope.map(str::to_string),
     )
     .with_dependency_setup_authority(setup_authority)
-    .with_path_fallback_candidates(plan_expected_paths(plan));
+    .with_path_fallback_candidates(step_expected_paths::plan_expected_paths(plan));
     options.step_id = Some(step.id.clone());
     options
-}
-
-pub(super) fn plan_expected_paths(plan: &StepPlan) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for path in plan
-        .steps
-        .iter()
-        .flat_map(|step| step.expected_paths.iter())
-    {
-        if seen.insert(path.clone()) {
-            out.push(path.clone());
-        }
-    }
-    out
 }
 
 pub(super) fn verify_step_completion_observed(

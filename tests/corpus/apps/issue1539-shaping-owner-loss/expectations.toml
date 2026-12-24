@@ -1,0 +1,32 @@
+case_id = "issue1539-shaping-owner-loss"
+source = "Model StepPlan proposals of planner attempts 2 and 3 from a real-model run on edb68571 (python-cli cli-implementation), with personal paths removed; replay is driven by tests/issue1539_shaping_owner_loss.rs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+recorded/admission-attempt-2.json = [
+  "\"planner_attempt\": 2",
+  "\"id\": \"inspect-workspace\"",
+  "\"id\": \"setup-pyproject\"",
+  "\"id\": \"implement-pattern-cli\"",
+  "\"id\": \"verify-pattern-filter-output\"",
+  "\"pyproject.toml\"",
+  "profile instruction provenance lost host guidance owner setup-pyproject before sanitization"
+]
+recorded/admission-attempt-3.json = [
+  "\"planner_attempt\": 3",
+  "\"id\": \"setup-pyproject\"",
+  "\"id\": \"implement-pattern-cli-readme\"",
+  "\"pyproject.toml\"",
+  "formation dropped original required output owner pyproject.toml"
+]

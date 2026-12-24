@@ -11,6 +11,7 @@ const TIMED_EVENTS: &[&str] = &[
     "ultra_phase_failed",
     "tui_command_stop",
     "run_stop",
+    "gui_trial_stop_completed",
 ];
 
 pub(super) fn stamp_phase_boundary(event: &mut Value) {
@@ -62,5 +63,12 @@ mod tests {
         )]));
         stamp_phase_boundary(&mut unrelated);
         assert!(unrelated.get("occurred_at_epoch_ms").is_none());
+    }
+
+    #[test]
+    fn stamps_stop_completion_boundary() {
+        let mut stopped = json!({"event": "gui_trial_stop_completed"});
+        stamp_phase_boundary(&mut stopped);
+        assert!(stopped["occurred_at_epoch_ms"].as_u64().is_some());
     }
 }

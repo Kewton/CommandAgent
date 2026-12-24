@@ -1,0 +1,40 @@
+case_id = "issue1559-readme-launch-forms"
+source = "Issue #1559 launch forms of the resolved python-cli program accepted by the README step check; reduced hand-written copies of the measured README shapes, not the recorded files"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["README.md", "app.main", "src/app/main.py"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"id\": \"module-fenced\"",
+  "\"id\": \"env-module-fenced\"",
+  "\"id\": \"console-script-fenced\"",
+  "\"id\": \"other-module\"",
+  "\"id\": \"script-mapped-other-module\"",
+  "\"id\": \"script-no-pyproject\"",
+  "\"id\": \"runner-arg\"",
+  "\"id\": \"code-flag\"",
+  "\"id\": \"prose-mention\""
+]
+fixtures/readmes/module-fenced.md = ["python3 -m app.main --help"]
+fixtures/readmes/env-module-fenced.md = ["PYTHONPATH=src python3 -m app.main --help"]
+fixtures/pyproject-app.toml = ["app = \"app.main:main\""]

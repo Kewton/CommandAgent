@@ -105,7 +105,7 @@ fn handle_busy_port(
         bail!("{message}; --yes never auto-kills processes");
     }
     if !io.interactive() {
-        bail!("{message}; no TTY available for [k]ill/[a]bort");
+        bail!("{message}; stop the process using port {port} or use a different port, then retry");
     }
     io.line(&format!("{message}. Choose [k]ill / [a]bort:"));
     match io.choice()?.trim().to_ascii_lowercase().as_str() {
@@ -403,6 +403,53 @@ mod tests {
         );
         assert!(err.contains("--yes never auto-kills"), "{err}");
         assert!(ports.killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn busy_port_without_tty_reports_actionable_message_without_terminal_key() {
+        for owner in [
+            PortOwner {
+                pid: Some(1234),
+                command: "next dev".to_string(),
+            },
+            PortOwner {
+                pid: None,
+                command: "unknown owner".to_string(),
+            },
+        ] {
+            let mut io = FakeIo::default();
+            let ports = FakePorts {
+                owner: Some(owner.clone()),
+                killed: RefCell::new(Vec::new()),
+            };
+
+            let err = run_for_goal_with(
+                &config(false),
+                "Create app on port 4000",
+                &mut io,
+                &ports,
+                &FakeProbe(None),
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert!(
+                err.contains("port 4000 is busy: ") && err.contains(&owner.display()),
+                "{err}"
+            );
+            assert!(
+                err.contains("stop the process using port 4000"),
+                "must say what to do: {err}"
+            );
+            assert!(
+                err.contains("use a different port, then retry"),
+                "must say what to do: {err}"
+            );
+            for forbidden in ["no TTY", "[k]ill", "[a]bort"] {
+                assert!(!err.contains(forbidden), "{err}");
+            }
+            assert!(ports.killed.borrow().is_empty());
+        }
     }
 
     #[test]

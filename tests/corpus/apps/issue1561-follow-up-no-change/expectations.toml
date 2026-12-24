@@ -1,0 +1,50 @@
+case_id = "issue1561-follow-up-no-change"
+source = "Issue #1561: a follow-up that changes nothing it was asked to change is not reported as passed; mark, runner edit-step and phase-boundary obligations, host verdict reasons, check-again, and the second-phase instruction."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["README.md", "follow_up_no_change", "follow_up_no_target_change"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/scenes.json = [
+  "\"header\": \"follow_up_confirmed_continuation: \\\"1\\\"\"",
+  "\"read_only_before_goal\": true",
+  "\"only_these_files_unchanged\"",
+  "\"reason\": \"follow_up_no_target_change\"",
+  "\"message\": \"No named file changed; the follow-up is not complete.\"",
+  "\"only_these_files_changed\"",
+  "\"any_file_unchanged\"",
+  "\"reason\": \"follow_up_no_change\"",
+  "\"message\": \"Nothing changed in the work folder; the follow-up is not complete.\"",
+  "\"any_file_changed\"",
+  "\"marked_implement_step_unchanged\"",
+  "\"blocking_reason\": \"follow_up_no_change\"",
+  "\"marked_implement_step_changed\"",
+  "\"phase_boundary_unchanged\"",
+  "\"unmarked_first_run\"",
+  "\"early_end\": \"pre_satisfied_verified\"",
+  "\"check_again\"",
+  "\"state\": \"failed\"",
+  "\"state\": \"passed\"",
+  "\"instruction\": \"host re-runs the registered checks; do not create check files or substitute tests; if nothing fails, no edit is needed; only fix real regressions and restore out-of-scope changes\"",
+  "\"continued_follow_up\"",
+  "\"earlier_round_changed_readme\""
+]

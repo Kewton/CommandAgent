@@ -162,7 +162,7 @@ fn render_document(
         format!(
             "- {}: {}",
             language.changed_files_label(),
-            report.changed_files.len()
+            changed_files_summary(language, report)
         ),
         format!(
             "- {}: {verification_summary}",
@@ -173,7 +173,14 @@ fn render_document(
         format!("## {}", language.changed_files_label()),
         String::new(),
     ];
-    push_list(&mut lines, &report.changed_files, language.none());
+    if report.changed_files_recorded {
+        push_list(&mut lines, &report.changed_files, language.none());
+        if report.changed_files_truncated {
+            lines.push(format!("- {}", language.changed_files_more()));
+        }
+    } else {
+        lines.push(format!("- {}", language.not_recorded()));
+    }
     lines.extend([
         String::new(),
         format!("## {}", language.verification_commands_heading()),
@@ -193,6 +200,16 @@ fn render_document(
         lines.push(machine_body.trim().to_string());
     }
     lines.join("\n")
+}
+
+fn changed_files_summary(language: SummaryLanguage, report: &TerminalReport) -> String {
+    if !report.changed_files_recorded {
+        return language.not_recorded().to_string();
+    }
+    if report.changed_files_truncated {
+        return language.changed_files_lower_bound(report.changed_files.len());
+    }
+    report.changed_files.len().to_string()
 }
 
 fn machine_value(body: &str, prefixes: &[&str]) -> Option<String> {
@@ -285,6 +302,8 @@ mod tests {
             stop_reason: Some("tests failed\nPaths:\n- src/main.rs".to_string()),
             next_action: Some("fix_command_failure".to_string()),
             changed_files: vec!["src/main.rs".to_string()],
+            changed_files_recorded: true,
+            changed_files_truncated: false,
             verifications: vec![
                 VerificationObservation {
                     command: "cargo test --test focused".to_string(),
@@ -561,6 +580,78 @@ mod tests {
                 crate::build_info::summary_line()
             )),
             "Status: running"
+        );
+    }
+
+    #[test]
+    fn unrecorded_changed_files_are_shown_as_not_recorded() {
+        let mut report = report();
+        report.changed_files.clear();
+        report.changed_files_recorded = false;
+
+        let english = render_document("", SummaryLanguage::English, &report);
+        assert!(
+            english.contains("- Changed files: not recorded"),
+            "{english}"
+        );
+        assert!(
+            english.contains("## Changed files\n\n- not recorded"),
+            "{english}"
+        );
+
+        let japanese = render_document("", SummaryLanguage::Japanese, &report);
+        assert!(japanese.contains("- 変更ファイル: 未記録"), "{japanese}");
+        assert!(
+            japanese.contains("## 変更ファイル\n\n- 未記録"),
+            "{japanese}"
+        );
+    }
+
+    #[test]
+    fn zero_changed_files_stay_zero_and_none() {
+        let mut report = report();
+        report.changed_files.clear();
+
+        let japanese = render_document("", SummaryLanguage::Japanese, &report);
+        assert!(japanese.contains("- 変更ファイル: 0"), "{japanese}");
+        assert!(japanese.contains("## 変更ファイル\n\n- なし"), "{japanese}");
+    }
+
+    #[test]
+    fn truncated_event_changed_files_are_a_lower_bound() {
+        let mut report = report();
+        report.changed_files = (1..=16)
+            .map(|index| format!("src/file-{index}.rs"))
+            .collect();
+        report.changed_files_truncated = true;
+
+        let japanese = render_document("", SummaryLanguage::Japanese, &report);
+        assert!(japanese.contains("- 変更ファイル: 16 件以上"), "{japanese}");
+        assert!(!japanese.contains("- 変更ファイル: 16\n"), "{japanese}");
+        assert!(
+            japanese.contains("- 他にも変更ファイルがあります。"),
+            "{japanese}"
+        );
+        assert!(
+            japanese.find("src/file-1.rs").unwrap()
+                < japanese.find("- 他にも変更ファイルがあります。").unwrap(),
+            "{japanese}"
+        );
+
+        let english = render_document("", SummaryLanguage::English, &report);
+        assert!(
+            english.contains("- Changed files: at least 16"),
+            "{english}"
+        );
+        assert!(!english.contains("- Changed files: 16\n"), "{english}");
+        assert!(
+            english.contains("- There are more changed files."),
+            "{english}"
+        );
+        assert!(
+            english.find("src/file-1.rs").unwrap()
+                < english.find("- There are more changed files.").unwrap(),
+            "{english}"
         );
     }
 }

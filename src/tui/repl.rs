@@ -665,6 +665,8 @@ pub(crate) fn run_with_pack_context(
                 executor_model: config.model.clone(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             };
             let identity = match boundary_shell.begin_gate_one_with_locator_and_recovery(
                 proposal,
@@ -1968,6 +1970,8 @@ mod tests {
             executor_model: "executor".to_string(),
             preset: "profile".to_string(),
             think: None,
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         }
     }
 
@@ -1983,6 +1987,8 @@ mod tests {
             executor_model: config.model.clone(),
             preset: "profile".to_string(),
             think: None,
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         }
     }
 

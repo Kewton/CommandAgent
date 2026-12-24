@@ -8,6 +8,6 @@
   "derived_fixture": "fixtures/events.json lists hand-authored synthetic cases only. Each names the test that builds it at run time: generic draft profiles, a POSIX shell adapter run by the operator-pinned /bin/sh, and scripted fake planner and executor clients, all in temporary directories. No external smoke task, grader input, expected value, model output, generated code, host path, or credential is stored or copied here.",
   "regenerate_digests": "shasum -a 256 fixtures/events.json",
   "fixture_sha256": {
-    "events.json": "8696a0de080fa59dc41121596bbf9dc8c6edf0c76059263a6cabae08c20b9930"
+    "events.json": "4ff3143faf4981f87932e36085c72be770bce9525e7eeb9bae22724b79642f1f"
   }
 }

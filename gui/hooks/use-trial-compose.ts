@@ -188,6 +188,13 @@ export function useTrialCompose({ loadOptions = true, stage, setStage }: UseTria
   }
 
   async function checkContract() {
+    const pairGuidance = unsupportedPairGuidance(trialOptions, spec.profile, spec.intent);
+    if (pairGuidance !== null) {
+      discardProposal();
+      setStage("compose");
+      setError(pairGuidance);
+      return;
+    }
     const missing = missingContractField(spec, trialAccessReady);
     if (missing !== null) {
       discardProposal();
@@ -301,6 +308,28 @@ export function useTrialCompose({ loadOptions = true, stage, setStage }: UseTria
     trialTokenAuthEnabled, update, updateTrialToken, workspaceLease,
   };
 }
+
+export function unsupportedPairGuidance(
+  options: TrialOptions | null,
+  profile: string,
+  intent: TrialIntent | null,
+): string | null {
+  if (options === null || intent === null) return null;
+  const supported = options.supported_intents?.[profile];
+  if (supported === undefined || supported.includes(intent)) return null;
+  const profileLabel = options.profiles.find((option) => option.id === profile)?.label ?? profile;
+  const supportedLabels = supported.map((value) => INTENT_LABELS[value]).join("・");
+  const action = supported.length === 0
+    ? "別のプロファイルを選択してください。"
+    : `実行目的を「${supportedLabels}」のいずれかに変更するか、別のプロファイルを選択してください。`;
+  return `プロファイル「${profileLabel}」では実行目的「${INTENT_LABELS[intent]}」を GUI から開始できません。${action}`;
+}
+
+const INTENT_LABELS: Record<TrialIntent, string> = {
+  create: "作成",
+  fix: "修正",
+  investigate: "調査",
+};
 
 function missingContractField(spec: SessionSpec, trialAccessReady: boolean): string | null {
   const action = "「契約と見積りを確認」";

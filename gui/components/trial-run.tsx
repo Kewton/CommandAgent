@@ -19,7 +19,7 @@ const trialStages = [
 ] as const;
 
 export function TrialRun({ surface }: { surface: TrialRoute }) {
-  const run = useTrialRun(terminalHeading, { loadComposeOptions: surface === "compose" });
+  const run = useTrialRun(terminalHeading, { loadComposeOptions: surface === "compose", surface });
   const {
     created, error, errorReconnectSessionId, reconnectExisting, rejectTrialToken,
     reconnectSessionId, session, setWorkspaceLease, stage, trialToken,

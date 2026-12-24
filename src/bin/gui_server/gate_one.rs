@@ -4,9 +4,12 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use commandagent::config::OllamaThink;
-use commandagent::planner::adjudication::contract::IntentId;
+use commandagent::planner::adjudication::contract::{IntentId, intent_contract};
 use commandagent::planner::pack::catalog::PackLocator;
-use commandagent::planner::profile_descriptor::descriptor_for_name;
+use commandagent::planner::profile_descriptor::{
+    DATA_PROFILE_ID, INGEST_PROFILE_ID, NEXTJS_PROFILE_ID, PYTHON_CLI_PROFILE_ID,
+    descriptor_for_name,
+};
 use commandagent::tui::boundary_shell::BoundaryShell;
 use commandagent::tui::boundary_shell::ambiguity::{
     ClassifierProvenance, ProposalStatus, RouteProposal,
@@ -17,11 +20,12 @@ use commandagent::tui::boundary_shell::confirmation::{
 use commandagent::tui::boundary_shell::pack_catalog;
 use commandagent::tui::boundary_shell::presentation::render_gate_one_for_gui;
 use commandagent::tui::boundary_shell::route::{
-    DeterministicResolution, ExplicitRouteBinding, RouteRequest,
-    deterministic_route_excluding_top_level,
+    DeterministicResolution, DeterministicRouteResult, ExplicitRouteBinding, RouteBasis,
+    RouteRequest, deterministic_route_excluding_top_level,
 };
 use commandagent::tui::boundary_shell::unmeasured_route::{
-    candidate_for as unmeasured_candidate_for, is_unmeasured_identity,
+    candidate_for as unmeasured_candidate_for, is_supported_unmeasured_pair,
+    is_unmeasured_identity, supported_intents_for, supported_pairs_description,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,7 +113,8 @@ pub(super) fn gate_one(
     workspace: &Path,
     confirmation_root: PathBuf,
 ) -> Result<(BoundaryShell, ConfirmationIdentity, String), SessionError> {
-    validate_spec(spec)?;
+    refuse_registered_secret_fields(spec)?;
+    validate_spec(spec, state.openai_compatible.is_some())?;
     let descriptor = descriptor_for_name(&spec.profile)
         .ok_or_else(|| unprocessable(format!("profile `{}` is not registered", spec.profile)))?;
     let profile = descriptor.id.clone();
@@ -118,7 +123,7 @@ pub(super) fn gate_one(
             request: &spec.goal,
             workspace,
             explicit: ExplicitRouteBinding {
-                profile: Some(profile),
+                profile: Some(profile.clone()),
                 intent: spec.intent,
                 ..ExplicitRouteBinding::default()
             },
@@ -134,33 +139,7 @@ pub(super) fn gate_one(
     } else if let Some(candidate) = unmeasured_candidate_for(&deterministic) {
         candidate
     } else {
-        let candidates = deterministic
-            .candidates
-            .iter()
-            .map(|candidate| {
-                format!(
-                    "{} × {} × {}",
-                    candidate.profile,
-                    candidate.intent.as_str(),
-                    candidate.family
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let message =
-            format!("Gate 1 requires one deterministic registered route; candidates: {candidates}");
-        let multiple_intents = deterministic.candidates.first().is_some_and(|first| {
-            deterministic
-                .candidates
-                .iter()
-                .skip(1)
-                .any(|candidate| candidate.intent != first.intent)
-        });
-        return Err(if spec.intent.is_none() && multiple_intents {
-            ambiguous_intent(message)
-        } else {
-            unprocessable(message)
-        });
+        return Err(rejection(spec, &deterministic, profile.as_str()));
     };
     let locator =
         PackLocator::with_extension_root(&state.repository_root, state.extension_root.clone());
@@ -201,6 +180,23 @@ pub(super) fn gate_one(
         executor_model: spec.model.clone(),
         preset: "profile".to_string(),
         think: spec.think,
+        openai_compatible_base_url: None,
+        openai_compatible_context_budget: None,
+    };
+    let uses_openai_compatible = trial_options::is_openai_compatible_provider(&spec.provider)
+        || trial_options::is_openai_compatible_provider(&spec.planner_provider);
+    let pins = if uses_openai_compatible {
+        let endpoint = state
+            .openai_compatible
+            .as_ref()
+            .expect("openai-compatible provider admission requires a configured endpoint");
+        ExecutionPins {
+            openai_compatible_base_url: Some(endpoint.base_url.clone()),
+            openai_compatible_context_budget: Some(endpoint.context_budget),
+            ..pins
+        }
+    } else {
+        pins
     };
     let mut shell = BoundaryShell::new(confirmation_root, None);
     let identity = shell
@@ -221,7 +217,174 @@ pub(super) fn gate_one(
     Ok((shell, identity, card))
 }
 
-fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {
+fn rejection(
+    spec: &SessionSpec,
+    deterministic: &DeterministicRouteResult,
+    profile: &str,
+) -> SessionError {
+    let candidates = deterministic
+        .candidates
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{} × {} × {}",
+                candidate.profile,
+                candidate.intent.as_str(),
+                candidate.family
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let multiple_intents = deterministic.candidates.first().is_some_and(|first| {
+        deterministic
+            .candidates
+            .iter()
+            .skip(1)
+            .any(|candidate| candidate.intent != first.intent)
+    });
+    if spec.intent.is_none() && multiple_intents {
+        return ambiguous_intent(format!(
+            "Gate 1 requires one deterministic registered route; candidates: {candidates}"
+        ));
+    }
+    if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
+        if let Some((observed, basis)) = workspace_profile_conflict(deterministic, profile) {
+            return unprocessable(format!(
+                "Gate 1 cannot use profile `{}` with this work folder because the work folder looks like `{observed}` ({}). Choose another work folder or the matching profile `{observed}`, then retry.",
+                canonical_profile_name(profile),
+                basis.rule
+            ));
+        }
+        return unprocessable(
+            "Gate 1 cannot use the explicit profile and intent because they conflict with the request wording; remove the conflicting wording or choose the matching profile and intent, then retry.",
+        );
+    }
+    if deterministic.candidates.is_empty() {
+        return unprocessable(empty_candidates_message(spec, deterministic, profile));
+    }
+    let family_observed = deterministic.observations.iter().any(|basis| {
+        basis.rule == "explicit.family"
+            || basis.rule == "request.family"
+            || basis.rule.starts_with("material.family.")
+    });
+    let guidance = if family_observed {
+        "keep one family term or remove the family wording, then retry"
+    } else {
+        "choose one profile and intent, then retry"
+    };
+    unprocessable(format!(
+        "Gate 1 requires one deterministic registered route; candidates: {candidates}; {guidance}"
+    ))
+}
+
+fn empty_candidates_message(
+    spec: &SessionSpec,
+    deterministic: &DeterministicRouteResult,
+    profile: &str,
+) -> String {
+    let profile_name = canonical_profile_name(profile);
+    let supported = supported_intents_for(profile_name);
+    let intent = spec
+        .intent
+        .or_else(|| observed_request_intent(deterministic));
+    match intent {
+        Some(intent) if !is_supported_unmeasured_pair(profile_name, intent) => {
+            if supported.is_empty() {
+                format!(
+                    "Gate 1 has no registered route for profile `{profile_name}`. Choose a supported profile × intent pair ({}), then retry.",
+                    supported_pairs_description()
+                )
+            } else {
+                format!(
+                    "Gate 1 does not support profile `{profile_name}` with intent `{}`. Choose a supported profile × intent pair ({}), or change the execution intent to one this profile supports ({}), then retry.",
+                    intent.as_str(),
+                    supported_pairs_description(),
+                    supported.join(", ")
+                )
+            }
+        }
+        Some(intent) => format!(
+            "Gate 1 found no registered family for `{profile_name}` × `{}`. Remove family terms that do not belong to this profile and intent, or choose another profile and intent, then retry.",
+            intent.as_str()
+        ),
+        None if supported.is_empty() => format!(
+            "Gate 1 has no registered route for profile `{profile_name}`. Choose a supported profile × intent pair ({}), then retry.",
+            supported_pairs_description()
+        ),
+        None => format!(
+            "Gate 1 found no deterministic route for profile `{profile_name}`. Select an execution intent ({}) or include a registered family term, then retry.",
+            supported.join(", ")
+        ),
+    }
+}
+
+fn observed_request_intent(deterministic: &DeterministicRouteResult) -> Option<IntentId> {
+    let mut observed = None;
+    for basis in &deterministic.observations {
+        let Some(value) = basis.rule.strip_prefix("request.intent.") else {
+            continue;
+        };
+        let Some(intent) = intent_contract(value).map(|contract| contract.id) else {
+            continue;
+        };
+        if observed.is_some_and(|existing| existing != intent) {
+            return None;
+        }
+        observed = Some(intent);
+    }
+    observed
+}
+
+fn workspace_profile_conflict<'a>(
+    deterministic: &'a DeterministicRouteResult,
+    profile: &str,
+) -> Option<(&'static str, &'a RouteBasis)> {
+    let selected = canonical_profile_name(profile);
+    deterministic.observations.iter().find_map(|basis| {
+        let observed = match basis.rule {
+            "workspace.snapshots" => INGEST_PROFILE_ID,
+            "workspace.cli_main" => PYTHON_CLI_PROFILE_ID,
+            "workspace.nextjs_app_router" => NEXTJS_PROFILE_ID,
+            "workspace.tabular_pipeline" => DATA_PROFILE_ID,
+            _ => return None,
+        };
+        (observed != selected).then_some((observed, basis))
+    })
+}
+
+fn canonical_profile_name(profile: &str) -> &str {
+    descriptor_for_name(profile)
+        .map(|descriptor| descriptor.canonical)
+        .unwrap_or(profile)
+}
+
+fn refuse_registered_secret_fields(spec: &SessionSpec) -> Result<(), SessionError> {
+    for value in [
+        Some(spec.goal.as_str()),
+        spec.working_directory.as_deref(),
+        Some(spec.profile.as_str()),
+        Some(spec.provider.as_str()),
+        Some(spec.model.as_str()),
+        Some(spec.planner_provider.as_str()),
+        Some(spec.planner_model.as_str()),
+        spec.pack.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if super::public_projection::contains_provider_key_secret(value) {
+            return Err(unprocessable(
+                "session input must not contain a configured secret",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_spec(
+    spec: &SessionSpec,
+    openai_compatible_configured: bool,
+) -> Result<(), SessionError> {
     if spec.recovery_plan_auto_runs > 20 {
         return Err(unprocessable("recovery_plan_auto_runs must be in 0..=20"));
     }
@@ -251,6 +414,11 @@ fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {
                 "{name} must contain 1..={MAX_FIELD_BYTES} UTF-8 bytes"
             )));
         }
+        if matches!(name, "model" | "planner_model") && value.chars().any(char::is_control) {
+            return Err(unprocessable(format!(
+                "{name} must not contain control characters"
+            )));
+        }
     }
     if spec
         .pack
@@ -262,7 +430,10 @@ fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {
         )));
     }
     for provider in [&spec.provider, &spec.planner_provider] {
-        if !trial_options::is_admitted_provider(provider) {
+        let admitted = trial_options::is_admitted_provider(provider)
+            || (openai_compatible_configured
+                && trial_options::is_openai_compatible_provider(provider));
+        if !admitted {
             return Err(unprocessable(format!(
                 "provider `{provider}` is not admitted"
             )));
@@ -397,6 +568,6 @@ mod tests {
             recovery_plan_auto_runs: 0,
         };
 
-        validate_spec(&spec).unwrap();
+        validate_spec(&spec, false).unwrap();
     }
 }

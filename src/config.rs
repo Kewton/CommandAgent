@@ -1478,7 +1478,7 @@ fn parse_provider_value(
     }
 }
 
-pub(crate) fn normalize_openai_compatible_base_url(value: &str) -> anyhow::Result<String> {
+pub fn normalize_openai_compatible_base_url(value: &str) -> anyhow::Result<String> {
     let trimmed = value.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("--base-url must not be empty");
@@ -1501,7 +1501,7 @@ pub(crate) fn normalize_openai_compatible_base_url(value: &str) -> anyhow::Resul
     Ok(normalized.to_string())
 }
 
-pub(crate) fn validate_api_key_env_name(value: &str) -> anyhow::Result<String> {
+pub fn validate_api_key_env_name(value: &str) -> anyhow::Result<String> {
     let value = value.trim();
     let mut characters = value.chars();
     let valid_start = characters

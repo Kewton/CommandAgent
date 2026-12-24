@@ -97,6 +97,7 @@ mod gui {
                 commandagent_bin: fixture.repository.join("commandagent"),
                 ollama_host: "http://localhost:11434".to_string(),
                 lm_studio_host: "http://localhost:1234".to_string(),
+                openai_compatible: None,
                 extension_root: None,
                 trial_access: trial_access::TrialAccess::from_environment(true, false).unwrap(),
                 trial_processes: trial_process::TrialProcesses::new(),
@@ -170,6 +171,8 @@ mod gui {
                     executor_model: "executor".to_string(),
                     preset: "profile".to_string(),
                     think: None,
+                    openai_compatible_base_url: None,
+                    openai_compatible_context_budget: None,
                 },
                 PackSelection::None,
             )

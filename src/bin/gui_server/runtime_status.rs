@@ -11,6 +11,8 @@ pub struct Response {
     runtime: RuntimeStatus,
     gui_contract_version: &'static str,
     prerequisites: Prerequisites,
+    openai_compatible_configured: bool,
+    openai_compatible_key_present: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +34,12 @@ pub async fn get(State(state): State<AppState>) -> Json<Response> {
     Json(Response {
         runtime: state.trial_workspace.runtime_status(authentication_enabled),
         gui_contract_version: super::gui_contract::server_contract_version(),
+        openai_compatible_configured: state.openai_compatible.is_some(),
+        openai_compatible_key_present: state
+            .openai_compatible
+            .as_ref()
+            .and_then(|endpoint| endpoint.api_key_env.as_deref())
+            .is_some_and(commandagent::startup_credentials::is_present),
         prerequisites: Prerequisites {
             execution_root: execution_root(&state),
             extension_root: extension_root(&state),

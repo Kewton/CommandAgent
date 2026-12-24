@@ -1,0 +1,28 @@
+case_id = "issue1550-planner-setup-verify-admission"
+source = "Issue #1550 reconstructed fixture: the full recorded attempt-2 plan (6864 chars) was not kept in the evidence copy. Only the goal, inspect-workspace id/kind/instruction prefix (event 65), and verify-build-and-contract id plus npm install (event 69) come from the record; implement-todo and the remaining fields are supplied; corrected-plan.json is the synthetic allowed-alternative correction; replay is driven by tests/issue1550_planner_step_plan_setup_verify_admission.rs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+reconstructed-attempt-2-plan.json = [
+  "\"inspect-workspace\"",
+  "\"verify-build-and-contract\"",
+  "\"npm install\"",
+  "\"Implement the Next.js ToDo app: shared types, JSON store, route handlers, and a UI that adds and completes todos through the API.\""
+]
+corrected-plan.json = [
+  "\"create-app\"",
+  "\"create-smoke-check\"",
+  "\"node smoke-check.js\"",
+  "\"grep -q \\\"button\\\" index.html\""
+]

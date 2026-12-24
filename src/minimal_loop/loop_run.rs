@@ -92,7 +92,7 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
-mod workspace_progress;
+pub(crate) mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
 #[path = "loop_run/state.rs"]
@@ -2582,7 +2582,7 @@ fn run_session_planned(
                 config.eval_events_path.as_deref(),
                 &options,
                 &required_paths,
-                &initially_missing_paths,
+                after_tool_completion::changed(&changed_paths, config, &implementation_completion),
             ) {
                 return Ok(stop.into_outcome(
                     changed_paths,

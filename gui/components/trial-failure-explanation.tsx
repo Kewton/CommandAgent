@@ -21,6 +21,7 @@ type TrialFailureExplanationProps = {
   onProposeRecoveryRun: () => Promise<void>;
   recoveryRun: RecoveryRunProposal | null;
   recoveryRunAcknowledged: boolean;
+  runnable: boolean;
   setRecoveryRunAcknowledged: (value: boolean) => void;
 };
 
@@ -36,6 +37,7 @@ export function TrialFailureExplanation({
   onProposeRecoveryRun,
   recoveryRun,
   recoveryRunAcknowledged,
+  runnable,
   setRecoveryRunAcknowledged,
 }: TrialFailureExplanationProps) {
   const [announcement, setAnnouncement] = useState("");
@@ -212,7 +214,7 @@ export function TrialFailureExplanation({
             className="secondary-action"
             data-testid="propose-recovery-run"
             disabled={
-              busy || treatmentBlocksPlan || recovery.recovery_plan_path === null ||
+              busy || !runnable || treatmentBlocksPlan || recovery.recovery_plan_path === null ||
               recovery.recovery_plan_path.truncated
             }
             onClick={() => void onProposeRecoveryRun()}

@@ -195,6 +195,7 @@ fn append_shared_repair_tail(
         prompt.push_str(&contract_attribute_guidance);
     }
     append_profile_repair_guidance(prompt, report, context);
+    crate::planner::profiles::python_cli::launch_form::append_guidance(prompt, report, context);
     crate::minimal_loop::verify_failure_target::append_repair_guidance(
         prompt,
         report,

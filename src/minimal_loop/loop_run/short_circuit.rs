@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::planner::ultra_plan::follow_up_continuation;
+
 #[cfg(test)]
 #[path = "issue465_short_circuit_tests.rs"]
 mod issue465;
@@ -48,6 +50,13 @@ pub(super) fn maybe_short_circuit_satisfied_step_with_check(
         implementation,
         changed_paths,
     } = context;
+    if follow_up_continuation::implement_step_defers_early_ends(
+        &config.workspace_root,
+        options.phase_scope.as_deref(),
+        options.step_kind,
+    ) {
+        return Ok(None);
+    }
     if at == StepShortCircuitAt::Start && options.step_kind == Some(RunSessionStepKind::Implement) {
         return Ok(None);
     }

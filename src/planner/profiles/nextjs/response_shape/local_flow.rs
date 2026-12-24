@@ -63,8 +63,7 @@ fn inspect(root: &Path, advisory: bool) -> Option<String> {
                     Some(_) => continue,
                     None => "GET".into(),
                 };
-                let Some((route, server_text)) = routes.iter().find(|(p, _)| route_matches(p, url))
-                else {
+                let Some((route, server_text)) = select_route(&routes, url) else {
                     continue;
                 };
                 let Some(server) = Source::parse(server_text) else {

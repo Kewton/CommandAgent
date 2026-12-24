@@ -23,7 +23,6 @@ use super::{
     emit_ultra_plan_raw_output_shape, eval_events, evidence_repair_retry_mode,
     evidence_repair_zero_edit_eligible, exhaustion_reason_with_pending_contract_state,
     final_acceptance_app_behavior_failure_kind, final_acceptance_evidence_regeneration_target,
-    final_acceptance_recovery_failure_evidence,
     final_acceptance_recovery_failure_evidence_with_context, final_acceptance_recovery_reason,
     final_acceptance_recovery_repair_targets, final_acceptance_repair_expected_paths,
     final_acceptance_repair_prompt_with_events, final_acceptance_repair_signals,
@@ -48,10 +47,15 @@ use super::{
 #[allow(unused_imports, reason = "names used by test modules")]
 use super::{
     Path, PathBuf, StepPlan, capability_evidence_remedy_lines,
-    generate_step_plan_with_ui_for_phase, render_ultra_plan, resolve_plan_file_path,
-    restart_hook_attachment_guidance,
+    final_acceptance_recovery_failure_evidence, generate_step_plan_with_ui_for_phase,
+    render_ultra_plan, resolve_plan_file_path, restart_hook_attachment_guidance,
 };
+use crate::planner::runner::final_acceptance::final_acceptance_recovery_failure_evidence_for_plan;
+use crate::planner::ultra_plan::follow_up_continuation;
 
+#[path = "flow_generate.rs"]
+mod flow_generate;
+pub use flow_generate::generate_ultra_plan;
 #[path = "../../ultra_plan_flow/before_phase.rs"]
 mod before_phase;
 #[path = "../../fix_before.rs"]
@@ -72,14 +76,6 @@ mod recovery_authority;
 #[path = "../../ultra_plan_storage.rs"]
 mod ultra_plan_storage;
 pub use ultra_plan_storage::{run_ultra_plan_file, run_ultra_plan_file_with_ui, save_ultra_plan};
-
-pub fn generate_ultra_plan(
-    client: &mut dyn ChatClient,
-    goal: &str,
-    config: &Config,
-) -> anyhow::Result<UltraPlan> {
-    generate_ultra_plan_with_ui(client, goal, config, &NOOP_UI)
-}
 
 pub fn generate_ultra_plan_with_ui(
     client: &mut dyn ChatClient,
@@ -434,6 +430,7 @@ pub fn run_ultra_plan_with_ui(
                 ));
             }
         };
+        follow_up_continuation::phase_boundary(&phase.id, &config.workspace_root)?;
         ultra_context.update_after_phase(
             phase,
             &step_outcome,
@@ -1154,9 +1151,9 @@ pub fn run_ultra_plan_with_ui(
                     let repair_targets =
                         final_acceptance_recovery_repair_targets(&acceptance_report, repair_target);
                     let missing_signals = verification_missing_signals(&acceptance_report);
-                    let failure_evidence = final_acceptance_recovery_failure_evidence(
-                        &plan.profile,
-                        &plan.goal,
+                    let failure_evidence = final_acceptance_recovery_failure_evidence_for_plan(
+                        &config.workspace_root,
+                        plan,
                         &acceptance_report,
                         &err_text,
                     );
