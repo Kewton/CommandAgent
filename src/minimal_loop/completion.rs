@@ -14,8 +14,7 @@ use crate::minimal_loop::import_scan::{
     ImportedDefinitionExcerpt, imported_symbol_definition_excerpt,
 };
 use crate::planner::verify::{
-    NormalizedVerifyCommand, VerificationReport, normalize_planner_verify_command,
-    normalize_verify_command, validate_verify_command,
+    VerificationReport, normalize_planner_verify_command, validate_verify_command,
 };
 use crate::tools::path_guard::{
     resolve_existing, resolve_optional_existing, validate_workspace_relative,
@@ -254,28 +253,6 @@ impl CompletionContract {
         (report, lifecycles)
     }
 
-    pub(crate) fn verify_with_goal_observed_with_setup_authority_and_declared(
-        &self,
-        root: &Path,
-        fallback_goal: &str,
-        setup_authority: NodeDependencySetupAuthority,
-        offline: bool,
-        declared: &[String],
-    ) -> (
-        VerificationReport,
-        Vec<BuildVerifierLifecycleObservation>,
-        Vec<crate::minimal_loop::declared_verify::CommandResult>,
-    ) {
-        self.verify_with_goal_observed_inner(
-            root,
-            fallback_goal,
-            setup_authority,
-            Path::new("npm"),
-            offline,
-            Some(declared),
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn verify_with_goal_observed_with_setup_program_and_authority(
         &self,
@@ -296,7 +273,7 @@ impl CompletionContract {
         (report, lifecycles)
     }
 
-    fn verify_with_goal_observed_inner(
+    pub(crate) fn verify_with_goal_observed_inner(
         &self,
         root: &Path,
         fallback_goal: &str,
@@ -318,124 +295,18 @@ impl CompletionContract {
             }
         }
         for command in normalized_contract_verify_commands(&self.verify_commands, &mut report) {
-            let declared_command = declared.is_some_and(|commands| {
-                commands.iter().any(|entry| entry.trim() == command.trim())
-            });
-            if let Some(build_requirement) = build_verifier::requirement_from_deferred(
+            crate::minimal_loop::declared_verify::verify_contract_command(
+                self,
                 &command,
-                self.active_profile(),
-                "completion verify command",
-                "completion_contract",
-                "required",
-            ) {
-                let lifecycle =
-                    build_verifier::observe_requirement_lifecycle_with_setup_program_and_offline(
-                        root,
-                        &build_requirement,
-                        setup_authority,
-                        npm_program,
-                        offline,
-                    );
-                let observation = lifecycle.final_observation().clone();
-                build_report::push_build_status(
-                    &mut report,
-                    BuildStatusInput {
-                        mode: BuildReportMode::Required,
-                        status: observation.status,
-                        command: &command,
-                        reason: &lifecycle.final_reason,
-                        compile_errors: &observation.compile_errors,
-                    },
-                );
-                build_verifier_observations.push(lifecycle);
-                if declared_command {
-                    declared_results.push(crate::minimal_loop::declared_verify::result(
-                        &command,
-                        match observation.status {
-                            crate::minimal_loop::build_verifier::BuildVerifierStatus::Passed => {
-                                "passed"
-                            }
-                            crate::minimal_loop::build_verifier::BuildVerifierStatus::Failed => {
-                                "failed"
-                            }
-                            _ => "not_run",
-                        },
-                        None,
-                    ));
-                }
-                continue;
-            }
-            let normalized_command: NormalizedVerifyCommand =
-                match normalize_verify_command(&command) {
-                    Ok(command) => command,
-                    Err(err) => {
-                        if declared_command {
-                            declared_results.push(crate::minimal_loop::declared_verify::result(
-                                &command, "failed", None,
-                            ));
-                        }
-                        report.push_command_failure(command.clone(), err.to_string());
-                        continue;
-                    }
-                };
-            if let Some(verdict) = crate::planner::verify::host_check_segment::judge_token(
-                &normalized_command,
+                declared,
                 root,
-                self.active_profile(),
-            ) {
-                let failed = verdict.is_err();
-                if declared_command {
-                    declared_results.push(crate::minimal_loop::declared_verify::result(
-                        &command,
-                        if failed { "failed" } else { "passed" },
-                        None,
-                    ));
-                }
-                if let Err(reason) = verdict {
-                    report.push_command_failure(command.clone(), reason);
-                }
-                continue;
-            }
-            let outcome: Result<String, String> = if declared_command {
-                crate::minimal_loop::declared_verify::execute_and_record(
-                    &normalized_command,
-                    normalized_command.as_str(),
-                    root,
-                    offline,
-                    &mut declared_results,
-                )
-            } else {
-                crate::minimal_loop::verifier_env::run_checked(&normalized_command, root, offline)
-                    .map_err(|err| err.to_string())
-            };
-            match outcome {
-                Ok(output) => {
-                    let failure = if declared_command {
-                        None
-                    } else if command.contains("npm")
-                        && crate::minimal_loop::declared_verify::contains_zero_tests(&output)
-                    {
-                        Some("Node 0 tests rejected".to_string())
-                    } else {
-                        classify_python_test_discovery_failure(root, &command, &output)
-                    };
-                    if let Some(reason) = failure {
-                        report.push_command_failure(command.clone(), reason);
-                    }
-                }
-                Err(err) => {
-                    if is_dependency_missing_error(&command, &err) {
-                        if declared_command && let Some(last) = declared_results.last_mut() {
-                            last.status = "not_run".to_string();
-                        }
-                        report.push_dependency_missing(command.clone());
-                    } else {
-                        let reason = classify_python_test_discovery_failure(root, &command, &err)
-                            .unwrap_or(err);
-                        report.push_command_failure(command.clone(), reason);
-                    }
-                }
-            }
+                setup_authority,
+                npm_program,
+                offline,
+                &mut report,
+                &mut build_verifier_observations,
+                &mut declared_results,
+            );
         }
         let mut profile_passed = false;
         if let Some(profile) = self.active_profile() {
@@ -629,7 +500,7 @@ impl CompletionContract {
             .collect()
     }
 
-    fn active_profile(&self) -> Option<&str> {
+    pub(crate) fn active_profile(&self) -> Option<&str> {
         self.profile
             .as_deref()
             .filter(|profile| !profile_is_generic(profile))
@@ -1831,11 +1702,15 @@ fn normalize_contract_file_path(root: &Path, raw: &Path) -> anyhow::Result<PathB
     }
 }
 
+pub(crate) fn is_dependency_missing(command: &str, reason: &str) -> bool {
+    is_dependency_missing_error(command, reason)
+}
+
 fn profile_is_generic(profile: &str) -> bool {
     matches!(profile, "" | "generic" | "default" | "none")
 }
 
-fn classify_python_test_discovery_failure(
+pub(crate) fn classify_python_test_discovery_failure(
     root: &Path,
     command: &str,
     output: &str,

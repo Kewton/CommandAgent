@@ -543,7 +543,11 @@ pub fn handle_command(
             std::panic::resume_unwind(payload);
         }
     };
-    crate::minimal_loop::declared_verify::finalize_command(&config, &mut result);
+    crate::minimal_loop::declared_verify::finalize_command(
+        &config,
+        &mut result,
+        command.kind == SlashCommandKind::UltraPlanRun,
+    );
     let terminal_status = terminal_status_for_result(&result, ui);
     let stop_reason = stop_reason_for_result(&result, terminal_status);
     let completion = completion_guard.finalize(&result, terminal_status);

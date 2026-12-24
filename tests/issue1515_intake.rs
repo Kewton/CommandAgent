@@ -272,6 +272,34 @@ fn preset_declaration_does_not_break_unrelated_actions() {
 }
 
 #[test]
+fn invalid_preset_declaration_does_not_break_unrelated_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join(".commandagent");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "default_preset = \"local\"\n[preset.local]\nprovider = \"ollama\"\nmodel = \"m\"\nplanner_provider = \"ollama\"\nplanner_model = \"m\"\nverify_commands = [\"true\"]\n",
+    )
+    .unwrap();
+    for extra in [
+        vec!["--doctor"],
+        vec!["--model-probe"],
+        vec!["--plan-steps", "Create a small app"],
+        vec!["--ultra-plan", "Create a small app"],
+    ] {
+        let cfg = config(dir.path(), &extra).unwrap();
+        assert!(
+            !cfg.field_sources.declared_verify.is_active(),
+            "invalid preset declaration must not apply to {extra:?}"
+        );
+    }
+    assert!(
+        config(dir.path(), &["--prompt", "Create a small app"]).is_err(),
+        "the invalid declaration is still validated when the action uses it"
+    );
+}
+
+#[test]
 fn plan_actions_are_refused_before_any_provider_call() {
     let dir = tempfile::tempdir().unwrap();
     for action in [

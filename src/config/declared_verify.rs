@@ -35,10 +35,6 @@ impl Resolved {
         self.source == "flag"
     }
 
-    pub(crate) fn is_preset(&self) -> bool {
-        self.source.starts_with("preset:")
-    }
-
     /// The declaration wording used in refusal messages: the flag name or the
     /// preset name that supplied `verify_commands`.
     pub(crate) fn source_label(&self) -> String {
@@ -107,9 +103,26 @@ pub(crate) fn parse_preset_commands(
 }
 
 /// Resolves the startup declaration from the CLI flag or the selected preset.
-pub(crate) fn resolve(cli: &Cli, workspace_root: &Path) -> anyhow::Result<Resolved> {
+pub(crate) fn resolve(
+    cli: &Cli,
+    workspace_root: &Path,
+    action: &Action,
+) -> anyhow::Result<Resolved> {
     if !cli.verify_cmd.is_empty() {
         return from_raw(cli.verify_cmd.clone(), "flag");
+    }
+    if !matches!(
+        action,
+        Action::Repl
+            | Action::Prompt(_)
+            | Action::UltraPlanRun(_)
+            | Action::PlanRun(_)
+            | Action::RunPlan(_)
+            | Action::RunUltraPlan(_)
+    ) {
+        // The preset declaration is not used by this action; decide that
+        // before validating its commands or failing on an invalid value.
+        return Ok(Resolved::default());
     }
     let Some(name) = super::default_preset::resolve_effective_preset_name(
         workspace_root,

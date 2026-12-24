@@ -810,20 +810,8 @@ impl Config {
         .unwrap_or_else(|| default_plan_preset_for_planner(&planner_model.value));
         let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
         let action = action_from_cli(&cli)?;
-        let mut resolved_declared_verify = declared_verify::resolve(&cli, &workspace_root)?;
-        if resolved_declared_verify.is_preset()
-            && !matches!(
-                action,
-                Action::Repl
-                    | Action::Prompt(_)
-                    | Action::UltraPlanRun(_)
-                    | Action::PlanRun(_)
-                    | Action::RunPlan(_)
-                    | Action::RunUltraPlan(_)
-            )
-        {
-            resolved_declared_verify = declared_verify::Resolved::default();
-        }
+        let mut resolved_declared_verify =
+            declared_verify::resolve(&cli, &workspace_root, &action)?;
         let eval_events_path = crate::eval_events::path_from_env_or_default(&workspace_root);
         let narration = resolve_from_config_file(
             if cli.quiet {

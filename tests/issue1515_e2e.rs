@@ -274,6 +274,40 @@ fn event<'a>(run: &'a Run, name: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+fn fixture_row(case: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/apps/issue1515-declared-verification/expected-results.json");
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).expect("declared verification fixture"),
+    )
+    .expect("fixture JSON");
+    fixture["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["case"] == case))
+        .cloned()
+        .unwrap_or_else(|| panic!("fixture row {case:?} missing in {}", path.display()))
+}
+
+fn assert_summary_matches_fixture(summary: &Value, case: &str) {
+    let expected = fixture_row(case);
+    assert_eq!(
+        summary["status"], expected["run_status"],
+        "{case}: {summary}"
+    );
+    if let Some(full) = expected.get("full").and_then(Value::as_bool) {
+        assert_eq!(summary["assurance"] == "full", full, "{case}: {summary}");
+    }
+    if let Some(next_action) = expected.get("next_action") {
+        assert_eq!(&summary["next_action"], next_action, "{case}: {summary}");
+    }
+    if let Some(results) = expected.get("verify_command_results") {
+        assert_eq!(
+            &summary["verify_command_results"], results,
+            "{case}: {summary}"
+        );
+    }
+}
+
 #[test]
 fn pass_runs_declaration_and_reports_summary() {
     let root = tempfile::tempdir().unwrap();
@@ -298,7 +332,7 @@ fn pass_runs_declaration_and_reports_summary() {
     );
     assert!(run.success, "{}\n{}", run.stdout, run.stderr);
     let summary = summary(&run);
-    assert_eq!(summary["status"], "completed");
+    assert_summary_matches_fixture(summary, "pass");
     assert_eq!(summary["verify_commands"], json!(["python3 verify.py"]));
     let results = summary["verify_command_results"]
         .as_array()
@@ -367,7 +401,7 @@ fn fail_then_repair_then_pass_keeps_both_result_events() {
     );
     assert!(run.success, "{}\n{}", run.stdout, run.stderr);
     let summary = summary(&run);
-    assert_eq!(summary["status"], "completed");
+    assert_summary_matches_fixture(summary, "fail-then-repair-then-pass");
     assert_eq!(
         summary["verify_command_results"][0]["status"], "passed",
         "{summary}"
@@ -383,6 +417,18 @@ fn fail_then_repair_then_pass_keeps_both_result_events() {
         .rposition(|event| event["commands_passed"] == true)
         .expect("a final passed declaration result");
     assert!(first_failed < last_passed, "{results:?}");
+    let expected = fixture_row("fail-then-repair-then-pass");
+    let attempts = expected["attempts"]
+        .as_array()
+        .expect("fixture attempts")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let observed = results
+        .iter()
+        .filter_map(|event| event["verify_command_results"][0]["status"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(observed, attempts, "{results:?}");
     assert!(
         run.requests.len() >= 4,
         "repair must call the provider again"
@@ -413,6 +459,7 @@ fn persistent_fail_exits_nonzero_and_keeps_the_failed_result() {
     );
     assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
     let summary = summary(&run);
+    assert_summary_matches_fixture(summary, "fail");
     assert_eq!(summary["status"], "failed", "{summary}");
     assert_eq!(summary["next_action"], "fix_command_failure", "{summary}");
     let results = summary["verify_command_results"]
@@ -467,6 +514,7 @@ fn cannot_be_checked_succeeds_without_passing_or_full() {
     );
     assert!(run.success, "{}\n{}", run.stdout, run.stderr);
     let summary = summary(&run);
+    assert_summary_matches_fixture(summary, "cannot-be-checked");
     assert_eq!(summary["status"], "completed");
     assert_ne!(summary["assurance"], "full");
     let results = summary["verify_command_results"]

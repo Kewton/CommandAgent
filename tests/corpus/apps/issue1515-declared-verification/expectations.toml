@@ -14,7 +14,7 @@ primary_reason = "pass"
 expect = "not_checked"
 
 [fixture_contains]
-fixtures/expected-results.json = [
+expected-results.json = [
   "\"case\": \"pass\"",
   "\"case\": \"fail\"",
   "\"case\": \"fail-then-repair-then-pass\"",

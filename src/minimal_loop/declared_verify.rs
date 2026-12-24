@@ -12,13 +12,19 @@ use serde_json::{Value, json};
 
 use crate::config::{Action, Config};
 use crate::eval_events::{self, CompletionProjection};
+use crate::minimal_loop::build_verifier::{
+    self, BuildVerifierLifecycleObservation, BuildVerifierStatus,
+};
 use crate::minimal_loop::completion::CompletionContract;
 use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
 use crate::minimal_loop::loop_run::workspace_progress;
 use crate::minimal_loop::loop_run::{RunSessionOptions, RunSessionScope};
 use crate::minimal_loop::verifier_env;
-use crate::planner::verify::{NormalizedVerifyCommand, VerificationReport};
+use crate::planner::verify::{
+    NormalizedVerifyCommand, VerificationReport, normalize_verify_command,
+};
 use crate::tools::bash::BashOutcomeKind;
+use crate::verification::build_report::{self, BuildReportMode, BuildStatusInput};
 
 pub(crate) const EVENT_CONFIGURED: &str = "declared_verify_configured";
 pub(crate) const EVENT_RESULT: &str = "declared_verify_result";
@@ -150,12 +156,13 @@ pub(crate) fn verify_contract(
 ) {
     let declared = declared.filter(|commands| contract_covers_declaration(contract, commands));
     match declared {
-        Some(commands) => contract.verify_with_goal_observed_with_setup_authority_and_declared(
+        Some(commands) => contract.verify_with_goal_observed_inner(
             root,
             goal,
             setup_authority,
+            Path::new("npm"),
             offline,
-            commands,
+            Some(commands),
         ),
         None => {
             let (report, lifecycles) = contract.verify_with_goal_observed_with_setup_authority(
@@ -165,6 +172,139 @@ pub(crate) fn verify_contract(
                 offline,
             );
             (report, lifecycles, Vec::new())
+        }
+    }
+}
+
+/// Verifies one contract command, recording a declared result when the
+/// session-local combined view includes the declaration.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "moved contract command verification state"
+)]
+pub(crate) fn verify_contract_command(
+    contract: &CompletionContract,
+    command: &str,
+    declared: Option<&[String]>,
+    root: &Path,
+    setup_authority: NodeDependencySetupAuthority,
+    npm_program: &Path,
+    offline: bool,
+    report: &mut VerificationReport,
+    build_verifier_observations: &mut Vec<BuildVerifierLifecycleObservation>,
+    declared_results: &mut Vec<CommandResult>,
+) {
+    let declared_command = declared
+        .is_some_and(|commands| commands.iter().any(|entry| entry.trim() == command.trim()));
+    if let Some(build_requirement) = build_verifier::requirement_from_deferred(
+        command,
+        contract.active_profile(),
+        "completion verify command",
+        "completion_contract",
+        "required",
+    ) {
+        let lifecycle =
+            build_verifier::observe_requirement_lifecycle_with_setup_program_and_offline(
+                root,
+                &build_requirement,
+                setup_authority,
+                npm_program,
+                offline,
+            );
+        let observation = lifecycle.final_observation().clone();
+        build_report::push_build_status(
+            report,
+            BuildStatusInput {
+                mode: BuildReportMode::Required,
+                status: observation.status,
+                command,
+                reason: &lifecycle.final_reason,
+                compile_errors: &observation.compile_errors,
+            },
+        );
+        build_verifier_observations.push(lifecycle);
+        if declared_command {
+            declared_results.push(result(
+                command,
+                match observation.status {
+                    BuildVerifierStatus::Passed => "passed",
+                    BuildVerifierStatus::Failed => "failed",
+                    _ => "not_run",
+                },
+                None,
+            ));
+        }
+        return;
+    }
+    let normalized_command = match normalize_verify_command(command) {
+        Ok(command) => command,
+        Err(err) => {
+            if declared_command {
+                declared_results.push(result(command, "failed", None));
+            }
+            report.push_command_failure(command.to_string(), err.to_string());
+            return;
+        }
+    };
+    if let Some(verdict) = crate::planner::verify::host_check_segment::judge_token(
+        &normalized_command,
+        root,
+        contract.active_profile(),
+    ) {
+        let failed = verdict.is_err();
+        if declared_command {
+            declared_results.push(result(
+                command,
+                if failed { "failed" } else { "passed" },
+                None,
+            ));
+        }
+        if let Err(reason) = verdict {
+            report.push_command_failure(command.to_string(), reason);
+        }
+        return;
+    }
+    let outcome: Result<String, String> = if declared_command {
+        execute_and_record(
+            &normalized_command,
+            normalized_command.as_str(),
+            root,
+            offline,
+            declared_results,
+        )
+    } else {
+        crate::minimal_loop::verifier_env::run_checked(&normalized_command, root, offline)
+            .map_err(|err| err.to_string())
+    };
+    match outcome {
+        Ok(output) => {
+            let failure = if declared_command {
+                None
+            } else if command.contains("npm") && contains_zero_tests(&output) {
+                Some("Node 0 tests rejected".to_string())
+            } else {
+                crate::minimal_loop::completion::classify_python_test_discovery_failure(
+                    root, command, &output,
+                )
+            };
+            if let Some(reason) = failure {
+                report.push_command_failure(command.to_string(), reason);
+            }
+        }
+        Err(err) => {
+            if crate::minimal_loop::completion::is_dependency_missing(command, &err) {
+                if declared_command && let Some(last) = declared_results.last_mut() {
+                    last.status = "not_run".to_string();
+                }
+                report.push_dependency_missing(command.to_string());
+            } else {
+                let reason =
+                    crate::minimal_loop::completion::classify_python_test_discovery_failure(
+                        root, command, &err,
+                    )
+                    .unwrap_or(err);
+                report.push_command_failure(command.to_string(), reason);
+            }
         }
     }
 }
@@ -232,7 +372,44 @@ pub(crate) fn zero_test_failure(command: &str, output: &str) -> Option<String> {
 pub(crate) fn check_test_count(command: &str, output: &str) -> TestCountCheck {
     let command_lower = command.to_ascii_lowercase();
     let lower = output.to_ascii_lowercase();
+    if is_known_test_runner(&command_lower)
+        && output.contains("[commandagent: verifier output truncated at ")
+    {
+        return TestCountCheck::CannotCheck(format!(
+            "cannot be checked: command output was truncated for `{command}`"
+        ));
+    }
     if command_lower.contains("cargo test") {
+        let summary_lines = lower
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("test result:"))
+            .collect::<Vec<_>>();
+        if !summary_lines.is_empty() {
+            let mut executed = 0usize;
+            let mut saw_counts = false;
+            for line in summary_lines {
+                let tokens = token_list(line);
+                let passed = max_count_before_word(&tokens, "passed");
+                let failed = max_count_before_word(&tokens, "failed");
+                if passed.is_none() && failed.is_none() {
+                    continue;
+                }
+                saw_counts = true;
+                executed += passed.unwrap_or(0) + failed.unwrap_or(0);
+            }
+            if !saw_counts {
+                return TestCountCheck::CannotCheck(format!(
+                    "cannot be checked: cargo test output did not report test counts for `{command}`"
+                ));
+            }
+            if executed == 0 {
+                return TestCountCheck::ZeroTests(format!(
+                    "declared verify command ran zero tests: {command}"
+                ));
+            }
+            return TestCountCheck::Passed;
+        }
         let counts = lower
             .lines()
             .filter_map(|line| {
@@ -296,8 +473,33 @@ pub(crate) fn check_test_count(command: &str, output: &str) -> TestCountCheck {
                 "declared verify command ran zero tests: {command}"
             ));
         }
-        if let Some(count) = pytest_reported_test_count(&lower) {
-            if count == 0 {
+        let tokens = token_list(&lower);
+        let executed = max_count_before_word(&tokens, "passed").unwrap_or(0)
+            + max_count_before_word(&tokens, "failed").unwrap_or(0);
+        if executed > 0 {
+            return TestCountCheck::Passed;
+        }
+        if max_count_before_word(&tokens, "skipped").is_some_and(|count| count > 0) {
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
+            ));
+        }
+        return TestCountCheck::CannotCheck(format!(
+            "cannot be checked: pytest output did not report executed test counts for `{command}`"
+        ));
+    }
+    if command_lower.contains("node --test") {
+        if let Some(passed) = node_reported_count(&lower, "pass") {
+            let failed = node_reported_count(&lower, "fail").unwrap_or(0);
+            if passed + failed > 0 {
+                return TestCountCheck::Passed;
+            }
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
+            ));
+        }
+        if let Some(tests) = node_reported_count(&lower, "tests") {
+            if tests == 0 {
                 return TestCountCheck::ZeroTests(format!(
                     "declared verify command ran zero tests: {command}"
                 ));
@@ -305,27 +507,25 @@ pub(crate) fn check_test_count(command: &str, output: &str) -> TestCountCheck {
             return TestCountCheck::Passed;
         }
         return TestCountCheck::CannotCheck(format!(
-            "cannot be checked: pytest output did not report a test count for `{command}`"
+            "cannot be checked: node --test output did not report a test count for `{command}`"
         ));
     }
-    if command_lower.contains("node --test") {
-        let counts = lower
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let rest = line
-                    .strip_prefix("# tests ")
-                    .or_else(|| line.strip_prefix("ℹ tests "))
-                    .or_else(|| line.strip_prefix("tests "))?;
-                rest.split_whitespace().next()?.parse::<usize>().ok()
-            })
-            .collect::<Vec<_>>();
-        if counts.is_empty() {
+    if command_lower.contains("python") && command_lower.contains("unittest") {
+        let tokens = token_list(&lower);
+        let ran =
+            max_count_before_word(&tokens, "tests").max(max_count_before_word(&tokens, "test"));
+        let Some(ran) = ran else {
             return TestCountCheck::CannotCheck(format!(
-                "cannot be checked: node --test output did not report a test count for `{command}`"
+                "cannot be checked: python unittest output did not report a test count for `{command}`"
+            ));
+        };
+        if ran == 0 {
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
             ));
         }
-        if counts.iter().all(|count| *count == 0) {
+        let skipped = max_count_after_word(&tokens, "skipped").unwrap_or(0);
+        if skipped >= ran {
             return TestCountCheck::ZeroTests(format!(
                 "declared verify command ran zero tests: {command}"
             ));
@@ -338,42 +538,69 @@ pub(crate) fn check_test_count(command: &str, output: &str) -> TestCountCheck {
     TestCountCheck::NotRunner
 }
 
-fn pytest_reported_test_count(lower: &str) -> Option<usize> {
-    let cleaned = lower
-        .chars()
-        .map(|character| {
-            if matches!(character, ',' | ';' | '(' | ')') {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    let tokens = cleaned.split_whitespace().collect::<Vec<_>>();
-    let mut counts = Vec::new();
+fn is_known_test_runner(command_lower: &str) -> bool {
+    [
+        "cargo test",
+        "go test",
+        "pytest",
+        "py.test",
+        "node --test",
+        "npm",
+    ]
+    .into_iter()
+    .any(|runner| command_lower.contains(runner))
+        || (command_lower.contains("python") && command_lower.contains("unittest"))
+}
+
+fn token_list(text: &str) -> Vec<&str> {
+    text.split(|character: char| {
+        character.is_whitespace() || matches!(character, ',' | ';' | '(' | ')' | '=' | ':')
+    })
+    .filter(|token| !token.is_empty())
+    .collect()
+}
+
+fn max_count_before_word(tokens: &[&str], word: &str) -> Option<usize> {
+    let mut max = None;
     for pair in tokens.windows(2) {
-        if let Ok(count) = pair[0].parse::<usize>()
-            && matches!(
-                pair[1],
-                "passed" | "failed" | "error" | "errors" | "xfailed" | "xpassed"
-            )
+        let token = pair[1].trim_matches(|character: char| !character.is_ascii_alphabetic());
+        if token == word
+            && let Ok(count) = pair[0].parse::<usize>()
         {
-            counts.push(count);
+            max = max.max(Some(count));
         }
     }
-    for index in 0..tokens.len() {
-        if tokens[index] == "collected"
-            && let Some(count) = tokens
-                .get(index + 1)
-                .and_then(|token| token.parse::<usize>().ok())
-            && tokens
-                .get(index + 2)
-                .is_some_and(|token| token.starts_with("item"))
+    max
+}
+
+fn max_count_after_word(tokens: &[&str], word: &str) -> Option<usize> {
+    let mut max = None;
+    for pair in tokens.windows(2) {
+        let token = pair[0].trim_matches(|character: char| !character.is_ascii_alphabetic());
+        if token == word
+            && let Ok(count) = pair[1].parse::<usize>()
         {
-            counts.push(count);
+            max = max.max(Some(count));
         }
     }
-    counts.into_iter().max()
+    max
+}
+
+fn node_reported_count(lower: &str, label: &str) -> Option<usize> {
+    let hash_prefix = format!("# {label} ");
+    let info_prefix = format!("ℹ {label} ");
+    let plain_prefix = format!("{label} ");
+    lower
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line
+                .strip_prefix(&hash_prefix)
+                .or_else(|| line.strip_prefix(&info_prefix))
+                .or_else(|| line.strip_prefix(&plain_prefix))?;
+            rest.split_whitespace().next()?.parse::<usize>().ok()
+        })
+        .max()
 }
 
 /// Runs one declared command through the bounded verifier environment.
@@ -921,9 +1148,26 @@ pub(crate) fn finalize_run<T>(config: &Config, result: &mut anyhow::Result<T>) {
     finalize_declared(config, result, true, false);
 }
 
-/// Per-command REPL run end.
-pub(crate) fn finalize_command<T>(config: &Config, result: &mut anyhow::Result<T>) {
+/// Per-command REPL run end. Only `/ultra-plan-run` must fail when the
+/// declaration is active but the command produced no declared result event.
+pub(crate) fn finalize_command<T>(
+    config: &Config,
+    result: &mut anyhow::Result<T>,
+    ultra_plan_run: bool,
+) {
+    let was_ok = result.is_ok();
     finalize_declared(config, result, false, true);
+    if ultra_plan_run
+        && was_ok
+        && result.is_ok()
+        && config.field_sources.declared_verify.is_active()
+        && latest_event_after_boundary(config.eval_events_path.as_deref(), EVENT_RESULT, true)
+            .is_none()
+    {
+        *result = Err(anyhow::anyhow!(
+            "declared verification failed: no declared verification result"
+        ));
+    }
 }
 
 /// Runs the declaration at the UltraPlan/REPL final acceptance check (R9/R12).
@@ -1090,10 +1334,10 @@ mod tests {
             check_test_count("pytest -q", "1 passed in 0.01s"),
             TestCountCheck::Passed
         );
-        assert_eq!(
+        assert!(matches!(
             check_test_count("pytest -q", "collected 2 items"),
-            TestCountCheck::Passed
-        );
+            TestCountCheck::CannotCheck(_)
+        ));
         assert!(matches!(
             check_test_count("pytest -q", "finished"),
             TestCountCheck::CannotCheck(_)
@@ -1134,6 +1378,89 @@ mod tests {
         assert!(zero_test_reason("python3 script.py", "0 tests").is_none());
         assert!(zero_test_failure("npm test", "0 tests").is_some());
         assert!(zero_test_failure("npm test", "10 tests passed").is_none());
+    }
+
+    #[test]
+    fn all_skipped_or_ignored_tests_never_count_as_passed() {
+        assert_eq!(
+            check_test_count(
+                "cargo test",
+                "running 3 tests\ntest result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out"
+            ),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: cargo test".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("pytest -q", "collected 3 items\n\n3 skipped in 0.01s"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: pytest -q".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("node --test", "# tests 3\n# pass 0\n# fail 0\n# skipped 3"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: node --test".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("pytest -q", "2 passed, 1 skipped in 0.05s"),
+            TestCountCheck::Passed
+        );
+    }
+
+    #[test]
+    fn python_unittest_is_a_recognized_runner() {
+        assert_eq!(
+            check_test_count("python -m unittest", "Ran 0 tests in 0.000s\n\nOK"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: python -m unittest".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("python3 -m unittest", "Ran 3 tests in 0.010s\n\nOK"),
+            TestCountCheck::Passed
+        );
+        assert_eq!(
+            check_test_count(
+                "python -m unittest",
+                "Ran 3 tests in 0.010s\n\nOK (skipped=3)"
+            ),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: python -m unittest".to_string()
+            )
+        );
+        assert!(matches!(
+            check_test_count("python -m unittest", "finished"),
+            TestCountCheck::CannotCheck(_)
+        ));
+    }
+
+    #[test]
+    fn truncated_runner_output_is_cannot_be_checked_never_zero() {
+        let truncated = "[commandagent: verifier output truncated at 24000 bytes]";
+        for (command, output) in [
+            (
+                "cargo test",
+                format!("running 0 tests\ntest result: ok. 0 passed; 0 failed\n{truncated}"),
+            ),
+            ("pytest -q", format!("3 skipped\n{truncated}")),
+            ("node --test", format!("# tests 0\n# pass 0\n{truncated}")),
+            ("npm test", format!("0 tests\n{truncated}")),
+            ("python -m unittest", format!("Ran 0 tests\n{truncated}")),
+        ] {
+            assert!(
+                matches!(
+                    check_test_count(command, &output),
+                    TestCountCheck::CannotCheck(_)
+                ),
+                "{command}: {output}"
+            );
+        }
+        assert_eq!(
+            check_test_count("python3 script.py", truncated),
+            TestCountCheck::NotRunner
+        );
     }
 
     #[test]
@@ -1375,14 +1702,26 @@ mod tests {
     }
 
     #[test]
-    fn finalize_command_does_not_fail_without_a_declared_result() {
+    fn finalize_command_fails_ultra_plan_run_without_a_declared_result() {
         let root = tempfile::tempdir().unwrap();
         let mut config = command_config(root.path(), &[], &["python3 verify.py"]);
         let events_path = root.path().join("events.jsonl");
         std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
         config.eval_events_path = Some(events_path);
         let mut result: anyhow::Result<()> = Ok(());
-        finalize_command(&config, &mut result);
+        finalize_command(&config, &mut result, true);
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn finalize_command_keeps_other_commands_successful_without_a_declared_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = command_config(root.path(), &[], &["python3 verify.py"]);
+        let events_path = root.path().join("events.jsonl");
+        std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
+        config.eval_events_path = Some(events_path);
+        let mut result: anyhow::Result<()> = Ok(());
+        finalize_command(&config, &mut result, false);
         assert!(result.is_ok(), "{result:?}");
     }
 
