@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const MODEL: &str = "issue-1515-fake-model";
 
 struct Server {
@@ -478,21 +481,16 @@ fn persistent_fail_exits_nonzero_and_keeps_the_failed_result() {
 #[cfg(unix)]
 #[test]
 fn cannot_be_checked_succeeds_without_passing_or_full() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = tempfile::tempdir().unwrap();
     prepare_workspace(root.path());
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let fake_cargo = bin.join("cargo");
-    std::fs::write(
+    exec_fixture::stage(
         &fake_cargo,
-        "#!/bin/sh\necho 'finished without reporting a test count'\nexit 0\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&fake_cargo).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_cargo, permissions).unwrap();
+        Some("#!/bin/sh\necho 'finished without reporting a test count'\nexit 0\n"),
+        "755",
+    );
     let server = Server::spawn(|index, _| {
         if index == 0 {
             write_reply("src/answer.txt", "ok\n")
