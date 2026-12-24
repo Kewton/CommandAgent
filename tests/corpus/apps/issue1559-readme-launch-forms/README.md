@@ -19,3 +19,9 @@ outside a closed fence or a section, `python3 runner.py src/app/main.py`,
 
 `fixtures/cases.json` lists the cases; each points at one README file under
 `fixtures/readmes/` and one pyproject file under `fixtures/`.
+
+`fixtures/recorded/run1..run3/{README.md,pyproject.toml}` are the committed
+copies of the three recorded README shapes (no events or other files). The
+regression test reads them from the repository and fails if any file is
+missing; on the pre-#1559 parser all three fail with
+`cli_readme_structure:cli_invocation_missing`.

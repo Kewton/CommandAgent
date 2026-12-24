@@ -106,38 +106,38 @@ fn issue1559_launch_form_corpus() {
     }
 }
 
-fn copy_tree(source: &Path, target: &Path) {
-    for entry in std::fs::read_dir(source).unwrap().flatten() {
-        let path = entry.path();
-        let destination = target.join(entry.file_name());
-        if path.is_dir() {
-            std::fs::create_dir_all(&destination).unwrap();
-            copy_tree(&path, &destination);
-        } else if path.is_file() {
-            std::fs::copy(&path, &destination).unwrap();
-        }
-    }
+fn recorded_workspace(run: &str, target: &Path) {
+    let base = corpus_path(&format!("fixtures/recorded/{run}"));
+    let readme_path = base.join("README.md");
+    let readme = std::fs::read_to_string(&readme_path)
+        .unwrap_or_else(|err| panic!("missing recorded fixture {}: {err}", readme_path.display()));
+    let pyproject_path = base.join("pyproject.toml");
+    let pyproject = std::fs::read_to_string(&pyproject_path).unwrap_or_else(|err| {
+        panic!(
+            "missing recorded fixture {}: {err}",
+            pyproject_path.display()
+        )
+    });
+    write_files(target, &["src/app/main.py".to_string()]);
+    std::fs::write(target.join("pyproject.toml"), pyproject).unwrap();
+    std::fs::write(target.join("README.md"), readme).unwrap();
 }
 
 #[test]
 fn issue1559_recorded_readmes_pass_for_the_resolved_src_program() {
-    let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join(".commandmate/evidence/recorded");
-    let Ok(entries) = std::fs::read_dir(&recorded) else {
-        return;
-    };
-    let mut runs = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.join("README.md").is_file())
-        .collect::<Vec<_>>();
-    runs.sort();
-    assert!(!runs.is_empty(), "recorded evidence has no run directories");
-    for run in runs {
+    let mut failures = Vec::new();
+    for run in ["run1", "run2", "run3"] {
         let dir = tempfile::tempdir().unwrap();
-        copy_tree(&run, dir.path());
+        recorded_workspace(run, dir.path());
         let report = verify_readme(dir.path(), Some("python-cli"));
-        assert!(report.is_pass(), "{}: {report:?}", run.display());
+        if !report.is_pass() {
+            failures.push(format!("{run}: {:?}", report.profile_failures));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "recorded README fixtures failed: {failures:?}"
+    );
 }
 
 #[test]
