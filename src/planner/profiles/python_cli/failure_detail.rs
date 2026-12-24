@@ -7,11 +7,18 @@ use crate::planner::verify::VerificationReport;
 use crate::tools::path_guard::resolve_existing;
 
 const MAX_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
-const PROBE_STDERRS: [(&str, &str); 4] = [
-    ("first_exit_code", "first_stderr"),
-    ("second_exit_code", "second_stderr"),
-    ("third_exit_code", "third_stderr"),
-    ("unknown_exit_code", "unknown_stderr"),
+
+#[derive(Clone, Copy)]
+enum ExpectedExit {
+    Zero,
+    NonZero,
+}
+
+const PROBE_STDERRS: [(&str, &str, ExpectedExit); 4] = [
+    ("first_exit_code", "first_stderr", ExpectedExit::Zero),
+    ("second_exit_code", "second_stderr", ExpectedExit::Zero),
+    ("third_exit_code", "third_stderr", ExpectedExit::Zero),
+    ("unknown_exit_code", "unknown_stderr", ExpectedExit::NonZero),
 ];
 
 pub(crate) fn prompt_section(root: &Path, report: &VerificationReport) -> String {
@@ -51,12 +58,17 @@ fn last_failure_line(root: &Path, report: &VerificationReport) -> Option<String>
 
 fn failing_stderr(details: &Value) -> Option<&str> {
     let mut recorded_exit = false;
-    for (exit_key, stderr_key) in PROBE_STDERRS {
+    for (exit_key, stderr_key, expected) in PROBE_STDERRS {
         let Some(exit) = details.get(exit_key) else {
             continue;
         };
         recorded_exit = true;
-        if exit.as_i64() == Some(0) {
+        let exit = exit.as_i64();
+        let failed = match expected {
+            ExpectedExit::Zero => exit != Some(0),
+            ExpectedExit::NonZero => exit.is_none_or(|code| code == 0),
+        };
+        if !failed {
             continue;
         }
         if let Some(text) = non_empty_text(details, stderr_key) {
@@ -70,7 +82,7 @@ fn failing_stderr(details: &Value) -> Option<&str> {
     }
     PROBE_STDERRS
         .iter()
-        .find_map(|(_, stderr_key)| non_empty_text(details, stderr_key))
+        .find_map(|(_, stderr_key, _)| non_empty_text(details, stderr_key))
 }
 
 fn non_empty_text<'a>(details: &'a Value, key: &str) -> Option<&'a str> {
@@ -227,5 +239,55 @@ mod tests {
         assert!(evidence_line(dir.path(), &VerificationReport::pass()).is_none());
         let missing = report_with_evidence(".commandagent/evidence/absent.json");
         assert!(evidence_line(dir.path(), &missing).is_none());
+    }
+
+    #[test]
+    fn expected_nonzero_unknown_option_usage_is_not_a_failure_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent/evidence")).unwrap();
+        let evidence = dir
+            .path()
+            .join(".commandagent/evidence/python-cli-behavior.json");
+        let report = report_with_evidence(".commandagent/evidence/python-cli-behavior.json");
+        std::fs::write(
+            &evidence,
+            json!({
+                "details": {
+                    "first_exit_code": 0,
+                    "first_stderr": "",
+                    "second_exit_code": 0,
+                    "second_stderr": "",
+                    "third_exit_code": 0,
+                    "third_stderr": "",
+                    "unknown_exit_code": 2,
+                    "unknown_stderr": "usage: app [--pattern PATTERN]\n"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(last_failure_line(dir.path(), &report).is_none());
+
+        std::fs::write(
+            &evidence,
+            json!({
+                "details": {
+                    "first_exit_code": 1,
+                    "first_stderr": "Traceback (most recent call last):\nValueError: bad amount\n",
+                    "second_exit_code": 0,
+                    "second_stderr": "",
+                    "third_exit_code": 0,
+                    "third_stderr": "",
+                    "unknown_exit_code": 2,
+                    "unknown_stderr": "usage: app [--pattern PATTERN]\n"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            last_failure_line(dir.path(), &report).as_deref(),
+            Some("ValueError: bad amount")
+        );
     }
 }

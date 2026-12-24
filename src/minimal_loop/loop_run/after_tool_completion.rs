@@ -82,11 +82,13 @@ pub(super) fn changed(
     implementation_completion: &ImplementationCompletion,
 ) -> bool {
     implementation_completion.bound_target_changed(&config.workspace_root)
-        || changed_paths.iter().any(|path| path_counts_as_change(path))
+        || changed_paths
+            .iter()
+            .any(|path| path_counts_as_change(&config.workspace_root, path))
 }
 
-pub(super) fn path_counts_as_change(path: &str) -> bool {
-    !super::workspace_progress::path_is_excluded(path)
+pub(super) fn path_counts_as_change(root: &Path, path: &str) -> bool {
+    !super::workspace_progress::path_is_excluded(root, path)
 }
 
 pub(super) struct AfterToolStop {

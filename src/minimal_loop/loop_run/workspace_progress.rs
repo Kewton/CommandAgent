@@ -378,8 +378,9 @@ fn is_excluded_dir_component(component: &str) -> bool {
 }
 
 /// Issue #1551: whether a path is a by-product under the legacy workspace
-/// snapshot rule used for run progress.
-pub(super) fn path_is_excluded(path: &str) -> bool {
+/// snapshot rule used for run progress. The last component is excluded by
+/// name only when it is a directory, matching `fingerprint_entry_in`.
+pub(super) fn path_is_excluded(root: &Path, path: &str) -> bool {
     let normalized = path.trim().trim_start_matches("./").replace('\\', "/");
     let components = normalized
         .split('/')
@@ -388,11 +389,21 @@ pub(super) fn path_is_excluded(path: &str) -> bool {
     let Some((last, parents)) = components.split_last() else {
         return true;
     };
-    parents
+    if parents
         .iter()
         .any(|component| is_excluded_dir_component(component))
-        || is_excluded_dir_component(last)
-        || has_excluded_extension(last)
+    {
+        return true;
+    }
+    if has_excluded_extension(last) {
+        return true;
+    }
+    if !is_excluded_dir_component(last) {
+        return false;
+    }
+    std::fs::symlink_metadata(root.join(&normalized))
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
 }
 
 /// Issue #1328: component exclusion per view. The legacy view keeps its exact

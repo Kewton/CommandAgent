@@ -31,7 +31,6 @@ pub(super) struct ImplementationCompletion {
     initial_hashes: BTreeMap<String, Option<String>>,
     repair: RepairArtifactCompletion,
     stage_hold: StageHold,
-    bound_targets: Vec<String>,
 }
 
 impl ImplementationCompletion {
@@ -49,22 +48,6 @@ impl ImplementationCompletion {
 
     pub(super) fn capture(config: &Config, options: &RunSessionOptions, paths: &[String]) -> Self {
         let root = &config.workspace_root;
-        let bound_targets = if options.final_repair.is_some()
-            && options.step_kind == Some(RunSessionStepKind::Implement)
-        {
-            match options.escalation_carryover.as_ref() {
-                Some(carryover) => match carryover.take_repair_targets() {
-                    Some(targets) => {
-                        carryover.bind_repair_targets(&targets);
-                        targets
-                    }
-                    None => Vec::new(),
-                },
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
         // Taken first, so a session of another kind leaves no binding behind;
         // it reads nothing unless the session is eligible.
         let repair = RepairArtifactCompletion::capture(root, options);
@@ -89,25 +72,16 @@ impl ImplementationCompletion {
             initial_hashes,
             repair,
             stage_hold,
-            bound_targets,
         }
     }
 
     /// Issue #1551: whether a host-bound target's raw bytes changed during
-    /// this repair, using the Issue #956 bounded read.
+    /// this repair, using the existing Issue #956 comparison (read-only).
     pub(super) fn bound_target_changed(&self, root: &Path) -> bool {
-        if self.bound_targets.is_empty() {
+        if self.repair.legacy_read(root, "").is_none() {
             return false;
         }
-        let read = self.repair.read(root, &self.bound_targets, false);
-        self.bound_targets
-            .iter()
-            .zip(read.items.iter())
-            .any(|(path, item)| {
-                self.repair
-                    .initial(path)
-                    .is_some_and(|before| item.fingerprint.changed_from(before))
-            })
+        self.repair.held(root, false).is_none()
     }
 
     /// F5 of Issue #975: a step that could end at a tool result goes back to its model while a

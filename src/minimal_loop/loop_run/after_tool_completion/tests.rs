@@ -33,8 +33,8 @@ fn paths(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
 }
 
-fn paths_change(items: &[&str]) -> bool {
-    items.iter().any(|item| path_counts_as_change(item))
+fn paths_change(root: &Path, items: &[&str]) -> bool {
+    items.iter().any(|item| path_counts_as_change(root, item))
 }
 
 /// The decision the loop takes after a tool batch: the paths are satisfied
@@ -216,18 +216,29 @@ fn final_acceptance_repair_without_edit_does_not_emit_the_stop() {
     let required = paths(&["pyproject.toml", "src/app/main.py"]);
     let final_repair = RunSessionOptions::final_acceptance_repair();
 
-    assert!(stop(Some(&events), &final_repair, &required, paths_change(&[])).is_none());
+    assert!(
+        stop(
+            Some(&events),
+            &final_repair,
+            &required,
+            paths_change(dir.path(), &[])
+        )
+        .is_none()
+    );
     assert!(!events.exists());
     assert!(
         stop(
             Some(&events),
             &final_repair,
             &required,
-            paths_change(&[
-                "src/__pycache__/main.cpython-312.pyc",
-                ".next/cache/webpack.pack",
-                "node_modules/pkg/index.js"
-            ])
+            paths_change(
+                dir.path(),
+                &[
+                    "src/__pycache__/main.cpython-312.pyc",
+                    ".next/cache/webpack.pack",
+                    "node_modules/pkg/index.js"
+                ]
+            )
         )
         .is_none()
     );
@@ -237,7 +248,7 @@ fn final_acceptance_repair_without_edit_does_not_emit_the_stop() {
         Some(&events),
         &final_repair,
         &required,
-        paths_change(&["src/app/main.py"]),
+        paths_change(dir.path(), &["src/app/main.py"]),
     )
     .unwrap()
     .into_outcome(paths(&["src/app/main.py"]), 2, 2, 0, None, None);
@@ -256,6 +267,7 @@ fn bound_target_change_counts_and_byproduct_change_does_not() {
     std::fs::write(dir.path().join("bound.txt"), "before\n").unwrap();
     let carryover = crate::minimal_loop::stagnation_carryover::EscalationCarryoverHandle::new();
     carryover.bind_repair_targets(&["bound.txt".to_string()]);
+    let probe = carryover.clone();
     let options = crate::minimal_loop::stagnation_carryover::attach_to_options(
         RunSessionOptions::final_acceptance_repair(),
         carryover,
@@ -277,6 +289,10 @@ fn bound_target_change_counts_and_byproduct_change_does_not() {
         &cfg,
         &completion
     ));
+    assert!(
+        probe.take_repair_targets().is_none(),
+        "capture consumed the binding once and did not take and rebound it"
+    );
 
     std::fs::write(dir.path().join("bound.txt"), "after\n").unwrap();
     assert!(
@@ -286,29 +302,51 @@ fn bound_target_change_counts_and_byproduct_change_does_not() {
 }
 
 #[test]
+fn unbindable_bound_target_is_not_a_change() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bound.txt"), "before\n").unwrap();
+    let carryover = crate::minimal_loop::stagnation_carryover::EscalationCarryoverHandle::new();
+    let targets = (0..130)
+        .map(|index| format!("bound-{index}.txt"))
+        .collect::<Vec<_>>();
+    carryover.bind_repair_targets(&targets);
+    let options = crate::minimal_loop::stagnation_carryover::attach_to_options(
+        RunSessionOptions::final_acceptance_repair(),
+        carryover,
+    );
+    let cfg = config(dir.path());
+    let completion = super::super::implementation_completion::ImplementationCompletion::capture(
+        &cfg,
+        &options,
+        &[],
+    );
+
+    assert!(!changed(&[], &cfg, &completion));
+}
+
+#[test]
 fn path_rule_matches_workspace_progress_by_products() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     for by_product in [
-        "__pycache__",
         "src/__pycache__/main.cpython-312.pyc",
         "src/app/main.pyc",
         "src/app/main.pyo",
-        ".next",
         ".next/cache/webpack.pack",
-        "node_modules",
         "node_modules/pkg/index.js",
         ".venv/bin/python",
         "venv/bin/python",
         "target/debug/app",
         "coverage/lcov.info",
         ".cache/tool",
-        ".pytest_cache",
         ".pytest_cache/v/cache",
         ".commandagent/evidence/python-cli-behavior.json",
         ".commandagent-eval-x/state.json",
         ".anvil/run.json",
     ] {
         assert!(
-            !path_counts_as_change(by_product),
+            !path_counts_as_change(root, by_product),
             "by-product counted: {by_product}"
         );
     }
@@ -323,9 +361,26 @@ fn path_rule_matches_workspace_progress_by_products() {
         "out/result.txt",
         "src/build/main.py",
     ] {
-        assert!(path_counts_as_change(source), "source ignored: {source}");
+        assert!(
+            path_counts_as_change(root, source),
+            "source ignored: {source}"
+        );
     }
-    assert!(!paths_change(&[]));
+    assert!(!paths_change(root, &[]));
+}
+
+#[test]
+fn ordinary_file_named_venv_counts_but_file_under_venv_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/venv"), "ordinary file\n").unwrap();
+    std::fs::create_dir_all(root.join("pkg/venv")).unwrap();
+    std::fs::write(root.join("pkg/venv/main.py"), "x = 1\n").unwrap();
+
+    assert!(path_counts_as_change(root, "src/venv"));
+    assert!(!path_counts_as_change(root, "pkg/venv/main.py"));
+    assert!(!path_counts_as_change(root, "pkg/venv"));
 }
 
 const REPAIR_REQUESTS: [&str; 14] = [
