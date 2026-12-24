@@ -87,11 +87,14 @@ pub fn record_directive(
     let round = round_from(directive);
     if let Some(existing) = session
         .rounds
-        .iter()
+        .iter_mut()
         .find(|existing| existing.round == artifact.round)
     {
         if !same_directive_identity(existing, &round) {
-            bail!("directive session round collision or stale artifact");
+            if existing.result.is_some() {
+                bail!("directive session round collision or stale artifact");
+            }
+            *existing = round;
         }
     } else {
         let expected = session.rounds.len() as u32 + 1;
@@ -117,27 +120,153 @@ pub fn record_latest_result(
     events_path: &Path,
     workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirectiveSession> {
+    let events = read_result_events(events_path)?;
+    let projection = super::directive::follow_up_scope::project_follow_up(&events);
+    let follow_up = match projection {
+        Some(projection)
+            if super::directive::directive_hash_suffix(&projection.directive_hash).is_err() =>
+        {
+            bail!(
+                "{}",
+                projection.stop_reason.unwrap_or_else(|| {
+                    "could not confirm: follow-up records are incomplete".to_string()
+                })
+            );
+        }
+        Some(projection)
+            if projection.directive_round == round
+                && projection.directive_target_run_id == target_run_id =>
+        {
+            Some(projection)
+        }
+        _ => None,
+    };
+    let (verdict, stop_reason) = match follow_up.as_ref() {
+        Some(projection) => {
+            let stop_reason = projection
+                .stop_reason
+                .as_deref()
+                .map(|value| {
+                    if projection.later_run_started {
+                        value
+                            .strip_prefix("follow-up confirmation still pending: ")
+                            .unwrap_or(value)
+                            .to_string()
+                    } else {
+                        value.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "not_recorded".to_string());
+            let verdict = if projection.inspection_incomplete {
+                "failed".to_string()
+            } else {
+                projection.state.as_str().to_string()
+            };
+            (verdict, stop_reason)
+        }
+        None => {
+            let event = latest_stop_event(&events)?;
+            (
+                event
+                    .get("verdict")
+                    .or_else(|| event.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                event
+                    .get("stop_reason")
+                    .or_else(|| event.get("primary_reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("not_recorded")
+                    .to_string(),
+            )
+        }
+    };
+    record_result_values(
+        sessions_root,
+        target_run_id,
+        round,
+        &verdict,
+        &stop_reason,
+        events_path,
+        workspace_root,
+        false,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "round result fields are explicit at the sink"
+)]
+pub fn record_host_verdict_result(
+    sessions_root: &Path,
+    target_run_id: &str,
+    round: u32,
+    verdict: &str,
+    stop_reason: &str,
+    events_path: &Path,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<PersistedDirectiveSession> {
+    record_result_values(
+        sessions_root,
+        target_run_id,
+        round,
+        verdict,
+        stop_reason,
+        events_path,
+        workspace_root,
+        false,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "round result fields are explicit at the sink"
+)]
+pub fn record_check_again_result(
+    sessions_root: &Path,
+    target_run_id: &str,
+    round: u32,
+    verdict: &str,
+    stop_reason: &str,
+    events_path: &Path,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<PersistedDirectiveSession> {
+    record_result_values(
+        sessions_root,
+        target_run_id,
+        round,
+        verdict,
+        stop_reason,
+        events_path,
+        workspace_root,
+        true,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "round result fields are explicit at the sink"
+)]
+fn record_result_values(
+    sessions_root: &Path,
+    target_run_id: &str,
+    round: u32,
+    verdict: &str,
+    stop_reason: &str,
+    events_path: &Path,
+    workspace_root: Option<&Path>,
+    allow_update: bool,
+) -> anyhow::Result<PersistedDirectiveSession> {
     let persisted = load_for_target(sessions_root, target_run_id)?;
     let mut session = persisted.session;
-    let event = latest_stop_event(events_path)?;
-    let scrub =
-        |value: &str| crate::eval_events::final_sink(value, Some(events_path), workspace_root);
+    let scrub = |value: &str| {
+        super::directive::scrub_recorded_text(value, Some(events_path), workspace_root)
+    };
     let result = DirectiveRoundResult {
-        verdict: scrub(
-            event
-                .get("verdict")
-                .or_else(|| event.get("status"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown"),
-        ),
-        stop_reason: scrub(
-            event
-                .get("stop_reason")
-                .or_else(|| event.get("primary_reason"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("not_recorded"),
-        ),
-        evidence_source: scrub(&events_path.display().to_string()),
+        verdict: scrub(verdict)?,
+        stop_reason: scrub(stop_reason)?,
+        evidence_source: scrub(&events_path.display().to_string())?,
     };
     let target = session
         .rounds
@@ -147,6 +276,7 @@ pub fn record_latest_result(
     let unchanged = target.result.as_ref() == Some(&result);
     if let Some(existing) = &target.result
         && existing != &result
+        && !allow_update
     {
         bail!("directive session round result changed after evidence was recorded");
     }
@@ -480,19 +610,29 @@ fn same_directive_identity(left: &DirectiveSessionRound, right: &DirectiveSessio
         && left.issued_gate == right.issued_gate
 }
 
-fn latest_stop_event(path: &Path) -> anyhow::Result<serde_json::Value> {
+fn read_result_events(path: &Path) -> anyhow::Result<Vec<serde_json::Value>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("open directive result evidence {}", path.display()))?;
-    let mut latest = None;
+    let mut events = Vec::new();
     for line in BufReader::new(file).lines() {
         let line = line?;
-        let value: serde_json::Value = serde_json::from_str(&line)
-            .with_context(|| format!("parse directive result evidence {}", path.display()))?;
-        if value.get("event").and_then(serde_json::Value::as_str) == Some("tui_command_stop") {
-            latest = Some(value);
-        }
+        events.push(
+            serde_json::from_str(&line)
+                .with_context(|| format!("parse directive result evidence {}", path.display()))?,
+        );
     }
-    latest.context("directive result requires tui_command_stop evidence")
+    Ok(events)
+}
+
+fn latest_stop_event(events: &[serde_json::Value]) -> anyhow::Result<serde_json::Value> {
+    events
+        .iter()
+        .rev()
+        .find(|value| {
+            value.get("event").and_then(serde_json::Value::as_str) == Some("tui_command_stop")
+        })
+        .cloned()
+        .context("directive result requires tui_command_stop evidence")
 }
 
 fn bounded(value: &str) -> String {
@@ -1061,5 +1201,203 @@ mod tests {
 
         record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
         assert_eq!(std::fs::read(&session_path).unwrap(), compact);
+    }
+
+    #[test]
+    fn record_latest_result_matches_the_final_sink_scrub() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let events = root.path().join("events.jsonl");
+        let stop_reason = "could not use sk-ABCDEFGHIJKLMNOPQRSTUVWX";
+        std::fs::write(
+            &events,
+            format!(
+                "{{\"event\":\"tui_command_stop\",\"status\":\"failed\",\"stop_reason\":\"{stop_reason}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        let result = persisted.session().rounds[0].result.as_ref().unwrap();
+        assert_eq!(
+            result.stop_reason,
+            crate::eval_events::final_sink(stop_reason, Some(&events), None)
+        );
+    }
+
+    #[test]
+    fn earlier_round_incomplete_comparison_does_not_block_gate_four_result() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let second = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "gate four instruction",
+            "run-001",
+            2,
+            20,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &second).unwrap();
+        let events = root.path().join("events.jsonl");
+        let lines = [
+            serde_json::json!({
+                "event": "human_directive_continuation_started",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "host_verdict_required": true,
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "python-cli",
+            }),
+            serde_json::json!({
+                "event": "follow_up_host_verdict",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": false,
+                "verdict": "failed",
+                "inspection_incomplete": true,
+                "stop_reason": "could not confirm: inspection incomplete",
+                "changed_files": [],
+                "changed_file_count": 0,
+                "changes": [],
+                "out_of_target_files": [],
+                "out_of_target_count": 0,
+                "excluded_locations": [],
+                "permission": "any_file",
+                "targets": [],
+                "check_results": [],
+            }),
+            serde_json::json!({
+                "event": "human_directive_continuation_stopped",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": false,
+                "stop_reason": "could not confirm: inspection incomplete",
+            }),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "effective_profile": "python-cli",
+                "stop_reason": "completed",
+            }),
+        ];
+        std::fs::write(
+            &events,
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let persisted = record_latest_result(&sessions, "run-001", 2, &events, None).unwrap();
+        let result = persisted.session().rounds[1].result.as_ref().unwrap();
+        assert_eq!(result.verdict, "completed");
+    }
+
+    #[test]
+    fn matching_round_incomplete_comparison_records_failed_not_success() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let events = root.path().join("events.jsonl");
+        let lines = [
+            serde_json::json!({
+                "event": "human_directive_continuation_started",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "host_verdict_required": true,
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "python-cli",
+            }),
+            serde_json::json!({
+                "event": "follow_up_host_verdict",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": false,
+                "verdict": "failed",
+                "inspection_incomplete": true,
+                "stop_reason": "could not confirm: inspection incomplete",
+                "changed_files": [],
+                "changed_file_count": 0,
+                "changes": [],
+                "out_of_target_files": [],
+                "out_of_target_count": 0,
+                "excluded_locations": [],
+                "permission": "any_file",
+                "targets": [],
+                "check_results": [],
+            }),
+            serde_json::json!({
+                "event": "human_directive_continuation_stopped",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": false,
+                "stop_reason": "could not confirm: inspection incomplete",
+            }),
+        ];
+        std::fs::write(
+            &events,
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        let result = persisted.session().rounds[0].result.as_ref().unwrap();
+        assert_eq!(result.verdict, "failed");
+        assert!(result.stop_reason.contains("could not confirm"));
     }
 }

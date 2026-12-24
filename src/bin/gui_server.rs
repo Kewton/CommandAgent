@@ -522,6 +522,10 @@ fn dashboard_router() -> Router<AppState> {
         )
         .route("/api/sessions/{id}/directives", post(directives::propose))
         .route(
+            "/api/sessions/{id}/directives/check-again",
+            post(directives::check_again),
+        )
+        .route(
             "/api/sessions/{id}/directives/{hash}",
             post(directives::confirm).layer(middleware::from_fn(rewrite_stale_endpoint_refusal)),
         )

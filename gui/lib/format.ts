@@ -20,6 +20,7 @@ const TRIAL_STATUS_LABELS: Readonly<Record<string, string>> = {
   running: "実行中",
   starting: "開始中",
   unreadable: "読み取り不可",
+  verdict_pending: "判定待ち",
 };
 
 const PHASE_STATUS_LABELS: Readonly<Record<string, string>> = {
