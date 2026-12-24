@@ -89,7 +89,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--num-predict` | `<NUM_PREDICT>` 整数 | `8192` | プロバイダへ要求する最大出力トークン数を設定します。 | [重要な解決後の既定値](#重要な解決後の既定値) |
 | `--max-iterations` | `<MAX_ITERATIONS>` 整数 | `12` | minimal loop の反復予算を設定します。 | [重要な解決後の既定値](#重要な解決後の既定値) |
 | `--chat-timeout-secs` | `<CHAT_TIMEOUT_SECS>` 整数 | いずれかの役割が Ollama または LM Studio なら `600`、それ以外は `180` | プロバイダ呼び出しの接続およびリクエスト全体のタイムアウトを設定します。 | [重要な解決後の既定値](#重要な解決後の既定値) |
-| `--chat-retries` | `<CHAT_RETRIES>` 整数 | `1` | 最初のプロバイダ試行後の再試行回数を設定します。 | [プロバイダ失敗](troubleshooting.md#model-id-が存在しない) |
+| `--chat-retries` | `<CHAT_RETRIES>` 整数 | `1` | 最初のプロバイダ試行後の再試行回数を設定します。`0` は cold-start 待機も無効にします（cold-start 専用の budget はありません）。 | [Cold-start 待機](providers.md#オンデマンド-backend-の-cold-start-待機) |
 | `--base-url` | `<URL>` | なし | 汎用 OpenAI 互換プロバイダの base URL を設定します。末尾の `/v1` は正規化されます。 | [汎用 OpenAI 互換 server](providers.md#汎用-openai-互換-server) |
 | `--api-key-env` | `<NAME>` | なし | OpenAI 互換 bearer token を読み取る、このプロセスの環境変数名を設定します。 | [汎用 OpenAI 互換 server](providers.md#汎用-openai-互換-server) |
 
@@ -227,6 +227,14 @@ stream の手番（`--stream on` の SSE 経路と、transport が stream する
 として記録します。これらの期限は stream の手番だけを制限し、非 stream の手番は
 `chat_timeout_secs` の単一の上限のままです。`--doctor` は効いている idle の期限と
 全体の上限を、その出どころとともに表示します。
+
+### Cold-start 待機
+
+`cold_start_timeout_secs` は preset 専用の設定です（CLI flag はありません）。
+`openai-compatible` / CommandInfer endpoint で cold start を待つ上限秒数（正の整数）です。
+既定では無効で、宣言された CommandInfer では 120 秒で自動有効になります。
+`--chat-retries 0` はプロバイダの再試行と cold-start 待機の両方を無効にします。
+詳細は[プロバイダ](providers.md#オンデマンド-backend-の-cold-start-待機)を参照してください。
 
 ### 組み込みの既定モデルが無いとき
 

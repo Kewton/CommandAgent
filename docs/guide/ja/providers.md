@@ -442,6 +442,42 @@ api_key_env = "VLLM_API_KEY"
 環境に `COMMANDINFER_BASE_URL` が必要です。ない場合、`COMMANDINFER_BASE_URL` が設定されて
 いないため config の解決が停止します。
 
+#### オンデマンド backend の cold-start 待機
+
+CommandInfer のようなオンデマンド backend は、vLLM worker や model の読み込みが終わるまで
+`503 Service Unavailable`（または `502`/`504`、起動中の接続拒否）を返すことがあります。
+preset に `cold_start_timeout_secs`（正の整数、秒）を設定すると有効になります（CLI flag は
+ありません）。
+
+```toml
+[preset.commandinfer]
+provider = "commandinfer"
+base_url = "${COMMANDINFER_BASE_URL}"
+cold_start_timeout_secs = 120
+```
+
+- 通常の `openai-compatible` preset では cold-start 待機は既定で無効で、宣言された
+  CommandInfer 設定では 120 秒の上限で自動有効になります。`--chat-retries` の既定値は
+  変わりません。`--chat-retries 0` は cold-start 待機も無効にします（cold-start 専用の
+  budget はありません）。
+- 待機中は HTTP `503`/`502`/`504` と、cold-start mode のときだけ接続拒否を、上限付きの
+  backoff で再試行します。`503`/`502`/`504` の数値 `Retry-After` header を尊重します。
+  待機は上限、残りの provider call / step 時間、キャンセルで制限されます。
+- HTTP `429` は従来の `--chat-retries` の扱いのままで、その他の再試行可能 status も既存の
+  振る舞いのままです。Ollama、OpenAI、Gemini、Anthropic、および preset key を設定しない
+  LM Studio は従来の再試行の振る舞いを変えません。
+- `400`、`401`、`404` などの恒久的な client error は即座に失敗し、再試行されず、行動可能な
+  エラーメッセージと typed event を記録します。
+- `SIGINT` や REPL の Escape / キャンセルは cold-start 待機を速やかに中断します。
+- 待機中は TUI の footer / activity 表示と `events.jsonl` の
+  `provider_cold_start_wait`、`provider_cold_start_exhausted`、
+  `provider_cold_start_permanent_failure` で確認できます。これらの event が持つのは
+  `status`、`waited_secs`、`attempt`、`ceiling_secs` だけで、URL や認証情報は含みません。
+- 起動時の `/v1/models` probe が server の warming 中に失敗し model が組み込み既定のまま
+  だった場合、最初の chat call は送信前に同じ cold-start 上限の中で `/v1/models` を 1 回
+  再読込みし、最初に書き込み可能な報告済み model を使います。preset や CLI で明示した
+  model は変更しません。
+
 ## Ollama のホストとモデル
 
 Ollama には実行中の HTTP サーバーとローカルで利用可能なモデルが必要です。既定アドレスへの
