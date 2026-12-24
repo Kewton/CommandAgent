@@ -23,7 +23,10 @@ direct commands such as `--prompt` run without this card), **Stack Template**
 Policy** (optional operator-owned boundaries: Admin Policy Directory
 `operator root`, Spend Cap `run budget`, Pinned Custom Tools `profile tools`).
 Use this page for the terminal product. GUI operators should instead begin
-with [Getting started with the GUI](getting-started-gui.md).
+with [Getting started with the GUI](getting-started-gui.md). For when
+CommandAgent fits — automated pipelines, local or private inference, and
+governed workflows — see
+[When to use CommandAgent](../../README.md#when-to-use-commandagent).
 
 ## 1. Install or prepare the checkout
 

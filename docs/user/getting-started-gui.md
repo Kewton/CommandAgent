@@ -7,7 +7,9 @@ delegate one confirmed CLI **Run** in a dedicated execution root. It never
 calls a provider or runner in the GUI process. The GUI screens keep their
 Japanese labels (`トライアル` for a delegated Run) and the `/try/` routes; this
 page uses Run for the concept and follows the Japanese labels shown by the
-application.
+application. See
+[When to use CommandAgent](../../README.md#when-to-use-commandagent) in the
+README for fit, platform limits, and when another workflow is a better choice.
 
 ## Prerequisites
 

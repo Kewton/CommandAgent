@@ -1,9 +1,17 @@
 # Documentation Index
 
+CommandAgent is a verifiable, sandboxed, budget-capped coding agent runtime for
+local or private inference and automated pipelines. Each guarantee is
+conditional where the product is: a Run reports what was actually verified as
+its Verification Status, the OS sandbox applies where a backend is available and
+applied (Seatbelt on macOS, Landlock on Linux kernel 5.13 or newer, `unavailable`
+elsewhere), and a Spend Cap applies only when the operator declares one.
+
 CommandAgent separates end-user guidance in [`guide/`](guide/README.md) from
 contributor material in [`dev/`](dev/) and repository-level contracts kept at
 stable paths. Start with the root [English](../README.md) or
-[Japanese](../README.ja.md) README if you are new to the project.
+[Japanese](../README.ja.md) README if you are new to the project; both describe
+when to use CommandAgent and when another workflow fits better.
 
 ## Terminology crosswalk
 
@@ -23,7 +31,7 @@ is the 4-concept name covering a **Stack Preset** (`profile`) and an optional
 | `Profile` | Stack Preset | Part of the 4-concept Stack Template; compiled profiles include `generic`, `nextjs`, `python-cli`, and `data`. |
 | `Pack` | Pinned Rule Pack | Optional part of the 4-concept Stack Template; pinned by exact version and hash. |
 | `operator root` | Admin Policy Directory | Part of Admin Policy. |
-| `run budget` | Spend Cap | Part of Admin Policy; limits provider sends, tokens, billed cost, and wall time. The JSON key stays `run_budget`. |
+| `run budget` | Spend Cap | Part of Admin Policy; limits provider sends, tokens, cost, and wall time. The JSON key stays `run_budget`. |
 | `profile tools` | Pinned Custom Tools | Part of Admin Policy. |
 | `Gate 2` | Run monitoring | The delegated execution and file-backed monitoring period; it is not acceptance. |
 | `Gate 3` | Verification result | Terminal evidence satisfied the fixed acceptance contract; read the verdict and Verification Status separately. |

@@ -18,11 +18,11 @@ Recommended route / 推奨順路:
 ## English
 
 - [Tutorial](en/tutorial.md) — a 20-minute walkthrough with real screens:
-  doctor, the first REPL request through Gate 1–4, and one GUI Trial
+  doctor, the first REPL request through Gate 1–4, and one GUI Run
 - [CLI getting started](../user/getting-started-cli.md) — install, provider,
   configuration, doctor, first loop, and exact-pack A/B
 - [GUI getting started](../user/getting-started-gui.md) — readiness, sample
-  Trial, Gate 1, and separate status, history, and result pages
+  Run, Gate 1, and separate status, history, and result pages
 - [Extensions](en/extensions.md) — four layers, boundaries, registration, and
   the supply lifecycle
 - [CLI reference](en/cli-reference.md) — all 72 public flags, defaults, and
@@ -53,10 +53,10 @@ walkthrough. Read the [security model](../../SECURITY.md) before enabling
 ## 日本語
 
 - [チュートリアル](ja/tutorial.md) — 実際の画面で追う 20 分のウォークスルー:
-  doctor、最初の REPL 依頼から Gate 1〜4、GUI Trial 1 本
+  doctor、最初の REPL 依頼から Gate 1〜4、GUI Run 1 本
 - [CLI 入門](../user/getting-started-cli.md) — 導入、provider、設定、doctor、
   最初の 1 周、exact pack A/B
-- [GUI 入門](../user/getting-started-gui.md) — 前提確認、サンプル Trial、Gate 1、
+- [GUI 入門](../user/getting-started-gui.md) — 前提確認、サンプル Run、Gate 1、
   分離された実行状況・履歴・結果ページ
 - [拡張](ja/extensions.md) — 4 レイヤー、境界、登録導線、供給ライフサイクル
 - [CLI リファレンス](ja/cli-reference.md) — 公開されている全 72 フラグ、既定値、排他関係
