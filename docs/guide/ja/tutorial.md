@@ -112,7 +112,8 @@ commandagent> Create a CLI --pattern filter command
 CLI のカードは既定で英語です。日本語のロケール（`LANG=ja_JP.UTF-8`）で実行するか、
 `--lang ja` を指定するか、`config.toml` のトップレベル `lang = "ja"` を設定すると、
 同じカードを日本語で表示できます。`--lang en` とトップレベルの `lang = "en"` は
-日本語のロケールを上書きします。管理 GUI のラベルは日本語のままです。カードの構成は
+日本語のロケールを上書きします。上の録画は `--lang ja` で撮影した日本語表示の
+カードです。管理 GUI のラベルは日本語のままです。カードの構成は
 毎回同じです。
 
 | 節（日本語 / English） | 意味 |

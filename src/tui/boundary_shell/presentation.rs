@@ -1158,6 +1158,7 @@ mod tests {
         let english = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
         for locale in [
             GateOneLocale::Ja,
+            GateOneLocale::resolve(None, None, Some("ja_JP.UTF-8"), None, Some("en_US.UTF-8")),
             GateOneLocale::resolve(None, None, None, None, Some("ja_JP.UTF-8")),
             GateOneLocale::resolve(None, None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
             GateOneLocale::resolve(
