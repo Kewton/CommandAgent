@@ -479,6 +479,8 @@ timeout:
   `min(65536, max_model_len - headroom)` with
   `headroom = clamp(max_model_len / 4, 1024, 8192)`. Without `max_model_len`
   the existing resolution is kept and `--doctor` says it was not reported.
+  The budget uses the smallest `max_model_len` among the executor and planner
+  CommandInfer models; the classifier model is excluded.
 - An explicit `context_budget` (flag or preset) above `max_model_len` is
   refused with an error; a value between `max_model_len - headroom` and
   `max_model_len` is kept unchanged and `--doctor` warns that the output margin

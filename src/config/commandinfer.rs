@@ -62,6 +62,8 @@ pub struct Status {
     pub outcome: Outcome,
     pub negotiated_model: Option<String>,
     pub max_model_len: Option<usize>,
+    pub max_model_len_model: Option<String>,
+    pub multiple_role_models: bool,
     pub headroom: Option<usize>,
     pub budget_clamped: bool,
     pub timeout_default_applied: bool,
@@ -333,7 +335,9 @@ pub(super) fn apply(
                 final_sources[2] = final_sources[1].clone();
             }
             let mut representative = None;
+            let mut distinct_models: Vec<String> = Vec::new();
             let mut min_max_model_len = None;
+            let mut max_model_len_model = None;
             for index in 0..3 {
                 if !applies[index] {
                     continue;
@@ -341,7 +345,7 @@ pub(super) fn apply(
                 let Some(entry) = entries.iter().find(|entry| entry.id == final_models[index])
                 else {
                     status.outcome = Outcome::NotNegotiated {
-                        reason: "configured model is not served".to_string(),
+                        reason: format!("configured model is not served: {}", final_models[index]),
                     };
                     compatible.commandinfer = status;
                     return Ok(());
@@ -349,10 +353,15 @@ pub(super) fn apply(
                 if representative.is_none() {
                     representative = Some(final_models[index].clone());
                 }
-                if let Some(max_len) = entry.max_model_len {
-                    min_max_model_len = Some(
-                        min_max_model_len.map_or(max_len, |current: usize| current.min(max_len)),
-                    );
+                if !distinct_models.contains(&final_models[index]) {
+                    distinct_models.push(final_models[index].clone());
+                }
+                if index < 2
+                    && let Some(max_len) = entry.max_model_len
+                    && min_max_model_len.is_none_or(|current| max_len < current)
+                {
+                    min_max_model_len = Some(max_len);
+                    max_model_len_model = Some(final_models[index].clone());
                 }
             }
             model.value = final_models[0].clone();
@@ -363,6 +372,8 @@ pub(super) fn apply(
             classifier_model.source = final_sources[2].clone();
             status.negotiated_model = representative;
             status.max_model_len = min_max_model_len;
+            status.max_model_len_model = max_model_len_model;
+            status.multiple_role_models = distinct_models.len() > 1;
             status.outcome = Outcome::Negotiated;
             if let Some(max_len) = min_max_model_len {
                 let (capacity_budget, clamped, headroom) = safe_context_budget(Some(max_len));

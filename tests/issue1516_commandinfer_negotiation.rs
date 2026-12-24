@@ -1232,6 +1232,95 @@ fn budget_uses_smallest_max_model_len_across_commandinfer_role_models() {
 }
 
 #[test]
+fn budget_excludes_classifier_model_and_accepts_explicit_budget() {
+    let server = MockServer::start(
+        "200 OK",
+        multi_models_body(&[("big", Some(32_768)), ("small", Some(4_096))]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(
+            &server.base_url(),
+            "model = \"big\"\nclassifier_model = \"small\"\n",
+        ),
+    );
+    let config = config_from(dir.path(), &[]).expect("default budget resolves");
+    assert_eq!(config.model, "big");
+    assert_eq!(config.planner_model, "big");
+    assert_eq!(config.classifier_model, "small");
+    assert_eq!(config.context_budget, 24_576);
+    assert_eq!(
+        config.field_sources.context_budget,
+        "default:commandinfer_clamped"
+    );
+    let status = &config.openai_compatible.as_ref().unwrap().commandinfer;
+    assert_eq!(status.max_model_len, Some(32_768));
+
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(
+            &server.base_url(),
+            "model = \"big\"\nclassifier_model = \"small\"\ncontext_budget = 16000\n",
+        ),
+    );
+    let config = config_from(dir.path(), &[]).expect("explicit 16000 accepted");
+    assert_eq!(config.context_budget, 16_000);
+    assert_eq!(config.field_sources.context_budget, "preset:ci");
+    let check = doctor_negotiation_check(dir.path());
+    assert_eq!(check.status, CheckStatus::Pass, "{}", check.message);
+    assert!(
+        !check.message.contains("output margin"),
+        "{}",
+        check.message
+    );
+}
+
+#[test]
+fn doctor_names_model_that_supplied_max_model_len_for_multiple_roles() {
+    let server = MockServer::start(
+        "200 OK",
+        multi_models_body(&[("a", Some(8_192)), ("b", Some(4_096))]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "model = \"a\"\nplanner_model = \"b\"\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("config resolves");
+    assert_eq!(config.context_budget, 3_072);
+    let check = doctor_negotiation_check(dir.path());
+    assert!(
+        check.message.contains("max_model_len=4096 (model=b)"),
+        "{}",
+        check.message
+    );
+    assert_eq!(check.details["max_model_len_model"], "b");
+    assert!(!check.message.contains("http://"), "{}", check.message);
+}
+
+#[test]
+fn doctor_names_unserved_role_model_without_url() {
+    let server = MockServer::start("200 OK", models_body("a", Some(8_192)));
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "model = \"a\"\nplanner_model = \"b\"\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("probe never fails config");
+    assert_eq!(config.planner_model, "b");
+    let check = doctor_negotiation_check(dir.path());
+    assert_eq!(check.status, CheckStatus::Warn);
+    assert!(
+        check.message.contains("configured model is not served: b"),
+        "{}",
+        check.message
+    );
+    assert!(!check.message.contains("http://"), "{}", check.message);
+    assert!(!check.message.contains("127.0.0.1"), "{}", check.message);
+}
+
+#[test]
 fn cli_provider_override_child() {
     let Ok(mode) = std::env::var("ISSUE1516_CHILD_MODE") else {
         return;

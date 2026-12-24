@@ -408,7 +408,8 @@ URL の形や model 名からは判定しません。CommandInfer の宣言は�
 - server が `max_model_len` を報告した場合、自動の `context_budget` は
   `headroom = clamp(max_model_len / 4, 1024, 8192)` として
   `min(65536, max_model_len - headroom)` です。`max_model_len` がない場合は従来の解決を
-  維持し、`--doctor` が未報告と表示します。
+  維持し、`--doctor` が未報告と表示します。budget は executor と planner の CommandInfer
+  model のうち最小の `max_model_len` を使い、classifier の model は除外します。
 - 明示した `context_budget`（flag または preset）が `max_model_len` を超える場合は error で
   拒否します。`max_model_len - headroom` から `max_model_len` の間の値は変更せずに受け付け、
   `--doctor` は output margin が推奨 headroom より小さいことを警告します。`context_budget`

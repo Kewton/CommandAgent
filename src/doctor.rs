@@ -1306,8 +1306,17 @@ fn commandinfer_status_check(
                             "; warning: output margin {margin} is below recommended headroom {headroom}"
                         );
                     }
+                    let source_model = if status.multiple_role_models {
+                        status
+                            .max_model_len_model
+                            .as_deref()
+                            .map(|model| format!(" (model={model})"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "max_model_len={max_len}; headroom={headroom}; clamped={}",
+                        "max_model_len={max_len}{source_model}; headroom={headroom}; clamped={}",
                         status.budget_clamped
                     )
                 }
@@ -1354,6 +1363,8 @@ fn commandinfer_status_check(
             "negotiated": matches!(&status.outcome, Outcome::Negotiated),
             "model": model,
             "max_model_len": status.max_model_len,
+            "max_model_len_model": status.max_model_len_model,
+            "multiple_role_models": status.multiple_role_models,
             "headroom": status.headroom,
             "context_budget": budget,
             "context_budget_scope": "run-wide",
