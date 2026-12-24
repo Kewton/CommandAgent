@@ -5,14 +5,16 @@
 //! the existing bounded verifier environment, records their per-command
 //! results, and decides the declared verification outcome.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::config::{Action, Config};
-use crate::eval_events;
+use crate::eval_events::{self, CompletionProjection};
 use crate::minimal_loop::completion::CompletionContract;
 use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
+use crate::minimal_loop::loop_run::workspace_progress;
 use crate::minimal_loop::loop_run::{RunSessionOptions, RunSessionScope};
 use crate::minimal_loop::verifier_env;
 use crate::planner::verify::{NormalizedVerifyCommand, VerificationReport};
@@ -20,6 +22,7 @@ use crate::tools::bash::BashOutcomeKind;
 
 pub(crate) const EVENT_CONFIGURED: &str = "declared_verify_configured";
 pub(crate) const EVENT_RESULT: &str = "declared_verify_result";
+pub(crate) const EVENT_BASELINE: &str = "declared_verify_baseline";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CommandResult {
@@ -47,10 +50,25 @@ impl CommandRun {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VetoDecision {
+    status: &'static str,
+    verified_mark: Option<String>,
+}
+
 fn declaration_visible(options: &RunSessionOptions) -> bool {
     options.scope == RunSessionScope::MinimalLoop
         && options.final_repair.is_none()
         && options.contract_runtime_enabled()
+}
+
+/// The declaration commands a session's contract view actually carries.
+pub(crate) fn visible_commands<'a>(
+    config: &'a Config,
+    options: &RunSessionOptions,
+) -> Option<&'a [String]> {
+    (declaration_visible(options) && config.field_sources.declared_verify.is_active())
+        .then_some(config.field_sources.declared_verify.commands.as_slice())
 }
 
 /// Loads the contract-only view and the session-local contract+declaration view.
@@ -70,16 +88,7 @@ pub(crate) fn load_contract_views(
     if !declared.is_active() || !declaration_visible(options) {
         return Ok((contract.clone(), contract));
     }
-    if let Some(path) = config.eval_events_path.as_deref() {
-        eval_events::emit(
-            Some(path),
-            json!({
-                "event": "declared_verify_configured",
-                "commands": declared.commands.clone(),
-                "source": declared.source.clone(),
-            }),
-        );
-    }
+    ensure_configured_event(config);
     let combined = match &contract {
         Some(existing) => {
             let mut combined = existing.clone();
@@ -113,23 +122,6 @@ pub(crate) fn load_contract_views(
     Ok((contract, combined))
 }
 
-/// Reads the latest declaration configured for the session's event stream.
-pub(crate) fn configured_commands(eval_events_path: Option<&Path>) -> Option<Vec<String>> {
-    let events = eval_events::terminal_report::read_events(eval_events_path);
-    let event = events
-        .iter()
-        .rev()
-        .find(|event| event.get("event").and_then(Value::as_str) == Some(EVENT_CONFIGURED))?;
-    let commands = event
-        .get("commands")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    (!commands.is_empty()).then_some(commands)
-}
-
 fn contract_covers_declaration(contract: &CompletionContract, declared: &[String]) -> bool {
     declared.iter().all(|command| {
         contract
@@ -147,15 +139,14 @@ pub(crate) fn verify_contract(
     goal: &str,
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
-    eval_events_path: Option<&Path>,
+    declared: Option<&[String]>,
 ) -> (
     VerificationReport,
     Vec<crate::minimal_loop::build_verifier::BuildVerifierLifecycleObservation>,
     Vec<CommandResult>,
 ) {
-    let declared = configured_commands(eval_events_path)
-        .filter(|commands| contract_covers_declaration(contract, commands));
-    match declared.as_deref() {
+    let declared = declared.filter(|commands| contract_covers_declaration(contract, commands));
+    match declared {
         Some(commands) => contract.verify_with_goal_observed_with_setup_authority_and_declared(
             root,
             goal,
@@ -195,20 +186,25 @@ pub(crate) fn execute_and_record(
 ) -> Result<String, String> {
     let run = execute_declared_command(command, root, offline);
     let mut result = run.result(recorded_command);
-    if let Ok(output) = &run.outcome {
-        let failure = if recorded_command.contains("npm") && contains_zero_tests(output) {
-            Some("Node 0 tests rejected".to_string())
-        } else {
-            zero_test_reason(recorded_command, output)
-        };
-        if let Some(reason) = failure {
-            result.status = "failed".to_string();
-            results.push(result);
-            return Err(reason);
-        }
+    if let Ok(output) = &run.outcome
+        && let Some(reason) = zero_test_failure(recorded_command, output)
+    {
+        result.status = "failed".to_string();
+        results.push(result);
+        return Err(reason);
     }
     results.push(result);
     run.outcome
+}
+
+/// Rejects a successful run of a known test runner (including npm) that ran
+/// zero tests, using the number-boundary check for npm output.
+pub(crate) fn zero_test_failure(command: &str, output: &str) -> Option<String> {
+    let command_lower = command.to_ascii_lowercase();
+    if command_lower.contains("npm") && contains_zero_tests(output) {
+        return Some("Node 0 tests rejected".to_string());
+    }
+    zero_test_reason(command, output)
 }
 
 /// Runs one declared command through the bounded verifier environment.
@@ -326,6 +322,169 @@ pub(crate) fn zero_test_reason(command: &str, output: &str) -> Option<String> {
     zero.then(|| format!("declared verify command ran zero tests: {command}"))
 }
 
+fn is_test_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let components = lower.split('/').collect::<Vec<_>>();
+    if components.iter().any(|component| {
+        matches!(
+            *component,
+            "test" | "tests" | "__tests__" | "spec" | "specs"
+        )
+    }) {
+        return true;
+    }
+    lower.rsplit('/').next().is_some_and(|name| {
+        name.starts_with("test_")
+            || name.ends_with("_test.rs")
+            || name.ends_with("_tests.rs")
+            || name.contains(".test.")
+            || name.contains(".spec.")
+            || name.ends_with("_spec.rb")
+    })
+}
+
+fn configured_event_present(eval_events_path: Option<&Path>) -> bool {
+    let events = eval_events::terminal_report::read_events(eval_events_path);
+    let boundary = latest_boundary(&events, false);
+    events[boundary..]
+        .iter()
+        .any(|event| event.get("event").and_then(Value::as_str) == Some(EVENT_CONFIGURED))
+}
+
+fn ensure_configured_event(config: &Config) {
+    let declared = &config.field_sources.declared_verify;
+    if !declared.is_active() {
+        return;
+    }
+    let Some(path) = config.eval_events_path.as_deref() else {
+        return;
+    };
+    if configured_event_present(Some(path)) {
+        return;
+    }
+    let mut event = json!({
+        "event": "declared_verify_configured",
+        "commands": declared.commands.clone(),
+        "source": declared.source.clone(),
+    });
+    if let Some(inference) = declared.suppressed_inference {
+        event["profile_inference_suppressed"] = json!(inference.profile);
+        event["profile_inference_suppressed_source"] = json!(inference.source.as_str());
+    }
+    eval_events::emit(Some(path), event);
+}
+
+fn latest_boundary(events: &[Value], include_tui_command: bool) -> usize {
+    events
+        .iter()
+        .rposition(|event| match event.get("event").and_then(Value::as_str) {
+            Some("run_start" | "resume_start") => true,
+            Some("tui_command_start") => include_tui_command,
+            _ => false,
+        })
+        .map(|index| index + 1)
+        .unwrap_or(0)
+}
+
+fn latest_event_after_boundary(
+    eval_events_path: Option<&Path>,
+    name: &str,
+    include_tui_command: bool,
+) -> Option<Value> {
+    let events = eval_events::terminal_report::read_events(eval_events_path);
+    let boundary = latest_boundary(&events, include_tui_command);
+    events[boundary..]
+        .iter()
+        .rev()
+        .find(|event| event.get("event").and_then(Value::as_str) == Some(name))
+        .cloned()
+}
+
+/// Runs each declared command once, returning its result records and failures.
+fn run_declared_commands(config: &Config) -> (Vec<CommandResult>, Vec<(String, String)>) {
+    let declared = &config.field_sources.declared_verify;
+    let mut results = Vec::new();
+    let mut failures = Vec::new();
+    for command in &declared.commands {
+        let normalized = match crate::planner::verify::normalize_verify_command(command) {
+            Ok(normalized) => normalized,
+            Err(error) => {
+                results.push(result(command, "failed", None));
+                failures.push((command.clone(), error.to_string()));
+                continue;
+            }
+        };
+        let run = execute_declared_command(&normalized, &config.workspace_root, config.offline);
+        let mut record = run.result(normalized.as_str());
+        let mut reason = run.outcome.as_ref().err().cloned();
+        if reason.is_none()
+            && let Ok(output) = run.outcome.as_ref()
+            && let Some(zero) = zero_test_failure(normalized.as_str(), output)
+        {
+            record.status = "failed".to_string();
+            reason = Some(zero);
+        }
+        if let Some(reason) = reason {
+            failures.push((normalized.as_str().to_string(), reason));
+        }
+        results.push(record);
+    }
+    (results, failures)
+}
+
+fn evaluate_1514_veto(
+    root: &Path,
+    tree_mark: Option<&str>,
+    results: &[CommandResult],
+) -> VetoDecision {
+    let _ = (root, tree_mark, results);
+    // #1514 has not landed in this branch: it cannot decide, so no
+    // verified-trustworthy mark exists and the projection cannot become full.
+    VetoDecision {
+        status: "cannot_decide",
+        verified_mark: None,
+    }
+}
+
+fn emit_result(
+    eval_events_path: Option<&Path>,
+    results: &[CommandResult],
+    tree_mark: Option<String>,
+    veto: &VetoDecision,
+    tree_stable: bool,
+    rerun: bool,
+    report_ok: bool,
+) {
+    if results.is_empty() {
+        return;
+    }
+    let commands = results
+        .iter()
+        .map(|result| result.command.clone())
+        .collect::<Vec<_>>();
+    let source = results
+        .first()
+        .map(|result| result.source.clone())
+        .unwrap_or_default();
+    let commands_passed = results.iter().all(|result| result.status == "passed");
+    let mut event = json!({
+        "event": "declared_verify_result",
+        "commands": commands,
+        "source": source,
+        "verify_command_results": results,
+        "commands_passed": commands_passed,
+        "report_ok": report_ok,
+        "tree_mark": tree_mark,
+        "tree_stable": tree_stable,
+        "veto": veto.status,
+        "rerun": rerun,
+    });
+    if let Some(mark) = &veto.verified_mark {
+        event["verified_mark"] = json!(mark);
+    }
+    eval_events::emit(eval_events_path, event);
+}
+
 /// Records one declared verification attempt as an additive event.
 pub(crate) fn record_attempt(
     eval_events_path: Option<&Path>,
@@ -336,53 +495,174 @@ pub(crate) fn record_attempt(
     if results.is_empty() {
         return;
     }
-    let tree_mark = crate::minimal_loop::loop_run::workspace_progress::declared_tree_mark(root);
-    let veto = trust_veto_status();
-    emit_result(eval_events_path, results, tree_mark, veto, report_ok);
-}
-
-/// #1514 veto hook. Until #1514 lands, no verification may be trusted.
-fn trust_veto_status() -> &'static str {
-    "cannot_decide"
-}
-
-fn emit_result(
-    eval_events_path: Option<&Path>,
-    results: &[CommandResult],
-    tree_mark: Option<String>,
-    veto: &str,
-    report_ok: bool,
-) {
-    let commands = results
-        .iter()
-        .map(|result| result.command.clone())
-        .collect::<Vec<_>>();
-    let source = results
-        .first()
-        .map(|result| result.source.clone())
-        .unwrap_or_default();
-    let commands_passed = results.iter().all(|result| result.status == "passed");
-    eval_events::emit(
+    let tree_mark = workspace_progress::declared_tree_mark(root);
+    let veto = evaluate_1514_veto(root, tree_mark.as_deref(), results);
+    emit_result(
         eval_events_path,
+        results,
+        tree_mark,
+        &veto,
+        true,
+        false,
+        report_ok,
+    );
+}
+
+/// Runs the baseline once before the first provider call (evidence only).
+pub(crate) fn startup(config: &Config) {
+    let declared = &config.field_sources.declared_verify;
+    if !declared.is_active() {
+        return;
+    }
+    ensure_configured_event(config);
+    if let Some(inference) = declared.suppressed_inference {
+        eprintln!(
+            "profile_inference_suppressed: {} (that profile's checks are not run)",
+            inference.profile
+        );
+    }
+    let Some(path) = config.eval_events_path.as_deref() else {
+        let _ = run_declared_commands(config);
+        return;
+    };
+    if latest_event_after_boundary(Some(path), EVENT_BASELINE, false).is_some() {
+        return;
+    }
+    let (results, failures) = run_declared_commands(config);
+    let commands_passed = failures.is_empty() && !results.is_empty();
+    let state = workspace_progress::declared_tree_state(&config.workspace_root);
+    let tree_mark = state.as_ref().map(|(mark, _)| mark.clone());
+    let non_test_entries = state
+        .map(|(_, entries)| {
+            entries
+                .into_iter()
+                .filter(|(entry, _)| !is_test_path(entry))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let baseline_unknown = tree_mark.is_none()
+        || results
+            .iter()
+            .any(|result| matches!(result.status.as_str(), "timed_out" | "not_run"));
+    eval_events::emit(
+        Some(path),
         json!({
-            "event": "declared_verify_result",
-            "commands": commands,
-            "source": source,
+            "event": "declared_verify_baseline",
+            "commands": declared.commands.clone(),
+            "source": declared.source.clone(),
             "verify_command_results": results,
             "commands_passed": commands_passed,
-            "report_ok": report_ok,
+            "baseline_unknown": baseline_unknown,
             "tree_mark": tree_mark,
-            "veto": veto,
+            "non_test_entries": non_test_entries,
         }),
     );
 }
 
+/// Runs, or records, the declaration at an end-of-run check (R12/R4).
+pub(crate) fn finalize_declared<T>(
+    config: &Config,
+    result: &mut anyhow::Result<T>,
+    allow_missing_run: bool,
+    include_tui_command: bool,
+) {
+    if result.is_err() || !config.field_sources.declared_verify.is_active() {
+        return;
+    }
+    let Some(path) = config.eval_events_path.as_deref() else {
+        return;
+    };
+    let latest_event = latest_event_after_boundary(Some(path), EVENT_RESULT, include_tui_command);
+    if let Some(event) = latest_event {
+        let commands_passed = event
+            .get("commands_passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tree_stable = event
+            .get("tree_stable")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !commands_passed {
+            *result = Err(anyhow::anyhow!("declared verification failed"));
+            return;
+        }
+        if !tree_stable {
+            return;
+        }
+        let original_report_ok = event
+            .get("report_ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let recorded_mark = event
+            .get("tree_mark")
+            .and_then(Value::as_str)
+            .filter(|mark| !mark.is_empty())
+            .map(ToOwned::to_owned);
+        let current_state = workspace_progress::declared_tree_state(&config.workspace_root);
+        let Some((current_mark, _)) = current_state else {
+            return;
+        };
+        if recorded_mark.as_deref() == Some(current_mark.as_str()) {
+            return;
+        }
+        if event.get("rerun").and_then(Value::as_bool).unwrap_or(false) {
+            return;
+        }
+        let (results, failures) = run_declared_commands(config);
+        let after_state = workspace_progress::declared_tree_state(&config.workspace_root);
+        let after_mark = after_state.as_ref().map(|(mark, _)| mark.clone());
+        let stable = after_mark.as_deref() == Some(current_mark.as_str());
+        let veto = evaluate_1514_veto(&config.workspace_root, after_mark.as_deref(), &results);
+        emit_result(
+            Some(path),
+            &results,
+            after_mark,
+            &veto,
+            stable,
+            true,
+            original_report_ok && failures.is_empty(),
+        );
+        if let Some((_, reason)) = failures.first() {
+            *result = Err(anyhow::anyhow!(
+                "declared verification failed after rerun: {reason}"
+            ));
+        }
+        return;
+    }
+    if !allow_missing_run {
+        return;
+    }
+    let (results, failures) = run_declared_commands(config);
+    let tree_mark = workspace_progress::declared_tree_mark(&config.workspace_root);
+    let veto = evaluate_1514_veto(&config.workspace_root, tree_mark.as_deref(), &results);
+    emit_result(
+        Some(path),
+        &results,
+        tree_mark,
+        &veto,
+        true,
+        false,
+        failures.is_empty(),
+    );
+    if let Some((_, reason)) = failures.first() {
+        *result = Err(anyhow::anyhow!("declared verification failed: {reason}"));
+    }
+}
+
+/// Process-level run end for direct `--prompt` and `--ultra-plan-run`.
+pub(crate) fn finalize_run<T>(config: &Config, result: &mut anyhow::Result<T>) {
+    if !matches!(config.action, Action::Prompt(_) | Action::UltraPlanRun(_)) {
+        return;
+    }
+    finalize_declared(config, result, true, false);
+}
+
+/// Per-command REPL run end.
+pub(crate) fn finalize_command<T>(config: &Config, result: &mut anyhow::Result<T>) {
+    finalize_declared(config, result, false, true);
+}
+
 /// Runs the declaration at the UltraPlan/REPL final acceptance check (R9/R12).
-///
-/// Failures are merged into the final acceptance report so the existing
-/// bounded repair loop feeds them back; after the repair budget is used up the
-/// run fails normally. Phase and final-repair sessions never see the
-/// declaration.
 pub(crate) fn apply_ultra_final_check(
     config: &Config,
     report: &mut VerificationReport,
@@ -391,102 +671,192 @@ pub(crate) fn apply_ultra_final_check(
     if !declared.is_active() {
         return Ok(());
     }
-    let mut results = Vec::new();
-    for command in &declared.commands {
-        let normalized = crate::planner::verify::normalize_verify_command(command)?;
-        let run = execute_declared_command(&normalized, &config.workspace_root, config.offline);
-        let mut result = run.result(normalized.as_str());
-        let mut reason = run.outcome.as_ref().err().cloned();
-        if reason.is_none()
-            && let Ok(output) = run.outcome.as_ref()
-            && let Some(zero) = zero_test_reason(normalized.as_str(), output)
-        {
-            result.status = "failed".to_string();
-            reason = Some(zero);
-        }
-        results.push(result);
-        if let Some(reason) = reason {
-            report.push_command_failure(normalized.as_str().to_string(), reason);
-        }
+    ensure_configured_event(config);
+    let (results, failures) = run_declared_commands(config);
+    for (command, reason) in failures {
+        report.push_command_failure(command, reason);
     }
-    let tree_mark = crate::minimal_loop::loop_run::workspace_progress::declared_tree_mark(
-        &config.workspace_root,
-    );
-    let veto = trust_veto_status();
+    let tree_mark = workspace_progress::declared_tree_mark(&config.workspace_root);
+    let veto = evaluate_1514_veto(&config.workspace_root, tree_mark.as_deref(), &results);
     emit_result(
         config.eval_events_path.as_deref(),
         &results,
         tree_mark,
-        veto,
+        &veto,
+        true,
+        false,
         report.is_pass(),
     );
     Ok(())
 }
 
-fn event_after_boundary_recorded(eval_events_path: Option<&Path>) -> bool {
-    let events = eval_events::terminal_report::read_events(eval_events_path);
-    let boundary = events
-        .iter()
-        .rposition(|event| {
-            matches!(
-                event.get("event").and_then(Value::as_str),
-                Some("run_start" | "tui_command_start" | "resume_start")
-            )
-        })
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    events[boundary..]
-        .iter()
-        .any(|event| event.get("event").and_then(Value::as_str) == Some(EVENT_RESULT))
+/// Adds additive declaration fields to terminal events only when non-empty, so
+/// runs without a declaration keep byte-identical events.
+pub(crate) fn decorate_terminal_event(event: &mut Value, projection: &CompletionProjection) {
+    if !projection.profile_inference_suppressed.is_empty() {
+        event["profile_inference_suppressed"] = json!(projection.profile_inference_suppressed);
+    }
+    if !projection.declared_verify_commands.is_empty() {
+        event["declared_verify_commands"] = json!(projection.declared_verify_commands);
+    }
+    if !projection.declared_verify_results.is_empty() {
+        event["verify_command_results"] = json!(
+            projection
+                .declared_verify_results
+                .iter()
+                .map(|result| json!({
+                    "command": result.command,
+                    "exit_code": result.exit_code,
+                    "status": result.status,
+                    "source": result.source,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if !projection.declared_verify_verified_mark.is_empty() {
+        event["verified_mark"] = json!(projection.declared_verify_verified_mark);
+    }
+    if !projection.declared_verify_note.is_empty() {
+        event["declared_verify_note"] = json!(projection.declared_verify_note);
+    }
 }
 
-/// Ensures a declaration that did not run in the session runs once at the end
-/// (R12 user-contract early end). A failing declaration fails the run.
-pub(crate) fn finalize_run(config: &Config, result: &mut anyhow::Result<()>) {
-    if result.is_err() || !config.field_sources.declared_verify.is_active() {
-        return;
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use clap::Parser;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::cli::Cli;
+    use crate::config::Config;
+
+    #[test]
+    fn configured_event_records_normalized_command_and_suppressed_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--verify-cmd",
+            "cargo   test",
+            "--prompt",
+            "Build a Next.js app",
+        ]))
+        .unwrap();
+        let events_path = root.path().join("events.jsonl");
+        config.eval_events_path = Some(events_path.clone());
+
+        ensure_configured_event(&config);
+
+        let events = crate::eval_events::terminal_report::read_events(Some(&events_path));
+        let configured = events
+            .iter()
+            .find(|event| event.get("event").and_then(Value::as_str) == Some(EVENT_CONFIGURED))
+            .expect("configured event");
+        assert_eq!(configured["commands"], json!(["cargo test"]));
+        assert_eq!(
+            configured.get("source").and_then(Value::as_str),
+            Some("flag")
+        );
+        assert_eq!(
+            configured
+                .get("profile_inference_suppressed")
+                .and_then(Value::as_str),
+            Some("nextjs")
+        );
     }
-    if !matches!(config.action, Action::Prompt(_) | Action::UltraPlanRun(_)) {
-        return;
+
+    #[test]
+    fn zero_test_output_requires_a_number_boundary() {
+        assert!(contains_zero_tests("Tests: 0 tests passed"));
+        assert!(contains_zero_tests("0 tests"));
+        assert!(contains_zero_tests("running 0 tests"));
+        assert!(!contains_zero_tests("Tests: 10 tests passed"));
+        assert!(!contains_zero_tests("100 tests"));
+        assert!(!contains_zero_tests("20 tests failed"));
     }
-    let Some(path) = config.eval_events_path.as_deref() else {
-        return;
-    };
-    if event_after_boundary_recorded(Some(path)) {
-        return;
+
+    #[test]
+    fn known_test_runners_reject_success_with_zero_tests_only() {
+        assert!(
+            zero_test_reason("cargo test", "running 0 tests\n\ntest result: ok. 0 passed")
+                .is_some()
+        );
+        assert!(zero_test_reason("cargo test", "running 1 test\n\ntest result: ok").is_none());
+        assert!(zero_test_reason("pytest -q", "collected 0 items").is_some());
+        assert!(zero_test_reason("pytest -q", "collected 2 items").is_none());
+        assert!(zero_test_reason("go test ./...", "? pkg [no test files]").is_some());
+        assert!(zero_test_reason("go test ./...", "ok pkg 0.1s").is_none());
+        assert!(zero_test_reason("node --test", "# tests 0\n# pass 0").is_some());
+        assert!(zero_test_reason("node --test", "# tests 10\n# pass 10").is_none());
+        assert!(zero_test_reason("python3 script.py", "no tests ran").is_some());
+        assert!(zero_test_reason("python3 script.py", "0 tests").is_none());
+        assert!(zero_test_failure("npm test", "0 tests").is_some());
+        assert!(zero_test_failure("npm test", "10 tests passed").is_none());
     }
-    let declared = &config.field_sources.declared_verify;
-    let mut results = Vec::new();
-    let mut failure: Option<String> = None;
-    for command in &declared.commands {
-        let normalized = match crate::planner::verify::normalize_verify_command(command) {
-            Ok(normalized) => normalized,
-            Err(error) => {
-                failure.get_or_insert_with(|| error.to_string());
-                continue;
-            }
-        };
-        let run = execute_declared_command(&normalized, &config.workspace_root, config.offline);
-        let mut result = run.result(normalized.as_str());
-        let mut reason = run.outcome.as_ref().err().cloned();
-        if reason.is_none()
-            && let Ok(output) = run.outcome.as_ref()
-            && let Some(zero) = zero_test_reason(normalized.as_str(), output)
-        {
-            result.status = "failed".to_string();
-            reason = Some(zero);
-        }
-        if let Some(reason) = &reason {
-            failure.get_or_insert_with(|| reason.clone());
-        }
-        results.push(result);
+
+    #[test]
+    fn missing_1514_hook_cannot_issue_a_verified_mark() {
+        let decision = evaluate_1514_veto(
+            Path::new("."),
+            Some("tree-mark"),
+            &[result("cargo test", "passed", Some(0))],
+        );
+        assert_eq!(decision.status, "cannot_decide");
+        assert!(decision.verified_mark.is_none());
     }
-    let tree_mark = crate::minimal_loop::loop_run::workspace_progress::declared_tree_mark(
-        &config.workspace_root,
-    );
-    let veto = trust_veto_status();
-    emit_result(Some(path), &results, tree_mark, veto, failure.is_none());
-    if let Some(reason) = failure {
-        *result = Err(anyhow::anyhow!("declared verification failed: {reason}"));
+
+    #[test]
+    fn test_paths_are_classified_by_directory_and_file_name() {
+        assert!(is_test_path("tests/test_cli.rs"));
+        assert!(is_test_path("src/app.test.tsx"));
+        assert!(is_test_path("pkg/foo_spec.rb"));
+        assert!(!is_test_path("src/main.rs"));
+        assert!(!is_test_path("latest/notes.md"));
+    }
+
+    #[test]
+    fn tree_state_tracks_workspace_entries_and_excludes_runtime_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let status = std::process::Command::new("git")
+            .arg("init")
+            .arg(root)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(root.join(".commandagent")).unwrap();
+        std::fs::write(root.join(".commandagent/state.json"), "{}\n").unwrap();
+
+        let (mark, entries) =
+            crate::minimal_loop::loop_run::workspace_progress::declared_tree_state(root)
+                .expect("tree state");
+        assert!(entries.contains_key("main.rs"), "{entries:?}");
+        assert!(
+            !entries.keys().any(|path| path.starts_with(".commandagent")),
+            "{entries:?}"
+        );
+        assert_eq!(
+            crate::minimal_loop::loop_run::workspace_progress::declared_tree_mark(root).as_deref(),
+            Some(mark.as_str())
+        );
+
+        std::fs::write(root.join("main.rs"), "fn main() { println!(\"x\"); }\n").unwrap();
+        assert_ne!(
+            crate::minimal_loop::loop_run::workspace_progress::declared_tree_mark(root).as_deref(),
+            Some(mark.as_str())
+        );
     }
 }

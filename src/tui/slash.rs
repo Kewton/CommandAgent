@@ -529,7 +529,7 @@ pub fn handle_command(
         command_dispatch::run_command(command, &parsed, &config, planner, execution, ui)
     }));
     drop(panic_hook_guard);
-    let result = match command_result {
+    let mut result = match command_result {
         Ok(result) => result,
         Err(payload) => {
             let diagnostic = panic_diagnostic
@@ -543,6 +543,7 @@ pub fn handle_command(
             std::panic::resume_unwind(payload);
         }
     };
+    crate::minimal_loop::declared_verify::finalize_command(&config, &mut result);
     let terminal_status = terminal_status_for_result(&result, ui);
     let stop_reason = stop_reason_for_result(&result, terminal_status);
     let completion = completion_guard.finalize(&result, terminal_status);
@@ -822,83 +823,82 @@ fn emit_tui_command_stop_with_status(
     let time_profile =
         crate::time_profile::aggregate_event_path(config.eval_events_path.as_deref());
     let time_profile_event = time_profile.to_event_json();
-    crate::eval_events::emit(
-        config.eval_events_path.as_deref(),
-        json!({
-            "event": "tui_command_stop",
-            "lifecycle_stage": "tui_command",
-            "command": command,
-            "ok": ok,
-            "status": terminal_status.as_str(),
-            "build_commit": crate::build_info::COMMIT,
-            "build_dirty": crate::build_info::dirty(),
-            "build_timestamp": crate::build_info::TIMESTAMP,
-            "failure_kind": failure_kind,
-            "stop_reason": stop_reason,
-            "resumed_from": crate::runs::latest_resumed_from(config.eval_events_path.as_deref()).unwrap_or_default(),
-            "completion_status": &completion.status,
-            "task_status": &event_projection.task_status,
-            "profile": &completion.profile,
-            "effective_profile": &completion.effective_profile,
-            "prompt_layout": config.prompt_layout.as_str(),
-            "contract_origin": &completion.contract_origin,
-            "assurance_level": &completion.assurance_level,
-            "assurance_reason": &completion.assurance_reason,
-            "profile_inferred": &completion.profile_inferred,
-            "profile_inference_source": &completion.profile_inference_source,
-            "requested_port": &completion.requested_port,
-            "session_status": "repl_ready",
-            "repl_status": "ready",
-            "command_completion_state": &event_projection.command_completion,
-            "runtime_acceptance_status": &completion.runtime_acceptance,
-            "final_acceptance_status": &completion.final_acceptance,
-            "release_gate_status": &completion.release_gate,
-            "completion_contract_verification_enabled": completion.completion_contract_verification_enabled,
-            "completion_contract_path_merge_enabled": completion.completion_contract_path_merge_enabled,
-            "completion_contract_path": &completion.completion_contract_path,
-            "completion_contract_generated": completion.completion_contract_generated,
-            "external_contract_checked": completion.external_contract_checked,
-            "external_contract_ok": completion.external_contract_ok,
-            "release_gate_reasons": &completion.release_gate_reasons,
-            "browser_readiness_applicable": completion.browser_readiness_applicable,
-            "browser_readiness_execution_status": &completion.browser_readiness_execution_status,
-            "browser_readiness_status": &completion.browser_readiness,
-            "browser_readiness_evidence_path": &completion.browser_readiness_evidence_path,
-            "interaction_evidence_applicable": completion.interaction_evidence_applicable,
-            "interaction_evidence_execution_status": &completion.interaction_evidence_execution_status,
-            "interaction_evidence_status": &completion.interaction_evidence,
-            "interaction_evidence_path": &completion.interaction_evidence_path,
-            "state_dimensions_changed": &completion.state_dimensions_changed,
-            "action_hooks": &completion.action_hooks,
-            "text_entry_target": &completion.text_entry_target,
-            "typed_token": &completion.typed_token,
-            "token_echoed": &completion.token_echoed,
-            "text_input_state_change": &completion.text_input_state_change,
-            "release_quality_completion": &completion.release_quality_completion,
-            "next_action": &event_projection.next_action,
-            "recovery_next_action": &event_projection.next_action,
-            "recovery_prompt_path": &completion.recovery_prompt_path,
-            "recovery_ultra_plan_path": &completion.recovery_ultra_plan_path,
-            "suggested_recovery_command": &completion.suggested_recovery_command,
-            "suggested_recovery_yaml_command": &completion.suggested_recovery_yaml_command,
-            "planner_verify_normalization_count": completion.planner_verify_normalization_count,
-            "planner_retry_count": completion.planner_retry_count,
-            "planner_quality_warning_count": completion.planner_quality_warning_count,
-            "planner_quality_issue_count": completion.planner_quality_issue_count,
-            "planner_repaired": completion.planner_repaired,
-            "planner_release_risk": completion.planner_release_risk,
-            "time_profile_total_ms": time_profile.total_ms(),
-            "time_profile_provider_ms": time_profile.provider.total_ms(),
-            "time_profile_provider_prompt_eval_duration": time_profile.provider_durations.prompt_eval_duration,
-            "time_profile_provider_eval_duration": time_profile.provider_durations.eval_duration,
-            "time_profile_provider_load_duration": time_profile.provider_durations.load_duration,
-            "time_profile_provider_total_duration": time_profile.provider_durations.total_duration,
-            "time_profile_installs_ms": time_profile.installs_ms,
-            "time_profile_builds_ms": time_profile.builds_ms,
-            "time_profile_probe_ms": time_profile.probe_ms,
-            "time_profile": time_profile_event,
-        }),
-    );
+    let mut stop_event = json!({
+        "event": "tui_command_stop",
+        "lifecycle_stage": "tui_command",
+        "command": command,
+        "ok": ok,
+        "status": terminal_status.as_str(),
+        "build_commit": crate::build_info::COMMIT,
+        "build_dirty": crate::build_info::dirty(),
+        "build_timestamp": crate::build_info::TIMESTAMP,
+        "failure_kind": failure_kind,
+        "stop_reason": stop_reason,
+        "resumed_from": crate::runs::latest_resumed_from(config.eval_events_path.as_deref()).unwrap_or_default(),
+        "completion_status": &completion.status,
+        "task_status": &event_projection.task_status,
+        "profile": &completion.profile,
+        "effective_profile": &completion.effective_profile,
+        "prompt_layout": config.prompt_layout.as_str(),
+        "contract_origin": &completion.contract_origin,
+        "assurance_level": &completion.assurance_level,
+        "assurance_reason": &completion.assurance_reason,
+        "profile_inferred": &completion.profile_inferred,
+        "profile_inference_source": &completion.profile_inference_source,
+        "requested_port": &completion.requested_port,
+        "session_status": "repl_ready",
+        "repl_status": "ready",
+        "command_completion_state": &event_projection.command_completion,
+        "runtime_acceptance_status": &completion.runtime_acceptance,
+        "final_acceptance_status": &completion.final_acceptance,
+        "release_gate_status": &completion.release_gate,
+        "completion_contract_verification_enabled": completion.completion_contract_verification_enabled,
+        "completion_contract_path_merge_enabled": completion.completion_contract_path_merge_enabled,
+        "completion_contract_path": &completion.completion_contract_path,
+        "completion_contract_generated": completion.completion_contract_generated,
+        "external_contract_checked": completion.external_contract_checked,
+        "external_contract_ok": completion.external_contract_ok,
+        "release_gate_reasons": &completion.release_gate_reasons,
+        "browser_readiness_applicable": completion.browser_readiness_applicable,
+        "browser_readiness_execution_status": &completion.browser_readiness_execution_status,
+        "browser_readiness_status": &completion.browser_readiness,
+        "browser_readiness_evidence_path": &completion.browser_readiness_evidence_path,
+        "interaction_evidence_applicable": completion.interaction_evidence_applicable,
+        "interaction_evidence_execution_status": &completion.interaction_evidence_execution_status,
+        "interaction_evidence_status": &completion.interaction_evidence,
+        "interaction_evidence_path": &completion.interaction_evidence_path,
+        "state_dimensions_changed": &completion.state_dimensions_changed,
+        "action_hooks": &completion.action_hooks,
+        "text_entry_target": &completion.text_entry_target,
+        "typed_token": &completion.typed_token,
+        "token_echoed": &completion.token_echoed,
+        "text_input_state_change": &completion.text_input_state_change,
+        "release_quality_completion": &completion.release_quality_completion,
+        "next_action": &event_projection.next_action,
+        "recovery_next_action": &event_projection.next_action,
+        "recovery_prompt_path": &completion.recovery_prompt_path,
+        "recovery_ultra_plan_path": &completion.recovery_ultra_plan_path,
+        "suggested_recovery_command": &completion.suggested_recovery_command,
+        "suggested_recovery_yaml_command": &completion.suggested_recovery_yaml_command,
+        "planner_verify_normalization_count": completion.planner_verify_normalization_count,
+        "planner_retry_count": completion.planner_retry_count,
+        "planner_quality_warning_count": completion.planner_quality_warning_count,
+        "planner_quality_issue_count": completion.planner_quality_issue_count,
+        "planner_repaired": completion.planner_repaired,
+        "planner_release_risk": completion.planner_release_risk,
+        "time_profile_total_ms": time_profile.total_ms(),
+        "time_profile_provider_ms": time_profile.provider.total_ms(),
+        "time_profile_provider_prompt_eval_duration": time_profile.provider_durations.prompt_eval_duration,
+        "time_profile_provider_eval_duration": time_profile.provider_durations.eval_duration,
+        "time_profile_provider_load_duration": time_profile.provider_durations.load_duration,
+        "time_profile_provider_total_duration": time_profile.provider_durations.total_duration,
+        "time_profile_installs_ms": time_profile.installs_ms,
+        "time_profile_builds_ms": time_profile.builds_ms,
+        "time_profile_probe_ms": time_profile.probe_ms,
+        "time_profile": time_profile_event,
+    });
+    crate::minimal_loop::declared_verify::decorate_terminal_event(&mut stop_event, &completion);
+    crate::eval_events::emit(config.eval_events_path.as_deref(), stop_event);
     // Issue #1062: one line for every stop, whatever the measured total, so the event sequence
     // does not depend on the clock.
     crate::eval_events::emit(
@@ -2105,5 +2105,70 @@ mod tests {
         assert_eq!(message, "slash hook test: owner thread");
         assert!(location.contains("slash.rs"), "{location}");
         assert!(sentinel.is_installed());
+    }
+}
+
+#[cfg(test)]
+mod declared_verify_survival_tests {
+    use clap::Parser;
+
+    use super::{TuiCommandCompletionGuard, declared_verify_command_refusal};
+    use crate::cli::Cli;
+    use crate::config::Config;
+
+    fn declared_config(root: &std::path::Path) -> Config {
+        Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--verify-cmd",
+            "cargo test",
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn slash_dispatch_clone_keeps_the_declaration() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        let expected = config.field_sources.declared_verify.clone();
+        assert!(expected.is_active());
+
+        let mut dispatch_config = config.clone();
+        dispatch_config.profile = "generic".to_string();
+        dispatch_config.profile_explicit = true;
+        dispatch_config.profile_inference = None;
+        assert_eq!(dispatch_config.field_sources.declared_verify, expected);
+
+        let guard = TuiCommandCompletionGuard::new(&dispatch_config, "/ultra-plan-run x");
+        assert_eq!(guard.config.field_sources.declared_verify, expected);
+    }
+
+    #[test]
+    fn declaration_refuses_unsupported_repl_commands() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        for line in [
+            "/plan-run build an app",
+            "/run-plan plan.yaml",
+            "/run-ultra-plan plan.yaml",
+            "/resume",
+            "/ultra-plan-run --profile nextjs build an app",
+        ] {
+            assert!(
+                declared_verify_command_refusal(line, &config).is_some(),
+                "{line} should be refused"
+            );
+        }
+        assert!(declared_verify_command_refusal("/ultra-plan-run build an app", &config).is_none());
     }
 }

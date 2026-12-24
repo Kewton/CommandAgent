@@ -640,6 +640,7 @@ pub(crate) fn verify_completion_contract_with_enforcement(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     options: &RunSessionOptions,
+    declared: Option<&[String]>,
     mut pre_terminal: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
 ) -> anyhow::Result<ContractVerificationOutcome> {
     *verify_attempts += 1;
@@ -650,7 +651,7 @@ pub(crate) fn verify_completion_contract_with_enforcement(
             goal,
             setup_authority,
             offline,
-            eval_events_path,
+            declared,
         );
     let build_verifier_observations = build_verifier_lifecycles
         .iter()

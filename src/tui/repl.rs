@@ -7274,3 +7274,95 @@ mod tests {
         assert!(output.contains("executor"), "{output}");
     }
 }
+
+#[cfg(test)]
+mod declared_verify_survival_tests {
+    use clap::Parser;
+
+    use super::{apply_confirmed_identity, update_profile};
+    use crate::cli::Cli;
+    use crate::config::Config;
+    use crate::tui::boundary_shell::confirmation::{
+        ConfirmationIdentity, ExecutionPins, PackSelection,
+    };
+
+    fn declared_config(root: &std::path::Path) -> Config {
+        Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--verify-cmd",
+            "cargo test",
+        ]))
+        .unwrap()
+    }
+
+    fn identity(root: &std::path::Path) -> ConfirmationIdentity {
+        ConfirmationIdentity {
+            request: "Create an app".to_string(),
+            workspace: root.display().to_string(),
+            profile: "generic".to_string(),
+            intent: "create".to_string(),
+            task_family: "generic".to_string(),
+            route_bases: Vec::new(),
+            contract_ref: String::new(),
+            contract_checks: Vec::new(),
+            band_full: 0,
+            band_denominator: 1,
+            band_rate: "0".to_string(),
+            band_arm: String::new(),
+            band_measurement: String::new(),
+            band_source: String::new(),
+            full_meaning: String::new(),
+            pins: ExecutionPins {
+                planner_provider: "ollama".to_string(),
+                planner_model: "m".to_string(),
+                executor_provider: "ollama".to_string(),
+                executor_model: "m".to_string(),
+                preset: "default".to_string(),
+                think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
+            },
+            pack: PackSelection::None,
+            draft_manifest: None,
+            recovery_plan_auto_runs: 0,
+        }
+    }
+
+    #[test]
+    fn confirmed_repl_dispatch_clone_keeps_the_declaration() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        let expected = config.field_sources.declared_verify.clone();
+        assert!(expected.is_active());
+
+        let mut dispatch_config = config.clone();
+        apply_confirmed_identity(&mut dispatch_config, &identity(root.path()));
+        assert_eq!(dispatch_config.field_sources.declared_verify, expected);
+        assert_eq!(dispatch_config.profile, "generic");
+    }
+
+    #[test]
+    fn profile_switch_is_refused_while_a_declaration_is_set() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        let error =
+            update_profile(&config, &["/profile".to_string(), "nextjs".to_string()]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("/profile is refused while a verification declaration is set"),
+            "{error}"
+        );
+    }
+}

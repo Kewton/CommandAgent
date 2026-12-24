@@ -85,12 +85,13 @@ pub(crate) const GENERATED_COMPONENTS: &[&str] = &[
 
 pub(crate) const EXCLUDED_EXTENSIONS: &[&str] = &["pyc", "pyo"];
 
-/// Issue #1515: a stable tree mark over the dirty/untracked entries that count
-/// as workspace changes, using the same exclusions as progress detection.
-pub(crate) fn declared_tree_mark(root: &Path) -> Option<String> {
+/// Issue #1515: a stable tree mark and entries over the dirty/untracked
+/// entries that count as workspace changes, using the same exclusions as
+/// progress detection.
+pub(crate) fn declared_tree_state(root: &Path) -> Option<(String, BTreeMap<String, String>)> {
     let entries = workspace_fingerprint(root)?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for (path, fingerprint) in entries {
+    for (path, fingerprint) in &entries {
         for part in [path.as_bytes(), b"=", fingerprint.as_bytes(), b"\n"] {
             for byte in part {
                 hash ^= u64::from(*byte);
@@ -98,7 +99,11 @@ pub(crate) fn declared_tree_mark(root: &Path) -> Option<String> {
             }
         }
     }
-    Some(format!("{hash:016x}"))
+    Some((format!("{hash:016x}"), entries))
+}
+
+pub(crate) fn declared_tree_mark(root: &Path) -> Option<String> {
+    declared_tree_state(root).map(|(mark, _)| mark)
 }
 
 /// Issue #1328: how the run's workspace differs from its start snapshot. The

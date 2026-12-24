@@ -228,6 +228,12 @@ pub(crate) fn refuse_unsupported(
     if matches!(intent, Some(IntentArg::Fix) | Some(IntentArg::Investigate)) {
         bail!("--verify-cmd supports only the create route; fix and investigate are refused");
     }
+    if let Action::UltraPlanRun(goal) = action
+        && intent.is_none()
+        && crate::planner::intent::detect_intent(goal) != "create"
+    {
+        bail!("--verify-cmd supports only the create route; fix and investigate are refused");
+    }
     match action {
         Action::Repl | Action::Prompt(_) | Action::UltraPlanRun(_) => Ok(()),
         Action::PlanRun(_) => bail!("--verify-cmd is not supported with --plan-run"),
@@ -243,5 +249,65 @@ pub(crate) fn refuse_unsupported(
         Action::ModelProbe => bail!("--verify-cmd is not supported with --model-probe"),
         Action::Doctor => bail!("--verify-cmd is not supported with --doctor"),
         Action::Workflow(_, _) => bail!("--verify-cmd is not supported with --workflow"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use crate::cli::Cli;
+    use crate::config::{Config, ConfigFieldSources};
+
+    use super::Resolved;
+
+    fn declared_config(root: &std::path::Path) -> Config {
+        Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--verify-cmd",
+            "cargo test",
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn declaration_survives_config_clones_and_resuming() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        let expected = config.field_sources.declared_verify.clone();
+        assert!(expected.is_active());
+
+        let cloned = config.clone();
+        assert_eq!(cloned.field_sources.declared_verify, expected);
+
+        let mut worker = cloned.clone();
+        worker.profile = "junk".to_string();
+        worker.action = crate::config::Action::UltraPlanRun("goal".to_string());
+        assert_eq!(worker.field_sources.declared_verify, expected);
+
+        let resuming = crate::planner::structured_stages::config_resuming(&cloned, "run-123");
+        assert_eq!(resuming.field_sources.declared_verify, expected);
+
+        let fresh = Resolved {
+            commands: expected.commands.clone(),
+            source: expected.source.clone(),
+            suppressed_inference: None,
+        };
+        let sources = ConfigFieldSources {
+            declared_verify: fresh.clone(),
+            ..ConfigFieldSources::default()
+        };
+        assert_eq!(sources.declared_verify, fresh);
     }
 }

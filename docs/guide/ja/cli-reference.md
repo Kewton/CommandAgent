@@ -110,6 +110,13 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--recovery-plan-auto-runs` | `<0..20>` 整数 | `0` | 直接 action、対応する REPL command、resume の UltraPlan 実行失敗後、検証済み Recovery Plan を最大この回数だけ実行します。初回実行は含まず、Plan 総実行数は最大 `1 + N`、`0` は手動 Recovery を維持します。 | [Plan YAML](plan-yaml.md) |
 | `--verify-cmd` | `<COMMAND>`（反復指定可） | なし | 検証コマンドを宣言します。合格は指定コマンドが最終ツリーで通ったことだけを示し、そのコマンドの強さを保証しません。 | [Preset](configuration.md#preset) |
 
+`--verify-cmd`（反復指定可）と preset の `verify_commands` は起動時に正規化した
+検証コマンドを宣言します。合格はそのコマンドが最終ツリーで通ったことだけを示し、
+任意のコマンドは承認済みとして信頼されます。各コマンドの制限は 120 秒で、既存の
+検証環境とサンドボックスで実行されます。`--sandbox auto` で OS backend が使えない
+ときは隔離されずに実行されます。宣言中は明示的な非 generic profile、fix/investigate、
+plan/resume action、REPL の `/profile` は拒否されます。
+
 ### Workspace and State
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |

@@ -223,7 +223,7 @@ higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 29 accepted keys are the same as
+lower layer to be visited. Do not assume the 30 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier

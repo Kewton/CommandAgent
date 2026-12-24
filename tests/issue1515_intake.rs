@@ -190,6 +190,33 @@ fn explicit_non_generic_profile_and_fix_or_investigate_are_refused() {
 }
 
 #[test]
+fn ultra_plan_run_refuses_goal_guessed_fix_and_investigate() {
+    let dir = tempfile::tempdir().unwrap();
+    for goal in ["Fix the parser", "Research the failure"] {
+        assert!(
+            no_preset_config(
+                dir.path(),
+                &["--verify-cmd", "cargo test", "--ultra-plan-run", goal]
+            )
+            .is_err(),
+            "goal should be refused: {goal}"
+        );
+    }
+    assert!(
+        no_preset_config(
+            dir.path(),
+            &[
+                "--verify-cmd",
+                "cargo test",
+                "--ultra-plan-run",
+                "Create a small app"
+            ]
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn plan_actions_are_refused_before_any_provider_call() {
     let dir = tempfile::tempdir().unwrap();
     for action in [
@@ -197,8 +224,8 @@ fn plan_actions_are_refused_before_any_provider_call() {
         vec!["--run-plan", "plan.yaml"],
         vec!["--run-ultra-plan", "ultra.yaml"],
     ] {
-        let mut extra = action.clone();
-        extra.extend(["--verify-cmd", "cargo test"]);
+        let mut extra = vec!["--verify-cmd", "cargo test"];
+        extra.extend(action.clone());
         assert!(
             no_preset_config(dir.path(), &extra).is_err(),
             "action should be refused: {action:?}"

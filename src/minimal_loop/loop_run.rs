@@ -1358,7 +1358,7 @@ fn run_session_planned(
                     &options,
                     &mut time_sinks,
                     |pre_terminal| {
-                        verify_completion_contract_with_enforcement(
+                        stage_wall_clock::verify_completion_contract_with_enforcement(
                             &config.workspace_root,
                             config.eval_events_path.as_deref(),
                             contract,
@@ -1373,6 +1373,7 @@ fn run_session_planned(
                             options.dependency_setup_authority,
                             config.offline,
                             &options,
+                            super::declared_verify::visible_commands(config, &options),
                             pre_terminal,
                         )
                     },
@@ -3301,6 +3302,7 @@ fn verify_completion_contract_with_enforcement(
         setup_authority,
         offline,
         options,
+        None,
         pre_terminal,
     )
 }

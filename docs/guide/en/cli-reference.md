@@ -113,6 +113,14 @@ public set.
 | `--recovery-plan-auto-runs` | `<0..20>` integer | `0` | Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value). | [Plan YAML](plan-yaml.md) |
 | `--verify-cmd` | `<COMMAND>` (repeatable) | none | Declare verification command(s) to run (repeatable); passing shows only that the given command(s) passed on the final tree and does not vouch for how strong the command is. | [Presets](configuration.md#presets) |
 
+`--verify-cmd` (repeatable) and the preset `verify_commands` key declare
+commands normalized at startup. Passing shows only that those commands passed
+on the final tree; arbitrary commands are trusted as approved. Each command has
+a 120 s limit and runs through the existing verifier environment and sandbox;
+with `--sandbox auto` and no OS backend available they run unconfined. Explicit
+non-generic profiles, fix/investigate, plan/resume actions, and REPL `/profile`
+are refused while a declaration is active.
+
 ### Workspace and State
 
 | Flag | Argument | Default when omitted | Description | Related |
