@@ -1218,7 +1218,7 @@ mod issue1516_tests {
         let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
             .expect("wizard runs");
         stop.store(true, Ordering::SeqCst);
-        let _ = handle.join();
+        handle.join().expect("mock server thread");
         assert!(!exit);
         assert!(
             terminal.out.contains(
@@ -1276,7 +1276,7 @@ mod issue1516_tests {
         let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
             .expect("wizard runs");
         stop.store(true, Ordering::SeqCst);
-        let _ = handle.join();
+        handle.join().expect("mock server thread");
         assert!(exit);
         assert!(terminal.out.contains("already exists"), "{}", terminal.out);
         assert!(

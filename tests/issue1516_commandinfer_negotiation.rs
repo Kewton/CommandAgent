@@ -108,8 +108,11 @@ impl MockServer {
 impl Drop for MockServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+            && !std::thread::panicking()
+        {
+            panic!("mock server thread panicked");
         }
     }
 }
