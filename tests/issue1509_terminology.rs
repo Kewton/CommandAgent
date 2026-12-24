@@ -78,6 +78,44 @@ fn readmes_introduce_the_four_concept_model() {
 }
 
 #[test]
+fn readmes_state_direct_commands_run_without_the_confirmation_card() {
+    let english = flat_whitespace(&read_repo_file("README.md"));
+    assert!(
+        english.contains("Direct commands such as `--prompt` run without this card."),
+        "README.md must say direct commands run without the Gate 1 card"
+    );
+    assert!(
+        !english.contains("Every **Run**")
+            && !english.contains("goes through four standard concepts"),
+        "README.md must not claim every Run goes through the four concepts"
+    );
+
+    let japanese = flat_whitespace(&read_repo_file("README.ja.md"));
+    assert!(
+        japanese.contains("`--prompt` などの直接コマンドはこのカードなしで実行されます。"),
+        "README.ja.md must say direct commands run without the Gate 1 card"
+    );
+    assert!(
+        !japanese.contains("すべての **Run**")
+            && !japanese.contains("4 つの標準的な概念を通ります"),
+        "README.ja.md must not claim every Run goes through the four concepts"
+    );
+
+    let crosswalk = flat_whitespace(&read_repo_file("docs/README.md"));
+    assert!(
+        crosswalk.contains(
+            "The confirmation card before a REPL or GUI Run; direct commands such as `--prompt` run without it."
+        ),
+        "docs/README.md Gate 1 row must limit the card to REPL and GUI Runs"
+    );
+    let entry = flat_whitespace(&read_repo_file("docs/user/getting-started-cli.md"));
+    assert!(
+        entry.contains("direct commands such as `--prompt` run without this card"),
+        "getting-started-cli.md must state that direct commands skip the card"
+    );
+}
+
+#[test]
 fn entry_docs_explain_the_standard_concepts_consistently() {
     for (path, markers) in [
         (
@@ -129,7 +167,7 @@ fn docs_index_carries_the_internal_to_user_facing_crosswalk() {
     for marker in [
         "## Terminology crosswalk",
         "**Approval** (Pre-flight Approval), **Stack Template**, **Verification Status**, and **Admin Policy**",
-        "**Stack Template** is the 4-concept name covering a **Stack Preset** (`profile`) and a **Pinned Rule Pack** (`pack`).",
+        "**Stack Template** is the 4-concept name covering a **Stack Preset** (`profile`) and an optional **Pinned Rule Pack** (`pack`).",
         "| `Gate 1` | Pre-flight Approval |",
         "| `Trial` (GUI) / `Run` (CLI) | Run |",
         "| `assurance` | Verification Status / Level |",
@@ -147,7 +185,7 @@ fn docs_index_carries_the_internal_to_user_facing_crosswalk() {
     for marker in [
         "`ConfirmationIdentity` / `card_hash` keep the internal name",
         "the JSON key stays `assurance`",
-        "the JSON key stays `run_budget`",
+        "The JSON key stays `run_budget`",
         "/try/",
         "`トライアル`",
     ] {

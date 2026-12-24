@@ -52,11 +52,12 @@ The four principles on Overview are behavior, not marketing health indicators:
 
 In the standard terms used across these docs, a **Stack Template** combines a
 **Stack Preset** (`profile`), which selects task guidance and the minimum check
-floor, with a **Pinned Rule Pack** (`pack`), which adds exact-version/hash-pinned
-knowledge. **Verification Status** (`assurance`) is earned from checks and
-evidence rather than configuration, and **Admin Policy** covers the
-operator-owned boundaries: the Admin Policy Directory (`operator root`),
-Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`).
+floor, with an optional **Pinned Rule Pack** (`pack`), which adds
+exact-version/hash-pinned knowledge. **Verification Status** (`assurance`) is
+earned from checks and evidence rather than configuration, and **Admin Policy**
+covers optional operator-owned boundaries: the Admin Policy Directory
+(`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools
+(`profile tools`).
 
 ## Goal to verified result
 

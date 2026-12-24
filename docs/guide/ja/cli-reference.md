@@ -105,7 +105,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--intent` | `<create\|fix\|investigate>` | ゴールから推論 | ゴールに基づく解決ではなく intent を固定します。 | [例](#例) |
 | `--request-pattern` | `<off\|jev>` | オフ | direct の `--prompt` の依頼を TypeSafe jev（鍵は JEV_API_KEY）で判定し、依頼の進め方の案内を足します。既定はオフです。 | [設定](configuration.md#トップレベルキー) |
 | `--origin` | `<PATH>` | なし | `--workflow` に、既存の失敗した origin run のワークスペースを渡します。 | [例](#例) |
-| `--profile` | `<PROFILE>` | 推論後に `generic` | スタックプリセット（Stack Preset、profile）または外部 draft ID を明示します。外部 ID には `profiles/<id>/manifest.toml` を宣言する extension root が必要です。 | [プロファイル推論](slash-commands.md#プロファイル推論) |
+| `--profile` | `<PROFILE>` | 推論後に `generic` | スタックプリセット（Stack Preset、profile）として、組み込み profile または外部 draft ID を選びます。外部 ID には `profiles/<id>/manifest.toml` を宣言する extension root が必要です。 | [プロファイル推論](slash-commands.md#プロファイル推論) |
 | `--style` | `<STYLE>` | `default` | plan の表示／生成スタイルを渡します。 | [インラインフラグ](slash-commands.md#インラインフラグ) |
 | `--recovery-plan-auto-runs` | `<0..20>` 整数 | `0` | 直接 action、対応する REPL command、resume の UltraPlan 実行失敗後、検証済み Recovery Plan を最大この回数だけ実行します。初回実行は含まず、Plan 総実行数は最大 `1 + N`、`0` は手動 Recovery を維持します。 | [Plan YAML](plan-yaml.md) |
 

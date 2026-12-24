@@ -18,15 +18,15 @@ routing を含む）、Gemini、OpenAI、Anthropic を利用しながら、実�
 
 ## 主要な用語
 
-すべての **Run**（ゴールから検証済みの結果または正直な失敗までの
-`commandagent` の実行 1 回）は、4 つの標準的な概念を通ります。
+CommandAgent は 4 つの標準的な概念で整理されています。**Run** は
+`commandagent` の実行 1 回で、結果は実際に確かめた範囲を報告します。
 
 | 概念 | 1 行の意味 |
 | --- | --- |
-| **承認（Approval）** | 実行前承認（Pre-flight Approval、Gate 1 確認カード）が依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。 |
-| **スタックテンプレート（Stack Template）** | スタックプリセット（Stack Preset、`profile`）がタスク種別のガイダンスと最低限のチェックを供給し、固定ルールパック（Pinned Rule Pack、`pack`）が版とハッシュで固定された検証知識を追加します。 |
+| **承認（Approval）** | REPL と GUI では、実行前承認（Pre-flight Approval、Gate 1 確認カード）が依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。`--prompt` などの直接コマンドはこのカードなしで実行されます。 |
+| **スタックテンプレート（Stack Template）** | スタックプリセット（Stack Preset、`profile`）がタスク種別（`generic`、`nextjs`、`python-cli`、`data`）のガイダンスと最低限のチェックを供給し、任意の固定ルールパック（Pinned Rule Pack、`pack`）が版とハッシュで固定された検証知識を追加します。 |
 | **検証ステータス（Verification Status）** | Run が実際に獲得した、証拠に裏付けられた水準（`assurance`。例: `static`、`partial`、`full`）。最終判定とは別に報告されます。 |
-| **管理ポリシー（Admin Policy）** | Run に対する運用者所有の境界: 管理ポリシーディレクトリ（Admin Policy Directory、`operator root`）、費用上限（Spend Cap、`run budget`）、固定カスタムツール（Pinned Custom Tools、`profile tools`）。 |
+| **管理ポリシー（Admin Policy）** | Run に対する任意の運用者所有の境界: 管理ポリシーディレクトリ（Admin Policy Directory、`operator root`）、費用上限（Spend Cap、`run budget`）、固定カスタムツール（Pinned Custom Tools、`profile tools`）。 |
 
 CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードは既定で英語で表示され、
 `ja*` ロケール（`LANG=ja_JP.UTF-8`）、`--lang ja`、またはトップレベルの

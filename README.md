@@ -18,15 +18,15 @@ break a larger goal into phases and repair failures along the way.
 
 ## Key concepts
 
-Every **Run** — one `commandagent` execution from goal to verified result or
-honest failure — goes through four standard concepts:
+CommandAgent is organized around four standard concepts. A **Run** is one
+`commandagent` execution; its result reports what was actually verified.
 
 | Concept | One-line meaning |
 | --- | --- |
-| **Approval** | Pre-flight Approval (the Gate 1 confirmation card) fixes the request, write boundary, models, and required checks; nothing runs until you confirm it. |
-| **Stack Template** | A Stack Preset (`profile`) supplies task guidance and the minimum checks for the task family, and a Pinned Rule Pack (`pack`) adds verification knowledge pinned by exact version and hash. |
+| **Approval** | In the REPL and the GUI, Pre-flight Approval (the Gate 1 confirmation card) fixes the request, write boundary, models, and required checks; nothing runs until you confirm it. Direct commands such as `--prompt` run without this card. |
+| **Stack Template** | A Stack Preset (`profile`) supplies task guidance and the minimum checks for the task family (`generic`, `nextjs`, `python-cli`, or `data`), and an optional Pinned Rule Pack (`pack`) adds verification knowledge pinned by exact version and hash. |
 | **Verification Status** | The evidence-backed level (`assurance`) a Run actually earned, such as `static`, `partial`, or `full`; it is reported separately from the final verdict. |
-| **Admin Policy** | Operator-owned boundaries for a Run: the Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
+| **Admin Policy** | Optional operator-owned boundaries for a Run: the Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
 
 CLI Pre-flight Approval (Gate 1) confirmation cards default to English and
 render in Japanese under a `ja*` locale (`LANG=ja_JP.UTF-8`), with `--lang ja`,

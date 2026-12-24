@@ -14,14 +14,16 @@ Learning path:
 [Configuration](../guide/en/configuration.md)
 
 This is the shortest path from a new checkout to one inspectable CommandAgent
-**Run** (one execution from goal to verified result or honest failure).
-CommandAgent is organized around four standard concepts: **Approval**
-(Pre-flight Approval, shown as the Gate 1 card), **Stack Template** (a Stack
-Preset `profile` plus an optional Pinned Rule Pack `pack`), **Verification
-Status** (the evidence-backed `assurance` level), and **Admin Policy** (Admin
-Policy Directory `operator root`, Spend Cap `run budget`, Pinned Custom Tools
-`profile tools`). Use this page for the terminal product. GUI operators should
-instead begin with [Getting started with the GUI](getting-started-gui.md).
+**Run**: one `commandagent` execution whose result reports what was actually
+verified. CommandAgent is organized around four standard concepts: **Approval**
+(in the REPL and the GUI, Pre-flight Approval is the Gate 1 confirmation card;
+direct commands such as `--prompt` run without this card), **Stack Template**
+(a Stack Preset `profile` plus an optional Pinned Rule Pack `pack`),
+**Verification Status** (the evidence-backed `assurance` level), and **Admin
+Policy** (optional operator-owned boundaries: Admin Policy Directory
+`operator root`, Spend Cap `run budget`, Pinned Custom Tools `profile tools`).
+Use this page for the terminal product. GUI operators should instead begin
+with [Getting started with the GUI](getting-started-gui.md).
 
 ## 1. Install or prepare the checkout
 
@@ -162,12 +164,12 @@ in [first-loop — pack A/B](first-loop.md#2-packを1パラメータだけ変え
 
 | Term | Meaning |
 | --- | --- |
-| Run | One `commandagent` execution from goal to verified result or honest failure. The GUI delegates the same Run (`/try/` routes, `トライアル` label). |
-| Approval (Pre-flight Approval) | The confirmation step before a Run; its card is the Gate 1 card, fixing the exact goal, identity, write boundary, and required checks. |
+| Run | One `commandagent` execution; its result reports what was actually verified. The GUI delegates the same Run (`/try/` routes, `トライアル` label). |
+| Approval (Pre-flight Approval) | In the REPL and the GUI, the confirmation step before a Run: its card is the Gate 1 card, fixing the exact goal, identity, write boundary, and required checks. Direct commands such as `--prompt` run without this card. |
 | Stack Template | The 4-concept name for a Stack Preset (`profile`) plus an optional Pinned Rule Pack (`pack`). |
 | Verification Status / Level | The evidence-backed `assurance` earned by a Run (`static`, `partial`, `full`, with reduced or failed states such as `reduced` and `failed`); it is not interchangeable with the verdict. |
-| Admin Policy | Operator-owned boundaries for a Run: Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
-| Gate 1 | Pre-flight Approval: pre-execution confirmation of the exact goal, identity, write boundary, and required checks. |
+| Admin Policy | Optional operator-owned boundaries for a Run: Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
+| Gate 1 | Pre-flight Approval: pre-execution confirmation of the exact goal, identity, write boundary, and required checks in the REPL and the GUI. |
 | Gate 2 | Run monitoring: the delegated execution and file-backed monitoring period. It is not acceptance. |
 | Gate 3 | Verification result: terminal evidence satisfied the fixed acceptance contract. Read the verdict and Verification Status separately. |
 | Gate 4 | Failure and recovery: required evidence is missing or failed; preserve evidence and choose an explicit recovery or close action. |

@@ -627,7 +627,7 @@ pub struct Cli {
         hide_short_help = true,
         long,
         help_heading = "Planning and Verification",
-        help = "Select a Stack Preset (profile) or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
+        help = "Select a Stack Preset: a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
     )]
     pub profile: Option<String>,
     #[arg(
