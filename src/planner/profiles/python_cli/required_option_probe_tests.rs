@@ -1352,15 +1352,17 @@ print(args.folder + ":" + sys.stdin.read())
 
     assert_eq!(report.status, "pass", "{report:?}");
     let value = evidence(dir.path(), &report);
-    assert_eq!(
-        value["details"]["leftover_directories"],
-        serde_json::json!([])
+    assert!(
+        value["details"]["leftover_directories"]
+            .as_array()
+            .expect("leftover directories are recorded")
+            .is_empty()
     );
     assert_eq!(workspace_root_names(dir.path()), vec!["src".to_string()]);
 }
 
 #[test]
-fn created_non_empty_directory_is_left_and_recorded() {
+fn created_non_empty_directory_is_moved_and_recorded() {
     let dir = tempfile::tempdir().unwrap();
     stage_script(
         dir.path(),
@@ -1381,26 +1383,27 @@ print(args.folder + ":" + sys.stdin.read())
     let report = run_probe(dir.path(), "Create a CLI with a folder option");
 
     assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(workspace_root_names(dir.path()), vec!["src".to_string()]);
     let value = evidence(dir.path(), &report);
-    let leftovers = value["details"]["leftover_directories"]
+    assert_eq!(
+        value["details"]["leftover_directories"],
+        serde_json::json!([])
+    );
+    let moved = value["details"]["moved_leftover_directories"]
         .as_array()
-        .expect("leftover directories are recorded");
-    let names = leftovers
+        .expect("moved leftover directories are recorded");
+    let alpha = moved
         .iter()
-        .filter_map(|entry| entry.as_str())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"alpha"), "{names:?}");
-    assert!(names.contains(&"bravo"), "{names:?}");
+        .find(|entry| entry["name"] == "alpha")
+        .expect("alpha move is recorded");
+    let target = alpha["target"].as_str().unwrap();
+    assert!(!target.starts_with('/'), "{target}");
     assert!(
-        names.iter().all(|name| !name.contains('/')),
-        "only names are recorded: {names:?}"
+        target.starts_with(".commandagent/evidence/python-cli-leftovers/"),
+        "{target}"
     );
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("alpha/item.txt")).unwrap(),
-        "created"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("bravo/item.txt")).unwrap(),
+        std::fs::read_to_string(dir.path().join(target).join("item.txt")).unwrap(),
         "created"
     );
 }
@@ -1435,12 +1438,20 @@ print(args.folder + ":" + sys.stdin.read())
     );
     assert!(!dir.path().join("alpha/item.txt").exists());
     let value = evidence(dir.path(), &report);
-    let names = value["details"]["leftover_directories"]
+    assert!(
+        value["details"]["leftover_directories"]
+            .as_array()
+            .expect("leftover directories are recorded")
+            .is_empty()
+    );
+    let moved = value["details"]["moved_leftover_directories"]
         .as_array()
-        .expect("leftover directories are recorded")
+        .expect("moved leftover directories are recorded");
+    let names = moved
         .iter()
-        .filter_map(|entry| entry.as_str())
+        .filter_map(|entry| entry["name"].as_str())
         .collect::<Vec<_>>();
+    assert!(names.contains(&"alpha_2"), "{names:?}");
     assert!(!names.contains(&"alpha"), "{names:?}");
 }
 
@@ -1482,4 +1493,167 @@ print(args.link + ":" + sys.stdin.read())
         value["details"]["leftover_directories"],
         serde_json::json!([])
     );
+    assert_eq!(
+        value["details"]["moved_leftover_directories"],
+        serde_json::json!([])
+    );
+    let leftovers = crate::runtime_paths::evidence_dir(dir.path()).join("python-cli-leftovers");
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert!(
+            std::fs::symlink_metadata(leftovers.join(name)).is_err(),
+            "{name} link must not be moved"
+        );
+    }
+}
+
+#[test]
+fn created_non_empty_directories_do_not_break_workspace_pytest() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--module", required=True)
+args = parser.parse_args()
+os.makedirs(os.path.join(args.module, "tests"), exist_ok=True)
+with open(os.path.join(args.module, "main.py"), "w", encoding="utf-8") as handle:
+    handle.write("print('module')\n")
+with open(os.path.join(args.module, "tests", "test_main.py"), "w", encoding="utf-8") as handle:
+    handle.write("def test_module():\n    assert True\n")
+print(args.module + ":" + sys.stdin.read())
+"#,
+    );
+    std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/test_workspace.py"),
+        "def test_workspace():\n    assert True\n",
+    )
+    .unwrap();
+    let before = workspace_pytest_result(dir.path());
+
+    let report = run_probe(dir.path(), "Create a CLI that writes a module folder");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert!(
+            std::fs::symlink_metadata(dir.path().join(name)).is_err(),
+            "{name} must be moved out of the workspace"
+        );
+    }
+    if let Some((code, text)) = before
+        && code == Some(0)
+        && text.contains("1 passed")
+    {
+        let after = workspace_pytest_result(dir.path()).expect("pytest rerun");
+        assert_eq!(after.0, Some(0), "{}", after.1);
+        assert!(after.1.contains("1 passed"), "{}", after.1);
+    }
+}
+
+#[test]
+fn leftover_directory_collision_gets_number_and_preserves_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+with open(os.path.join(args.folder, "item.txt"), "w", encoding="utf-8") as handle:
+    handle.write("created")
+print(args.folder + ":" + sys.stdin.read())
+"#,
+    );
+    let leftovers = crate::runtime_paths::evidence_dir(dir.path()).join("python-cli-leftovers");
+    std::fs::create_dir_all(leftovers.join("alpha")).unwrap();
+    std::fs::write(leftovers.join("alpha/keep.txt"), "keep me").unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI with a folder option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(leftovers.join("alpha/keep.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(!leftovers.join("alpha/item.txt").exists());
+    let value = evidence(dir.path(), &report);
+    let moved = value["details"]["moved_leftover_directories"]
+        .as_array()
+        .expect("moved leftover directories are recorded");
+    let alpha = moved
+        .iter()
+        .find(|entry| entry["name"] == "alpha")
+        .expect("alpha move is recorded");
+    let target = alpha["target"].as_str().unwrap();
+    assert!(target.ends_with("python-cli-leftovers/alpha_2"), "{target}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(target).join("item.txt")).unwrap(),
+        "created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn early_error_path_moves_created_non_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+if "--help" in sys.argv:
+    print("usage: main.py [-h] --folder FOLDER")
+    raise SystemExit(0)
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+with open(os.path.join(args.folder, "item.txt"), "w", encoding="utf-8") as handle:
+    handle.write("created")
+os.makedirs(".venv/bin", exist_ok=True)
+with open(".venv/bin/python", "w", encoding="utf-8") as handle:
+    handle.write("not executable\n")
+print(args.folder + ":" + sys.stdin.read())
+"#,
+    );
+
+    let result = PythonCliProfile.behavior_probe(
+        dir.path(),
+        "Create a CLI with a folder option",
+        &[],
+        false,
+    );
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(std::fs::symlink_metadata(dir.path().join("alpha_probe_0")).is_err());
+    let moved = crate::runtime_paths::evidence_dir(dir.path())
+        .join("python-cli-leftovers")
+        .join("alpha_probe_0");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("item.txt")).unwrap(),
+        "created"
+    );
+}
+
+fn workspace_pytest_result(dir: &Path) -> Option<(Option<i32>, String)> {
+    let output = std::process::Command::new("python3")
+        .args(["-m", "pytest", "-q", "-p", "no:cacheprovider"])
+        .current_dir(dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some((output.status.code(), text))
 }

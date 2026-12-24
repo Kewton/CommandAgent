@@ -13,8 +13,10 @@
 //! required mutually exclusive groups that are reported partial, and a CLI
 //! that writes `X.txt` from `--output X` leaving that file (not cleaned, by
 //! design), and a directory the CLI created and filled from a passed value
-//! being left in place (only empty created directories are removed; leftover
-//! names are recorded in evidence). Two known limits: in the legacy `--pattern` entry a
+//! being moved into the evidence dir (`python-cli-leftovers/`, never deleted;
+//! a collision gets a numbered name, and moved names/targets are recorded in
+//! evidence; if the move fails it stays in place and is recorded). Two known
+//! limits: in the legacy `--pattern` entry a
 //! positional file declared inside `add_argument_group` (not listed under
 //! `positional arguments:`) is not passed, so the run reports partial (not
 //! checked) even if the CLI ignores `--pattern`; and a parenthesized word
@@ -28,7 +30,9 @@ use serde_json::json;
 
 use super::argv_probe::INVALID_OPTION;
 use super::help_binding;
-use super::required_option_values::{self, Derivation, DerivedValues, RequiredArgDecl, ValueKind};
+use super::required_option_values::{
+    self, CleanupOutcome, Derivation, DerivedValues, RequiredArgDecl, ValueKind,
+};
 use super::{CliRun, run_cli, write_behavior_report};
 use crate::planner::profile::ProfileBehaviorProbeReport;
 
@@ -63,7 +67,7 @@ pub(super) fn probe(
             entrypoint,
             &parsed.declarations,
             "mutually_exclusive_group",
-            Vec::new(),
+            CleanupOutcome::default(),
         )?));
     }
     let declarations = parsed.declarations;
@@ -80,13 +84,13 @@ pub(super) fn probe(
     )? {
         Derivation::Ready(derived) => derived,
         Derivation::NotChecked(reason) => {
-            let leftover_directories = cleanup.cleanup_created();
+            let outcome = cleanup.cleanup_created();
             return Ok(Some(write_not_checked_report(
                 root,
                 entrypoint,
                 &declarations,
                 &reason,
-                leftover_directories,
+                outcome,
             )?));
         }
     };
@@ -98,8 +102,13 @@ fn write_not_checked_report(
     entrypoint: &Path,
     declarations: &[RequiredArgDecl],
     reason: &str,
-    leftover_directories: Vec<String>,
+    outcome: CleanupOutcome,
 ) -> anyhow::Result<ProfileBehaviorProbeReport> {
+    let CleanupOutcome {
+        leftover_directories,
+        moved_leftover_directories,
+    } = outcome;
+    let moved_leftover_directories = moved_leftover_json(&moved_leftover_directories);
     let details = json!({
         "mode": MODE,
         "entrypoint": entrypoint.to_string_lossy(),
@@ -107,6 +116,7 @@ fn write_not_checked_report(
         "required_options": option_names(declarations),
         "required_positionals": positional_names(declarations),
         "leftover_directories": leftover_directories,
+        "moved_leftover_directories": moved_leftover_directories,
     });
     write_behavior_report(
         root,
@@ -144,7 +154,12 @@ fn run_checks(
     let mut unknown_args = derived.argv(false, false);
     unknown_args.push(INVALID_OPTION.to_string());
     let unknown = run_argv(root, entrypoint, &unknown_args, derived.stdin(false))?;
-    let leftover_directories = cleanup.cleanup_created();
+    let outcome = cleanup.cleanup_created();
+    let CleanupOutcome {
+        leftover_directories,
+        moved_leftover_directories,
+    } = outcome;
+    let moved_leftover_directories = moved_leftover_json(&moved_leftover_directories);
 
     let mut reasons = Vec::new();
     if first.exit_code != Some(0) {
@@ -237,6 +252,7 @@ fn run_checks(
         "changed_by_input": first.stdout != second.stdout,
         "changed_by_value": first.stdout != third.stdout,
         "leftover_directories": leftover_directories,
+        "moved_leftover_directories": moved_leftover_directories,
     });
     if reasons.is_empty() {
         Ok(Some(write_behavior_report(
@@ -253,6 +269,13 @@ fn run_checks(
             Some(details),
         )?))
     }
+}
+
+fn moved_leftover_json(entries: &[(String, String)]) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .map(|(name, target)| json!({"name": name, "target": target}))
+        .collect()
 }
 
 fn required_option_names(derived: &DerivedValues) -> Vec<String> {

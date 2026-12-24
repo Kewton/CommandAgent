@@ -158,6 +158,12 @@ pub(super) enum Derivation {
     NotChecked(String),
 }
 
+#[derive(Default)]
+pub(super) struct CleanupOutcome {
+    pub(super) leftover_directories: Vec<String>,
+    pub(super) moved_leftover_directories: Vec<(String, String)>,
+}
+
 pub(super) struct ProbeWorkspaceCleanup {
     root: PathBuf,
     observed: BTreeMap<String, bool>,
@@ -188,11 +194,11 @@ impl ProbeWorkspaceCleanup {
             self.observed.insert(value.to_string(), exists);
         }
     }
-    pub(super) fn cleanup_created(&mut self) -> Vec<String> {
+    pub(super) fn cleanup_created(&mut self) -> CleanupOutcome {
         let words = std::mem::take(&mut self.cleanup_words);
-        let mut leftover = Vec::new();
+        let mut outcome = CleanupOutcome::default();
         for word in words {
-            if self.observed.get(&word) != Some(&false) {
+            if !is_simple_workspace_name(&word) || self.observed.get(&word) != Some(&false) {
                 continue;
             }
             let path = self.root.join(&word);
@@ -200,16 +206,48 @@ impl ProbeWorkspaceCleanup {
                 continue;
             };
             if metadata.is_dir() {
-                if std::fs::remove_dir(&path).is_err() {
-                    leftover.push(word);
+                if std::fs::remove_dir(&path).is_ok() {
+                    continue;
+                }
+                let Ok(rechecked) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !rechecked.is_dir() {
+                    continue;
+                }
+                let leftovers_dir =
+                    crate::runtime_paths::evidence_dir(&self.root).join("python-cli-leftovers");
+                if std::fs::create_dir_all(&leftovers_dir).is_err() {
+                    outcome.leftover_directories.push(word);
+                    continue;
+                }
+                let target = unique_leftover_target(&leftovers_dir, &word);
+                if std::fs::rename(&path, &target).is_ok() {
+                    let target = display_path(&self.root, &target);
+                    outcome.moved_leftover_directories.push((word, target));
+                } else {
+                    outcome.leftover_directories.push(word);
                 }
             } else {
                 let _ = std::fs::remove_file(&path);
             }
         }
-        leftover.sort();
-        leftover
+        outcome.leftover_directories.sort();
+        outcome
+            .moved_leftover_directories
+            .sort_by(|left, right| left.0.cmp(&right.0));
+        outcome
     }
+}
+
+fn unique_leftover_target(dir: &Path, name: &str) -> PathBuf {
+    let mut candidate = dir.join(name);
+    let mut suffix = 2usize;
+    while std::fs::symlink_metadata(&candidate).is_ok() {
+        candidate = dir.join(format!("{name}_{suffix}"));
+        suffix += 1;
+    }
+    candidate
 }
 
 impl Drop for ProbeWorkspaceCleanup {
