@@ -1121,6 +1121,30 @@ mod issue1516_tests {
         }
     }
 
+    fn read_mock_request(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_nonblocking(false)
+            .expect("mock stream blocking mode");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            match stream.read(&mut buffer) {
+                Ok(0) => panic!(
+                    "mock received EOF before request headers: {:?}",
+                    String::from_utf8_lossy(&bytes)
+                ),
+                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("mock request read failed: {error}"),
+            }
+        }
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
     fn serve_models(body: String) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().expect("mock address").port();
@@ -1131,9 +1155,14 @@ mod issue1516_tests {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                        let mut buffer = [0_u8; 4096];
-                        let _ = stream.read(&mut buffer);
+                        stream
+                            .set_nonblocking(false)
+                            .expect("mock stream blocking mode");
+                        let request = read_mock_request(&mut stream);
+                        assert!(
+                            request.starts_with("GET /v1/models "),
+                            "unexpected mock request: {request:?}"
+                        );
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()

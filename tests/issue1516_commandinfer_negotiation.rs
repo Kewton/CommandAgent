@@ -64,13 +64,15 @@ impl MockServer {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("mock stream blocking mode");
                         let request = read_request(&mut stream);
-                        if !request.is_empty() {
-                            requests_thread
-                                .lock()
-                                .expect("requests lock")
-                                .push(request.clone());
-                        }
+                        assert!(!request.is_empty(), "mock received an empty request");
+                        requests_thread
+                            .lock()
+                            .expect("requests lock")
+                            .push(request.clone());
                         let (status, body) = responder(&request);
                         let response = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -113,7 +115,10 @@ impl Drop for MockServer {
 }
 
 fn read_request(stream: &mut std::net::TcpStream) -> String {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    stream
+        .set_nonblocking(false)
+        .expect("mock stream blocking mode");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut bytes = Vec::new();
     let mut buffer = [0_u8; 8192];
     let header_end = loop {
@@ -121,8 +126,13 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
             break position + 4;
         }
         match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => return String::from_utf8_lossy(&bytes).to_string(),
+            Ok(0) => panic!(
+                "mock received EOF before request headers: {:?}",
+                String::from_utf8_lossy(&bytes)
+            ),
             Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("mock request header read failed: {error}"),
         }
     };
     let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
@@ -137,11 +147,45 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
     let total = header_end + content_length;
     while bytes.len() < total {
         match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => panic!(
+                "mock received EOF before complete request body: expected {total} bytes, got {}",
+                bytes.len()
+            ),
             Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("mock request body read failed: {error}"),
         }
     }
     String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[test]
+fn mock_server_waits_for_a_delayed_request() {
+    let models = models_body("delayed-model", None);
+    let server = MockServer::start_responder(move |request| {
+        if request.starts_with("GET /v1/models ") {
+            ("200 OK", models.clone())
+        } else {
+            ("404 Not Found", "{}".to_string())
+        }
+    });
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect to mock");
+    std::thread::sleep(Duration::from_millis(200));
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write delayed request");
+    stream.flush().expect("flush delayed request");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read mock response");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.contains("delayed-model"), "{response}");
+    assert!(!response.contains("404 Not Found"), "{response}");
 }
 
 fn stub_empty_local() -> MockServer {
