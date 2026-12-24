@@ -215,9 +215,13 @@ impl ProbeWorkspaceCleanup {
                 if !rechecked.is_dir() {
                     continue;
                 }
-                let leftovers_dir =
-                    crate::runtime_paths::evidence_dir(&self.root).join("python-cli-leftovers");
-                if std::fs::create_dir_all(&leftovers_dir).is_err() {
+                let evidence_dir = crate::runtime_paths::evidence_dir(&self.root);
+                if !ensure_real_directory(&evidence_dir) {
+                    outcome.leftover_directories.push(word);
+                    continue;
+                }
+                let leftovers_dir = evidence_dir.join("python-cli-leftovers");
+                if !ensure_real_directory(&leftovers_dir) {
                     outcome.leftover_directories.push(word);
                     continue;
                 }
@@ -237,6 +241,20 @@ impl ProbeWorkspaceCleanup {
             .moved_leftover_directories
             .sort_by(|left, right| left.0.cmp(&right.0));
         outcome
+    }
+}
+
+fn ensure_real_directory(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(_) => {
+            if std::fs::create_dir_all(path).is_err() {
+                return false;
+            }
+            std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+        }
     }
 }
 

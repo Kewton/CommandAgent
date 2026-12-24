@@ -1644,16 +1644,115 @@ print(args.folder + ":" + sys.stdin.read())
 }
 
 fn workspace_pytest_result(dir: &Path) -> Option<(Option<i32>, String)> {
-    let output = std::process::Command::new("python3")
-        .args(["-m", "pytest", "-q", "-p", "no:cacheprovider"])
-        .current_dir(dir)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .ok()?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let run = super::run_cli(
+        dir,
+        Path::new("-m"),
+        &["pytest", "-q", "-p", "no:cacheprovider"],
+        "",
+    )
+    .ok()?;
+    let text = format!("{}{}", run.stdout, run.stderr);
+    Some((run.exit_code, text))
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_leftovers_directory_is_not_used_for_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+with open(os.path.join(args.folder, "item.txt"), "w", encoding="utf-8") as handle:
+    handle.write("created")
+print(args.folder + ":" + sys.stdin.read())
+"#,
     );
-    Some((output.status.code(), text))
+    let evidence_dir = crate::runtime_paths::evidence_dir(dir.path());
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let target = dir.path().join("symlink-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, evidence_dir.join("python-cli-leftovers")).unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI with a folder option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name).join("item.txt")).unwrap(),
+            "created"
+        );
+        assert!(std::fs::symlink_metadata(target.join(name)).is_err());
+    }
+    let value = evidence(dir.path(), &report);
+    let leftovers = value["details"]["leftover_directories"]
+        .as_array()
+        .expect("leftover directories are recorded")
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .collect::<Vec<_>>();
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert!(leftovers.contains(&name), "{leftovers:?}");
+    }
+    assert_eq!(
+        value["details"]["moved_leftover_directories"],
+        serde_json::json!([])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_evidence_directory_is_not_used_for_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+with open(os.path.join(args.folder, "item.txt"), "w", encoding="utf-8") as handle:
+    handle.write("created")
+print(args.folder + ":" + sys.stdin.read())
+"#,
+    );
+    let evidence_dir = crate::runtime_paths::evidence_dir(dir.path());
+    std::fs::create_dir_all(evidence_dir.parent().unwrap()).unwrap();
+    let target = dir.path().join("symlink-evidence-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &evidence_dir).unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI with a folder option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name).join("item.txt")).unwrap(),
+            "created"
+        );
+        assert!(std::fs::symlink_metadata(target.join(name)).is_err());
+    }
+    let value = evidence(dir.path(), &report);
+    let leftovers = value["details"]["leftover_directories"]
+        .as_array()
+        .expect("leftover directories are recorded")
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .collect::<Vec<_>>();
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert!(leftovers.contains(&name), "{leftovers:?}");
+    }
+    assert_eq!(
+        value["details"]["moved_leftover_directories"],
+        serde_json::json!([])
+    );
 }
