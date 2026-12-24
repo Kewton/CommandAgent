@@ -92,7 +92,7 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
-mod workspace_progress;
+pub(crate) mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
 #[path = "loop_run/state.rs"]
