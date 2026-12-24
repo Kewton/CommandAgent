@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::cli::Cli;
 
-use super::{PresetConfig, parse_u64_value, sourced};
+use super::{PresetConfig, declared_verify, parse_u64_value, sourced};
 
 /// The cap assumed when no flag, environment value, or preset declares one.
 pub const DEFAULT_STEP_WALL_CLOCK_CAP_SECS: u64 = 15 * 60;
@@ -117,6 +117,12 @@ pub(super) fn parse_step_cap(
     value: &str,
     source: &str,
 ) -> anyhow::Result<bool> {
+    if key.ends_with(".verify_commands") {
+        preset.declared_verify = Some(declared_verify::parse_preset_commands(
+            path, line_no, key, value,
+        )?);
+        return Ok(true);
+    }
     if !key.ends_with(".step_wall_clock_cap_secs") {
         return Ok(false);
     }
@@ -155,6 +161,7 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "openrouter_provider",
     "classifier_disable_thinking",
     "compatible_reasoning_replay",
+    "verify_commands",
 ];
 
 #[cfg(test)]

@@ -1667,6 +1667,7 @@ mod tests {
                 enabled: true,
                 source: "preset:local".to_string(),
             },
+            declared_verify: Default::default(),
             run_budget: None,
         };
         let config = Config {

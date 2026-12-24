@@ -647,6 +647,15 @@ pub struct Cli {
         help = "Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value)."
     )]
     pub recovery_plan_auto_runs: u8,
+    #[arg(
+        hide_short_help = true,
+        long = "verify-cmd",
+        value_name = "COMMAND",
+        action = ArgAction::Append,
+        help_heading = "Planning and Verification",
+        help = "Declare verification command(s) to run (repeatable); passing shows only that the given command(s) passed on the final tree and does not vouch for how strong the command is."
+    )]
+    pub verify_cmd: Vec<String>,
     // Issue #1236: kept out of the public flag count (like `--completion-contract-json`)
     // so the advertised application-flag total and its bilingual references stay
     // unchanged. `N` means "stop the step on the Nth occurrence of the same

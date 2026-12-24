@@ -23,7 +23,7 @@
 [排他関係と組み合わせ](#排他関係と組み合わせ)を参照してください。
 
 Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリケーション固有の
-72 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
+73 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
@@ -108,6 +108,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--profile` | `<PROFILE>` | 推論後に `generic` | スタックプリセット（Stack Preset、profile）として、組み込み profile または外部 draft ID を選びます。外部 ID には `profiles/<id>/manifest.toml` を宣言する extension root が必要です。 | [プロファイル推論](slash-commands.md#プロファイル推論) |
 | `--style` | `<STYLE>` | `default` | plan の表示／生成スタイルを渡します。 | [インラインフラグ](slash-commands.md#インラインフラグ) |
 | `--recovery-plan-auto-runs` | `<0..20>` 整数 | `0` | 直接 action、対応する REPL command、resume の UltraPlan 実行失敗後、検証済み Recovery Plan を最大この回数だけ実行します。初回実行は含まず、Plan 総実行数は最大 `1 + N`、`0` は手動 Recovery を維持します。 | [Plan YAML](plan-yaml.md) |
+| `--verify-cmd` | `<COMMAND>`（反復指定可） | なし | 検証コマンドを宣言します。合格は指定コマンドが最終ツリーで通ったことだけを示し、そのコマンドの強さを保証しません。 | [Preset](configuration.md#preset) |
 
 ### Workspace and State
 

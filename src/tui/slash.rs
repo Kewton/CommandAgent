@@ -390,6 +390,7 @@ pub fn parse_slash(line: &str, config: &Config) -> anyhow::Result<ParsedSlash> {
     let mut profile = parsed_profile.profile;
     let mut profile_inference = None;
     if !parsed_profile.profile_explicit
+        && !config.field_sources.declared_verify.is_active()
         && let Some(inference) =
             crate::planner::profile::infer_profile(Some(&goal), &config.workspace_root)
     {
@@ -407,6 +408,33 @@ pub fn parse_slash(line: &str, config: &Config) -> anyhow::Result<ParsedSlash> {
         style_explicit: parsed_profile.style_explicit,
         goal,
     })
+}
+
+/// Refuses REPL commands that cannot carry a declared verification contract.
+pub(crate) fn declared_verify_command_refusal(line: &str, config: &Config) -> Option<String> {
+    if !config.field_sources.declared_verify.is_active() {
+        return None;
+    }
+    let words = parse_words(line);
+    let command = words.first()?.as_str();
+    match command {
+        "/plan-run" | "/run-plan" | "/run-ultra-plan" | "/resume" => Some(format!(
+            "{command} is refused while a verification declaration is set; use a create --prompt or /ultra-plan-run request"
+        )),
+        "/ultra-plan-run" => {
+            let parsed = parse_profile_style_details(&words[1..], config);
+            (parsed.profile_explicit
+                && crate::planner::profile::ProfileId::parse(&parsed.profile)
+                    != crate::planner::profile::ProfileId::Generic)
+                .then(|| {
+                    format!(
+                        "/ultra-plan-run --profile {} is refused while a verification declaration is set; use the generic profile",
+                        parsed.profile
+                    )
+                })
+        }
+        _ => None,
+    }
 }
 
 pub fn handle_command(
@@ -432,6 +460,9 @@ pub fn handle_command(
             command_name,
             &candidates,
         ));
+    }
+    if let Some(refused) = declared_verify_command_refusal(line, config) {
+        bail!("{refused}");
     }
     let parsed = parse_slash(line, config)?;
     let command =

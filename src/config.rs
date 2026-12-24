@@ -16,6 +16,7 @@ pub mod commandinfer;
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
 pub mod credentials_store;
+pub mod declared_verify;
 pub(crate) mod default_preset;
 mod env_deferral;
 pub(crate) mod lang;
@@ -477,6 +478,7 @@ pub struct ConfigFieldSources {
     /// non-streamed turn byte-identical to before.
     pub stream_timeouts: stream_timeouts::Resolved,
     pub compatible_reasoning_replay: compatible_reasoning_replay::Resolved,
+    pub declared_verify: declared_verify::Resolved,
     pub(crate) run_budget: crate::structured_budget::transport::RunBudgetSlot,
 }
 
@@ -503,6 +505,7 @@ impl Default for ConfigFieldSources {
             stream: "default".to_string(),
             stream_timeouts: stream_timeouts::Resolved::default(),
             compatible_reasoning_replay: compatible_reasoning_replay::Resolved::default(),
+            declared_verify: declared_verify::Resolved::default(),
             run_budget: None,
         }
     }
@@ -549,6 +552,7 @@ struct PresetConfig {
     stream: Option<Sourced<bool>>,
     stream_idle_timeout_secs: Option<Sourced<u64>>,
     stream_total_timeout_secs: Option<Sourced<u64>>,
+    declared_verify: Option<Vec<String>>,
     openrouter_provider: Option<Sourced<openrouter_routing::OpenRouterProviderRouting>>,
     classifier_disable_thinking: Option<Sourced<bool>>,
     compatible_reasoning_replay: Option<Sourced<bool>>,
@@ -806,6 +810,7 @@ impl Config {
         .unwrap_or_else(|| default_plan_preset_for_planner(&planner_model.value));
         let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
         let action = action_from_cli(&cli)?;
+        let mut resolved_declared_verify = declared_verify::resolve(&cli, &workspace_root)?;
         let eval_events_path = crate::eval_events::path_from_env_or_default(&workspace_root);
         let narration = resolve_from_config_file(
             if cli.quiet {
@@ -851,10 +856,16 @@ impl Config {
         });
         let profile_from_preset = preset.as_ref().and_then(|preset| preset.profile.clone());
         let profile_explicit = cli.profile.is_some() || profile_from_preset.is_some();
-        let profile_inference = if profile_explicit {
+        let inferred_profile = if profile_explicit {
             None
         } else {
             infer_profile(action_goal(&action), &workspace_root)
+        };
+        let profile_inference = if resolved_declared_verify.is_active() {
+            resolved_declared_verify.suppressed_inference = inferred_profile;
+            None
+        } else {
+            inferred_profile
         };
         let profile = cli
             .profile
@@ -878,6 +889,14 @@ impl Config {
                 profile.value,
                 profile.value
             );
+        }
+        if resolved_declared_verify.is_active() {
+            declared_verify::refuse_unsupported(
+                &action,
+                &profile.value,
+                profile_explicit,
+                cli.intent,
+            )?;
         }
         let replay = compatible_reasoning_replay::resolve(&preset, openai_compatible.is_some())?;
         let stream_timeouts = stream_timeouts::resolve(&cli, preset.as_ref());
@@ -907,6 +926,7 @@ impl Config {
             stream: stream.source.clone(),
             stream_timeouts,
             compatible_reasoning_replay: replay,
+            declared_verify: resolved_declared_verify,
             run_budget: None,
         };
         // Install the accepted config's scope so every later persistence and

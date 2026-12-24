@@ -595,6 +595,11 @@ pub(crate) fn run_with_pack_context(
             ui.reset_interrupt();
             continue;
         }
+        if let Some(refused) = crate::tui::slash::declared_verify_command_refusal(line, &config) {
+            render_and_remember(&renderer, &mut last_result, refused)?;
+            ui.reset_interrupt();
+            continue;
+        }
         if let Some(error) = resume_preflight_error(&config.workspace_root, line) {
             render_and_remember(
                 &renderer,
@@ -1141,6 +1146,11 @@ fn resume_preflight_error(root: &Path, line: &str) -> Option<anyhow::Error> {
 }
 
 fn update_profile(config: &Config, words: &[String]) -> anyhow::Result<Config> {
+    if config.field_sources.declared_verify.is_active() {
+        bail!(
+            "/profile is refused while a verification declaration is set; restart without --verify-cmd to change profiles"
+        );
+    }
     let value = single_argument(words, "/profile", "<name>")?;
     let Some(profile) = crate::planner::profile_descriptor::descriptor_for_name(value) else {
         bail!("unknown profile `{value}`; use Tab after `/profile ` to list profiles");

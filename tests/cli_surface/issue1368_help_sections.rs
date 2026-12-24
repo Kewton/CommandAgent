@@ -166,7 +166,7 @@ fn long_help_lists_every_public_flag_and_all_headings_without_the_short_note() {
     let help = rendered_help("--help");
     let rendered: BTreeSet<String> = rendered_flag_names(&help).into_iter().collect();
     let public = public_flag_names();
-    assert_eq!(public.len(), 72, "the public flag count must stay 72");
+    assert_eq!(public.len(), 73, "the public flag count must stay 73");
 
     let listed: BTreeSet<String> = rendered
         .iter()

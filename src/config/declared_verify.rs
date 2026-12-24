@@ -1,0 +1,247 @@
+//! Declared verification commands for existing repositories (Issue #1515).
+//!
+//! The declaration is recorded separately from any `CompletionContract`. It is
+//! built only from the repeatable `--verify-cmd` flag and the selected preset's
+//! `verify_commands` key at startup, and is normalized and validated there.
+
+use std::path::Path;
+
+use anyhow::{Context, bail};
+
+use crate::cli::{Cli, IntentArg};
+use crate::planner::profile::{ProfileId, ProfileInference};
+
+use super::Action;
+
+/// The resolved user-declared verification contract and where it came from.
+///
+/// An empty `commands` list is the default ("no declaration"), so every
+/// existing run keeps identical behavior, events, and Gate 1 cards.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Resolved {
+    pub commands: Vec<String>,
+    /// `flag`, `preset:<name>`, or empty when there is no declaration.
+    pub source: String,
+    /// The profile inference the declaration suppressed, when one applied.
+    pub suppressed_inference: Option<ProfileInference>,
+}
+
+impl Resolved {
+    pub fn is_active(&self) -> bool {
+        !self.commands.is_empty()
+    }
+}
+
+/// Parses one `[preset.<name>].verify_commands` value from the config line.
+///
+/// Accepts one quoted command string or a quoted-string array on one line.
+/// `${ENV}` references are expanded through the shared config expansion rule.
+pub(crate) fn parse_preset_commands(
+    path: &Path,
+    line_no: usize,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<Vec<String>> {
+    let table = format!("v = {}", value.trim())
+        .parse::<toml::Table>()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}:{} {key} expects a quoted string or an array of quoted command strings",
+                path.display(),
+                line_no
+            )
+        })?;
+    let parsed = table
+        .get("v")
+        .cloned()
+        .unwrap_or(toml::Value::Boolean(false));
+    let raw = match parsed {
+        toml::Value::String(command) => vec![command],
+        toml::Value::Array(values) => {
+            if values.is_empty() {
+                bail!(
+                    "{}:{} {key} must declare at least one verification command",
+                    path.display(),
+                    line_no
+                );
+            }
+            values
+                .into_iter()
+                .map(|entry| match entry {
+                    toml::Value::String(command) => Ok(command),
+                    _ => bail!(
+                        "{}:{} {key} expects an array of quoted command strings",
+                        path.display(),
+                        line_no
+                    ),
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+        }
+        _ => bail!(
+            "{}:{} {key} expects a quoted string or an array of quoted command strings",
+            path.display(),
+            line_no
+        ),
+    };
+    let mut commands = Vec::with_capacity(raw.len());
+    for command in raw {
+        let expanded = super::expand_env_references(&command)
+            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?;
+        commands.push(expanded);
+    }
+    Ok(commands)
+}
+
+/// Resolves the startup declaration from the CLI flag or the selected preset.
+pub(crate) fn resolve(cli: &Cli, workspace_root: &Path) -> anyhow::Result<Resolved> {
+    if !cli.verify_cmd.is_empty() {
+        return from_raw(cli.verify_cmd.clone(), "flag");
+    }
+    let Some(name) = super::default_preset::resolve_effective_preset_name(
+        workspace_root,
+        cli.preset.as_deref(),
+        cli.no_preset,
+    )?
+    else {
+        return Ok(Resolved::default());
+    };
+    let Some((owner, raw)) = resolve_preset_commands(workspace_root, &name, &mut Vec::new())?
+    else {
+        return Ok(Resolved::default());
+    };
+    from_raw(raw, &format!("preset:{owner}"))
+}
+
+fn resolve_preset_commands(
+    root: &Path,
+    name: &str,
+    chain: &mut Vec<String>,
+) -> anyhow::Result<Option<(String, Vec<String>)>> {
+    if chain.iter().any(|entry| entry == name) {
+        let mut cycle = chain.clone();
+        cycle.push(name.to_string());
+        bail!("preset inheritance cycle: {}", cycle.join(" -> "));
+    }
+    chain.push(name.to_string());
+    let mut declared = None;
+    let mut extends = None;
+    for path in super::default_preset::config_paths(root) {
+        let Some(file) = super::parse_config_file_if_present(&path, Some(name))? else {
+            continue;
+        };
+        let Some(preset) = file.presets.get(name) else {
+            continue;
+        };
+        if declared.is_none() {
+            declared = preset.declared_verify.clone();
+        }
+        if extends.is_none() {
+            extends = preset.extends.as_ref().map(|value| value.value.clone());
+        }
+        if declared.is_some() {
+            break;
+        }
+    }
+    let found = if let Some(commands) = declared {
+        Some((name.to_string(), commands))
+    } else if let Some(parent) = extends {
+        resolve_preset_commands(root, &parent, chain)?
+    } else {
+        None
+    };
+    chain.pop();
+    Ok(found)
+}
+
+fn from_raw(raw: Vec<String>, source: &str) -> anyhow::Result<Resolved> {
+    let mut commands = Vec::with_capacity(raw.len());
+    for command in raw {
+        let command = command.trim();
+        if command.is_empty() {
+            bail!("declared verification command must not be empty");
+        }
+        let normalized = crate::planner::verify::normalize_verify_command(command)
+            .map_err(|error| anyhow::anyhow!("invalid declared verification command: {error}"))?;
+        let normalized = normalized.as_str().to_string();
+        crate::planner::verify::validate_verify_command(&normalized)
+            .map_err(|error| anyhow::anyhow!("invalid declared verification command: {error}"))?;
+        refuse_command_that_runs_nothing(&normalized)?;
+        commands.push(normalized);
+    }
+    if commands.is_empty() {
+        return Ok(Resolved::default());
+    }
+    Ok(Resolved {
+        commands,
+        source: source.to_string(),
+        suppressed_inference: None,
+    })
+}
+
+/// Refuses commands whose only effect is to report success (R6/H2) at startup.
+fn refuse_command_that_runs_nothing(command: &str) -> anyhow::Result<()> {
+    let tokens: Vec<String> = command
+        .split(|character: char| character.is_whitespace() || matches!(character, ';' | '|' | '&'))
+        .map(|token| {
+            token
+                .trim_matches(|character| matches!(character, '"' | '\'' | '(' | ')'))
+                .to_string()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        bail!("declared verification command runs nothing");
+    }
+    let runs_nothing_tokens = [
+        "--collect-only",
+        "--no-run",
+        "--list",
+        "--help",
+        "--version",
+        "--passWithNoTests",
+    ];
+    if tokens
+        .iter()
+        .any(|token| runs_nothing_tokens.iter().any(|blocked| token == blocked))
+    {
+        bail!("declared verification command runs nothing: `{command}`");
+    }
+    let first = tokens[0].as_str();
+    if matches!(first, "true" | ":" | "echo" | "exit") {
+        bail!("declared verification command runs nothing: `{command}`");
+    }
+    Ok(())
+}
+
+/// Applies the startup refusals for combinations where the declaration cannot run.
+pub(crate) fn refuse_unsupported(
+    action: &Action,
+    profile: &str,
+    profile_explicit: bool,
+    intent: Option<IntentArg>,
+) -> anyhow::Result<()> {
+    if profile_explicit && ProfileId::parse(profile) != ProfileId::Generic {
+        bail!(
+            "--verify-cmd requires the generic profile; an explicit non-generic profile is refused (profile `{profile}`)"
+        );
+    }
+    if matches!(intent, Some(IntentArg::Fix) | Some(IntentArg::Investigate)) {
+        bail!("--verify-cmd supports only the create route; fix and investigate are refused");
+    }
+    match action {
+        Action::Repl | Action::Prompt(_) | Action::UltraPlanRun(_) => Ok(()),
+        Action::PlanRun(_) => bail!("--verify-cmd is not supported with --plan-run"),
+        Action::RunPlan(_) => bail!("--verify-cmd is not supported with --run-plan"),
+        Action::RunUltraPlan(_) => bail!("--verify-cmd is not supported with --run-ultra-plan"),
+        Action::PlanSteps(_) => bail!("--verify-cmd is not supported with --plan-steps"),
+        Action::UltraPlan(_) => bail!("--verify-cmd is not supported with --ultra-plan"),
+        Action::SetupInteractionProbe => {
+            bail!("--verify-cmd is not supported with --setup-interaction-probe")
+        }
+        Action::Runs(_) => bail!("--verify-cmd is not supported with --runs"),
+        Action::UxDemo => bail!("--verify-cmd is not supported with --ux-demo"),
+        Action::ModelProbe => bail!("--verify-cmd is not supported with --model-probe"),
+        Action::Doctor => bail!("--verify-cmd is not supported with --doctor"),
+        Action::Workflow(_, _) => bail!("--verify-cmd is not supported with --workflow"),
+    }
+}
