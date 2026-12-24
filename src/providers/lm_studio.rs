@@ -1473,7 +1473,13 @@ fn single_line(value: &str) -> String {
         .collect()
 }
 
-pub(crate) fn parse_models_response(body: &str) -> anyhow::Result<Vec<String>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelMetadata {
+    pub(crate) id: String,
+    pub(crate) max_model_len: Option<usize>,
+}
+
+pub(crate) fn parse_models_metadata(body: &str) -> anyhow::Result<Vec<ModelMetadata>> {
     let value: Value = serde_json::from_str(body)?;
     let data = value
         .get("data")
@@ -1481,8 +1487,25 @@ pub(crate) fn parse_models_response(body: &str) -> anyhow::Result<Vec<String>> {
         .ok_or_else(|| anyhow::anyhow!("LM Studio model response missing data array"))?;
     Ok(data
         .iter()
-        .filter_map(|model| model.get("id").and_then(Value::as_str))
-        .map(str::to_string)
+        .filter_map(|model| {
+            let id = model.get("id").and_then(Value::as_str)?;
+            let max_model_len = model
+                .get("max_model_len")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value > 0);
+            Some(ModelMetadata {
+                id: id.to_string(),
+                max_model_len,
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn parse_models_response(body: &str) -> anyhow::Result<Vec<String>> {
+    Ok(parse_models_metadata(body)?
+        .into_iter()
+        .map(|model| model.id)
         .collect())
 }
 
