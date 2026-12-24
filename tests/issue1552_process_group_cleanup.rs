@@ -53,16 +53,9 @@ fn wait_for_path(path: &Path, what: &str) {
 }
 
 fn assert_port_free(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("port {port} is still in use");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .unwrap_or_else(|error| panic!("port {port} is still in use: {error}"));
+    drop(listener);
 }
 
 fn command_leaving_listener_on_port(

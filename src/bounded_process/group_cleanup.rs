@@ -104,6 +104,7 @@ where
         is_force_cancelled,
         |_child| Ok(matches!(liveness(pgid), Some(false))),
         clock,
+        true,
     )?;
     Ok(())
 }
@@ -145,7 +146,7 @@ fn wait_for_group_gone_with_reader(pgid: i32, liveness: &LivenessReader) {
 }
 
 #[cfg(unix)]
-fn group_has_live_member(pgid: i32) -> Option<bool> {
+pub(super) fn group_has_live_member(pgid: i32) -> Option<bool> {
     #[cfg(test)]
     if let Some(reader) = TEST_LIVENESS_READER.with(|cell| cell.get()) {
         return reader(pgid);
@@ -155,38 +156,53 @@ fn group_has_live_member(pgid: i32) -> Option<bool> {
 
 /// Any non-zombie process in the group counts as live. Zombies have ended and
 /// only wait for their parents, so the unreaped zombie leader is excluded.
+/// macOS lists only the group's own pids with `proc_listpgrppids` (including
+/// the zombie leader), grows the buffer if it filled it, and checks each pid
+/// with `proc_pidinfo`.
 #[cfg(target_os = "macos")]
 fn platform_group_has_live_member(pgid: i32) -> Option<bool> {
     use std::mem::size_of;
 
-    // SAFETY: a null buffer asks only for the count.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return None;
-    }
-    let capacity = usize::try_from(count).ok()? + 64;
-    let mut pids = vec![0_i32; capacity];
-    let bytes = i32::try_from(capacity * size_of::<i32>()).ok()?;
-    // SAFETY: the buffer holds `bytes` bytes and outlives the call.
-    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    let listed = usize::try_from(listed).ok()?;
     const ZOMBIE: u32 = 5;
-    for pid in pids.iter().take(listed).copied().filter(|pid| *pid > 0) {
-        // SAFETY: an all-zero `proc_bsdinfo` is a valid value of this plain struct.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
-        // SAFETY: `info` is writable for `size` bytes and outlives the call.
-        let read = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+    const MAX_CAPACITY: usize = 1 << 20;
+    let mut capacity = 16usize;
+    loop {
+        let bytes = capacity
+            .checked_mul(size_of::<i32>())
+            .and_then(|bytes| i32::try_from(bytes).ok())?;
+        let mut pids = vec![0_i32; capacity];
+        // SAFETY: `pids` holds `bytes` bytes and outlives the call.
+        let listed = unsafe {
+            libc::proc_listpgrppids(pgid as libc::pid_t, pids.as_mut_ptr().cast(), bytes)
         };
-        if read == size
-            && info.pbi_status != ZOMBIE
-            && i32::try_from(info.pbi_pgid).ok() == Some(pgid)
-        {
-            return Some(true);
+        if listed < 0 {
+            return None;
         }
+        let count = usize::try_from(listed).ok()?;
+        if count >= capacity {
+            if capacity >= MAX_CAPACITY {
+                return None;
+            }
+            capacity = capacity.saturating_mul(2);
+            continue;
+        }
+        for pid in pids.iter().take(count).copied().filter(|pid| *pid > 0) {
+            // SAFETY: an all-zero `proc_bsdinfo` is a valid value of this plain struct.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+            // SAFETY: `info` is writable for `size` bytes and outlives the call.
+            let read = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+            };
+            if read != size {
+                return None;
+            }
+            if info.pbi_status != ZOMBIE && i32::try_from(info.pbi_pgid).ok() == Some(pgid) {
+                return Some(true);
+            }
+        }
+        return Some(false);
     }
-    Some(false)
 }
 
 /// On Linux a signal to a group whose only member is a zombie can still
