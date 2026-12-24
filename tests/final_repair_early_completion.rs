@@ -589,21 +589,42 @@ fn assert_case(id: &str, run: &Run) {
     let completes = events_named(&run.events, "final_acceptance_repair_complete");
     assert!(completes.len() as u64 <= REPAIR_MAX_ATTEMPTS, "{id}");
     // Every repair request is one counted provider turn of the same
-    // executor: no other client, critic, or budget is used. A repair turn
-    // without pending feedback is logged with `executor` scope, so count
-    // execution-provider turns after the first repair start.
-    let repair_start = run
-        .events
-        .iter()
-        .position(|event| event["event"] == "final_acceptance_repair_start")
-        .expect("a final acceptance repair start");
-    let repair_turns = run.events[repair_start..]
-        .iter()
-        .filter(|event| {
-            event["event"] == "provider_turn_duration" && event["provider"] == "execution"
-        })
-        .count();
-    assert_eq!(repair_turns + 2, run.executor_calls, "{id}: repair turns");
+    // executor: no other client, critic, or budget is used.
+    if id == "unbound-cat-then-write-1" {
+        // Without a binding and after #1551 this repair reads, then writes:
+        // the first turn carries pending feedback and the second does not.
+        let repair_start = run
+            .events
+            .iter()
+            .position(|event| event["event"] == "final_acceptance_repair_start")
+            .expect("a final acceptance repair start");
+        let turns = run.events[repair_start..]
+            .iter()
+            .filter(|event| event["event"] == "provider_turn_duration")
+            .collect::<Vec<_>>();
+        let scopes = turns
+            .iter()
+            .map(|event| event["caller_scope"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scopes,
+            vec!["repair", "executor"],
+            "{id}: repair caller scopes"
+        );
+        assert!(
+            turns.iter().all(|event| event["provider"] == "execution"),
+            "{id}: repair provider turns"
+        );
+    } else {
+        let repair_turns = run
+            .events
+            .iter()
+            .filter(|event| {
+                event["event"] == "provider_turn_duration" && event["caller_scope"] == "repair"
+            })
+            .count();
+        assert_eq!(repair_turns + 2, run.executor_calls, "{id}: repair turns");
+    }
     let passed = expected["outcome"] == "passed";
     assert_eq!(
         run.output.is_ok(),
