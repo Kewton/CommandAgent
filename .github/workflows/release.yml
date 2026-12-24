@@ -20,6 +20,12 @@ jobs:
       - name: Record Node test runtime
         run: node --version
       - uses: dtolnay/rust-toolchain@stable
+      # Some Rust tests run `python3 -m pytest`; use the same setup as the CI guardrails job.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install harness test dependencies
+        run: python3 -m pip install --disable-pip-version-check -r requirements/ci.txt
       - name: Install pinned cargo-deny
         uses: taiki-e/install-action@v2
         with:
