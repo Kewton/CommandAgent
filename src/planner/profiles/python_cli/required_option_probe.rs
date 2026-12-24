@@ -12,7 +12,13 @@
 //! not affect the input, subcommands (`{add,list}`) treated as choices,
 //! required mutually exclusive groups that are reported partial, and a CLI
 //! that writes `X.txt` from `--output X` leaving that file (not cleaned, by
-//! design).
+//! design). Two pre-existing limits stay: in the legacy `--pattern` entry a
+//! positional file declared inside `add_argument_group` (not listed under
+//! `positional arguments:`) is not passed, so the run reports partial (not
+//! checked) even if the CLI ignores `--pattern`; and a parenthesized word
+//! without `|` at the start of a usage word (hand-written `(--word WORD)`,
+//! metavar `N (MB)`) is read as an argument name and the run fails, as before
+//! this Issue.
 
 use std::path::Path;
 
