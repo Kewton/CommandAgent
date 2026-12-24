@@ -13,10 +13,11 @@ use clap::Parser;
 use commandagent::cli::Cli;
 use commandagent::config::{Config, DEFAULT_MODEL, cold_start};
 use commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui;
+use commandagent::planner::generate_step_plan;
 use commandagent::provider_call::{
     ProviderCallOutcome, ProviderCallScope, ProviderChatRequest, chat_with_cancel,
 };
-use commandagent::providers::client_from_config;
+use commandagent::providers::{ChatClient, client_from_config};
 use commandagent::state::{ConversationMessage, SessionSnapshot};
 use commandagent::tui::NOOP_UI;
 use serde_json::Value;
@@ -596,6 +597,9 @@ fn exceeds_cold_start_budget_with_typed_event() {
     assert!(!outer.contains("request failed:"), "{outer}");
     let error = format!("{err:#}");
     assert!(error.contains("cold_start_timeout_secs"), "{error}");
+    assert!(error.contains("raise cold_start_timeout_secs"), "{error}");
+    assert!(!error.contains("stage wall-clock deadline"), "{error}");
+    assert!(!error.contains("chat_timeout_secs call limit"), "{error}");
     assert!(error.contains("HTTP 503"), "{error}");
     assert!(error.contains("Hint:"), "{error}");
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
@@ -1253,6 +1257,162 @@ fn stage_deadline_guard_restores_nested_values_and_clears_on_panic() {
     }));
     assert!(outcome.is_err());
     assert!(resolved.stage_deadline().is_none());
+}
+
+#[test]
+fn exhausted_error_names_stage_deadline_limit() {
+    let server = MockServer::start_responder(|request| {
+        if request.starts_with("POST /v1/chat/completions ") {
+            MockReply::s503().retry_after(10)
+        } else {
+            MockReply::new("404 Not Found", "{}")
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &openai_compatible_preset(&server.base_url(), "cold_start_timeout_secs = 120\n"),
+    );
+    let (config, _) = config_with_events(dir.path(), &[]);
+    let guard = config
+        .field_sources
+        .cold_start
+        .enter_stage_deadline(Instant::now(), Duration::from_secs(1))
+        .expect("stage guard");
+    let started = Instant::now();
+    let outcome = run_chat_outcome(&config, || false);
+    let elapsed = started.elapsed();
+    drop(guard);
+    let err = outcome.result.unwrap_err();
+    let outer = err.to_string();
+    assert!(!outer.to_ascii_lowercase().contains("timeout"), "{outer}");
+    assert!(!outer.contains("request failed:"), "{outer}");
+    let error = format!("{err:#}");
+    assert!(error.contains("stage wall-clock deadline"), "{error}");
+    assert!(error.contains("remaining step/run time"), "{error}");
+    assert!(!error.contains("raise cold_start_timeout_secs"), "{error}");
+    assert!(!error.contains("chat_timeout_secs call limit"), "{error}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test]
+fn exhausted_error_names_call_timeout_limit() {
+    let server = MockServer::start_responder(|request| {
+        if request.starts_with("POST /v1/chat/completions ") {
+            MockReply::s503().retry_after(10)
+        } else {
+            MockReply::new("404 Not Found", "{}")
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &openai_compatible_preset(
+            &server.base_url(),
+            "cold_start_timeout_secs = 120\nchat_timeout_secs = 1\n",
+        ),
+    );
+    let (config, _) = config_with_events(dir.path(), &[]);
+    let mut client = client_from_config(&config, false).expect("client");
+    let messages = vec![ConversationMessage::user("hello")];
+    let started = Instant::now();
+    let err = client
+        .chat(&config.model, &messages, &[], false)
+        .expect_err("call timeout stops the wait");
+    let elapsed = started.elapsed();
+    let outer = err.to_string();
+    assert!(!outer.to_ascii_lowercase().contains("timeout"), "{outer}");
+    assert!(!outer.contains("request failed:"), "{outer}");
+    let error = format!("{err:#}");
+    assert!(error.contains("chat_timeout_secs call limit"), "{error}");
+    assert!(!error.contains("raise cold_start_timeout_secs"), "{error}");
+    assert!(!error.contains("stage wall-clock deadline"), "{error}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+}
+
+#[test]
+fn is_exhausted_recognizes_wrapped_typed_error_only() {
+    let direct = anyhow::Error::new(cold_start::ColdStartExhausted::new("outer", "inner"));
+    assert!(cold_start::is_exhausted(&direct));
+    let wrapped = direct.context("outer context");
+    assert!(cold_start::is_exhausted(&wrapped));
+    let twice = wrapped.context("second context");
+    assert!(cold_start::is_exhausted(&twice));
+    let other = anyhow::anyhow!("cold_start_timeout_secs ceiling reached");
+    assert!(!cold_start::is_exhausted(&other));
+    let other_wrapped = other.context("wrapped text error");
+    assert!(!cold_start::is_exhausted(&other_wrapped));
+}
+
+#[test]
+fn planner_does_not_retry_exhausted_cold_start() {
+    let server = MockServer::start_responder(|request| {
+        if request.starts_with("POST /v1/chat/completions ") {
+            MockReply::s503().retry_after(10)
+        } else {
+            MockReply::new("404 Not Found", "{}")
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &openai_compatible_preset(&server.base_url(), "cold_start_timeout_secs = 1\n"),
+    );
+    let (config, events_path) = config_with_events(dir.path(), &[]);
+    let mut planner = client_from_config(&config, true).expect("planner client");
+    let started = Instant::now();
+    let result = generate_step_plan(planner.as_mut(), "Write notes.txt.", &config);
+    let elapsed = started.elapsed();
+    assert!(result.is_err());
+    let all = events(&events_path);
+    assert_eq!(
+        named(&all, "provider_cold_start_exhausted").len(),
+        1,
+        "{all:?}"
+    );
+    assert_eq!(
+        named(&all, "provider_request").len(),
+        1,
+        "one planner request sequence only: {all:?}"
+    );
+    let posts = server
+        .requests()
+        .iter()
+        .filter(|request| request.starts_with("POST /v1/chat/completions "))
+        .count();
+    assert_eq!(posts, 2, "one provider call sequence only: {all:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test]
+fn planner_keeps_two_attempts_for_plain_503_without_cold_start() {
+    let server = MockServer::start_responder(|request| {
+        if request.starts_with("POST /v1/chat/completions ") {
+            MockReply::s503()
+        } else {
+            MockReply::new("404 Not Found", "{}")
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &openai_compatible_preset(&server.base_url(), ""),
+    );
+    let (config, events_path) = config_with_events(dir.path(), &[]);
+    assert!(!config.field_sources.cold_start.enabled());
+    let mut planner = client_from_config(&config, true).expect("planner client");
+    let result = generate_step_plan(planner.as_mut(), "Write notes.txt.", &config);
+    assert!(result.is_err());
+    let all = events(&events_path);
+    assert!(
+        named(&all, "provider_cold_start_exhausted").is_empty(),
+        "{all:?}"
+    );
+    assert_eq!(
+        named(&all, "provider_request").len(),
+        2,
+        "the planner still makes its two attempts: {all:?}"
+    );
 }
 
 #[test]

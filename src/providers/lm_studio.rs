@@ -904,19 +904,29 @@ impl LmStudioClient {
         status: Option<u16>,
         waited_secs: u64,
         ceiling_secs: u64,
+        limit: cold_start::WaitLimit,
     ) -> anyhow::Error {
         let detail = match status {
             Some(code) => format!("last response was HTTP {code}"),
             None => "the endpoint refused the connection".to_string(),
         };
         let outer = format!(
-            "{} cold start wait exhausted after {waited_secs}s: {detail}\nHint: Wait for the backend to finish warming, raise the cold-start ceiling in the preset, then run `commandagent --doctor`.",
+            "{} cold start wait exhausted after {waited_secs}s: {detail}\nHint: Wait for the backend to finish warming, then review the active limit and run `commandagent --doctor`.",
             self.kind.display_name()
         );
-        let inner = format!(
-            "cold_start_timeout_secs ceiling of {ceiling_secs}s reached for model `{model}`; raise cold_start_timeout_secs in the preset if the backend needs longer"
-        );
-        anyhow::anyhow!(inner).context(outer)
+        let inner = match limit {
+            cold_start::WaitLimit::Ceiling => format!(
+                "cold_start_timeout_secs ceiling of {ceiling_secs}s reached for model `{model}`; raise cold_start_timeout_secs in the preset if the backend needs longer"
+            ),
+            cold_start::WaitLimit::CallTimeout => format!(
+                "chat_timeout_secs call limit of {}s reached for model `{model}`; raise chat_timeout_secs in the preset if the provider call needs longer",
+                self.timeout_secs
+            ),
+            cold_start::WaitLimit::StageDeadline => format!(
+                "the stage wall-clock deadline stopped the cold-start wait for model `{model}`; the remaining step/run time ran out"
+            ),
+        };
+        anyhow::Error::new(cold_start::ColdStartExhausted::new(outer, inner))
     }
 
     fn wait_cold_start_retry(
@@ -934,14 +944,13 @@ impl LmStudioClient {
         let started = *progress.started.get_or_insert_with(Instant::now);
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(started);
-        let mut remaining = cold_start::remaining_wait(
+        let (remaining, limit) = cold_start::wait_budget(
             Duration::from_secs(configured_ceiling),
             Duration::from_secs(self.timeout_secs),
             elapsed,
+            self.cold_start.stage_deadline(),
+            now,
         );
-        if let Some(stage_deadline) = self.cold_start.stage_deadline() {
-            remaining = remaining.min(stage_deadline.saturating_duration_since(now));
-        }
         progress.attempts = progress.attempts.saturating_add(1);
         let attempt = progress.attempts;
         let waited_secs = elapsed.as_secs();
@@ -958,6 +967,7 @@ impl LmStudioClient {
                 status,
                 waited_secs,
                 configured_ceiling,
+                limit,
             ));
         }
         let requested = Duration::from_secs(

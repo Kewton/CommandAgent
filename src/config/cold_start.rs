@@ -140,12 +140,94 @@ impl Resolved {
     }
 }
 
+/// Which bound stopped a cold-start wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitLimit {
+    Ceiling,
+    CallTimeout,
+    StageDeadline,
+}
+
+#[derive(Debug)]
+struct ColdStartExhaustedInner(String);
+
+impl std::fmt::Display for ColdStartExhaustedInner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ColdStartExhaustedInner {}
+
+/// Typed cold-start exhaustion error. Its outer display carries the actionable
+/// message, and the inner cause (shown with `{:#}`) carries the limit detail.
+#[derive(Debug)]
+pub struct ColdStartExhausted {
+    outer: String,
+    inner: ColdStartExhaustedInner,
+}
+
+impl ColdStartExhausted {
+    pub fn new(outer: impl Into<String>, inner: impl Into<String>) -> Self {
+        Self {
+            outer: outer.into(),
+            inner: ColdStartExhaustedInner(inner.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for ColdStartExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.outer)
+    }
+}
+
+impl std::error::Error for ColdStartExhausted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+/// Whether the error chain contains a typed cold-start exhaustion error, even
+/// when wrapped in anyhow context by a caller.
+pub fn is_exhausted(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ColdStartExhausted>().is_some())
+}
+
 /// The remaining wait after spending `elapsed` of both budgets: the smaller of
 /// `ceiling - elapsed` and `call_timeout - elapsed`.
 pub fn remaining_wait(ceiling: Duration, call_timeout: Duration, elapsed: Duration) -> Duration {
     ceiling
         .saturating_sub(elapsed)
         .min(call_timeout.saturating_sub(elapsed))
+}
+
+/// The remaining wait and the limit that produced it, including the absolute
+/// stage deadline when a stage wall clock is active.
+pub fn wait_budget(
+    ceiling: Duration,
+    call_timeout: Duration,
+    elapsed: Duration,
+    stage_deadline: Option<Instant>,
+    now: Instant,
+) -> (Duration, WaitLimit) {
+    let mut remaining = ceiling.saturating_sub(elapsed);
+    let mut limit = WaitLimit::Ceiling;
+    let call_remaining = call_timeout.saturating_sub(elapsed);
+    if call_remaining <= remaining {
+        remaining = call_remaining;
+        limit = WaitLimit::CallTimeout;
+    }
+    if let Some(stage_deadline) = stage_deadline {
+        let stage_remaining = stage_deadline.saturating_duration_since(now);
+        if stage_remaining <= remaining {
+            remaining = stage_remaining;
+            limit = WaitLimit::StageDeadline;
+        }
+    }
+    (remaining, limit)
 }
 
 /// The cold-start resolution for one role. Auto-enabling for CommandInfer is
@@ -195,6 +277,7 @@ pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow:
             enabled: true,
             timeout_secs,
             source,
+            stage_deadline: StageDeadlineSlot::default(),
         });
     }
     if commandinfer::is_commandinfer(config) {
@@ -202,6 +285,7 @@ pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow:
             enabled: true,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             source: AUTO_SOURCE.to_string(),
+            stage_deadline: StageDeadlineSlot::default(),
         });
     }
     Ok(Resolved::default())
@@ -266,7 +350,7 @@ fn preset_timeout(
 
 /// Responses a cold-start-enabled backend uses while its model or server warms.
 pub fn is_cold_start_status(status: u16) -> bool {
-    matches!(status, 502 | 503 | 504)
+    matches!(status, 502..=504)
 }
 
 /// Permanent client errors are reported immediately with a typed event.
