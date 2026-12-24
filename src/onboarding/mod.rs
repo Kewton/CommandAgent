@@ -1129,7 +1129,7 @@ mod issue1516_tests {
         let mut bytes = Vec::new();
         let mut buffer = [0_u8; 4096];
         loop {
-            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
                 break;
             }
             match stream.read(&mut buffer) {
