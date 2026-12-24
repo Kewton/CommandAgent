@@ -1,0 +1,57 @@
+case_id = "issue1563-required-option-kinds"
+source = "Issue #1563 (2026-12-25) python-cli behavior probe derives required option values from the program's own --help for text, number, choice and file kinds"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["python-cli", "required option"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/working_text_cli.py = [
+  "parser.add_argument(\"--keyword\", required=True)",
+  "if args.keyword in line:"
+]
+fixtures/working_number_cli.py = [
+  "parser.add_argument(\"--count\", required=True, type=int)",
+  "for line in lines[: args.count]:"
+]
+fixtures/working_choice_cli.py = [
+  "parser.add_argument(\"--order\", required=True, choices=[\"asc\", \"desc\"])",
+  "lines.sort(reverse=args.order == \"desc\")"
+]
+fixtures/working_file_cli.py = [
+  "parser.add_argument(\"--prefix-file\", required=True)",
+  "with open(args.prefix_file, encoding=\"utf-8\") as handle:"
+]
+fixtures/ignores_option_cli.py = [
+  "parser.add_argument(\"--count\", required=True, type=int)",
+  "for line in sys.stdin:"
+]
+fixtures/broken_option_cli.py = [
+  "parser.add_argument(\"--count\", required=True, type=int)",
+  "print(\"broken\", file=sys.stderr)"
+]
+fixtures/underivable_single_choice_cli.py = [
+  "parser.add_argument(\"--mode\", required=True, choices=[\"only\"])"
+]
+fixtures/underivable_refused_value_cli.py = [
+  "parser.add_argument(\"--kind\", required=True, type=reject)",
+  "raise argparse.ArgumentTypeError(f\"no value accepted: {value}\")"
+]

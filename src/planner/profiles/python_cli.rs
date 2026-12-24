@@ -38,6 +38,7 @@ pub(crate) mod readme_verify;
 mod required_option_probe;
 #[cfg(test)]
 mod required_option_probe_tests;
+mod required_option_values;
 pub mod runtime;
 
 pub(crate) const COMPILE_COMMAND: &str = "python3 -m compileall -q src";
