@@ -24,7 +24,7 @@ before parsing finishes or in the resolved configuration after parsing; see
 [Conflicts and combinations](#conflicts-and-combinations).
 
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
-72 application flags below. The hidden `--completion-contract-json <PATH>` is an
+73 application flags below. The hidden `--completion-contract-json <PATH>` is an
 internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
@@ -111,6 +111,18 @@ public set.
 | `--profile` | `<PROFILE>` | inferred, then `generic` | Select a Stack Preset: a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`. | [Profile inference](slash-commands.md#profile-inference) |
 | `--style` | `<STYLE>` | `default` | Pass the plan presentation/generation style. | [Inline flags](slash-commands.md#inline-flags) |
 | `--recovery-plan-auto-runs` | `<0..20>` integer | `0` | Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value). | [Plan YAML](plan-yaml.md) |
+| `--verify-cmd` | `<COMMAND>` (repeatable) | none | Declare verification command(s) to run (repeatable); passing shows only that the given command(s) passed on the final tree and does not vouch for how strong the command is. | [Presets](configuration.md#presets) |
+
+`--verify-cmd` (repeatable) and the preset `verify_commands` key declare
+commands normalized at startup. Passing shows only that those commands passed
+on the final tree; arbitrary commands are trusted as approved. Each command has
+a 120 s limit and runs through the existing verifier environment and sandbox;
+with `--sandbox auto` and no OS backend available they run unconfined. Explicit
+non-generic profiles, fix/investigate, plan/resume actions, and REPL `/profile`
+are refused while a declaration is active. Direct actions have no Gate 1
+approval screen, so their baseline runs at startup; the REPL baseline runs
+only after Gate 1 approval. Known test-runner counts that cannot be read are
+recorded as cannot be checked and never become full.
 
 ### Workspace and State
 

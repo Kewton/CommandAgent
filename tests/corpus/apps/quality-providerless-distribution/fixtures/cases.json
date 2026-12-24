@@ -50,7 +50,7 @@
     {
       "id": "BB-DOCS-001",
       "area": "docs",
-      "purpose": "--help has exactly the 72 application flags claimed by the reference",
+      "purpose": "--help has exactly the 73 application flags claimed by the reference",
       "source": "docs/guide/ja/cli-reference.md#呼び出し方",
       "setup": [],
       "command": "\"$BIN\" --help </dev/null | grep -oE '^ +(-[a-zA-Z], )?--[a-z0-9-]+' | grep -oE -- '--[a-z0-9-]+' | grep -vxE -- '--help|--version' | sort -u | wc -l | tr -d ' ' | sed 's/^/COUNT=/'",
@@ -58,7 +58,7 @@
       "expected": {
         "exit_code": 0,
         "stdout_contains": [
-          "COUNT=72"
+          "COUNT=73"
         ],
         "stderr_contains": [],
         "must_not_contain": [
@@ -67,7 +67,7 @@
         "files_exist": [],
         "files_absent": []
       },
-      "note": "Old expectation: COUNT=68. Fixed: #1013 added --operator-check and #1355 added --no-preset, so --help has 70 application flags; docs/guide/ja/cli-reference.md:25 and docs/guide/en/cli-reference.md:26 claim 70 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts. Old expectation: COUNT=70. Fixed: #1359 added --init, so --help has 71 application flags; docs/guide/ja/cli-reference.md:25 and docs/guide/en/cli-reference.md:26 claim 71 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts."
+      "note": "Old expectation: COUNT=68. Fixed: #1013 added --operator-check and #1355 added --no-preset, so --help has 70 application flags; docs/guide/ja/cli-reference.md:25 and docs/guide/en/cli-reference.md:26 claim 70 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts. Old expectation: COUNT=70. Fixed: #1359 added --init, so --help has 71 application flags; docs/guide/ja/cli-reference.md:25 and docs/guide/en/cli-reference.md:26 claim 71 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts. Old expectation: COUNT=72. Fixed: #1515 added --verify-cmd, so --help has 73 application flags; docs/guide/ja/cli-reference.md and docs/guide/en/cli-reference.md claim 73 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts."
     },
     {
       "id": "BB-DOCS-002",

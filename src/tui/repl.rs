@@ -595,6 +595,11 @@ pub(crate) fn run_with_pack_context(
             ui.reset_interrupt();
             continue;
         }
+        if let Some(refused) = crate::tui::slash::declared_verify_command_refusal(line, &config) {
+            render_and_remember(&renderer, &mut last_result, refused)?;
+            ui.reset_interrupt();
+            continue;
+        }
         if let Some(error) = resume_preflight_error(&config.workspace_root, line) {
             render_and_remember(
                 &renderer,
@@ -640,7 +645,7 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let (proposal, pack) = match route_gate_one(
+            let (proposal, pack, suppressed_profile) = match route_gate_one_with_profile(
                 &config,
                 &pack_context,
                 &parsed_request,
@@ -668,17 +673,22 @@ pub(crate) fn run_with_pack_context(
                 openai_compatible_base_url: None,
                 openai_compatible_context_budget: None,
             };
-            let identity = match boundary_shell.begin_gate_one_with_locator_and_recovery(
-                proposal,
-                &parsed_request.request,
-                &config.workspace_root,
-                pins,
-                pack.selection.clone(),
-                crate::tui::boundary_shell::GateOneOptions {
-                    locator: Some(pack_context.locator()),
-                    recovery_plan_auto_runs: config.recovery_plan_auto_runs,
-                },
-            ) {
+            let identity = match boundary_shell
+                .begin_gate_one_with_locator_and_recovery_and_declaration(
+                    proposal,
+                    &parsed_request.request,
+                    &config.workspace_root,
+                    pins,
+                    pack.selection.clone(),
+                    crate::tui::boundary_shell::GateOneDeclarationOptions::new(
+                        crate::tui::boundary_shell::GateOneOptions {
+                            locator: Some(pack_context.locator()),
+                            recovery_plan_auto_runs: config.recovery_plan_auto_runs,
+                        },
+                        config.field_sources.declared_verify.commands.clone(),
+                        suppressed_profile.unwrap_or_default(),
+                    ),
+                ) {
                 Ok(identity) => identity,
                 Err(error) => {
                     let correction = format!(
@@ -729,6 +739,7 @@ pub(crate) fn run_with_pack_context(
 
 /// Gate 1 up to its card: the routed proposal and the pack it freezes, or the refusal the
 /// REPL shows.
+#[cfg(test)]
 fn route_gate_one(
     config: &Config,
     pack_context: &pack_selection::ReplPackContext,
@@ -739,6 +750,24 @@ fn route_gate_one(
     (
         crate::tui::boundary_shell::ambiguity::RouteProposal,
         GateOnePack,
+    ),
+    String,
+> {
+    route_gate_one_with_profile(config, pack_context, parsed_request, planner, is_cancelled)
+        .map(|(proposal, pack, _)| (proposal, pack))
+}
+
+fn route_gate_one_with_profile(
+    config: &Config,
+    pack_context: &pack_selection::ReplPackContext,
+    parsed_request: &crate::tui::slash::ParsedInlineRequest,
+    planner: &mut dyn crate::providers::ChatClient,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<
+    (
+        crate::tui::boundary_shell::ambiguity::RouteProposal,
+        GateOnePack,
+        Option<String>,
     ),
     String,
 > {
@@ -763,6 +792,40 @@ fn route_gate_one(
             },
         },
     );
+    if config.field_sources.declared_verify.is_active() {
+        let suppressed_profile = declared_verify_observed_profile(&deterministic).or_else(|| {
+            config
+                .field_sources
+                .declared_verify
+                .suppressed_inference
+                .map(|inference| inference.profile.to_string())
+        });
+        let proposal = crate::tui::boundary_shell::generic_route::fallback_proposal(
+            &deterministic,
+            &parsed_request.request,
+            config.provider_label(crate::config::ProviderRole::Planner),
+            &config.planner_model,
+            config.intent_override,
+        );
+        let non_create = proposal.selected.as_ref().is_some_and(|selected| {
+            selected.intent != crate::planner::adjudication::contract::IntentId::Create
+        }) || config
+            .intent_override
+            .is_some_and(|intent| intent != crate::config::IntentId::Create);
+        if non_create {
+            return Err(
+                "Gate 1 request refused: a verification declaration supports only the create route; fix and investigate are refused. Use --prompt for a declared create request."
+                    .to_string(),
+            );
+        }
+        let pack = gate_one_pack(
+            pack_context,
+            proposal.selected.as_ref(),
+            parsed_request.pack.clone(),
+        )
+        .map_err(|reason| format!("Gate 1 request refused: {reason}"))?;
+        return Ok((proposal, pack, suppressed_profile));
+    }
     let mut proposal = if crate::tui::boundary_shell::generic_route::fallback_applicable(
         &deterministic,
         explicit_profile.as_ref(),
@@ -797,7 +860,19 @@ fn route_gate_one(
         parsed_request.pack.clone(),
     )
     .map_err(|reason| format!("Gate 1 request refused: {reason}"))?;
-    Ok((proposal, pack))
+    Ok((proposal, pack, None))
+}
+
+fn declared_verify_observed_profile(
+    deterministic: &crate::tui::boundary_shell::route::DeterministicRouteResult,
+) -> Option<String> {
+    deterministic.candidates.iter().find_map(|candidate| {
+        let canonical =
+            crate::planner::profile_descriptor::descriptor_for_name(candidate.profile.as_str())?
+                .canonical;
+        (canonical != crate::planner::profile_descriptor::GENERIC_PROFILE_ID)
+            .then(|| canonical.to_string())
+    })
 }
 
 /// The pack a Gate 1 card froze: the selection, and the exact directory that
@@ -1141,6 +1216,11 @@ fn resume_preflight_error(root: &Path, line: &str) -> Option<anyhow::Error> {
 }
 
 fn update_profile(config: &Config, words: &[String]) -> anyhow::Result<Config> {
+    if config.field_sources.declared_verify.is_active() {
+        bail!(
+            "/profile is refused while a verification declaration is set; restart without --verify-cmd to change profiles"
+        );
+    }
     let value = single_argument(words, "/profile", "<name>")?;
     let Some(profile) = crate::planner::profile_descriptor::descriptor_for_name(value) else {
         bail!("unknown profile `{value}`; use Tab after `/profile ` to list profiles");
@@ -1233,6 +1313,36 @@ fn apply_confirmed_identity(
     config: &mut Config,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
 ) {
+    if identity.declared_verify.is_empty() {
+        config.field_sources.declared_verify = crate::config::declared_verify::Resolved::default();
+    } else {
+        let mut declared = config.field_sources.declared_verify.clone();
+        declared.commands = identity.declared_verify.clone();
+        if declared.source.is_empty() {
+            declared.source = "repl".to_string();
+        }
+        declared.suppressed_inference = if identity.profile_inference_suppressed.is_empty() {
+            None
+        } else {
+            crate::planner::profile_descriptor::descriptor_for_name(
+                &identity.profile_inference_suppressed,
+            )
+            .map(|descriptor| {
+                let source = crate::planner::profile::infer_profile(
+                    Some(&identity.request),
+                    &config.workspace_root,
+                )
+                .filter(|inference| inference.profile == descriptor.canonical)
+                .map(|inference| inference.source)
+                .unwrap_or(crate::planner::profile::ProfileInferenceSource::Workspace);
+                crate::planner::profile::ProfileInference {
+                    profile: descriptor.canonical,
+                    source,
+                }
+            })
+        };
+        config.field_sources.declared_verify = declared;
+    }
     config.profile = identity.profile.clone();
     config.profile_explicit = true;
     config.profile_inference = None;
@@ -3103,6 +3213,136 @@ mod tests {
         config.eval_events_path = Some(root.join("events.jsonl"));
         config.state_dir = root.join("state");
         config
+    }
+
+    #[test]
+    fn declared_repl_route_uses_generic_card_without_classifier_and_shows_p13() {
+        for (layout, expected_profile) in [("cli", "python-cli"), ("nextjs", "nextjs")] {
+            let root = tempfile::tempdir().unwrap();
+            match layout {
+                "cli" => {
+                    std::fs::create_dir_all(root.path().join("cli")).unwrap();
+                    std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+                }
+                "nextjs" => {
+                    std::fs::create_dir_all(root.path().join("app")).unwrap();
+                    std::fs::write(root.path().join("package.json"), "{}").unwrap();
+                    std::fs::write(
+                        root.path().join("app/page.tsx"),
+                        "export default function Page(){return null;}\n",
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let config = general_repository_config(root.path(), &["--verify-cmd", "cargo test"]);
+            assert!(config.field_sources.declared_verify.is_active());
+            let context = workspace_context(root.path());
+            let request = crate::tui::slash::parse_inline_request("Create a small tool").unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, pack, suppressed) = route_gate_one_with_profile(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{layout}: the classifier must not be called"
+            );
+            assert_eq!(suppressed.as_deref(), Some(expected_profile), "{layout}");
+            let selected = proposal.selected.as_ref().expect("generic declared route");
+            assert_eq!(selected.profile.as_str(), "generic", "{layout}");
+            assert_eq!(pack.selection, PackSelection::None, "{layout}");
+
+            let mut shell = boundary_shell_for(&config);
+            let identity = shell
+                .begin_gate_one_with_locator_and_recovery_and_declaration(
+                    proposal,
+                    &request.request,
+                    &config.workspace_root,
+                    pins(),
+                    pack.selection.clone(),
+                    crate::tui::boundary_shell::GateOneDeclarationOptions::new(
+                        crate::tui::boundary_shell::GateOneOptions {
+                            locator: Some(context.locator()),
+                            recovery_plan_auto_runs: 0,
+                        },
+                        config.field_sources.declared_verify.commands.clone(),
+                        suppressed.clone().unwrap_or_default(),
+                    ),
+                )
+                .unwrap()
+                .clone();
+            assert_eq!(identity.profile, "generic");
+            assert_eq!(identity.declared_verify, vec!["cargo test".to_string()]);
+            assert_eq!(identity.profile_inference_suppressed, expected_profile);
+
+            for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+                let card =
+                    crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale(
+                        &identity,
+                        context.locator(),
+                        config.eval_events_path.as_deref(),
+                        locale,
+                    )
+                    .unwrap();
+                let (profile_check_text, full_meaning_text) = match locale {
+                    GateOneLocale::En => (
+                        "that profile's checks are not run",
+                        "the declared command passed on the final tree",
+                    ),
+                    GateOneLocale::Ja => (
+                        "このプロファイルのチェックは実行されません",
+                        "宣言したコマンドが最終ツリーで合格していること",
+                    ),
+                };
+                assert!(card.contains("cargo test"), "{layout} {card}");
+                assert!(card.contains(profile_check_text), "{layout} {card}");
+                assert!(card.contains(full_meaning_text), "{layout} {card}");
+                if locale == GateOneLocale::Ja {
+                    assert!(
+                        !card.contains("that profile's checks are not run"),
+                        "{layout} {card}"
+                    );
+                }
+                let compact = crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                    &identity,
+                    context.locator(),
+                    config.eval_events_path.as_deref(),
+                    locale,
+                )
+                .unwrap();
+                assert!(compact.contains("cargo test"), "{layout} {compact}");
+                assert!(compact.contains(expected_profile), "{layout} {compact}");
+                assert!(compact.contains(profile_check_text), "{layout} {compact}");
+            }
+            let fix_request =
+                crate::tui::slash::parse_inline_request("Fix the failing tool").unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let refused = route_gate_one_with_profile(
+                &config,
+                &context,
+                &fix_request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .unwrap_err();
+            assert!(refused.contains("create route"), "{layout} {refused}");
+            assert!(refused.contains("--prompt"), "{layout} {refused}");
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{layout}: refusal must happen before the classifier"
+            );
+        }
     }
 
     #[test]
@@ -7262,5 +7502,113 @@ mod tests {
         assert!(output.contains("<redacted>"), "{output}");
         assert!(output.contains("model or provider changed"), "{output}");
         assert!(output.contains("executor"), "{output}");
+    }
+}
+
+#[cfg(test)]
+mod declared_verify_survival_tests {
+    use clap::Parser;
+
+    use super::{apply_confirmed_identity, update_profile};
+    use crate::cli::Cli;
+    use crate::config::Config;
+    use crate::tui::boundary_shell::confirmation::{
+        ConfirmationIdentity, ExecutionPins, PackSelection,
+    };
+
+    fn declared_config(root: &std::path::Path) -> Config {
+        Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--verify-cmd",
+            "cargo test",
+        ]))
+        .unwrap()
+    }
+
+    fn identity(root: &std::path::Path) -> ConfirmationIdentity {
+        ConfirmationIdentity {
+            request: "Create an app".to_string(),
+            workspace: root.display().to_string(),
+            profile: "generic".to_string(),
+            intent: "create".to_string(),
+            task_family: "generic".to_string(),
+            route_bases: Vec::new(),
+            contract_ref: String::new(),
+            contract_checks: Vec::new(),
+            band_full: 0,
+            band_denominator: 1,
+            band_rate: "0".to_string(),
+            band_arm: String::new(),
+            band_measurement: String::new(),
+            band_source: String::new(),
+            full_meaning: String::new(),
+            pins: ExecutionPins {
+                planner_provider: "ollama".to_string(),
+                planner_model: "m".to_string(),
+                executor_provider: "ollama".to_string(),
+                executor_model: "m".to_string(),
+                preset: "default".to_string(),
+                think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
+            },
+            pack: PackSelection::None,
+            draft_manifest: None,
+            declared_verify: Vec::new(),
+            profile_inference_suppressed: String::new(),
+            recovery_plan_auto_runs: 0,
+        }
+    }
+
+    #[test]
+    fn confirmed_repl_dispatch_clone_keeps_the_declaration() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        let expected = config.field_sources.declared_verify.clone();
+        assert!(expected.is_active());
+
+        let mut confirmed = identity(root.path());
+        confirmed.declared_verify = expected.commands.clone();
+        confirmed.profile_inference_suppressed = "nextjs".to_string();
+        let mut dispatch_config = config.clone();
+        apply_confirmed_identity(&mut dispatch_config, &confirmed);
+        assert_eq!(
+            dispatch_config.field_sources.declared_verify.commands,
+            expected.commands
+        );
+        assert_eq!(
+            dispatch_config
+                .field_sources
+                .declared_verify
+                .suppressed_inference
+                .map(|inference| inference.profile),
+            Some("nextjs")
+        );
+        assert_eq!(dispatch_config.profile, "generic");
+    }
+
+    #[test]
+    fn profile_switch_is_refused_while_a_declaration_is_set() {
+        let root = tempfile::tempdir().unwrap();
+        let config = declared_config(root.path());
+        let error =
+            update_profile(&config, &["/profile".to_string(), "nextjs".to_string()]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("/profile is refused while a verification declaration is set"),
+            "{error}"
+        );
     }
 }

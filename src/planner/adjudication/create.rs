@@ -826,6 +826,12 @@ pub(super) fn ultra_final_acceptance_report_inner(
             );
         }
     }
+    let declared_failure =
+        crate::minimal_loop::declared_verify::apply_ultra_final_check(config, &mut report)?;
+    let primary_reason = match declared_failure {
+        Some(reason) => format!("declared verification failed: {reason}"),
+        None => primary_reason,
+    };
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),
         report.is_pass(),

@@ -98,6 +98,14 @@ pub(super) fn map_contract_outcome(
     }
 }
 
+impl VerifyRepairState {
+    pub(super) fn settle(&mut self, edit: bool, runtime: bool, c: &Option<CompletionContract>) {
+        if edit && !(runtime && c.as_ref().is_some_and(CompletionContract::has_verify)) {
+            *self = Self::default();
+        }
+    }
+}
+
 impl ContractRepair {
     /// Records the failure in the repair state and returns the feedback text.
     /// A defer-only repair clears the stale repair record and keeps the loop

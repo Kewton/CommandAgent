@@ -640,11 +640,19 @@ pub(crate) fn verify_completion_contract_with_enforcement(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     options: &RunSessionOptions,
+    declared: Option<&[String]>,
     mut pre_terminal: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
 ) -> anyhow::Result<ContractVerificationOutcome> {
     *verify_attempts += 1;
-    let (report, build_verifier_lifecycles) = contract
-        .verify_with_goal_observed_with_setup_authority(root, goal, setup_authority, offline);
+    let (report, build_verifier_lifecycles, declared_results) =
+        crate::minimal_loop::declared_verify::verify_contract(
+            contract,
+            root,
+            goal,
+            setup_authority,
+            offline,
+            declared,
+        );
     let build_verifier_observations = build_verifier_lifecycles
         .iter()
         .map(|lifecycle| lifecycle.final_observation().clone())
@@ -779,6 +787,12 @@ pub(crate) fn verify_completion_contract_with_enforcement(
             lifecycle,
         );
     }
+    crate::minimal_loop::declared_verify::record_attempt(
+        eval_events_path,
+        root,
+        &declared_results,
+        ok,
+    );
     if ok {
         return Ok(ContractVerificationOutcome::Satisfied);
     }

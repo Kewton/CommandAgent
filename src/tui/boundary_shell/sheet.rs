@@ -82,9 +82,11 @@ pub fn generate_with_outcome(
             "unknown failure"
         });
     let generic_profile = super::generic_route::is_generic_profile(&identity.profile);
+    let declared_full = generic_profile
+        && super::generic_route::declared_full_authorized(identity, &event, events_path);
     let follow_up = project_follow_up_from_path(events_path);
     let follow_up_state = follow_up.as_ref().map(|projection| projection.state);
-    let mut full = !generic_profile
+    let mut full = (!generic_profile || declared_full)
         && command_succeeded
         && assurance == "full"
         && matches!(final_acceptance, "full" | "full_success" | "completed")
@@ -94,7 +96,7 @@ pub fn generate_with_outcome(
             && follow_up_state.is_none_or(|state| matches!(state, FollowUpVerdictState::Passed));
     let mut command_display = command_succeeded;
     let mut status_display = status.to_string();
-    let mut assurance_display = if generic_profile && assurance == "full" {
+    let mut assurance_display = if generic_profile && assurance == "full" && !declared_full {
         "static".to_string()
     } else {
         assurance.to_string()
@@ -169,7 +171,11 @@ pub fn generate_with_outcome(
         identity.intent,
         identity.task_family,
         identity.contract_ref,
-        identity.full_meaning,
+        if identity.declared_verify.is_empty() {
+            identity.full_meaning.as_str()
+        } else {
+            super::generic_route::DECLARED_FULL_MEANING
+        },
         identity.band_rate,
         identity.band_full,
         identity.band_denominator,

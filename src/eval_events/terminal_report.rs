@@ -430,8 +430,15 @@ fn verification_observations(
     context: Option<&crate::sensitive_data::RedactionContext>,
 ) -> Vec<VerificationObservation> {
     let mut observations = BTreeMap::<String, VerificationObservation>::new();
-    for event in events {
+    let current_run_start = events
+        .iter()
+        .rposition(|event| event.get("event").and_then(Value::as_str) == Some("run_start"))
+        .unwrap_or(0);
+    for (index, event) in events.iter().enumerate() {
         collect_declared_commands(event, &mut observations, context);
+        if index >= current_run_start {
+            collect_declared_verification_event(event, &mut observations, context);
+        }
         collect_verify_command_observation(event, &mut observations, context);
         collect_declarative_command_check(event, &mut observations, context);
         collect_build_verifier_observations(event, &mut observations, context);
@@ -456,6 +463,48 @@ fn collect_verify_command_observation(
         .map(VerificationStatus::from_value)
         .unwrap_or(VerificationStatus::NotRecorded);
     record_observation(observations, command, status, None, context);
+}
+
+fn collect_declared_verification_event(
+    event: &Value,
+    observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
+) {
+    match event_name(event) {
+        Some("declared_verify_configured") => {
+            for command in string_array(event, "commands") {
+                record_observation(
+                    observations,
+                    command,
+                    VerificationStatus::NotRun,
+                    None,
+                    context,
+                );
+            }
+        }
+        Some("declared_verify_result") => {
+            for result in event
+                .get("verify_command_results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(command) = text(result, "command") else {
+                    continue;
+                };
+                let status = text(result, "status")
+                    .as_deref()
+                    .map(VerificationStatus::from_value)
+                    .unwrap_or(VerificationStatus::NotRecorded);
+                let exit_code = result
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|code| i32::try_from(code).ok());
+                record_observation(observations, command, status, exit_code, context);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_declared_commands(
@@ -1548,5 +1597,49 @@ mod tests {
 
         assert_eq!(report.status, Some(TerminalStatus::Failed));
         assert_eq!(report.exit_code, Some(1));
+    }
+    #[test]
+    fn declared_verification_events_feed_verification_observations() {
+        let events = vec![
+            json!({
+                "event": "declared_verify_configured",
+                "commands": ["cargo test", "pytest -q"],
+            }),
+            json!({
+                "event": "declared_verify_result",
+                "verify_command_results": [
+                    {
+                        "command": "cargo test",
+                        "exit_code": 0,
+                        "status": "passed",
+                        "source": "declared",
+                    },
+                    {
+                        "command": "pytest -q",
+                        "exit_code": null,
+                        "status": "timed_out",
+                        "source": "declared",
+                    },
+                ],
+            }),
+        ];
+
+        let report = project(&events, None, None, None, None);
+
+        assert_eq!(
+            report.verifications,
+            vec![
+                VerificationObservation {
+                    command: "cargo test".to_string(),
+                    status: VerificationStatus::Passed,
+                    exit_code: Some(0),
+                },
+                VerificationObservation {
+                    command: "pytest -q".to_string(),
+                    status: VerificationStatus::TimedOut,
+                    exit_code: None,
+                },
+            ]
+        );
     }
 }

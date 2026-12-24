@@ -157,6 +157,12 @@ struct HeadlessSummary {
     /// Issue #1015: the declared stages at the end of the run, only for a run that declared them.
     #[serde(skip_serializing_if = "Option::is_none")]
     structured_stages: Option<crate::planner::structured_stages::summary::StagesSummary>,
+    /// Issue #1515: declared verification results, only when a declaration exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verify_command_results: Option<Vec<Value>>,
+    /// Issue #1515: profile inference suppressed by a declaration, when one applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_inference_suppressed: Option<String>,
 }
 
 pub(crate) fn render(source: &Source) -> String {
@@ -217,6 +223,38 @@ fn project(source: &Source) -> HeadlessSummary {
     let provider_usage_by_role =
         crate::time_profile::aggregate_events(&events).provider_usage_by_role_json();
     let billed = billed_cost_total(&events);
+    let current_events = declarations::current_run(&events);
+    let declared_result = latest_event(current_events, "declared_verify_result");
+    let declared_configured = latest_event(current_events, "declared_verify_configured");
+    let verify_command_results = declared_result
+        .and_then(|event| event.get("verify_command_results"))
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| {
+            declared_configured.and_then(|event| {
+                let commands = event.get("commands")?.as_array()?;
+                Some(
+                    commands
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|command| {
+                            serde_json::json!({
+                                "command": command,
+                                "exit_code": Value::Null,
+                                "status": "not_run",
+                                "source": "declared",
+                            })
+                        })
+                        .collect(),
+                )
+            })
+        })
+        .filter(|items| !items.is_empty());
+    let profile_inference_suppressed = declared_configured
+        .and_then(|event| event.get("profile_inference_suppressed"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(ToOwned::to_owned);
 
     HeadlessSummary {
         schema_version: SCHEMA_VERSION,
@@ -276,6 +314,8 @@ fn project(source: &Source) -> HeadlessSummary {
         pack: source.pack.clone(),
         run_budget: declarations::run_budget(&events),
         structured_stages: declarations::structured_stages(&events),
+        verify_command_results,
+        profile_inference_suppressed,
     }
 }
 
@@ -362,6 +402,13 @@ fn latest_terminal(events: &[Value]) -> Option<&Value> {
                 .rev()
                 .find(|event| event.get("event").and_then(Value::as_str) == Some("run_stop"))
         })
+}
+
+fn latest_event<'a>(events: &'a [Value], event_name: &str) -> Option<&'a Value> {
+    events
+        .iter()
+        .rev()
+        .find(|event| event.get("event").and_then(Value::as_str) == Some(event_name))
 }
 
 fn latest_event_text(events: &[Value], event_name: &str, key: &str) -> Option<String> {
@@ -1085,5 +1132,130 @@ mod tests {
 
         assert_eq!(value["status"], "failed");
         assert_eq!(value["stop_class"], "planner_quality_exhausted");
+    }
+    #[test]
+    fn declared_verification_fields_are_omitted_without_a_declaration() {
+        let value = summary("full");
+        assert!(value.get("verify_command_results").is_none(), "{value}");
+        assert!(
+            value.get("profile_inference_suppressed").is_none(),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn declared_verification_fields_follow_the_current_run_events() {
+        let (_dir, path) = write_events(&[
+            serde_json::json!({
+                "event": "run_start",
+                "workspace_root": "/tmp/workspace",
+            }),
+            serde_json::json!({
+                "event": "declared_verify_configured",
+                "commands": ["python3 -m pytest -q"],
+                "source": "flag",
+                "profile_inference_suppressed": "nextjs",
+            }),
+            serde_json::json!({
+                "event": "declared_verify_result",
+                "commands": ["python3 -m pytest -q"],
+                "source": "declared",
+                "verify_command_results": [{
+                    "command": "python3 -m pytest -q",
+                    "exit_code": 0,
+                    "status": "passed",
+                    "source": "declared",
+                }],
+                "commands_passed": true,
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "reduced",
+            }),
+        ]);
+        let value: Value = serde_json::from_str(&render(&Source::from_events_path(path))).unwrap();
+        assert_eq!(
+            value["verify_commands"],
+            serde_json::json!(["python3 -m pytest -q"])
+        );
+        assert_eq!(
+            value["verify_command_results"],
+            serde_json::json!([{
+                "command": "python3 -m pytest -q",
+                "exit_code": 0,
+                "status": "passed",
+                "source": "declared",
+            }])
+        );
+        assert_eq!(value["profile_inference_suppressed"], "nextjs");
+    }
+
+    #[test]
+    fn declared_verification_fields_do_not_leak_from_an_earlier_run() {
+        let (_dir, path) = write_events(&[
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "declared_verify_configured",
+                "commands": ["cargo test"],
+                "profile_inference_suppressed": "rust",
+            }),
+            serde_json::json!({
+                "event": "declared_verify_result",
+                "commands": ["cargo test"],
+                "verify_command_results": [{
+                    "command": "cargo test",
+                    "exit_code": 0,
+                    "status": "passed",
+                    "source": "declared",
+                }],
+                "commands_passed": true,
+            }),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "reduced",
+            }),
+        ]);
+        let value: Value = serde_json::from_str(&render(&Source::from_events_path(path))).unwrap();
+        assert!(value.get("verify_command_results").is_none(), "{value}");
+        assert!(
+            value.get("profile_inference_suppressed").is_none(),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn configured_declaration_without_result_reports_not_run() {
+        let (_dir, path) = write_events(&[
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "declared_verify_configured",
+                "commands": ["cargo test"],
+                "source": "preset:local",
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+            }),
+        ]);
+        let value: Value = serde_json::from_str(&render(&Source::from_events_path(path))).unwrap();
+        assert_eq!(
+            value["verify_command_results"],
+            serde_json::json!([{
+                "command": "cargo test",
+                "exit_code": null,
+                "status": "not_run",
+                "source": "declared",
+            }])
+        );
+        assert!(
+            value.get("profile_inference_suppressed").is_none(),
+            "{value}"
+        );
     }
 }

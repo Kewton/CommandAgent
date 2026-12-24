@@ -217,6 +217,116 @@ pub fn unmeasured_complete(
         && final_acceptance != "failed"
 }
 
+pub const DECLARED_FULL_MEANING: &str = "the declared command passed on the final tree";
+
+fn command_set(commands: &[String]) -> Vec<String> {
+    let mut normalized = commands
+        .iter()
+        .map(|command| command.trim().to_string())
+        .filter(|command| !command.is_empty())
+        .collect::<Vec<_>>();
+    normalized.sort();
+    normalized
+}
+
+pub fn declared_commands_match(left: &[String], right: &[String]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    command_set(left) == command_set(right)
+}
+
+fn event_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+pub fn event_declared_commands(event: &serde_json::Value) -> Vec<String> {
+    let declared = event_string_list(event.get("declared_verify_commands"));
+    if !declared.is_empty() {
+        declared
+    } else {
+        event_string_list(event.get("commands"))
+    }
+}
+
+fn event_mark(event: &serde_json::Value) -> Option<&str> {
+    event
+        .get("verified_mark")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|mark| !mark.is_empty())
+}
+
+pub fn declared_full_authorized(
+    identity: &ConfirmationIdentity,
+    event: &serde_json::Value,
+    events_path: Option<&std::path::Path>,
+) -> bool {
+    declared_full_authorized_commands(&identity.declared_verify, event, events_path)
+}
+
+/// R14: a generic `full` needs the confirmed declaration, the same declaration
+/// on the terminal event, a verified mark from #1514, and a matching mark from
+/// a declared-verification result after the current request start.
+pub fn declared_full_authorized_commands(
+    declared: &[String],
+    event: &serde_json::Value,
+    events_path: Option<&std::path::Path>,
+) -> bool {
+    if declared.is_empty() {
+        return false;
+    }
+    let Some(mark) = event_mark(event) else {
+        return false;
+    };
+    let event_commands = event_declared_commands(event);
+    if !declared_commands_match(declared, &event_commands) {
+        return false;
+    }
+    let Some(path) = events_path else {
+        return false;
+    };
+    let events = crate::eval_events::terminal_report::read_events(Some(path));
+    let Some(stop_index) = events.iter().rposition(|event| {
+        event.get("event").and_then(serde_json::Value::as_str) == Some("tui_command_stop")
+    }) else {
+        return false;
+    };
+    let boundary = events[..=stop_index]
+        .iter()
+        .rposition(|event| {
+            matches!(
+                event.get("event").and_then(serde_json::Value::as_str),
+                Some("tui_command_start" | "run_start" | "resume_start")
+            )
+        })
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let current = &events[boundary..=stop_index];
+    if let Some(result) = current.iter().rev().find(|event| {
+        event.get("event").and_then(serde_json::Value::as_str) == Some("declared_verify_result")
+    }) {
+        let result_commands = event_declared_commands(result);
+        return result
+            .get("commands_passed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && event_mark(result) == Some(mark)
+            && declared_commands_match(declared, &result_commands);
+    }
+    // Without a current-request result, a mark never authorizes a generic full.
+    false
+}
+
 pub fn event_unmeasured_complete(
     identity: &ConfirmationIdentity,
     command_succeeded: bool,

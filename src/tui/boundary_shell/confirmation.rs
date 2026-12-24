@@ -79,6 +79,10 @@ pub struct ConfirmationIdentity {
     pub pack: PackSelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_manifest: Option<DraftManifestIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_verify: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_inference_suppressed: String,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub recovery_plan_auto_runs: u8,
 }
@@ -152,6 +156,8 @@ impl ConfirmationIdentity {
             pins,
             pack,
             draft_manifest: None,
+            declared_verify: Vec::new(),
+            profile_inference_suppressed: String::new(),
             recovery_plan_auto_runs: 0,
         })
     }
@@ -230,6 +236,8 @@ impl ConfirmationIdentity {
                 assurance_ceiling: profile.assurance_ceiling().to_string(),
                 base_profile: profile.base_profile.map(str::to_string),
             }),
+            declared_verify: Vec::new(),
+            profile_inference_suppressed: String::new(),
             recovery_plan_auto_runs: 0,
         })
     }
@@ -246,7 +254,10 @@ impl ConfirmationIdentity {
     }
 
     fn legacy_card_hash(&self) -> anyhow::Result<Option<String>> {
-        if self.recovery_plan_auto_runs != 0 {
+        if self.recovery_plan_auto_runs != 0
+            || !self.declared_verify.is_empty()
+            || !self.profile_inference_suppressed.is_empty()
+        {
             return Ok(None);
         }
         let PackSelection::Pinned {
@@ -527,6 +538,15 @@ fn identity_fields(identity: &ConfirmationIdentity) -> Vec<(String, &str)> {
         fields.push(("pack.hash".to_string(), hash.as_str()));
         fields.push(("pack.point".to_string(), point.as_str()));
     }
+    for (index, value) in identity.declared_verify.iter().enumerate() {
+        fields.push((format!("declared_verify[{index}]"), value.as_str()));
+    }
+    if !identity.profile_inference_suppressed.is_empty() {
+        fields.push((
+            "profile_inference_suppressed".to_string(),
+            identity.profile_inference_suppressed.as_str(),
+        ));
+    }
     if let Some(manifest) = identity.draft_manifest.as_ref() {
         fields.push((
             "draft_manifest.source".to_string(),
@@ -654,6 +674,8 @@ mod tests {
                 source: PackSource::Admitted,
             },
             draft_manifest: None,
+            declared_verify: Vec::new(),
+            profile_inference_suppressed: String::new(),
             recovery_plan_auto_runs: 0,
         };
         assert!(crate::planner::pack::catalog::is_admitted(
@@ -667,6 +689,14 @@ mod tests {
         ));
         let legacy_hash = identity.legacy_card_hash().unwrap().unwrap();
         assert_eq!(identity.card_hash().unwrap(), legacy_hash);
+        let mut declared = identity.clone();
+        declared.declared_verify = vec!["cargo test".to_string()];
+        assert!(declared.legacy_card_hash().unwrap().is_none());
+        assert_ne!(declared.card_hash().unwrap(), legacy_hash);
+        let mut suppressed = identity.clone();
+        suppressed.profile_inference_suppressed = "nextjs".to_string();
+        assert!(suppressed.legacy_card_hash().unwrap().is_none());
+        assert_ne!(suppressed.card_hash().unwrap(), legacy_hash);
         let mut automatic = identity.clone();
         automatic.recovery_plan_auto_runs = 1;
         assert_ne!(automatic.card_hash().unwrap(), legacy_hash);
