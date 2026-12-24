@@ -86,10 +86,12 @@ startup and is never read from a generated contract, a plan step, or a
 contract file re-read during the run. Passing shows only that the given
 command(s) passed on the final tree; it does not vouch for how strong the
 command is. Arbitrary commands are trusted as approved; commands that run
-nothing are refused. Known test runners (`cargo test`, `go test`, `pytest`, and
-`node --test`) read their own test counts: zero tests does not count as
-passing, and an unreadable count is recorded as `cannot be checked` (status
-`not_recorded` with its note) and never counts as passed or full. Each command
+nothing are refused. Known test runners (`cargo test`, `go test`, `pytest`,
+`python -m unittest`, and `node --test`) read their own test counts: zero tests
+does not count as passing, and all-skipped or all-ignored runs fail as zero
+executed tests. An unreadable count is recorded as `cannot be checked` (status
+`not_recorded` with its note) and never counts as passed or full; output cut at
+the 24,000-byte cap is recorded as `cannot be checked`, not as zero. Each command
 has a 120 s time limit and runs through the existing verifier environment and
 sandbox; with `--sandbox auto` and no OS backend available, commands run
 unconfined. A declaration suppresses direct profile inference (the summary and
