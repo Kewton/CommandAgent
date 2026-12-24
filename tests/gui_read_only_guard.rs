@@ -2074,7 +2074,7 @@ fn trial_workspace_and_authentication_guards_are_not_optional() {
         trial_handlers
             .matches("require_trial(&state, &headers")
             .count(),
-        6,
+        7,
         "every Trial API handler must enforce workspace and access guards"
     );
     let session_index = std::fs::read_to_string("src/bin/gui_server/session_index.rs").unwrap();

@@ -1,0 +1,41 @@
+{
+  "case": "issue1538-follow-up-contract",
+  "permissions": [
+    {
+      "id": "only_these_files",
+      "targets_required": true,
+      "targets": ["README.md"]
+    },
+    {
+      "id": "any_file",
+      "targets": []
+    }
+  ],
+  "confirmation": {
+    "gate_3": "permission and targets are sent with the confirmation",
+    "gate_4": "{}",
+    "stale": "412 trial_confirmation_stale clears the receipt"
+  },
+  "host_verdict": {
+    "states": ["verdict_pending", "passed", "failed"],
+    "reports": [
+      "changed_files",
+      "out_of_target_files",
+      "excluded_locations",
+      "check_results",
+      "confirmation_source",
+      "stop_reason"
+    ],
+    "failed_child": "never reports success"
+  },
+  "check_again": {
+    "body": "{}",
+    "single_button": true,
+    "passing": "reloads the session so result and title match",
+    "failed": "records an explicit failed verdict"
+  },
+  "recovery": {
+    "no_end_record": "RecoveryRequired and 409 trial_workspace_recovery_required",
+    "copy_to_new_trial": "copy artifacts excluding .commandagent/ and .anvil/ into recovered-<id>"
+  }
+}

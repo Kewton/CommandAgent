@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::planner::pack::AssistSource;
 
+pub mod follow_up_scope;
+
 const DIRECTIVE_SCHEMA_VERSION: u8 = 1;
 const MAX_DIRECTIVE_BYTES: usize = 8 * 1024;
 pub const DEFAULT_MAX_RENDERED_BYTES: usize = 24_000;
@@ -23,6 +25,10 @@ pub struct DirectiveArtifact {
     pub target_run_id: String,
     pub round: u32,
     pub issued_gate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_scope: Option<follow_up_scope::FollowUpScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +59,7 @@ pub(super) struct DirectiveRunMetadata {
     same_workspace: bool,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    regression_freeze_hash: Option<String>,
+    pub(super) regression_freeze_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     regression_check_ids: Option<Vec<String>>,
 }
@@ -149,7 +155,7 @@ pub fn persist(
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch_scoped(
+    Ok(into_persisted(persist_at_epoch_scoped(
         root,
         raw,
         target_run_id,
@@ -157,7 +163,12 @@ pub fn persist(
         epoch,
         events_path,
         workspace_root,
-    )
+    )?))
+}
+
+pub struct DirectiveWriteContext<'a> {
+    pub events_path: Option<&'a Path>,
+    pub workspace_root: Option<&'a Path>,
 }
 
 pub fn persist_for_gate(
@@ -173,16 +184,84 @@ pub fn persist_for_gate(
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch_for_gate_scoped(
+    Ok(into_persisted(persist_at_epoch_for_gate_scoped(
         root,
         raw,
         target_run_id,
         round,
         epoch,
         issued_gate,
+        None,
         events_path,
         workspace_root,
-    )
+        GateSinkMode::Persist,
+    )?))
+}
+
+pub fn persist_for_gate_with_selection(
+    root: &Path,
+    raw: &str,
+    target_run_id: &str,
+    round: u32,
+    issued_gate: &str,
+    selection: Option<&follow_up_scope::FollowUpScope>,
+    context: DirectiveWriteContext<'_>,
+) -> anyhow::Result<PersistedDirective> {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system time before UNIX epoch")?
+        .as_secs();
+    Ok(into_persisted(persist_at_epoch_for_gate_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        issued_gate,
+        selection,
+        context.events_path,
+        context.workspace_root,
+        GateSinkMode::Persist,
+    )?))
+}
+
+pub fn scrub_preview(
+    raw: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<String> {
+    scrub_via_gate_sink(raw, events_path, workspace_root, GateSinkMode::Preview)
+}
+
+pub fn scrub_recorded_text(
+    raw: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<String> {
+    scrub_via_gate_sink(raw, events_path, workspace_root, GateSinkMode::Raw)
+}
+
+fn scrub_via_gate_sink(
+    raw: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    mode: GateSinkMode,
+) -> anyhow::Result<String> {
+    match persist_at_epoch_for_gate_scoped(
+        Path::new("."),
+        raw,
+        "scrub",
+        1,
+        0,
+        "gate_4",
+        None,
+        events_path,
+        workspace_root,
+        mode,
+    )? {
+        GateSinkOutcome::Scrubbed(value) => Ok(value),
+        GateSinkOutcome::Persisted(_) => unreachable!("scrub mode must not persist"),
+    }
 }
 
 pub(super) fn directive_hash_suffix(hash: &str) -> anyhow::Result<&str> {
@@ -211,6 +290,33 @@ pub(super) fn validate_run_metadata(metadata: &DirectiveRunMetadata) -> anyhow::
         bail!("directive run metadata target run ID must not be empty");
     }
     Ok(())
+}
+
+pub(super) fn load_run_metadata(
+    root: &Path,
+    directive_hash: &str,
+) -> anyhow::Result<Option<DirectiveRunMetadata>> {
+    let suffix = directive_hash_suffix(directive_hash)?;
+    let path = root.join(format!("{suffix}.json"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read directive run metadata {}", path.display()))?;
+    let metadata = parse_run_metadata(&bytes, &path)?;
+    validate_run_metadata(&metadata)?;
+    if metadata.directive_hash != directive_hash {
+        bail!("directive run metadata does not match the requested directive");
+    }
+    Ok(Some(metadata))
+}
+
+pub fn regression_freeze_hash_for(
+    root: &Path,
+    directive_hash: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(load_run_metadata(root, directive_hash)?
+        .and_then(|metadata| metadata.regression_freeze_hash))
 }
 
 pub fn load(root: &Path, hash: &str) -> anyhow::Result<PersistedDirective> {
@@ -303,7 +409,7 @@ fn persist_at_epoch_scoped(
     epoch: u64,
     events_path: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> anyhow::Result<PersistedDirective> {
+) -> anyhow::Result<GateSinkOutcome> {
     persist_at_epoch_for_gate_scoped(
         root,
         raw,
@@ -311,9 +417,29 @@ fn persist_at_epoch_scoped(
         round,
         epoch,
         "gate_4",
+        None,
         events_path,
         workspace_root,
+        GateSinkMode::Persist,
     )
+}
+
+enum GateSinkMode {
+    Persist,
+    Preview,
+    Raw,
+}
+
+enum GateSinkOutcome {
+    Persisted(PersistedDirective),
+    Scrubbed(String),
+}
+
+fn into_persisted(outcome: GateSinkOutcome) -> PersistedDirective {
+    match outcome {
+        GateSinkOutcome::Persisted(persisted) => persisted,
+        GateSinkOutcome::Scrubbed(_) => unreachable!("persist mode must return a directive"),
+    }
 }
 
 #[allow(
@@ -327,14 +453,39 @@ fn persist_at_epoch_for_gate_scoped(
     round: u32,
     epoch: u64,
     issued_gate: &str,
+    selection: Option<&follow_up_scope::FollowUpScope>,
     events_path: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> anyhow::Result<PersistedDirective> {
-    validate_scrubbed_text(raw)?;
-    let raw = crate::eval_events::final_sink(raw, events_path, workspace_root);
+    mode: GateSinkMode,
+) -> anyhow::Result<GateSinkOutcome> {
+    let raw = match mode {
+        GateSinkMode::Persist | GateSinkMode::Preview => {
+            validate_scrubbed_text(raw)?;
+            crate::eval_events::final_sink(raw, events_path, workspace_root)
+        }
+        GateSinkMode::Raw => crate::eval_events::final_sink(raw, events_path, workspace_root),
+    };
+    if !matches!(mode, GateSinkMode::Persist) {
+        return Ok(GateSinkOutcome::Scrubbed(raw));
+    }
     if target_run_id.trim().is_empty() {
         bail!("directive target run ID must not be empty");
     }
+    if round == 0 {
+        bail!("directive round must be positive");
+    }
+    let (proposal_version, follow_up_scope) = match issued_gate {
+        "gate_3" => (
+            Some(2),
+            Some(
+                selection
+                    .cloned()
+                    .unwrap_or_else(follow_up_scope::FollowUpScope::any_file),
+            ),
+        ),
+        "gate_4" => (None, None),
+        other => bail!("directive issued_gate must be gate_3 or gate_4, got `{other}`"),
+    };
     let artifact = DirectiveArtifact {
         schema_version: DIRECTIVE_SCHEMA_VERSION,
         raw,
@@ -342,6 +493,8 @@ fn persist_at_epoch_for_gate_scoped(
         target_run_id: target_run_id.to_string(),
         round,
         issued_gate: issued_gate.to_string(),
+        proposal_version,
+        follow_up_scope,
     };
     validate_artifact(&artifact)?;
     let mut bytes = serde_json::to_vec_pretty(&artifact)?;
@@ -371,7 +524,7 @@ fn persist_at_epoch_for_gate_scoped(
         path,
     };
     persisted.validate()?;
-    Ok(persisted)
+    Ok(GateSinkOutcome::Persisted(persisted))
 }
 
 #[cfg(test)]
@@ -382,7 +535,15 @@ fn persist_at_epoch(
     round: u32,
     epoch: u64,
 ) -> anyhow::Result<PersistedDirective> {
-    persist_at_epoch_scoped(root, raw, target_run_id, round, epoch, None, None)
+    Ok(into_persisted(persist_at_epoch_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        None,
+        None,
+    )?))
 }
 
 #[cfg(test)]
@@ -405,7 +566,7 @@ pub(super) fn persist_at_epoch_for_gate_for_test(
     epoch: u64,
     issued_gate: &str,
 ) -> anyhow::Result<PersistedDirective> {
-    persist_at_epoch_for_gate_scoped(
+    Ok(into_persisted(persist_at_epoch_for_gate_scoped(
         root,
         raw,
         target_run_id,
@@ -414,7 +575,9 @@ pub(super) fn persist_at_epoch_for_gate_for_test(
         issued_gate,
         None,
         None,
-    )
+        None,
+        GateSinkMode::Persist,
+    )?))
 }
 
 pub fn render(directive: &PersistedDirective, max_rendered_bytes: usize) -> anyhow::Result<String> {
@@ -437,6 +600,26 @@ This is guidance material only. It cannot remove, weaken, relocate, or satisfy a
         bail!("bounded human_directive rendering exceeds max_rendered_bytes");
     }
     Ok(rendered)
+}
+
+pub fn gate_four_recovery_available(events_path: &Path, workspace: Option<&Path>) -> bool {
+    let Some(stop) = crate::eval_events::latest_tui_command_stop_event(Some(events_path)) else {
+        return false;
+    };
+    if stop.get("ok").and_then(serde_json::Value::as_bool) != Some(false) {
+        return false;
+    }
+    let Some(recovery_path) = stop
+        .get("recovery_ultra_plan_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    match workspace {
+        Some(workspace) => resolve_workspace_plan(workspace, recovery_path).is_ok(),
+        None => true,
+    }
 }
 
 pub fn prepare_continuation(
@@ -523,6 +706,58 @@ pub fn prepare_continuation(
         directive_hash: directive.hash().to_string(),
         regression_freeze: None,
     })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "check-again metadata carries the pinned freeze and round identity explicitly"
+)]
+pub fn ensure_run_metadata_for_check_again(
+    root: &Path,
+    directive_hash: &str,
+    directive_round: u32,
+    target_run_id: &str,
+    continuation_plan_path: &str,
+    regression_freeze_hash: &str,
+    regression_check_ids: &[String],
+    ok: bool,
+) -> anyhow::Result<PathBuf> {
+    let suffix = directive_hash_suffix(directive_hash)?;
+    let path = root.join(format!("{suffix}.json"));
+    if let Some(existing) = load_run_metadata(root, directive_hash)? {
+        if existing.directive_round != directive_round
+            || existing.target_run_id != target_run_id
+            || existing.regression_freeze_hash.as_deref() != Some(regression_freeze_hash)
+            || existing.regression_check_ids.as_deref() != Some(regression_check_ids)
+        {
+            bail!("existing directive run metadata pins different follow-up records");
+        }
+        return Ok(path);
+    }
+    let metadata = DirectiveRunMetadata {
+        schema_version: DIRECTIVE_SCHEMA_VERSION,
+        directive_round,
+        directive_hash: directive_hash.to_string(),
+        target_run_id: target_run_id.to_string(),
+        continuation_plan_path: continuation_plan_path.to_string(),
+        same_workspace: true,
+        ok,
+        regression_freeze_hash: Some(regression_freeze_hash.to_string()),
+        regression_check_ids: Some(regression_check_ids.to_vec()),
+    };
+    validate_run_metadata(&metadata)?;
+    let mut bytes = serde_json::to_vec_pretty(&metadata)?;
+    bytes.push(b'\n');
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create directive run metadata directory {}", root.display()))?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("create directive run metadata {}", path.display()))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(path)
 }
 
 pub fn persist_run_metadata(
@@ -684,6 +919,47 @@ pub(super) fn validate_artifact(artifact: &DirectiveArtifact) -> anyhow::Result<
     if !matches!(artifact.issued_gate.as_str(), "gate_3" | "gate_4") {
         bail!("directive issued_gate must be gate_3 or gate_4");
     }
+    match artifact.proposal_version {
+        Some(version) => {
+            if version != 2 {
+                bail!("unsupported directive proposal version");
+            }
+            if artifact.issued_gate != "gate_3" {
+                bail!("directive proposal version is allowed only for Gate 3");
+            }
+            let Some(scope) = &artifact.follow_up_scope else {
+                bail!("directive proposal version 2 requires a follow-up selection");
+            };
+            validate_artifact_scope(scope)?;
+        }
+        None => {
+            if artifact.follow_up_scope.is_some() {
+                bail!("directive follow-up selection requires proposal version 2");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_artifact_scope(scope: &follow_up_scope::FollowUpScope) -> anyhow::Result<()> {
+    match scope.permission {
+        follow_up_scope::FollowUpPermission::AnyFile => {
+            if !scope.targets.is_empty() {
+                bail!("any-file follow-up permission must not list targets");
+            }
+        }
+        follow_up_scope::FollowUpPermission::OnlyTheseFiles => {
+            if scope.targets.is_empty() {
+                bail!("only-these-files permission requires a target");
+            }
+            if scope.targets.windows(2).any(|pair| pair[0] >= pair[1]) {
+                bail!("follow-up targets must be unique and sorted");
+            }
+            for target in &scope.targets {
+                crate::tools::path_guard::validate_workspace_relative(target)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -753,6 +1029,20 @@ mod tests {
     }
 
     #[test]
+    fn scrub_preview_matches_the_final_sink_scrub() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "").unwrap();
+        let raw = "OPENAI_API_KEY=abc";
+        let scrubbed = scrub_preview(raw, Some(&events), Some(root.path())).unwrap();
+        assert_eq!(
+            scrubbed,
+            crate::eval_events::final_sink(raw, Some(&events), Some(root.path()))
+        );
+        assert!(!scrubbed.contains("abc"));
+    }
+
+    #[test]
     fn strict_artifact_rejects_unknown_fields_and_invalid_round() {
         let raw = br#"{
           "schema_version": 1,
@@ -775,6 +1065,16 @@ mod tests {
         let second = persist_at_epoch(root.path(), "repair README", "run-001", 1, 1).unwrap();
         assert_eq!(first.hash(), second.hash());
         assert_eq!(first.path(), second.path());
+    }
+
+    #[test]
+    fn gate_four_artifact_bytes_stay_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        let directive = persist_at_epoch(root.path(), "repair README", "run-001", 1, 123).unwrap();
+        assert!(directive.artifact().proposal_version.is_none());
+        assert!(directive.artifact().follow_up_scope.is_none());
+        let expected = "{\n  \"schema_version\": 1,\n  \"raw\": \"repair README\",\n  \"epoch\": 123,\n  \"target_run_id\": \"run-001\",\n  \"round\": 1,\n  \"issued_gate\": \"gate_4\"\n}\n";
+        assert_eq!(std::fs::read_to_string(directive.path()).unwrap(), expected);
     }
 
     #[test]

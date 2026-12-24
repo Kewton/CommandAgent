@@ -123,13 +123,35 @@ impl BoundaryShell {
             .audit_events_path
             .as_deref()
             .context("persisted boundary session requires an event stream")?;
+        let follow_up = directive::follow_up_scope::project_follow_up_from_path(Some(events_path));
+        if follow_up.as_ref().is_some_and(|projection| {
+            matches!(
+                projection.state,
+                directive::follow_up_scope::FollowUpVerdictState::Running
+                    | directive::follow_up_scope::FollowUpVerdictState::Pending
+            )
+        }) {
+            return Ok(None);
+        }
         let event = crate::eval_events::latest_tui_command_stop_event(Some(events_path))
             .context("persisted boundary session has no terminal evidence")?;
-        let command_succeeded = event.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-        let (generated, unmeasured_complete) = sheet::generate_with_outcome(
+        let command_succeeded = match follow_up.as_ref() {
+            Some(projection) => {
+                matches!(
+                    projection.state,
+                    directive::follow_up_scope::FollowUpVerdictState::Passed
+                )
+            }
+            None => event.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+        };
+        let (generated, unmeasured_complete) = sheet::generate_or_failed_fallback(
             confirmed.identity(),
             Some(events_path),
             command_succeeded,
+            matches!(
+                follow_up.as_ref().map(|projection| projection.state),
+                Some(directive::follow_up_scope::FollowUpVerdictState::Failed)
+            ),
         )?;
         let mut terminal = TerminalPresentation::new(
             confirmed.card_hash().to_string(),
@@ -523,12 +545,24 @@ impl BoundaryShell {
         generic_route::unmeasured_complete(true, true, full, &event)
     }
 
-    pub fn begin_directive(
-        &mut self,
-        raw: &str,
+    fn continuing_follow_up(
+        &self,
         target_run_id: &str,
-        round: u32,
-    ) -> anyhow::Result<&PersistedDirective> {
+    ) -> Option<directive::follow_up_scope::FollowUpProjection> {
+        let events_path = self.audit_events_path.as_deref()?;
+        let events = directive::follow_up_scope::read_follow_up_events(events_path).ok()?;
+        directive::follow_up_scope::unresolved_follow_up(&events)
+            .filter(|projection| projection.directive_target_run_id == target_run_id)
+    }
+
+    fn gate_four_recovery_available(&self) -> bool {
+        let Some(events_path) = self.audit_events_path.as_deref() else {
+            return false;
+        };
+        directive::gate_four_recovery_available(events_path, self.workspace_root.as_deref())
+    }
+
+    pub fn directive_gate(&self, target_run_id: &str) -> anyhow::Result<&'static str> {
         if self
             .active_profile
             .as_deref()
@@ -536,15 +570,47 @@ impl BoundaryShell {
         {
             bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
         }
-        let (terminal, issued_gate) = match &self.state {
-            BoundaryState::FailureReady(terminal) => (terminal, "gate_4"),
-            BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
+        match &self.state {
+            BoundaryState::FailureReady(_) => {
+                if self.continuing_follow_up(target_run_id).is_some()
+                    && !self.gate_four_recovery_available()
+                {
+                    Ok("gate_3")
+                } else {
+                    Ok("gate_4")
+                }
+            }
+            BoundaryState::AcceptanceReady(_) => Ok("gate_3"),
             BoundaryState::UnmeasuredComplete(_) => {
                 bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE)
             }
             _ => bail!("human directives are available only at Gate 3 or Gate 4"),
+        }
+    }
+
+    pub fn begin_directive(
+        &mut self,
+        raw: &str,
+        target_run_id: &str,
+        round: u32,
+    ) -> anyhow::Result<&PersistedDirective> {
+        self.begin_directive_with_selection(raw, target_run_id, round, None)
+    }
+
+    pub fn begin_directive_with_selection(
+        &mut self,
+        raw: &str,
+        target_run_id: &str,
+        round: u32,
+        selection: Option<directive::follow_up_scope::FollowUpScope>,
+    ) -> anyhow::Result<&PersistedDirective> {
+        let issued_gate = self.directive_gate(target_run_id)?;
+        let card_hash = match &self.state {
+            BoundaryState::AcceptanceReady(terminal) | BoundaryState::FailureReady(terminal) => {
+                terminal.card_hash.clone()
+            }
+            _ => unreachable!(),
         };
-        let card_hash = terminal.card_hash.clone();
         let directive = if issued_gate == "gate_4" {
             // v0 compatibility boundary: preserve the exact Gate 4 artifact bytes.
             directive::persist(
@@ -556,14 +622,19 @@ impl BoundaryShell {
                 self.workspace_root.as_deref(),
             )?
         } else {
-            directive::persist_for_gate(
+            let selection =
+                selection.unwrap_or_else(directive::follow_up_scope::FollowUpScope::any_file);
+            directive::persist_for_gate_with_selection(
                 &self.directive_root,
                 raw,
                 target_run_id,
                 round,
                 issued_gate,
-                self.audit_events_path.as_deref(),
-                self.workspace_root.as_deref(),
+                Some(&selection),
+                directive::DirectiveWriteContext {
+                    events_path: self.audit_events_path.as_deref(),
+                    workspace_root: self.workspace_root.as_deref(),
+                },
             )?
         };
         directive_session::record_directive(
@@ -571,17 +642,22 @@ impl BoundaryShell {
             &self.directive_root,
             &directive,
         )?;
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
-                "event": "human_directive_proposed",
-                "directive_hash": directive.hash(),
-                "directive_round": directive.artifact().round,
-                "directive_target_run_id": directive.artifact().target_run_id,
-                "issued_gate": directive.artifact().issued_gate,
-                "confirmation_required": true,
-            }),
-        );
+        let mut proposed_event = json!({
+            "event": "human_directive_proposed",
+            "directive_hash": directive.hash(),
+            "directive_round": directive.artifact().round,
+            "directive_target_run_id": directive.artifact().target_run_id,
+            "issued_gate": directive.artifact().issued_gate,
+            "confirmation_required": true,
+        });
+        if issued_gate == "gate_3"
+            && let Some(scope) = directive.artifact().follow_up_scope.as_ref()
+        {
+            proposed_event["proposal_version"] = json!(2);
+            proposed_event["permission"] = json!(scope.permission.as_str());
+            proposed_event["targets"] = json!(scope.targets);
+        }
+        crate::eval_events::emit(self.audit_events_path.as_deref(), proposed_event);
         self.state = BoundaryState::AwaitingDirectiveConfirmation {
             directive,
             card_hash,
@@ -603,16 +679,23 @@ impl BoundaryShell {
         {
             bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
         }
-        let (terminal, issued_gate) = match &self.state {
-            BoundaryState::FailureReady(terminal) => (terminal, "gate_4"),
-            BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
-            _ => bail!("directive restoration requires Gate 3 or Gate 4"),
-        };
-        let card_hash = terminal.card_hash.clone();
+        if !matches!(
+            self.state,
+            BoundaryState::AcceptanceReady(_) | BoundaryState::FailureReady(_)
+        ) {
+            bail!("directive restoration requires Gate 3 or Gate 4");
+        }
         let directive = directive::load(&self.directive_root, directive_hash)?;
+        let issued_gate = self.directive_gate(&directive.artifact().target_run_id)?;
         if directive.artifact().issued_gate != issued_gate {
             bail!("persisted directive gate differs from the current terminal gate");
         }
+        let card_hash = match &self.state {
+            BoundaryState::AcceptanceReady(terminal) | BoundaryState::FailureReady(terminal) => {
+                terminal.card_hash.clone()
+            }
+            _ => unreachable!(),
+        };
         self.state = BoundaryState::AwaitingDirectiveConfirmation {
             directive,
             card_hash,
@@ -621,6 +704,30 @@ impl BoundaryShell {
             BoundaryState::AwaitingDirectiveConfirmation { directive, .. } => Ok(directive),
             _ => unreachable!(),
         }
+    }
+
+    fn load_carried_freeze(
+        &self,
+        previous: &directive::follow_up_scope::FollowUpProjection,
+        target_run_id: &str,
+    ) -> anyhow::Result<directive_regression::PersistedRegressionFreeze> {
+        let metadata = directive::load_run_metadata(
+            &self.directive_run_metadata_root,
+            &previous.directive_hash,
+        )?
+        .context("continuing follow-up has no previous run metadata")?;
+        if metadata.target_run_id != target_run_id {
+            bail!("continuing follow-up previous metadata targets a different lineage");
+        }
+        let freeze_hash = metadata
+            .regression_freeze_hash
+            .context("continuing follow-up has no pinned checks from the last confirmed success")?;
+        let freeze = directive_regression::load_freeze(&self.regression_freeze_root, &freeze_hash)?;
+        freeze.validate()?;
+        if freeze.artifact().target_run_id != target_run_id {
+            bail!("continuing follow-up pinned checks target a different lineage");
+        }
+        Ok(freeze)
     }
 
     pub fn prepare_confirmed_continuation(
@@ -633,14 +740,49 @@ impl BoundaryShell {
         match directive.artifact().issued_gate.as_str() {
             "gate_4" => directive::prepare_continuation(workspace, events_path, directive),
             "gate_3" => {
-                let freeze = directive_regression::freeze_from_full(
-                    &self.regression_freeze_root,
-                    events_path,
-                    &directive.artifact().target_run_id,
-                    &identity.profile,
-                    &identity.intent,
-                    &identity.contract_checks,
-                )?;
+                let state_root =
+                    directive::follow_up_scope::state_root_from_directive_path(directive.path())?;
+                let events = directive::follow_up_scope::read_follow_up_events(events_path)?;
+                let continuing =
+                    directive::follow_up_scope::continuing_follow_up(&events).filter(|previous| {
+                        previous.directive_target_run_id == directive.artifact().target_run_id
+                    });
+                let freeze = if let Some(previous) = continuing {
+                    let freeze =
+                        self.load_carried_freeze(&previous, &directive.artifact().target_run_id)?;
+                    let previous_baseline = directive::follow_up_scope::load_baseline(
+                        &state_root,
+                        &previous.directive_hash,
+                    )?;
+                    let scope = directive
+                        .artifact()
+                        .follow_up_scope
+                        .clone()
+                        .unwrap_or_else(directive::follow_up_scope::FollowUpScope::any_file);
+                    directive::follow_up_scope::carry_baseline(
+                        workspace,
+                        &state_root,
+                        &previous_baseline,
+                        directive.hash(),
+                        directive.artifact().round,
+                        &directive.artifact().target_run_id,
+                        scope,
+                    )?;
+                    freeze
+                } else {
+                    directive_regression::freeze_from_full_with_workspace_request(
+                        &self.regression_freeze_root,
+                        directive_regression::RegressionFreezeSource {
+                            workspace,
+                            events_path,
+                            target_run_id: &directive.artifact().target_run_id,
+                            profile: &identity.profile,
+                            intent: &identity.intent,
+                            request: &identity.request,
+                            check_ids: &identity.contract_checks,
+                        },
+                    )?
+                };
                 let last = if directive.artifact().round >= 2 {
                     directive_session::record_last_executed_result(
                         &self.directive_session_root,
@@ -699,6 +841,53 @@ impl BoundaryShell {
             bail!("directive identity changed; render the Gate 4 directive again");
         }
         revalidate(directive)?;
+        if directive.artifact().issued_gate == "gate_3"
+            && let Some(workspace) = self.workspace_root.as_deref()
+        {
+            let events_path = self.audit_events_path.as_deref().context(
+                "post-full directive requires an event stream for the follow-up baseline",
+            )?;
+            let state_root = self
+                .directive_root
+                .parent()
+                .context("follow-up state root is unavailable")?;
+            let events = directive::follow_up_scope::read_follow_up_events(events_path)?;
+            let continuing =
+                directive::follow_up_scope::continuing_follow_up(&events).filter(|previous| {
+                    previous.directive_target_run_id == directive.artifact().target_run_id
+                });
+            let scope = directive
+                .artifact()
+                .follow_up_scope
+                .clone()
+                .unwrap_or_else(directive::follow_up_scope::FollowUpScope::any_file);
+            if let Some(previous) = continuing {
+                self.load_carried_freeze(&previous, &directive.artifact().target_run_id)?;
+                let previous_baseline = directive::follow_up_scope::load_baseline(
+                    state_root,
+                    &previous.directive_hash,
+                )?;
+                directive::follow_up_scope::carry_baseline(
+                    workspace,
+                    state_root,
+                    &previous_baseline,
+                    directive.hash(),
+                    directive.artifact().round,
+                    &directive.artifact().target_run_id,
+                    scope,
+                )?;
+            } else {
+                directive::follow_up_scope::capture_baseline(
+                    workspace,
+                    state_root,
+                    directive.hash(),
+                    directive.artifact().round,
+                    &directive.artifact().target_run_id,
+                    scope,
+                    Some(events_path),
+                )?;
+            }
+        }
         let card_hash = card_hash.clone();
         let confirmed = directive::confirm(&self.directive_confirmation_root, directive)?;
         crate::eval_events::emit(
@@ -753,6 +942,34 @@ impl BoundaryShell {
         if let Some(freeze) = &continuation.regression_freeze {
             freeze.validate()?;
         }
+        let follow_up = match continuation.regression_freeze.as_ref() {
+            Some(_) => {
+                self.audit_events_path
+                    .as_deref()
+                    .context("post-full regression verification requires an event stream")?;
+                let state_root = self
+                    .directive_root
+                    .parent()
+                    .context("follow-up state root is unavailable")?
+                    .to_path_buf();
+                let baseline = directive::follow_up_scope::load_baseline(
+                    &state_root,
+                    &continuation.directive_hash,
+                )?;
+                if baseline.directive_hash != continuation.directive_hash
+                    || baseline.directive_round != continuation.directive_round
+                    || baseline.directive_target_run_id != continuation.target_run_id
+                {
+                    bail!("follow-up baseline does not match the confirmed continuation");
+                }
+                let workspace =
+                    directive::follow_up_scope::workspace_from_plan_path(&continuation.plan_path)
+                        .or_else(|| self.workspace_root.clone())
+                        .context("follow-up workspace is unavailable for the host verdict")?;
+                Some((baseline, workspace, state_root))
+            }
+            None => None,
+        };
         let card_hash = card_hash.clone();
         self.state = BoundaryState::DirectiveRunning {
             card_hash,
@@ -760,53 +977,210 @@ impl BoundaryShell {
             directive_round: continuation.directive_round,
             target_run_id: continuation.target_run_id.clone(),
         };
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
-                "event": "human_directive_continuation_started",
-                "directive_hash": continuation.directive_hash,
-                "directive_round": continuation.directive_round,
-                "directive_target_run_id": continuation.target_run_id,
-                "continuation_plan_path": continuation.plan_workspace_path,
-                "same_workspace": true,
-            }),
-        );
-        let result: anyhow::Result<String> = run();
-        let result = match (result, continuation.regression_freeze.as_ref()) {
-            (Ok(output), Some(freeze)) => self
-                .audit_events_path
-                .as_deref()
-                .context("post-full regression verification requires an event stream")
-                .and_then(|events_path| {
+        let mut started_event = json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": continuation.directive_hash,
+            "directive_round": continuation.directive_round,
+            "directive_target_run_id": continuation.target_run_id,
+            "continuation_plan_path": continuation.plan_workspace_path,
+            "same_workspace": true,
+        });
+        if follow_up.is_some() {
+            started_event["host_verdict_required"] = json!(true);
+            started_event["follow_up_verdict_format"] = json!(2);
+        }
+        if let Some((baseline, _, _)) = &follow_up {
+            started_event["follow_up_permission"] = json!(baseline.scope.permission.as_str());
+            started_event["follow_up_targets"] = json!(baseline.scope.targets);
+        }
+        if let Some(events_path) = self.audit_events_path.as_deref() {
+            crate::eval_events::append_event_failsafe(Some(events_path), started_event)?;
+        }
+        let child_result: anyhow::Result<String> = run();
+        let mut host_record: Option<(String, String)> = None;
+        let mut result = match (&follow_up, continuation.regression_freeze.as_ref()) {
+            (Some((baseline, workspace, state_root)), Some(freeze)) => {
+                let events_path = self
+                    .audit_events_path
+                    .as_deref()
+                    .context("post-full regression verification requires an event stream")?;
+                let child_ok = child_result.is_ok();
+                let (child_output, child_error) = match &child_result {
+                    Ok(output) => (Some(output.clone()), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                let verification = if child_ok {
                     directive_regression::verify_preserved_full(freeze, events_path)
-                })
-                .map(|()| output),
-            (result, _) => result,
+                        .map_err(|error| error.to_string())
+                } else {
+                    Ok(())
+                };
+                let verification_ok = verification.is_ok();
+                let child_stop_reason =
+                    directive::follow_up_scope::pending_child_failure_reason(Some(events_path));
+                let child = directive::follow_up_scope::HostChildOutcome {
+                    ok: child_ok,
+                    output: child_output,
+                    error: child_error.as_deref(),
+                    stop_reason: child_stop_reason.as_deref(),
+                    verification,
+                };
+                crate::eval_events::append_event_failsafe(
+                    Some(events_path),
+                    json!({
+                        "event": "follow_up_child_outcome",
+                        "directive_hash": continuation.directive_hash,
+                        "directive_round": continuation.directive_round,
+                        "directive_target_run_id": continuation.target_run_id,
+                        "ok": child_ok,
+                        "verification_ok": verification_ok,
+                    }),
+                )?;
+                let limits = directive::follow_up_scope::SnapshotLimits::default();
+                let contract_absent = freeze.artifact().pinned.contract_absent
+                    && freeze.artifact().pinned.contract.is_none();
+                let captured = directive::follow_up_scope::capture_against_baseline(
+                    workspace, baseline, limits,
+                );
+                let captured_entries = match &captured {
+                    Ok(captured) => Some(captured.entries.clone()),
+                    Err(_) => None,
+                };
+                let verdict = directive::follow_up_scope::evaluate_host_verdict_with_capture(
+                    workspace,
+                    baseline,
+                    &freeze.artifact().pinned,
+                    child,
+                    &freeze.artifact().check_ids,
+                    limits,
+                    Some(captured),
+                    None,
+                );
+                let snapshot_write = if contract_absent
+                    && child_ok
+                    && verdict.confirmation_source.is_some()
+                    && let Some(entries) = captured_entries.as_ref()
+                {
+                    directive::follow_up_scope::persist_acceptance_snapshot(
+                        state_root,
+                        &continuation.directive_hash,
+                        continuation.directive_round,
+                        &continuation.target_run_id,
+                        entries,
+                    )
+                } else {
+                    Ok(())
+                };
+                let verdict_write = match snapshot_write {
+                    Ok(()) => directive::follow_up_scope::emit_host_verdict(
+                        events_path,
+                        &continuation.directive_hash,
+                        continuation.directive_round,
+                        &continuation.target_run_id,
+                        &baseline.scope,
+                        &verdict,
+                    ),
+                    Err(error) => Err(error),
+                };
+                let verdict_write_error = verdict_write.err().map(|error| error.to_string());
+                let record_verdict = if verdict_write_error.is_none() && verdict.passed {
+                    "passed".to_string()
+                } else {
+                    "failed".to_string()
+                };
+                let record_stop_reason = if let Some(error) = &verdict_write_error {
+                    format!("could not confirm: failed to write the host verdict: {error}")
+                } else {
+                    verdict.stop_reason.clone()
+                };
+                host_record = Some((record_verdict, record_stop_reason));
+                if let Some(error) = verdict_write_error {
+                    Err(anyhow::anyhow!(format!(
+                        "could not confirm: failed to write the host verdict: {error}"
+                    )))
+                } else if verdict.passed {
+                    Ok(verdict.output.unwrap_or_default())
+                } else {
+                    Err(anyhow::anyhow!(verdict.error_message))
+                }
+            }
+            _ => child_result,
         };
-        directive::persist_run_metadata(
+        if let Some((mut record_verdict, mut record_stop_reason)) = host_record {
+            if let Err(error) = directive::persist_run_metadata(
+                &self.directive_run_metadata_root,
+                continuation,
+                result.is_ok(),
+            ) {
+                if result.is_ok() {
+                    record_verdict = "failed".to_string();
+                    record_stop_reason = error.to_string();
+                }
+                result = Err(error);
+            }
+            if let Some(events_path) = self.audit_events_path.as_deref()
+                && let Err(error) = directive_session::record_host_verdict_result(
+                    &self.directive_session_root,
+                    &continuation.target_run_id,
+                    continuation.directive_round,
+                    &record_verdict,
+                    &record_stop_reason,
+                    events_path,
+                    self.workspace_root.as_deref(),
+                )
+            {
+                record_stop_reason = error.to_string();
+                result = Err(error);
+            }
+            if let Some(events_path) = self.audit_events_path.as_deref() {
+                let end_event = json!({
+                    "event": "human_directive_continuation_stopped",
+                    "directive_hash": continuation.directive_hash,
+                    "directive_round": continuation.directive_round,
+                    "directive_target_run_id": continuation.target_run_id,
+                    "stop_reason": record_stop_reason,
+                    "ok": result.is_ok(),
+                });
+                if let Err(error) =
+                    crate::eval_events::append_event_failsafe(Some(events_path), end_event)
+                {
+                    result = Err(error);
+                }
+            }
+            return result;
+        }
+        if let Err(error) = directive::persist_run_metadata(
             &self.directive_run_metadata_root,
             continuation,
             result.is_ok(),
-        )?;
-        if let Some(events_path) = self.audit_events_path.as_deref() {
-            directive_session::record_latest_result(
+        ) {
+            result = Err(error);
+        }
+        if let Some(events_path) = self.audit_events_path.as_deref()
+            && let Err(error) = directive_session::record_latest_result(
                 &self.directive_session_root,
                 &continuation.target_run_id,
                 continuation.directive_round,
                 events_path,
                 self.workspace_root.as_deref(),
-            )?;
+            )
+        {
+            result = Err(error);
         }
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
+        if let Some(events_path) = self.audit_events_path.as_deref() {
+            let end_event = json!({
                 "event": "human_directive_continuation_stopped",
                 "directive_hash": continuation.directive_hash,
                 "directive_round": continuation.directive_round,
                 "directive_target_run_id": continuation.target_run_id,
                 "ok": result.is_ok(),
-            }),
-        );
+            });
+            if let Err(error) =
+                crate::eval_events::append_event_failsafe(Some(events_path), end_event)
+            {
+                result = Err(error);
+            }
+        }
         result
     }
 
@@ -1249,9 +1623,37 @@ mod tests {
     }
 
     fn write_full_stop_event(events: &Path) {
+        let workspace = events.parent().unwrap();
+        std::fs::create_dir_all(workspace.join(".commandagent")).unwrap();
+        std::fs::write(workspace.join("verify_check.py"), "print('ok')\n").unwrap();
+        std::fs::write(
+            workspace.join(".commandagent/completion-contract-ultra-plan-run.json"),
+            json!({
+                "required_paths": ["events.jsonl"],
+                "verify_commands": ["python3 verify_check.py"],
+                "goal": "fixture"
+            })
+            .to_string(),
+        )
+        .unwrap();
         std::fs::write(
             events,
-            "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"ingest\",\"profile\":\"ingest\"}\n",
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "ingest",
+                "profile": "ingest",
+                "completion_contract_path": ".commandagent/completion-contract-ultra-plan-run.json",
+                "completion_contract_verification_enabled": true,
+                "external_contract_checked": true,
+                "external_contract_ok": true,
+                "completion_contract_generated": true,
+            })
+            .to_string()
+                + "\n",
         )
         .unwrap();
     }
@@ -1426,6 +1828,7 @@ mod tests {
 
     #[test]
     fn gate_three_fake_result_before_executed_round_is_excluded_from_history() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         let (mut shell, _identity) = gate_three_shell(dir.path(), &events);
@@ -1498,6 +1901,7 @@ mod tests {
 
     #[test]
     fn gate_three_fake_result_after_executed_round_is_excluded_from_history() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         let (mut shell, identity) = gate_three_shell(dir.path(), &events);
@@ -1669,6 +2073,7 @@ mod tests {
 
     #[test]
     fn gate_three_regression_failure_records_run_and_stops_before_returning_error() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         write_recovery_plan(dir.path());
@@ -1755,5 +2160,82 @@ mod tests {
             derived.contains("stop_reason: regression fixture failed"),
             "{derived}"
         );
+    }
+
+    #[test]
+    fn follow_up_host_records_are_written_after_the_provider_turn_finishes() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let (mut shell, identity) = gate_three_shell(dir.path(), &events);
+        let directive = shell
+            .begin_directive("README.md を更新", "run-001", 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(dir.path(), &events, &identity, &directive)
+            .unwrap();
+        let closure_events = events.clone();
+        shell
+            .dispatch_directive(&continuation, || {
+                let mut turn = crate::eval_events::provider_turn::ExecutionTelemetry::new(Some(
+                    closure_events.as_path(),
+                ));
+                crate::eval_events::emit(
+                    Some(&closure_events),
+                    json!({
+                        "event": "provider_turn_duration",
+                        "caller_scope": "executor",
+                        "tools": 0,
+                        "tool_calls_in_response": 0,
+                        "write_or_edit_succeeded": false,
+                        "eval_count": 12,
+                        "duration_ms": 10,
+                    }),
+                );
+                turn.finish().unwrap();
+                drop(turn);
+                crate::eval_events::emit(
+                    Some(&closure_events),
+                    json!({
+                        "event": "tui_command_stop",
+                        "ok": true,
+                        "status": "completed",
+                        "assurance_level": "full",
+                        "final_acceptance_status": "full_success",
+                        "effective_profile": "ingest",
+                        "profile": "ingest",
+                    }),
+                );
+                Ok("modified".to_string())
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(&events).unwrap();
+        let names = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event["event"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        let turn = names
+            .iter()
+            .position(|name| name == "provider_turn_duration")
+            .expect("provider turn record");
+        let started = names
+            .iter()
+            .position(|name| name == "human_directive_continuation_started")
+            .expect("start record");
+        let verdict = names
+            .iter()
+            .position(|name| name == "follow_up_host_verdict")
+            .expect("verdict record");
+        let stopped = names
+            .iter()
+            .position(|name| name == "human_directive_continuation_stopped")
+            .expect("end record");
+        assert!(started < turn, "{names:?}");
+        assert!(turn < verdict, "{names:?}");
+        assert!(verdict < stopped, "{names:?}");
+        assert!(text.contains("\"confirmed\":true"), "{text}");
     }
 }

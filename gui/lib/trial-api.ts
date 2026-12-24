@@ -2,12 +2,14 @@ import { apiPath } from "./base-path";
 import { responseError } from "./errors";
 import { responseFailure, thrownFailure, type MonitorFailure } from "./trial-monitor";
 import type {
+  CheckAgainResponse,
   CreatedSession,
   ConfirmedRecoveryRun,
   ConfirmedContinuation,
   DirectiveProposal,
   DocumentRecord,
   DocumentSummary,
+  FollowUpPermission,
   PolledSession,
   RecoveryRunProposal,
   PackOptions,
@@ -91,13 +93,19 @@ export async function createDirective(
   token: string,
   sessionId: string,
   directive: string,
+  selection?: { permission: FollowUpPermission; targets: string[] },
 ): Promise<DirectiveProposal> {
   return fetchJson<DirectiveProposal>(
     apiPath(`sessions/${encodeURIComponent(sessionId)}/directives`),
     {
       method: "POST",
       headers: trialAuthorizationHeaders(token, true),
-      body: JSON.stringify({ directive }),
+      body: JSON.stringify({
+        directive,
+        ...(selection === undefined
+          ? {}
+          : { permission: selection.permission, targets: selection.targets }),
+      }),
     },
   );
 }
@@ -106,11 +114,29 @@ export async function confirmDirective(
   token: string,
   sessionId: string,
   directiveHash: string,
+  selection?: { permission: FollowUpPermission; targets: string[] },
 ): Promise<ConfirmedContinuation> {
   return fetchJson<ConfirmedContinuation>(
     apiPath(
       `sessions/${encodeURIComponent(sessionId)}/directives/${encodeURIComponent(directiveHash)}`,
     ),
+    {
+      method: "POST",
+      headers: trialAuthorizationHeaders(token, true),
+      body:
+        selection === undefined
+          ? "{}"
+          : JSON.stringify({ permission: selection.permission, targets: selection.targets }),
+    },
+  );
+}
+
+export async function checkAgainDirective(
+  token: string,
+  sessionId: string,
+): Promise<CheckAgainResponse> {
+  return fetchJson<CheckAgainResponse>(
+    apiPath(`sessions/${encodeURIComponent(sessionId)}/directives/check-again`),
     {
       method: "POST",
       headers: trialAuthorizationHeaders(token, true),
