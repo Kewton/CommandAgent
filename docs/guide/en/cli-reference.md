@@ -119,7 +119,10 @@ on the final tree; arbitrary commands are trusted as approved. Each command has
 a 120 s limit and runs through the existing verifier environment and sandbox;
 with `--sandbox auto` and no OS backend available they run unconfined. Explicit
 non-generic profiles, fix/investigate, plan/resume actions, and REPL `/profile`
-are refused while a declaration is active.
+are refused while a declaration is active. Direct actions have no Gate 1
+approval screen, so their baseline runs at startup; the REPL baseline runs
+only after Gate 1 approval. Known test-runner counts that cannot be read are
+recorded as cannot be checked and never become full.
 
 ### Workspace and State
 

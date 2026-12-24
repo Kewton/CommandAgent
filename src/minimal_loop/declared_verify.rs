@@ -30,6 +30,8 @@ pub(crate) struct CommandResult {
     pub exit_code: Option<i32>,
     pub status: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,7 @@ impl CommandRun {
             exit_code: self.exit_code,
             status: self.status.to_string(),
             source: "declared".to_string(),
+            note: None,
         }
     }
 }
@@ -172,11 +175,21 @@ pub(crate) fn result(command: &str, status: &str, exit_code: Option<i32>) -> Com
         exit_code,
         status: status.to_string(),
         source: "declared".to_string(),
+        note: None,
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TestCountCheck {
+    NotRunner,
+    Passed,
+    ZeroTests(String),
+    CannotCheck(String),
+}
+
 /// Executes one declared command and records its result. A zero-test success
-/// is reported as a failed declared verification.
+/// is reported as a failed declared verification; an unreadable test count is
+/// recorded as "not_recorded" with its note and never counts as passed.
 pub(crate) fn execute_and_record(
     command: &NormalizedVerifyCommand,
     recorded_command: &str,
@@ -186,12 +199,22 @@ pub(crate) fn execute_and_record(
 ) -> Result<String, String> {
     let run = execute_declared_command(command, root, offline);
     let mut result = run.result(recorded_command);
-    if let Ok(output) = &run.outcome
-        && let Some(reason) = zero_test_failure(recorded_command, output)
-    {
-        result.status = "failed".to_string();
-        results.push(result);
-        return Err(reason);
+    if let Ok(output) = &run.outcome {
+        match check_test_count(recorded_command, output) {
+            TestCountCheck::ZeroTests(reason) => {
+                result.status = "failed".to_string();
+                result.note = Some(reason.clone());
+                results.push(result);
+                return Err(reason);
+            }
+            TestCountCheck::CannotCheck(reason) => {
+                result.status = "not_recorded".to_string();
+                result.note = Some(reason);
+                results.push(result);
+                return Ok(output.clone());
+            }
+            TestCountCheck::NotRunner | TestCountCheck::Passed => {}
+        }
     }
     results.push(result);
     run.outcome
@@ -199,12 +222,158 @@ pub(crate) fn execute_and_record(
 
 /// Rejects a successful run of a known test runner (including npm) that ran
 /// zero tests, using the number-boundary check for npm output.
+#[cfg(test)]
 pub(crate) fn zero_test_failure(command: &str, output: &str) -> Option<String> {
-    let command_lower = command.to_ascii_lowercase();
-    if command_lower.contains("npm") && contains_zero_tests(output) {
-        return Some("Node 0 tests rejected".to_string());
-    }
     zero_test_reason(command, output)
+}
+
+/// Reads each known runner's own test-count output. A count that cannot be
+/// read is explicitly "cannot be checked" and is neither zero nor passed.
+pub(crate) fn check_test_count(command: &str, output: &str) -> TestCountCheck {
+    let command_lower = command.to_ascii_lowercase();
+    let lower = output.to_ascii_lowercase();
+    if command_lower.contains("cargo test") {
+        let counts = lower
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix("running ")?;
+                let number = rest
+                    .strip_suffix(" tests")
+                    .or_else(|| rest.strip_suffix(" test"))?
+                    .trim();
+                number.parse::<usize>().ok()
+            })
+            .collect::<Vec<_>>();
+        if counts.is_empty() {
+            return TestCountCheck::CannotCheck(format!(
+                "cannot be checked: cargo test output did not report a test count for `{command}`"
+            ));
+        }
+        if counts.iter().all(|count| *count == 0) {
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
+            ));
+        }
+        return TestCountCheck::Passed;
+    }
+    if command_lower.contains("go test") {
+        let mut saw_zero_marker = false;
+        for line in lower.lines() {
+            let line = line.trim();
+            if line.split_whitespace().next() == Some("ok")
+                && !line.contains("[no tests to run]")
+                && !line.contains("[no test files]")
+            {
+                return TestCountCheck::Passed;
+            }
+            if line.contains("[no test files]")
+                || line.contains("[no tests to run]")
+                || line.contains("no test files")
+                || line.contains("no tests to run")
+            {
+                saw_zero_marker = true;
+            }
+        }
+        if lower.contains("=== run") || lower.contains("--- pass") {
+            return TestCountCheck::Passed;
+        }
+        if saw_zero_marker {
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
+            ));
+        }
+        return TestCountCheck::CannotCheck(format!(
+            "cannot be checked: go test output did not report package results for `{command}`"
+        ));
+    }
+    if command_lower.contains("pytest") || command_lower.contains("py.test") {
+        if lower.contains("no tests ran")
+            || lower.contains("ran 0 tests")
+            || lower.contains("collected 0 items")
+        {
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
+            ));
+        }
+        if let Some(count) = pytest_reported_test_count(&lower) {
+            if count == 0 {
+                return TestCountCheck::ZeroTests(format!(
+                    "declared verify command ran zero tests: {command}"
+                ));
+            }
+            return TestCountCheck::Passed;
+        }
+        return TestCountCheck::CannotCheck(format!(
+            "cannot be checked: pytest output did not report a test count for `{command}`"
+        ));
+    }
+    if command_lower.contains("node --test") {
+        let counts = lower
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line
+                    .strip_prefix("# tests ")
+                    .or_else(|| line.strip_prefix("ℹ tests "))
+                    .or_else(|| line.strip_prefix("tests "))?;
+                rest.split_whitespace().next()?.parse::<usize>().ok()
+            })
+            .collect::<Vec<_>>();
+        if counts.is_empty() {
+            return TestCountCheck::CannotCheck(format!(
+                "cannot be checked: node --test output did not report a test count for `{command}`"
+            ));
+        }
+        if counts.iter().all(|count| *count == 0) {
+            return TestCountCheck::ZeroTests(format!(
+                "declared verify command ran zero tests: {command}"
+            ));
+        }
+        return TestCountCheck::Passed;
+    }
+    if command_lower.contains("npm") && contains_zero_tests(output) {
+        return TestCountCheck::ZeroTests("Node 0 tests rejected".to_string());
+    }
+    TestCountCheck::NotRunner
+}
+
+fn pytest_reported_test_count(lower: &str) -> Option<usize> {
+    let cleaned = lower
+        .chars()
+        .map(|character| {
+            if matches!(character, ',' | ';' | '(' | ')') {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let tokens = cleaned.split_whitespace().collect::<Vec<_>>();
+    let mut counts = Vec::new();
+    for pair in tokens.windows(2) {
+        if let Ok(count) = pair[0].parse::<usize>()
+            && matches!(
+                pair[1],
+                "passed" | "failed" | "error" | "errors" | "xfailed" | "xpassed"
+            )
+        {
+            counts.push(count);
+        }
+    }
+    for index in 0..tokens.len() {
+        if tokens[index] == "collected"
+            && let Some(count) = tokens
+                .get(index + 1)
+                .and_then(|token| token.parse::<usize>().ok())
+            && tokens
+                .get(index + 2)
+                .is_some_and(|token| token.starts_with("item"))
+        {
+            counts.push(count);
+        }
+    }
+    counts.into_iter().max()
 }
 
 /// Runs one declared command through the bounded verifier environment.
@@ -279,50 +448,17 @@ pub(crate) fn contains_zero_tests(output: &str) -> bool {
 }
 
 /// Detects a successful run of a known test runner that executed zero tests.
+#[cfg(test)]
 pub(crate) fn zero_test_reason(command: &str, output: &str) -> Option<String> {
-    let command_lower = command.to_ascii_lowercase();
-    let lower = output.to_ascii_lowercase();
-    let zero = if command_lower.contains("cargo test") {
-        let counts = lower
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let rest = line.strip_prefix("running ")?;
-                let number = rest.strip_suffix(" tests")?.trim();
-                number.parse::<usize>().ok()
-            })
-            .collect::<Vec<_>>();
-        !counts.is_empty() && counts.iter().all(|count| *count == 0)
-    } else if command_lower.contains("go test") {
-        (lower.contains("[no test files]")
-            && !lower
-                .lines()
-                .any(|line| line.trim_start().starts_with("ok "))
-            && !lower.contains("=== run")
-            && !lower.contains("--- pass"))
-            || (lower.contains("no tests to run")
-                && !lower.contains("=== run")
-                && !lower.contains("--- pass"))
-    } else if command_lower.contains("pytest") || command_lower.contains("py.test") {
-        lower.contains("no tests ran")
-            || lower.contains("ran 0 tests")
-            || lower.contains("collected 0 items")
-    } else if command_lower.contains("node --test") {
-        lower.lines().any(|line| {
-            let line = line.trim();
-            line == "# tests 0"
-                || line.starts_with("# tests 0 ")
-                || line == "ℹ tests 0"
-                || line.starts_with("ℹ tests 0 ")
-                || line == "tests 0"
-        })
-    } else {
-        false
-    };
-    zero.then(|| format!("declared verify command ran zero tests: {command}"))
+    match check_test_count(command, output) {
+        TestCountCheck::ZeroTests(reason) => Some(reason),
+        TestCountCheck::NotRunner | TestCountCheck::Passed | TestCountCheck::CannotCheck(_) => None,
+    }
 }
 
-fn is_test_path(path: &str) -> bool {
+/// One shared test-path classifier for both the baseline and the completion
+/// projection.
+pub(crate) fn is_test_path(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
     let components = lower.split('/').collect::<Vec<_>>();
     if components.iter().any(|component| {
@@ -337,10 +473,28 @@ fn is_test_path(path: &str) -> bool {
         name.starts_with("test_")
             || name.ends_with("_test.rs")
             || name.ends_with("_tests.rs")
+            || name.ends_with("_test.go")
+            || name.ends_with("_test.py")
+            || name == "conftest.py"
             || name.contains(".test.")
             || name.contains(".spec.")
             || name.ends_with("_spec.rb")
     })
+}
+
+/// Stable digest of the non-test baseline diff list (paths plus fingerprints),
+/// stored in the baseline event instead of the full list.
+pub(crate) fn non_test_diff_hash(entries: &BTreeMap<String, String>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (path, fingerprint) in entries {
+        for part in [path.as_bytes(), b"=", fingerprint.as_bytes(), b"\n"] {
+            for byte in part {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    format!("{hash:016x}")
 }
 
 fn configured_event_present(eval_events_path: Option<&Path>) -> bool {
@@ -419,10 +573,19 @@ fn run_declared_commands(config: &Config) -> (Vec<CommandResult>, Vec<(String, S
         let mut reason = run.outcome.as_ref().err().cloned();
         if reason.is_none()
             && let Ok(output) = run.outcome.as_ref()
-            && let Some(zero) = zero_test_failure(normalized.as_str(), output)
         {
-            record.status = "failed".to_string();
-            reason = Some(zero);
+            match check_test_count(normalized.as_str(), output) {
+                TestCountCheck::ZeroTests(failure) => {
+                    record.status = "failed".to_string();
+                    record.note = Some(failure.clone());
+                    reason = Some(failure);
+                }
+                TestCountCheck::CannotCheck(note) => {
+                    record.status = "not_recorded".to_string();
+                    record.note = Some(note);
+                }
+                TestCountCheck::NotRunner | TestCountCheck::Passed => {}
+            }
         }
         if let Some(reason) = reason {
             failures.push((normalized.as_str().to_string(), reason));
@@ -430,6 +593,62 @@ fn run_declared_commands(config: &Config) -> (Vec<CommandResult>, Vec<(String, S
         results.push(record);
     }
     (results, failures)
+}
+
+fn all_configured_commands_passed(results: &[CommandResult], configured: &[String]) -> bool {
+    !configured.is_empty()
+        && configured.iter().all(|command| {
+            results
+                .iter()
+                .any(|result| result.command.trim() == command.trim() && result.status == "passed")
+        })
+}
+
+fn result_cannot_be_checked(result: &CommandResult) -> bool {
+    result.status == "not_recorded"
+        && result
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("cannot be checked"))
+}
+
+fn results_are_only_cannot_be_checked(results: &[CommandResult], configured: &[String]) -> bool {
+    !results.is_empty()
+        && results.iter().any(result_cannot_be_checked)
+        && results
+            .iter()
+            .all(|result| result.status == "passed" || result_cannot_be_checked(result))
+        && configured.iter().all(|command| {
+            results
+                .iter()
+                .any(|result| result.command.trim() == command.trim())
+        })
+}
+
+fn event_results(event: &Value) -> Vec<crate::eval_events::DeclaredVerifyResult> {
+    event
+        .get("verify_command_results")
+        .map(crate::eval_events::declared_verify_results_from_value)
+        .unwrap_or_default()
+}
+
+fn event_only_cannot_be_checked(
+    results: &[crate::eval_events::DeclaredVerifyResult],
+    configured: &[String],
+) -> bool {
+    !results.is_empty()
+        && results.iter().any(|result| {
+            result.status == "not_recorded" && result.note.starts_with("cannot be checked")
+        })
+        && results.iter().all(|result| {
+            result.status == "passed"
+                || (result.status == "not_recorded" && result.note.starts_with("cannot be checked"))
+        })
+        && configured.iter().all(|command| {
+            results
+                .iter()
+                .any(|result| result.command.trim() == command.trim())
+        })
 }
 
 fn evaluate_1514_veto(
@@ -521,6 +740,10 @@ pub(crate) fn startup(config: &Config) {
             inference.profile
         );
     }
+    if matches!(config.action, Action::Repl) {
+        // The REPL runs the baseline per request after Gate 1 approval.
+        return;
+    }
     let Some(path) = config.eval_events_path.as_deref() else {
         let _ = run_declared_commands(config);
         return;
@@ -533,17 +756,25 @@ pub(crate) fn startup(config: &Config) {
     let state = workspace_progress::declared_tree_state(&config.workspace_root);
     let tree_mark = state.as_ref().map(|(mark, _)| mark.clone());
     let non_test_entries = state
+        .as_ref()
         .map(|(_, entries)| {
             entries
-                .into_iter()
+                .iter()
                 .filter(|(entry, _)| !is_test_path(entry))
+                .map(|(entry, fingerprint)| (entry.clone(), fingerprint.clone()))
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
+    let non_test_diff_hash = state
+        .as_ref()
+        .map(|(_, _)| non_test_diff_hash(&non_test_entries));
     let baseline_unknown = tree_mark.is_none()
-        || results
-            .iter()
-            .any(|result| matches!(result.status.as_str(), "timed_out" | "not_run"));
+        || results.iter().any(|result| {
+            matches!(
+                result.status.as_str(),
+                "timed_out" | "not_run" | "not_recorded"
+            )
+        });
     eval_events::emit(
         Some(path),
         json!({
@@ -554,7 +785,7 @@ pub(crate) fn startup(config: &Config) {
             "commands_passed": commands_passed,
             "baseline_unknown": baseline_unknown,
             "tree_mark": tree_mark,
-            "non_test_entries": non_test_entries,
+            "non_test_diff_hash": non_test_diff_hash,
         }),
     );
 }
@@ -574,15 +805,33 @@ pub(crate) fn finalize_declared<T>(
     };
     let latest_event = latest_event_after_boundary(Some(path), EVENT_RESULT, include_tui_command);
     if let Some(event) = latest_event {
-        let commands_passed = event
+        let configured = &config.field_sources.declared_verify.commands;
+        let results = event_results(&event);
+        let all_passed = event
             .get("commands_passed")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && all_configured_commands_passed(
+                &results
+                    .iter()
+                    .map(|result| CommandResult {
+                        command: result.command.clone(),
+                        exit_code: result.exit_code,
+                        status: result.status.clone(),
+                        source: result.source.clone(),
+                        note: (!result.note.is_empty()).then(|| result.note.clone()),
+                    })
+                    .collect::<Vec<_>>(),
+                configured,
+            );
         let tree_stable = event
             .get("tree_stable")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if !commands_passed {
+        if !all_passed {
+            if event_only_cannot_be_checked(&results, configured) {
+                return;
+            }
             *result = Err(anyhow::anyhow!("declared verification failed"));
             return;
         }
@@ -626,6 +875,12 @@ pub(crate) fn finalize_declared<T>(
             *result = Err(anyhow::anyhow!(
                 "declared verification failed after rerun: {reason}"
             ));
+            return;
+        }
+        if !all_configured_commands_passed(&results, configured)
+            && !results_are_only_cannot_be_checked(&results, configured)
+        {
+            *result = Err(anyhow::anyhow!("declared verification failed after rerun"));
         }
         return;
     }
@@ -646,6 +901,15 @@ pub(crate) fn finalize_declared<T>(
     );
     if let Some((_, reason)) = failures.first() {
         *result = Err(anyhow::anyhow!("declared verification failed: {reason}"));
+        return;
+    }
+    if !all_configured_commands_passed(&results, &config.field_sources.declared_verify.commands)
+        && !results_are_only_cannot_be_checked(
+            &results,
+            &config.field_sources.declared_verify.commands,
+        )
+    {
+        *result = Err(anyhow::anyhow!("declared verification failed"));
     }
 }
 
@@ -666,14 +930,18 @@ pub(crate) fn finalize_command<T>(config: &Config, result: &mut anyhow::Result<T
 pub(crate) fn apply_ultra_final_check(
     config: &Config,
     report: &mut VerificationReport,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let declared = &config.field_sources.declared_verify;
     if !declared.is_active() {
-        return Ok(());
+        return Ok(None);
     }
     ensure_configured_event(config);
     let (results, failures) = run_declared_commands(config);
+    let mut first_failure = None;
     for (command, reason) in failures {
+        if first_failure.is_none() {
+            first_failure = Some(reason.clone());
+        }
         report.push_command_failure(command, reason);
     }
     let tree_mark = workspace_progress::declared_tree_mark(&config.workspace_root);
@@ -687,7 +955,7 @@ pub(crate) fn apply_ultra_final_check(
         false,
         report.is_pass(),
     );
-    Ok(())
+    Ok(first_failure)
 }
 
 /// Adds additive declaration fields to terminal events only when non-empty, so
@@ -704,12 +972,18 @@ pub(crate) fn decorate_terminal_event(event: &mut Value, projection: &Completion
             projection
                 .declared_verify_results
                 .iter()
-                .map(|result| json!({
-                    "command": result.command,
-                    "exit_code": result.exit_code,
-                    "status": result.status,
-                    "source": result.source,
-                }))
+                .map(|result| {
+                    let mut item = json!({
+                        "command": result.command,
+                        "exit_code": result.exit_code,
+                        "status": result.status,
+                        "source": result.source,
+                    });
+                    if !result.note.is_empty() {
+                        item["note"] = json!(result.note);
+                    }
+                    item
+                })
                 .collect::<Vec<_>>()
         );
     }
@@ -789,18 +1063,74 @@ mod tests {
 
     #[test]
     fn known_test_runners_reject_success_with_zero_tests_only() {
-        assert!(
-            zero_test_reason("cargo test", "running 0 tests\n\ntest result: ok. 0 passed")
-                .is_some()
+        assert_eq!(
+            check_test_count("cargo test", "running 0 tests\n\ntest result: ok. 0 passed"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: cargo test".to_string()
+            )
         );
-        assert!(zero_test_reason("cargo test", "running 1 test\n\ntest result: ok").is_none());
-        assert!(zero_test_reason("pytest -q", "collected 0 items").is_some());
-        assert!(zero_test_reason("pytest -q", "collected 2 items").is_none());
-        assert!(zero_test_reason("go test ./...", "? pkg [no test files]").is_some());
-        assert!(zero_test_reason("go test ./...", "ok pkg 0.1s").is_none());
-        assert!(zero_test_reason("node --test", "# tests 0\n# pass 0").is_some());
-        assert!(zero_test_reason("node --test", "# tests 10\n# pass 10").is_none());
-        assert!(zero_test_reason("python3 script.py", "no tests ran").is_some());
+        assert_eq!(
+            check_test_count(
+                "cargo test",
+                "running 1 test\n\ntest result: ok. 1 passed; 0 failed\n\nrunning 0 tests\n\ntest result: ok. 0 passed"
+            ),
+            TestCountCheck::Passed
+        );
+        assert!(matches!(
+            check_test_count("cargo test", "test result: ok"),
+            TestCountCheck::CannotCheck(_)
+        ));
+        assert_eq!(
+            check_test_count("pytest -q", "collected 0 items"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: pytest -q".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("pytest -q", "1 passed in 0.01s"),
+            TestCountCheck::Passed
+        );
+        assert_eq!(
+            check_test_count("pytest -q", "collected 2 items"),
+            TestCountCheck::Passed
+        );
+        assert!(matches!(
+            check_test_count("pytest -q", "finished"),
+            TestCountCheck::CannotCheck(_)
+        ));
+        assert_eq!(
+            check_test_count("go test ./...", "? pkg [no test files]"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: go test ./...".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("go test ./...", "ok pkg 0.1s"),
+            TestCountCheck::Passed
+        );
+        assert_eq!(
+            check_test_count("go test ./...", "ok a 0.1s\nok b 0.2s [no tests to run]"),
+            TestCountCheck::Passed
+        );
+        assert!(matches!(
+            check_test_count("go test ./...", "build succeeded"),
+            TestCountCheck::CannotCheck(_)
+        ));
+        assert_eq!(
+            check_test_count("node --test", "# tests 0\n# pass 0"),
+            TestCountCheck::ZeroTests(
+                "declared verify command ran zero tests: node --test".to_string()
+            )
+        );
+        assert_eq!(
+            check_test_count("node --test", "# tests 10\n# pass 10"),
+            TestCountCheck::Passed
+        );
+        assert!(matches!(
+            check_test_count("node --test", "finished"),
+            TestCountCheck::CannotCheck(_)
+        ));
+        assert!(zero_test_reason("python3 script.py", "no tests ran").is_none());
         assert!(zero_test_reason("python3 script.py", "0 tests").is_none());
         assert!(zero_test_failure("npm test", "0 tests").is_some());
         assert!(zero_test_failure("npm test", "10 tests passed").is_none());
@@ -819,11 +1149,254 @@ mod tests {
 
     #[test]
     fn test_paths_are_classified_by_directory_and_file_name() {
-        assert!(is_test_path("tests/test_cli.rs"));
-        assert!(is_test_path("src/app.test.tsx"));
-        assert!(is_test_path("pkg/foo_spec.rb"));
-        assert!(!is_test_path("src/main.rs"));
-        assert!(!is_test_path("latest/notes.md"));
+        for test_path in [
+            "tests/test_cli.rs",
+            "src/app.test.tsx",
+            "pkg/foo_spec.rb",
+            "pkg/foo_test.go",
+            "scripts/foo_test.py",
+            "tests/conftest.py",
+            "conftest.py",
+        ] {
+            assert!(is_test_path(test_path), "{test_path}");
+        }
+        for non_test_path in [
+            "src/main.rs",
+            "latest/notes.md",
+            "src/main.go",
+            "src/foo_test.go.bak",
+            "scripts/contest.py",
+            "src/myconftest.py",
+            "src/protobuf.go",
+        ] {
+            assert!(!is_test_path(non_test_path), "{non_test_path}");
+        }
+    }
+
+    fn command_config(root: &Path, action_args: &[&str], verify_commands: &[&str]) -> Config {
+        let mut args = vec![
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+        ];
+        args.extend_from_slice(action_args);
+        for command in verify_commands {
+            args.push("--verify-cmd");
+            args.push(command);
+        }
+        Config::from_cli(Cli::parse_from(args)).unwrap()
+    }
+
+    fn write_marker_script(root: &Path) {
+        std::fs::write(
+            root.join("write_marker.py"),
+            "from pathlib import Path\nPath('marker.txt').write_text('ran')\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn repl_startup_runs_no_declared_command_before_gate_one_approval() {
+        let root = tempfile::tempdir().unwrap();
+        write_marker_script(root.path());
+        let mut config = command_config(root.path(), &[], &["python3 write_marker.py"]);
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        startup(&config);
+        assert!(!root.path().join("marker.txt").exists());
+        let events =
+            crate::eval_events::terminal_report::read_events(config.eval_events_path.as_deref());
+        assert!(
+            !events.iter().any(|event| {
+                event.get("event").and_then(Value::as_str) == Some(EVENT_BASELINE)
+            })
+        );
+    }
+
+    #[test]
+    fn direct_prompt_startup_keeps_its_baseline_before_the_first_provider_call() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let root = tempfile::tempdir().unwrap();
+        write_marker_script(root.path());
+        let mut config = command_config(
+            root.path(),
+            &["--prompt", "go"],
+            &["python3 write_marker.py"],
+        );
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        startup(&config);
+        assert!(root.path().join("marker.txt").exists());
+        let events =
+            crate::eval_events::terminal_report::read_events(config.eval_events_path.as_deref());
+        assert!(
+            events.iter().any(|event| {
+                event.get("event").and_then(Value::as_str) == Some(EVENT_BASELINE)
+            })
+        );
+    }
+
+    fn write_result_event(path: &Path, commands: &[&str], results: &[Value], tree_mark: &str) {
+        let events = [
+            json!({"event": "run_start"}),
+            json!({
+                "event": "declared_verify_result",
+                "commands": commands,
+                "source": "declared",
+                "verify_command_results": results,
+                "commands_passed": results.iter().all(|result| result["status"] == "passed"),
+                "report_ok": true,
+                "tree_mark": tree_mark,
+                "tree_stable": true,
+                "veto": "cannot_decide",
+                "rerun": false,
+            }),
+        ];
+        std::fs::write(
+            path,
+            events
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn finalize_requires_a_passed_result_for_every_configured_command() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = command_config(
+            root.path(),
+            &["--prompt", "go"],
+            &["python3 one.py", "python3 two.py"],
+        );
+        let events_path = root.path().join("events.jsonl");
+        config.eval_events_path = Some(events_path.clone());
+        write_result_event(
+            &events_path,
+            &["python3 one.py"],
+            &[json!({
+                "command": "python3 one.py",
+                "exit_code": 0,
+                "status": "passed",
+                "source": "declared",
+            })],
+            "mark",
+        );
+        let mut result: anyhow::Result<()> = Ok(());
+        finalize_declared(&config, &mut result, false, false);
+        assert!(result.is_err(), "missing configured result must fail");
+    }
+
+    #[test]
+    fn finalize_reruns_the_declaration_once_when_the_tree_changed() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .arg("init")
+            .arg(root.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::write(
+            root.path().join("bump.py"),
+            "from pathlib import Path\nPath('runs.txt').open('a').write('x')\n",
+        )
+        .unwrap();
+        let mut config = command_config(root.path(), &["--prompt", "go"], &["python3 bump.py"]);
+        let events_path = root.path().join("events.jsonl");
+        config.eval_events_path = Some(events_path.clone());
+        write_result_event(
+            &events_path,
+            &["python3 bump.py"],
+            &[json!({
+                "command": "python3 bump.py",
+                "exit_code": 0,
+                "status": "passed",
+                "source": "declared",
+            })],
+            "stale-mark",
+        );
+        let mut result: anyhow::Result<()> = Ok(());
+        finalize_declared(&config, &mut result, false, false);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("runs.txt")).unwrap(),
+            "x"
+        );
+        let events = crate::eval_events::terminal_report::read_events(Some(&events_path));
+        assert!(
+            events.iter().any(|event| {
+                event.get("event").and_then(Value::as_str) == Some(EVENT_RESULT)
+                    && event.get("rerun").and_then(Value::as_bool) == Some(true)
+            }),
+            "{events:?}"
+        );
+        let mut second: anyhow::Result<()> = Ok(());
+        finalize_declared(&config, &mut second, false, false);
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("runs.txt")).unwrap(),
+            "x",
+            "at most one rerun"
+        );
+    }
+
+    #[test]
+    fn cannot_be_checked_does_not_fail_the_run_but_never_passes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = command_config(root.path(), &["--prompt", "go"], &["cargo test"]);
+        let events_path = root.path().join("events.jsonl");
+        config.eval_events_path = Some(events_path.clone());
+        write_result_event(
+            &events_path,
+            &["cargo test"],
+            &[json!({
+                "command": "cargo test",
+                "exit_code": 0,
+                "status": "not_recorded",
+                "source": "declared",
+                "note": "cannot be checked: cargo test output did not report a test count for `cargo test`",
+            })],
+            "mark",
+        );
+        let mut result: anyhow::Result<()> = Ok(());
+        finalize_declared(&config, &mut result, false, false);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn finalize_command_does_not_fail_without_a_declared_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = command_config(root.path(), &[], &["python3 verify.py"]);
+        let events_path = root.path().join("events.jsonl");
+        std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
+        config.eval_events_path = Some(events_path);
+        let mut result: anyhow::Result<()> = Ok(());
+        finalize_command(&config, &mut result);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn ultra_final_check_returns_the_first_declared_failure() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("fail.py"), "import sys\nsys.exit(1)\n").unwrap();
+        let mut config = command_config(root.path(), &["--prompt", "go"], &["python3 fail.py"]);
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let mut report = VerificationReport::pass();
+        let failure = apply_ultra_final_check(&config, &mut report).unwrap();
+        assert!(failure.is_some(), "{failure:?}");
+        assert!(!report.is_pass());
     }
 
     #[test]

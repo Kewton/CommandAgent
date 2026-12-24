@@ -86,17 +86,23 @@ startup and is never read from a generated contract, a plan step, or a
 contract file re-read during the run. Passing shows only that the given
 command(s) passed on the final tree; it does not vouch for how strong the
 command is. Arbitrary commands are trusted as approved; commands that run
-nothing are refused, and known test runners that run zero tests do not count
-as passing. Each command has a 120 s time limit and runs through the existing
-verifier environment and sandbox; with `--sandbox auto` and no OS backend
-available, commands run unconfined. A declaration suppresses direct profile
-inference (the summary and events report `profile_inference_suppressed`), and
-is refused with non-generic profiles, fix/investigate, plan/resume actions,
-and REPL `/profile`. The summary names the `user-declared command` and lists
-its per-command results. Declared runs record a baseline before the first
-provider call and compare the final tree mark at run end; a changed tree is
-rerun once, and a still-changed tree or a failing command never becomes
-`full`.
+nothing are refused. Known test runners (`cargo test`, `go test`, `pytest`, and
+`node --test`) read their own test counts: zero tests does not count as
+passing, and an unreadable count is recorded as `cannot be checked` (status
+`not_recorded` with its note) and never counts as passed or full. Each command
+has a 120 s time limit and runs through the existing verifier environment and
+sandbox; with `--sandbox auto` and no OS backend available, commands run
+unconfined. A declaration suppresses direct profile inference (the summary and
+events report `profile_inference_suppressed`), and is refused with non-generic
+profiles, fix/investigate, plan/resume actions, and REPL `/profile`. The
+summary names the `user-declared command` and lists its per-command results.
+A direct action has no Gate 1 approval screen (for example `--prompt` and
+`--ultra-plan-run`), so its baseline runs at startup before the first provider
+call. The REPL never runs a declared command at startup; its baseline runs only
+after Gate 1 approval and before the first provider call. Declared runs compare
+the final tree mark at run end; a changed tree is rerun once, and a
+still-changed tree, an unreadable baseline, a missing result for any configured
+command, or a failing command never becomes `full`.
 
 Builder Plane and similar callers should gate on both `verdict` and `assurance`,
 then use `artifacts_dir`, `acceptance_sheet_path`, and `events_path` as the

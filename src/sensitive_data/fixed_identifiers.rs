@@ -463,7 +463,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "no_successful_edit",
     "no_tool_call_at_output_limit",
     "no_unresolved_failure",
-    "non_test_entries",
+    "non_test_diff_hash",
     "none",
     "normal_final_after_successful_edit",
     "normal_marker",

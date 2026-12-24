@@ -29,8 +29,10 @@ struct RecordedDeclaration {
 }
 
 struct BaselineInfo {
-    non_test_entries: BTreeMap<String, String>,
     commands_passed: bool,
+    baseline_unknown: bool,
+    tree_mark: Option<String>,
+    non_test_diff_hash: Option<String>,
 }
 
 pub(super) fn apply_snapshot(config: &Config, snapshot: &mut CompletionSnapshot) {
@@ -137,6 +139,7 @@ fn evaluate(
     let baseline = latest_baseline(config);
     evaluate_with(
         state,
+        &config.field_sources.declared_verify.commands,
         original_assurance,
         original_final_acceptance,
         original_release_gate,
@@ -146,8 +149,18 @@ fn evaluate(
     )
 }
 
+fn all_configured_results_passed(results: &[DeclaredVerifyResult], configured: &[String]) -> bool {
+    !configured.is_empty()
+        && configured.iter().all(|command| {
+            results
+                .iter()
+                .any(|result| result.command.trim() == command.trim() && result.status == "passed")
+        })
+}
+
 fn evaluate_with(
     state: &RecordedDeclaration,
+    configured_commands: &[String],
     original_assurance: &str,
     original_final_acceptance: &str,
     original_release_gate: &str,
@@ -158,8 +171,20 @@ fn evaluate_with(
     if !run_ok {
         return (false, "declared_verify_run_failed".to_string());
     }
-    if !state.commands_passed {
-        return (false, "declared_verify_commands_failed".to_string());
+    if !state.commands_passed || !all_configured_results_passed(&state.results, configured_commands)
+    {
+        let cannot_check = state.results.iter().any(|result| {
+            result.status == "not_recorded" && result.note.starts_with("cannot be checked")
+        });
+        return (
+            false,
+            if cannot_check {
+                "declared_verify_cannot_be_checked"
+            } else {
+                "declared_verify_commands_failed"
+            }
+            .to_string(),
+        );
     }
     if !state.report_ok {
         return (false, "declared_verify_report_failed".to_string());
@@ -185,27 +210,39 @@ fn evaluate_with(
     if !state.tree_stable {
         return (false, "declared_verify_tree_mark_changed".to_string());
     }
+    let Some(baseline) = baseline else {
+        return (false, "declared_verify_baseline_missing".to_string());
+    };
+    if baseline.baseline_unknown {
+        return (false, "declared_verify_baseline_unknown".to_string());
+    }
+    let Some(_baseline_tree_mark) = baseline.tree_mark.as_ref() else {
+        return (
+            false,
+            "declared_verify_baseline_tree_unreadable".to_string(),
+        );
+    };
+    let Some(baseline_hash) = baseline.non_test_diff_hash.as_ref() else {
+        return (
+            false,
+            "declared_verify_baseline_tree_unreadable".to_string(),
+        );
+    };
     let Some(current) = current else {
         return (false, "declared_verify_tree_mark_unavailable".to_string());
     };
     if state.tree_mark.as_deref() != Some(current.mark.as_str()) {
         return (false, "declared_verify_stale_tree_mark".to_string());
     }
-    match baseline {
-        Some(baseline) => {
-            if baseline.non_test_entries == current.non_test_entries {
-                let note = if baseline.commands_passed {
-                    "declared_verify_baseline_passed_without_changes"
-                } else {
-                    "declared_verify_no_non_test_changes"
-                };
-                return (false, note.to_string());
-            }
-        }
-        None if current.non_test_entries.is_empty() => {
-            return (false, "declared_verify_no_non_test_changes".to_string());
-        }
-        None => {}
+    let current_hash =
+        crate::minimal_loop::declared_verify::non_test_diff_hash(&current.non_test_entries);
+    if current_hash == *baseline_hash {
+        let note = if baseline.commands_passed {
+            "declared_verify_baseline_passed_without_changes"
+        } else {
+            "declared_verify_no_non_test_changes"
+        };
+        return (false, note.to_string());
     }
     (true, String::new())
 }
@@ -239,6 +276,7 @@ fn load_recorded_declaration(config: &Config) -> RecordedDeclaration {
                 exit_code: None,
                 status: "not_run".to_string(),
                 source: "declared".to_string(),
+                note: String::new(),
             })
             .collect();
     }
@@ -285,6 +323,7 @@ fn not_recorded(commands: &[String]) -> RecordedDeclaration {
                 exit_code: None,
                 status: "not_run".to_string(),
                 source: "declared".to_string(),
+                note: String::new(),
             })
             .collect(),
         commands_passed: false,
@@ -314,24 +353,25 @@ fn latest_baseline(config: &Config) -> Option<BaselineInfo> {
     let event = events[boundary..].iter().rev().find(|event| {
         event.get("event").and_then(Value::as_str) == Some("declared_verify_baseline")
     })?;
-    let non_test_entries = event
-        .get("non_test_entries")
-        .and_then(Value::as_object)
-        .map(|object| {
-            object
-                .iter()
-                .filter_map(|(path, fingerprint)| {
-                    Some((path.clone(), fingerprint.as_str()?.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Some(BaselineInfo {
-        non_test_entries,
         commands_passed: event
             .get("commands_passed")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        baseline_unknown: event
+            .get("baseline_unknown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        tree_mark: event
+            .get("tree_mark")
+            .and_then(Value::as_str)
+            .filter(|mark| !mark.is_empty())
+            .map(ToOwned::to_owned),
+        non_test_diff_hash: event
+            .get("non_test_diff_hash")
+            .and_then(Value::as_str)
+            .filter(|hash| !hash.is_empty())
+            .map(ToOwned::to_owned),
     })
 }
 
@@ -339,30 +379,9 @@ fn current_non_test_entries(root: &Path) -> Option<(String, BTreeMap<String, Str
     let (mark, entries) = workspace_progress::declared_tree_state(root)?;
     let entries = entries
         .into_iter()
-        .filter(|(path, _)| !is_test_path(path))
+        .filter(|(path, _)| !crate::minimal_loop::declared_verify::is_test_path(path))
         .collect();
     Some((mark, entries))
-}
-
-fn is_test_path(path: &str) -> bool {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    let components = lower.split('/').collect::<Vec<_>>();
-    if components.iter().any(|component| {
-        matches!(
-            *component,
-            "test" | "tests" | "__tests__" | "spec" | "specs"
-        )
-    }) {
-        return true;
-    }
-    lower.rsplit('/').next().is_some_and(|name| {
-        name.starts_with("test_")
-            || name.ends_with("_test.rs")
-            || name.ends_with("_tests.rs")
-            || name.contains(".test.")
-            || name.contains(".spec.")
-            || name.ends_with("_spec.rb")
-    })
 }
 
 fn event_string_array(event: &Value, key: &str) -> Vec<String> {
@@ -391,6 +410,7 @@ mod tests {
                 exit_code: Some(0),
                 status: "passed".to_string(),
                 source: "declared".to_string(),
+                note: String::new(),
             }],
             commands_passed: true,
             report_ok: true,
@@ -408,40 +428,43 @@ mod tests {
         }
     }
 
-    fn baseline(commands_passed: bool) -> BaselineInfo {
+    fn baseline_for(entries: &BTreeMap<String, String>, commands_passed: bool) -> BaselineInfo {
         BaselineInfo {
-            non_test_entries: BTreeMap::new(),
             commands_passed,
+            baseline_unknown: false,
+            tree_mark: Some("baseline-mark".to_string()),
+            non_test_diff_hash: Some(crate::minimal_loop::declared_verify::non_test_diff_hash(
+                entries,
+            )),
         }
     }
 
-    fn baseline_with(
-        non_test_entries: BTreeMap<String, String>,
-        commands_passed: bool,
-    ) -> BaselineInfo {
-        BaselineInfo {
-            non_test_entries,
-            commands_passed,
-        }
+    fn configured() -> Vec<String> {
+        vec!["cargo test".to_string()]
     }
 
     #[test]
-    fn full_requires_every_r10_condition() {
+    fn full_requires_every_r10_condition_and_readable_baseline() {
         let state = recorded();
         let tree = current_tree();
-        let base = baseline(false);
+        let base = baseline_for(&BTreeMap::new(), false);
+        let commands = configured();
         let full = |state: &RecordedDeclaration,
+                    configured: &[String],
                     assurance: &str,
                     acceptance: &str,
                     gate: &str,
                     run_ok: bool,
                     tree: Option<&TreeView>,
                     base: Option<&BaselineInfo>| {
-            evaluate_with(state, assurance, acceptance, gate, run_ok, tree, base)
+            evaluate_with(
+                state, configured, assurance, acceptance, gate, run_ok, tree, base,
+            )
         };
         assert_eq!(
             full(
                 &state,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -454,6 +477,7 @@ mod tests {
         assert_eq!(
             full(
                 &state,
+                &commands,
                 "reduced",
                 "full_success",
                 "pass",
@@ -466,6 +490,7 @@ mod tests {
         assert_eq!(
             full(
                 &state,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -481,6 +506,7 @@ mod tests {
         assert_eq!(
             full(
                 &failed_commands,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -491,11 +517,45 @@ mod tests {
             .1,
             "declared_verify_commands_failed"
         );
+        let two_commands = vec!["cargo test".to_string(), "pytest -q".to_string()];
+        assert_eq!(
+            full(
+                &state,
+                &two_commands,
+                "reduced",
+                "not_checked",
+                "not_applicable",
+                true,
+                Some(&tree),
+                Some(&base)
+            )
+            .1,
+            "declared_verify_commands_failed",
+            "every configured command needs its own passed result"
+        );
+        let mut cannot_check = recorded();
+        cannot_check.results[0].status = "not_recorded".to_string();
+        cannot_check.results[0].note = "cannot be checked: no count".to_string();
+        assert_eq!(
+            full(
+                &cannot_check,
+                &commands,
+                "reduced",
+                "not_checked",
+                "not_applicable",
+                true,
+                Some(&tree),
+                Some(&base)
+            )
+            .1,
+            "declared_verify_cannot_be_checked"
+        );
         let mut failed_report = recorded();
         failed_report.report_ok = false;
         assert_eq!(
             full(
                 &failed_report,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -506,61 +566,42 @@ mod tests {
             .1,
             "declared_verify_report_failed"
         );
+        for acceptance in ["incomplete", "partial"] {
+            assert_eq!(
+                full(
+                    &state,
+                    &commands,
+                    "reduced",
+                    acceptance,
+                    "pass",
+                    true,
+                    Some(&tree),
+                    Some(&base)
+                )
+                .1,
+                "declared_verify_final_acceptance_not_full"
+            );
+        }
+        for gate in ["failed", "partial"] {
+            assert_eq!(
+                full(
+                    &state,
+                    &commands,
+                    "reduced",
+                    "not_checked",
+                    gate,
+                    true,
+                    Some(&tree),
+                    Some(&base)
+                )
+                .1,
+                "declared_verify_release_gate_blocked"
+            );
+        }
         assert_eq!(
             full(
                 &state,
-                "reduced",
-                "incomplete",
-                "pass",
-                true,
-                Some(&tree),
-                Some(&base)
-            )
-            .1,
-            "declared_verify_final_acceptance_not_full"
-        );
-        assert_eq!(
-            full(
-                &state,
-                "reduced",
-                "partial",
-                "pass",
-                true,
-                Some(&tree),
-                Some(&base)
-            )
-            .1,
-            "declared_verify_final_acceptance_not_full"
-        );
-        assert_eq!(
-            full(
-                &state,
-                "reduced",
-                "not_checked",
-                "failed",
-                true,
-                Some(&tree),
-                Some(&base)
-            )
-            .1,
-            "declared_verify_release_gate_blocked"
-        );
-        assert_eq!(
-            full(
-                &state,
-                "reduced",
-                "not_checked",
-                "partial",
-                true,
-                Some(&tree),
-                Some(&base)
-            )
-            .1,
-            "declared_verify_release_gate_blocked"
-        );
-        assert_eq!(
-            full(
-                &state,
+                &commands,
                 "static",
                 "not_checked",
                 "not_applicable",
@@ -577,6 +618,7 @@ mod tests {
         assert_eq!(
             full(
                 &untrusted,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -591,6 +633,7 @@ mod tests {
         assert_eq!(
             full(
                 &unmarked,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -605,6 +648,7 @@ mod tests {
         assert_eq!(
             full(
                 &unstable,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -617,6 +661,70 @@ mod tests {
         assert_eq!(
             full(
                 &state,
+                &commands,
+                "reduced",
+                "not_checked",
+                "not_applicable",
+                true,
+                Some(&tree),
+                None
+            )
+            .1,
+            "declared_verify_baseline_missing",
+            "no baseline event can never become full"
+        );
+        let mut unknown = baseline_for(&BTreeMap::new(), true);
+        unknown.baseline_unknown = true;
+        assert_eq!(
+            full(
+                &state,
+                &commands,
+                "reduced",
+                "not_checked",
+                "not_applicable",
+                true,
+                Some(&tree),
+                Some(&unknown)
+            )
+            .1,
+            "declared_verify_baseline_unknown"
+        );
+        let mut no_mark = baseline_for(&BTreeMap::new(), true);
+        no_mark.tree_mark = None;
+        assert_eq!(
+            full(
+                &state,
+                &commands,
+                "reduced",
+                "not_checked",
+                "not_applicable",
+                true,
+                Some(&tree),
+                Some(&no_mark)
+            )
+            .1,
+            "declared_verify_baseline_tree_unreadable"
+        );
+        let mut no_hash = baseline_for(&BTreeMap::new(), true);
+        no_hash.non_test_diff_hash = None;
+        assert_eq!(
+            full(
+                &state,
+                &commands,
+                "reduced",
+                "not_checked",
+                "not_applicable",
+                true,
+                Some(&tree),
+                Some(&no_hash)
+            )
+            .1,
+            "declared_verify_baseline_tree_unreadable"
+        );
+        assert_eq!(
+            full(
+                &state,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -631,6 +739,7 @@ mod tests {
         assert_eq!(
             full(
                 &state,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -640,10 +749,11 @@ mod tests {
             ),
             (false, "declared_verify_stale_tree_mark".to_string())
         );
-        let same_passed = baseline_with(tree.non_test_entries.clone(), true);
+        let same_passed = baseline_for(&tree.non_test_entries, true);
         assert_eq!(
             full(
                 &state,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -654,10 +764,11 @@ mod tests {
             .1,
             "declared_verify_baseline_passed_without_changes"
         );
-        let same_not_passed = baseline_with(tree.non_test_entries.clone(), false);
+        let same_not_passed = baseline_for(&tree.non_test_entries, false);
         assert_eq!(
             full(
                 &state,
+                &commands,
                 "reduced",
                 "not_checked",
                 "not_applicable",
@@ -667,24 +778,6 @@ mod tests {
             )
             .1,
             "declared_verify_no_non_test_changes"
-        );
-        let empty_tree = TreeView {
-            mark: "empty".to_string(),
-            non_test_entries: BTreeMap::new(),
-        };
-        let mut empty_recorded = recorded();
-        empty_recorded.tree_mark = Some("empty".to_string());
-        assert_eq!(
-            full(
-                &empty_recorded,
-                "reduced",
-                "not_checked",
-                "not_applicable",
-                true,
-                Some(&empty_tree),
-                None
-            ),
-            (false, "declared_verify_no_non_test_changes".to_string())
         );
     }
 

@@ -423,6 +423,7 @@ pub struct DeclaredVerifyResult {
     pub exit_code: Option<i32>,
     pub status: String,
     pub source: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1901,6 +1902,11 @@ pub(crate) fn declared_verify_results_from_value(value: &Value) -> Vec<DeclaredV
                     .to_string(),
                 source: item
                     .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                note: item
+                    .get("note")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),

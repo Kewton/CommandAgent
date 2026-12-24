@@ -811,6 +811,19 @@ impl Config {
         let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
         let action = action_from_cli(&cli)?;
         let mut resolved_declared_verify = declared_verify::resolve(&cli, &workspace_root)?;
+        if resolved_declared_verify.is_preset()
+            && !matches!(
+                action,
+                Action::Repl
+                    | Action::Prompt(_)
+                    | Action::UltraPlanRun(_)
+                    | Action::PlanRun(_)
+                    | Action::RunPlan(_)
+                    | Action::RunUltraPlan(_)
+            )
+        {
+            resolved_declared_verify = declared_verify::Resolved::default();
+        }
         let eval_events_path = crate::eval_events::path_from_env_or_default(&workspace_root);
         let narration = resolve_from_config_file(
             if cli.quiet {
@@ -893,6 +906,7 @@ impl Config {
         if resolved_declared_verify.is_active() {
             declared_verify::refuse_unsupported(
                 &action,
+                &resolved_declared_verify,
                 &profile.value,
                 profile_explicit,
                 cli.intent,

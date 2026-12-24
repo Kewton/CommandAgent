@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, recoverable_tool_error_repeat_limit};
 use crate::eval_events;
 use crate::eval_events::provider_turn::ExecutionTelemetry;
 use crate::mode::ExecutionMode;
@@ -137,12 +137,6 @@ pub struct RunSessionOutcome {
 const ARTIFACT_NON_EDIT_STAGNATION_THRESHOLD: usize = 3;
 const ARTIFACT_RECOVERY_ATTEMPT_LIMIT: usize = 3;
 const VERIFY_REPAIR_NO_EDIT_LIMIT: usize = 1;
-/// Issue #1236: the same-streak stop, now overridable (default 3, which is the
-/// historical behaviour of stopping on the third occurrence).
-fn recoverable_tool_error_repeat_limit() -> usize {
-    crate::config::recoverable_tool_error_repeat_limit()
-}
-
 /// Issue #1236: a workspace-escape refusal the loop may return to the model. The
 /// call still failed and nothing was read or written; only the abort changes.
 fn recoverable_workspace_escape(err: &anyhow::Error) -> bool {
@@ -2588,6 +2582,12 @@ fn run_session_planned(
                 ));
             }
         }
+        // Clear stale verify-repair state after an edit that contract verify does not cover.
+        verify_repair_state.settle(
+            batch_had_edit,
+            contract_runtime_enabled,
+            &completion_contract,
+        );
         let mut missing = missing_after_batch;
         if !missing.is_empty()
             && remaining_iterations <= SETUP_SCAFFOLD_COMPLETION_REMAINING_THRESHOLD

@@ -112,6 +112,23 @@ fn preset_declaration_resolves_and_inherits_from_extends() {
 }
 
 #[test]
+fn preset_declaration_keeps_env_references_for_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join(".commandagent");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "default_preset = \"local\"\n[preset.local]\nprovider = \"ollama\"\nmodel = \"m\"\nplanner_provider = \"ollama\"\nplanner_model = \"m\"\nverify_commands = [\"python3 check.py ${KEEP_LITERAL}\"]\n",
+    )
+    .unwrap();
+    let cfg = config(dir.path(), &[]).unwrap();
+    assert_eq!(
+        cfg.field_sources.declared_verify.commands,
+        vec!["python3 check.py ${KEEP_LITERAL}".to_string()]
+    );
+}
+
+#[test]
 fn declaration_survives_config_and_field_sources_clones() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = no_preset_config(dir.path(), &["--verify-cmd", "cargo test"]).unwrap();
@@ -125,10 +142,8 @@ fn declaration_survives_config_and_field_sources_clones() {
         sources.declared_verify.commands,
         vec!["cargo test".to_string()]
     );
-    let fresh = ConfigFieldSources {
-        declared_verify: cfg.field_sources.declared_verify.clone(),
-        ..ConfigFieldSources::default()
-    };
+    let mut fresh = ConfigFieldSources::default();
+    fresh.declared_verify = cfg.field_sources.declared_verify.clone();
     assert!(fresh.declared_verify.is_active());
 }
 
@@ -213,6 +228,46 @@ fn ultra_plan_run_refuses_goal_guessed_fix_and_investigate() {
             ]
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn preset_declaration_does_not_break_unrelated_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join(".commandagent");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "default_preset = \"local\"\n[preset.local]\nprovider = \"ollama\"\nmodel = \"m\"\nplanner_provider = \"ollama\"\nplanner_model = \"m\"\nverify_commands = [\"cargo test\"]\n",
+    )
+    .unwrap();
+    for extra in [
+        vec!["--doctor"],
+        vec!["--model-probe"],
+        vec!["--plan-steps", "Create a small app"],
+        vec!["--ultra-plan", "Create a small app"],
+    ] {
+        let cfg = config(dir.path(), &extra).unwrap();
+        assert!(
+            !cfg.field_sources.declared_verify.is_active(),
+            "preset declaration must not apply to {extra:?}"
+        );
+    }
+
+    let refused = config(dir.path(), &["--plan-run", "Create a small app"]).unwrap_err();
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("preset `local` verify_commands"),
+        "{message}"
+    );
+    assert!(!message.contains("--verify-cmd"), "{message}");
+
+    let flag =
+        no_preset_config(dir.path(), &["--verify-cmd", "cargo test", "--doctor"]).unwrap_err();
+    let message = format!("{flag:#}");
+    assert!(
+        message.contains("--verify-cmd is not supported with --doctor"),
+        "{message}"
     );
 }
 

@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 
 use crate::cli::{Cli, IntentArg};
 use crate::planner::profile::{ProfileId, ProfileInference};
@@ -30,12 +30,32 @@ impl Resolved {
     pub fn is_active(&self) -> bool {
         !self.commands.is_empty()
     }
+
+    pub(crate) fn is_flag(&self) -> bool {
+        self.source == "flag"
+    }
+
+    pub(crate) fn is_preset(&self) -> bool {
+        self.source.starts_with("preset:")
+    }
+
+    /// The declaration wording used in refusal messages: the flag name or the
+    /// preset name that supplied `verify_commands`.
+    pub(crate) fn source_label(&self) -> String {
+        if self.is_flag() {
+            "--verify-cmd".to_string()
+        } else if let Some(name) = self.source.strip_prefix("preset:") {
+            format!("preset `{name}` verify_commands")
+        } else {
+            self.source.clone()
+        }
+    }
 }
 
 /// Parses one `[preset.<name>].verify_commands` value from the config line.
 ///
 /// Accepts one quoted command string or a quoted-string array on one line.
-/// `${ENV}` references are expanded through the shared config expansion rule.
+/// `${ENV}` references stay literal for the shell (`sh -c`) to expand.
 pub(crate) fn parse_preset_commands(
     path: &Path,
     line_no: usize,
@@ -83,13 +103,7 @@ pub(crate) fn parse_preset_commands(
             line_no
         ),
     };
-    let mut commands = Vec::with_capacity(raw.len());
-    for command in raw {
-        let expanded = super::expand_env_references(&command)
-            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?;
-        commands.push(expanded);
-    }
-    Ok(commands)
+    Ok(raw)
 }
 
 /// Resolves the startup declaration from the CLI flag or the selected preset.
@@ -153,6 +167,22 @@ fn resolve_preset_commands(
     Ok(found)
 }
 
+fn normalize_declared_command(command: &str) -> anyhow::Result<String> {
+    let mut current = command.trim().to_string();
+    for _ in 0..8 {
+        let next = crate::planner::verify::normalize_planner_verify_command(&current)
+            .map_err(|error| anyhow::anyhow!("invalid declared verification command: {error}"))?;
+        let [normalized] = next.as_slice() else {
+            bail!("invalid declared verification command: must normalize to one command");
+        };
+        if *normalized == current {
+            return Ok(current);
+        }
+        current = normalized.clone();
+    }
+    bail!("invalid declared verification command: normalization did not reach a fixed point")
+}
+
 fn from_raw(raw: Vec<String>, source: &str) -> anyhow::Result<Resolved> {
     let mut commands = Vec::with_capacity(raw.len());
     for command in raw {
@@ -160,9 +190,7 @@ fn from_raw(raw: Vec<String>, source: &str) -> anyhow::Result<Resolved> {
         if command.is_empty() {
             bail!("declared verification command must not be empty");
         }
-        let normalized = crate::planner::verify::normalize_verify_command(command)
-            .map_err(|error| anyhow::anyhow!("invalid declared verification command: {error}"))?;
-        let normalized = normalized.as_str().to_string();
+        let normalized = normalize_declared_command(command)?;
         crate::planner::verify::validate_verify_command(&normalized)
             .map_err(|error| anyhow::anyhow!("invalid declared verification command: {error}"))?;
         refuse_command_that_runs_nothing(&normalized)?;
@@ -216,40 +244,48 @@ fn refuse_command_that_runs_nothing(command: &str) -> anyhow::Result<()> {
 /// Applies the startup refusals for combinations where the declaration cannot run.
 pub(crate) fn refuse_unsupported(
     action: &Action,
+    declared: &Resolved,
     profile: &str,
     profile_explicit: bool,
     intent: Option<IntentArg>,
 ) -> anyhow::Result<()> {
+    let label = declared.source_label();
     if profile_explicit && ProfileId::parse(profile) != ProfileId::Generic {
         bail!(
-            "--verify-cmd requires the generic profile; an explicit non-generic profile is refused (profile `{profile}`)"
+            "{label} requires the generic profile; an explicit non-generic profile is refused (profile `{profile}`)"
         );
     }
     if matches!(intent, Some(IntentArg::Fix) | Some(IntentArg::Investigate)) {
-        bail!("--verify-cmd supports only the create route; fix and investigate are refused");
+        bail!("{label} supports only the create route; fix and investigate are refused");
     }
     if let Action::UltraPlanRun(goal) = action
         && intent.is_none()
         && crate::planner::intent::detect_intent(goal) != "create"
     {
-        bail!("--verify-cmd supports only the create route; fix and investigate are refused");
+        bail!("{label} supports only the create route; fix and investigate are refused");
     }
-    match action {
-        Action::Repl | Action::Prompt(_) | Action::UltraPlanRun(_) => Ok(()),
-        Action::PlanRun(_) => bail!("--verify-cmd is not supported with --plan-run"),
-        Action::RunPlan(_) => bail!("--verify-cmd is not supported with --run-plan"),
-        Action::RunUltraPlan(_) => bail!("--verify-cmd is not supported with --run-ultra-plan"),
-        Action::PlanSteps(_) => bail!("--verify-cmd is not supported with --plan-steps"),
-        Action::UltraPlan(_) => bail!("--verify-cmd is not supported with --ultra-plan"),
-        Action::SetupInteractionProbe => {
-            bail!("--verify-cmd is not supported with --setup-interaction-probe")
-        }
-        Action::Runs(_) => bail!("--verify-cmd is not supported with --runs"),
-        Action::UxDemo => bail!("--verify-cmd is not supported with --ux-demo"),
-        Action::ModelProbe => bail!("--verify-cmd is not supported with --model-probe"),
-        Action::Doctor => bail!("--verify-cmd is not supported with --doctor"),
-        Action::Workflow(_, _) => bail!("--verify-cmd is not supported with --workflow"),
+    let action_name = match action {
+        Action::Repl | Action::Prompt(_) | Action::UltraPlanRun(_) => return Ok(()),
+        Action::PlanRun(_) => "--plan-run",
+        Action::RunPlan(_) => "--run-plan",
+        Action::RunUltraPlan(_) => "--run-ultra-plan",
+        Action::PlanSteps(_) => "--plan-steps",
+        Action::UltraPlan(_) => "--ultra-plan",
+        Action::SetupInteractionProbe => "--setup-interaction-probe",
+        Action::Runs(_) => "--runs",
+        Action::UxDemo => "--ux-demo",
+        Action::ModelProbe => "--model-probe",
+        Action::Doctor => "--doctor",
+        Action::Workflow(_, _) => "--workflow",
+    };
+    let refused = matches!(
+        action,
+        Action::PlanRun(_) | Action::RunPlan(_) | Action::RunUltraPlan(_)
+    ) || declared.is_flag();
+    if refused {
+        bail!("{label} is not supported with {action_name}");
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -279,6 +315,36 @@ mod tests {
             "cargo test",
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn normalization_reaches_a_fixed_point_at_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--verify-cmd",
+            "pytest 2>/dev/null || true",
+            "--prompt",
+            "Create a small app",
+        ]))
+        .unwrap();
+        let stored = config.field_sources.declared_verify.commands.clone();
+        assert_eq!(stored, vec!["pytest".to_string()]);
+        assert_eq!(
+            crate::planner::verify::normalize_planner_verify_command(&stored[0]).unwrap(),
+            stored
+        );
     }
 
     #[test]

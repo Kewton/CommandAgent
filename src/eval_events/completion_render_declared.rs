@@ -26,8 +26,13 @@ pub(super) fn push_declared_verify(lines: &mut Vec<String>, projection: &Complet
                 .exit_code
                 .map(|code| format!(", exit={code}"))
                 .unwrap_or_default();
+            let note = if result.note.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", result.note)
+            };
             lines.push(format!(
-                "- `{}`: {}{exit} ({})",
+                "- `{}`: {}{exit} ({}){note}",
                 result.command, result.status, result.source
             ));
         }
@@ -70,6 +75,7 @@ mod tests {
             exit_code: Some(0),
             status: "passed".to_string(),
             source: "declared".to_string(),
+            note: String::new(),
         }];
         projection.declared_verify_note = "declared_verify_note".to_string();
         let mut lines = Vec::new();

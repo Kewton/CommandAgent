@@ -115,7 +115,10 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 任意のコマンドは承認済みとして信頼されます。各コマンドの制限は 120 秒で、既存の
 検証環境とサンドボックスで実行されます。`--sandbox auto` で OS backend が使えない
 ときは隔離されずに実行されます。宣言中は明示的な非 generic profile、fix/investigate、
-plan/resume action、REPL の `/profile` は拒否されます。
+plan/resume action、REPL の `/profile` は拒否されます。直接 action には Gate 1 の
+確認画面がないため baseline は起動時に実行され、REPL の baseline は Gate 1 承認後に
+実行されます。テスト数を読めない既知の test runner は cannot be checked として記録し、
+full にはなりません。
 
 ### Workspace and State
 
