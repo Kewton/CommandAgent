@@ -65,7 +65,7 @@ const ALWAYS_EXCLUDED_COMPONENTS: &[&str] = &[
 /// Issue #1328: the build/cache subset of [`EXCLUDED_COMPONENTS`]. The expanded
 /// view (used only by the opt-in early notice) hides these only while they are
 /// untracked; a tracked file under one of them is a real source change.
-const GENERATED_COMPONENTS: &[&str] = &[
+pub(crate) const GENERATED_COMPONENTS: &[&str] = &[
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -83,7 +83,7 @@ const GENERATED_COMPONENTS: &[&str] = &[
     "htmlcov",
 ];
 
-const EXCLUDED_EXTENSIONS: &[&str] = &["pyc", "pyo"];
+pub(crate) const EXCLUDED_EXTENSIONS: &[&str] = &["pyc", "pyo"];
 
 /// Issue #1328: how the run's workspace differs from its start snapshot. The
 /// early low-budget notice is sent for [`Self::UntrackedOnly`] and
