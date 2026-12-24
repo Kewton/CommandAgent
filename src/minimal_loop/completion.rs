@@ -336,7 +336,7 @@ impl CompletionContract {
                         npm_program,
                         offline,
                     );
-                let observation = lifecycle.final_observation();
+                let observation = lifecycle.final_observation().clone();
                 build_report::push_build_status(
                     &mut report,
                     BuildStatusInput {

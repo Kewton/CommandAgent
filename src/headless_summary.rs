@@ -227,11 +227,13 @@ fn project(source: &Source) -> HeadlessSummary {
     let declared_result = latest_event(current_events, "declared_verify_result");
     let declared_configured = latest_event(current_events, "declared_verify_configured");
     let verify_command_results = declared_result
-        .and_then(|event| event.get("verify_command_results").cloned())
+        .and_then(|event| event.get("verify_command_results"))
+        .and_then(Value::as_array)
+        .cloned()
         .or_else(|| {
             declared_configured.and_then(|event| {
                 let commands = event.get("commands")?.as_array()?;
-                Some(Value::Array(
+                Some(
                     commands
                         .iter()
                         .filter_map(Value::as_str)
@@ -244,10 +246,10 @@ fn project(source: &Source) -> HeadlessSummary {
                             })
                         })
                         .collect(),
-                ))
+                )
             })
         })
-        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()));
+        .filter(|items| !items.is_empty());
     let profile_inference_suppressed = declared_configured
         .and_then(|event| event.get("profile_inference_suppressed"))
         .and_then(Value::as_str)

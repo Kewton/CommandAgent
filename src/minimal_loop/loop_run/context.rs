@@ -164,11 +164,11 @@ impl RunSessionOptions {
         self
     }
 
-    pub(super) fn contract_runtime_enabled(&self) -> bool {
+    pub(crate) fn contract_runtime_enabled(&self) -> bool {
         self.completion_contract_verification == CompletionContractVerification::Enabled
     }
 
-    pub(super) fn contract_path_merge_enabled(&self) -> bool {
+    pub(crate) fn contract_path_merge_enabled(&self) -> bool {
         self.completion_contract_path_merge == CompletionContractPathMerge::Enabled
     }
 
