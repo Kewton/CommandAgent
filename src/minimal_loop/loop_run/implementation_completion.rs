@@ -41,6 +41,10 @@ impl ImplementationCompletion {
             "recovery_repair_unresolved"
         } else if feedback.starts_with("Final repair is incomplete:") {
             "final_repair_artifact_unchanged"
+        } else if feedback.starts_with(
+            crate::planner::ultra_plan::follow_up_continuation::FOLLOW_UP_INCOMPLETE_PREFIX,
+        ) {
+            "follow_up_no_change"
         } else {
             "implementation_scaffold_placeholder"
         }
@@ -226,7 +230,10 @@ impl ImplementationCompletion {
         }
         let paths = self.placeholder_paths(&config.workspace_root);
         if paths.is_empty() {
-            return self.repair_feedback(config, options, write_seen);
+            if let Some(feedback) = self.repair_feedback(config, options, write_seen) {
+                return Some(feedback);
+            }
+            return self.follow_up_change_feedback(config, options, write_seen);
         }
         let mut event = self.event(config, options, write_seen);
         event["event"] = json!("step_completion_blocked");
@@ -238,6 +245,43 @@ impl ImplementationCompletion {
             "Implementation is incomplete: {} still contains the engine-owned scaffold page. Implement the requested UI in these expected paths. Reading it or writing an unrelated file does not satisfy this step.",
             paths.join(", ")
         ))
+    }
+
+    /// Issue #1561: in a marked follow-up, an Implement step of the first phase is
+    /// not complete until one of its expected paths differs from the run-start
+    /// snapshot. All three exits of the step call `feedback`.
+    fn follow_up_change_feedback(
+        &self,
+        config: &Config,
+        options: &RunSessionOptions,
+        write_seen: bool,
+    ) -> Option<String> {
+        let root = &config.workspace_root;
+        let paths = self.initial_hashes.keys().cloned().collect::<Vec<_>>();
+        let current = self
+            .current_hashes(root)
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let needs_change =
+            crate::planner::ultra_plan::follow_up_continuation::implement_step_requires_change(
+                root,
+                options.phase_scope.as_deref(),
+                options.step_kind,
+                &paths,
+                &mut |path| current.get(path).cloned().flatten(),
+            );
+        if !needs_change {
+            return None;
+        }
+        let mut event = self.event(config, options, write_seen);
+        event["event"] = json!("step_completion_blocked");
+        event["reason"] =
+            json!(crate::planner::ultra_plan::follow_up_continuation::FOLLOW_UP_NO_CHANGE_REASON);
+        event["step_kind"] = json!("implement");
+        event["phase_scope"] = json!(options.phase_scope.as_deref().unwrap_or(""));
+        event["expected_paths"] = json!(paths);
+        eval_events::emit(config.eval_events_path.as_deref(), event);
+        Some(crate::planner::ultra_plan::follow_up_continuation::incomplete_step_feedback(&paths))
     }
 
     /// The raw-byte obligation of a host-bound final repair (Issue #956).

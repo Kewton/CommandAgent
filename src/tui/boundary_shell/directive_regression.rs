@@ -497,6 +497,7 @@ Frozen checks: {}",
     prompt.push_str(&rendered_directive);
     let confirmation_prompt = format!(
         "Re-run the frozen contract checks in the existing workspace and repair only regressions. Preserve every frozen contract check.\n\
+The host re-runs the registered checks after this phase. Do not create check files or substitute tests. If nothing fails, no edit is needed. Only fix real regressions and restore out-of-scope changes.\n\
 {scope_guidance}\n\
 If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The list may be truncated. If you changed other out-of-target files, restore them too. The host does not restore files for you.\n\
 Regression freeze: {}\n\
@@ -527,12 +528,14 @@ directive_round: {}\n\
 directive_hash: {}\n\
 directive_target_run_id: {}\n\
 regression_freeze_hash: {}\n\
-regression_check_ids: {}\n",
+regression_check_ids: {}\n\
+{}: \"1\"\n",
         directive.artifact().round,
         crate::planner::ultra_plan::quote_yaml_string(directive.hash()),
         crate::planner::ultra_plan::quote_yaml_string(&directive.artifact().target_run_id),
         crate::planner::ultra_plan::quote_yaml_string(freeze.hash()),
-        crate::planner::ultra_plan::quote_yaml_string(&freeze.artifact.check_ids.join(",")),
+        crate::planner::ultra_plan::quote_yaml_string(&freeze.artifact().check_ids.join(",")),
+        crate::planner::ultra_plan::CONFIRMED_CONTINUATION_HEADER,
     );
     rendered.push_str(&crate::planner::ultra_plan::render_ultra_plan(&plan));
     let directory = crate::runtime_paths::plans_dir(workspace);

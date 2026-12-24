@@ -51,7 +51,11 @@ use super::{
     render_ultra_plan, resolve_plan_file_path, restart_hook_attachment_guidance,
 };
 use crate::planner::runner::final_acceptance::final_acceptance_recovery_failure_evidence_for_plan;
+use crate::planner::ultra_plan::follow_up_continuation;
 
+#[path = "flow_generate.rs"]
+mod flow_generate;
+pub use flow_generate::generate_ultra_plan;
 #[path = "../../ultra_plan_flow/before_phase.rs"]
 mod before_phase;
 #[path = "../../fix_before.rs"]
@@ -72,14 +76,6 @@ mod recovery_authority;
 #[path = "../../ultra_plan_storage.rs"]
 mod ultra_plan_storage;
 pub use ultra_plan_storage::{run_ultra_plan_file, run_ultra_plan_file_with_ui, save_ultra_plan};
-
-pub fn generate_ultra_plan(
-    client: &mut dyn ChatClient,
-    goal: &str,
-    config: &Config,
-) -> anyhow::Result<UltraPlan> {
-    generate_ultra_plan_with_ui(client, goal, config, &NOOP_UI)
-}
 
 pub fn generate_ultra_plan_with_ui(
     client: &mut dyn ChatClient,
@@ -434,6 +430,7 @@ pub fn run_ultra_plan_with_ui(
                 ));
             }
         };
+        follow_up_continuation::phase_boundary(&phase.id, &config.workspace_root)?;
         ultra_context.update_after_phase(
             phase,
             &step_outcome,

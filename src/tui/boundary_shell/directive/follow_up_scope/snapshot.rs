@@ -608,6 +608,18 @@ pub struct WorkspaceSnapshot {
     pub excluded_locations: Vec<String>,
 }
 
+/// Issue #1561: the work-folder snapshot a marked follow-up run takes at its start,
+/// excluding the same host-managed places as the host baseline (runtime state, git
+/// metadata, the events file inside the work folder).
+pub fn snapshot_workspace_for_follow_up_run(
+    root: &Path,
+    events_path: Option<&Path>,
+    limits: SnapshotLimits,
+) -> anyhow::Result<WorkspaceSnapshot> {
+    let host_managed = host_managed_paths_for(root, root, events_path);
+    snapshot_workspace(root, &host_managed, limits)
+}
+
 pub fn snapshot_workspace(
     root: &Path,
     host_managed_paths: &[String],

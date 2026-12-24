@@ -1,0 +1,484 @@
+//! Issue #1561: a follow-up that changes nothing is not reported as passed.
+//!
+//! Drives the real plan runner with a scripted client through a marked
+//! confirmed-continuation plan and checks the host verdict.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use commandagent::config::{
+    Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
+    PromptLayout, Provider,
+};
+use commandagent::planner::run_ultra_plan_file_with_ui;
+use commandagent::planner::step_plan::{PlanStep, StepPlan};
+use commandagent::planner::ultra_plan::{
+    UltraPhase, UltraPlan, parse_confirmed_continuation_mark, render_ultra_plan,
+};
+use commandagent::providers::{AssistantReply, ChatClient};
+use commandagent::state::{ConversationMessage, ToolCall};
+use commandagent::tools::registry::ToolSpec;
+use commandagent::tui::NOOP_UI;
+use commandagent::tui::boundary_shell::directive::follow_up_scope::{
+    FOLLOW_UP_NO_CHANGE_REASON, FOLLOW_UP_NO_TARGET_CHANGE_REASON, FollowUpPermission,
+    FollowUpScope, HostChildOutcome, PinnedContractChecks, SnapshotLimits, capture_baseline,
+    carry_baseline, evaluate_host_verdict,
+};
+use serde_json::{Value, json};
+
+#[derive(Clone)]
+struct ScriptedClient {
+    replies: Arc<Mutex<Vec<anyhow::Result<AssistantReply>>>>,
+}
+
+impl ScriptedClient {
+    fn new(replies: Vec<anyhow::Result<AssistantReply>>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies)),
+        }
+    }
+
+    fn unused(&self) -> usize {
+        self.replies.lock().unwrap().len()
+    }
+}
+
+impl ChatClient for ScriptedClient {
+    fn label(&self) -> &str {
+        "issue1561-scripted"
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            anyhow::bail!("scripted client exhausted");
+        }
+        replies.remove(0)
+    }
+}
+
+fn step_plan_reply(steps: Vec<PlanStep>) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply::text(serde_json::to_string(&StepPlan {
+        goal: "Issue #1561 fixture".to_string(),
+        steps,
+    })?))
+}
+
+fn final_reply() -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply::text("done"))
+}
+
+fn write_reply(path: &str, content: &str) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new(
+            "Write",
+            json!({ "path": path, "content": content }),
+        )],
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn config(root: &Path, profile: &str) -> Config {
+    let state_dir = root.join("state");
+    let eval_events_path = root.join(".commandagent/runs/issue1561/events.jsonl");
+    std::fs::create_dir_all(eval_events_path.parent().unwrap()).unwrap();
+    Config {
+        workspace_root: root.to_path_buf(),
+        state_dir,
+        eval_events_path: Some(eval_events_path),
+        completion_contract_path: None,
+        yes: true,
+        offline: true,
+        context_budget: 1000,
+        model: "m".to_string(),
+        provider: Provider::Ollama,
+        tool_protocol: None,
+        openai_api: OpenAiApi::ChatCompletions,
+        prompt_layout: PromptLayout::Stable,
+        plan_preset: PlanPreset::None,
+        intent_override: None,
+        planner_model: "pm".to_string(),
+        planner_provider: Provider::Gemini,
+        planner_think: Some(OllamaThink::False),
+        classifier_model: "pm".to_string(),
+        classifier_provider: Provider::Gemini,
+        openai_compatible: None,
+        ollama_host: "http://localhost:11434".to_string(),
+        ollama_think: None,
+        lm_studio_host: "http://localhost:1234".to_string(),
+        num_predict: 100,
+        max_iterations: 3,
+        recovery_plan_auto_runs: 0,
+        chat_timeout_secs: 1,
+        chat_timeout_source: "override:test".to_string(),
+        field_sources: ConfigFieldSources::default(),
+        chat_retries: 1,
+        stream: false,
+        resume: None,
+        fresh_session: false,
+        no_footer: false,
+        narration: NarrationMode::Normal,
+        profile: profile.to_string(),
+        profile_explicit: true,
+        profile_inference: None,
+        style: "default".to_string(),
+        action: Action::Repl,
+    }
+}
+
+fn write_plan_file(root: &Path, plan: &UltraPlan, marked: bool) -> std::path::PathBuf {
+    let path = root.join(".commandagent/plans/issue1561-follow-up.yaml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = String::new();
+    if marked {
+        text.push_str(
+            "# anvil-directive-modification\n\
+directive_schema_version: \"1\"\n\
+directive_round: 1\n\
+directive_hash: \"sha256:1111111111111111111111111111111111111111111111111111111111111111\"\n\
+directive_target_run_id: \"run-001\"\n\
+regression_freeze_hash: \"sha256:2222222222222222222222222222222222222222222222222222222222222222\"\n\
+regression_check_ids: \"C1\"\n\
+follow_up_confirmed_continuation: \"1\"\n",
+        );
+    }
+    text.push_str(&render_ultra_plan(plan));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn events(cfg: &Config) -> Vec<Value> {
+    std::fs::read_to_string(cfg.eval_events_path.as_ref().unwrap())
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+fn step(id: &str, kind: &str, paths: &[&str], verify: &[&str]) -> PlanStep {
+    PlanStep {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        expected_result: "pass".to_string(),
+        instruction: format!("Do {id}."),
+        expected_paths: paths.iter().map(|path| (*path).to_string()).collect(),
+        verify: verify
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
+    }
+}
+
+fn two_phase_plan(profile: &str) -> UltraPlan {
+    UltraPlan {
+        goal: "Complete the follow-up request".to_string(),
+        profile: profile.to_string(),
+        style: "default".to_string(),
+        intent: "inspect".to_string(),
+        phases: vec![
+            UltraPhase {
+                id: "implement-fix".to_string(),
+                prompt: "Implement the confirmed follow-up request.".to_string(),
+            },
+            UltraPhase {
+                id: "confirm-regressions".to_string(),
+                prompt: "Re-run the registered checks.".to_string(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn the_mark_is_read_only_from_the_header_before_goal() {
+    let marked = "follow_up_confirmed_continuation: \"1\"\ngoal: \"x\"\nphases:\n  - id: \"a\"\n    prompt: \"b\"\n";
+    assert!(parse_confirmed_continuation_mark(marked));
+    let after_goal = "goal: \"x\"\nfollow_up_confirmed_continuation: \"1\"\nphases:\n  - id: \"a\"\n    prompt: \"b\"\n";
+    assert!(!parse_confirmed_continuation_mark(after_goal));
+    assert!(!parse_confirmed_continuation_mark("goal: \"x\"\n"));
+}
+
+#[test]
+fn unmarked_implement_step_keeps_pre_satisfied_verified_early_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("output")).unwrap();
+    std::fs::write(root.join("output/results.json"), "{}\n").unwrap();
+    let cfg = config(root, "data");
+    let plan = two_phase_plan("data");
+    let path = write_plan_file(root, &plan, false);
+    let data_step = step(
+        "implement-existing",
+        "implement",
+        &["output/results.json"],
+        &["test -f output/results.json"],
+    );
+    let confirm = step(
+        "confirm",
+        "verify",
+        &["output/results.json"],
+        &["test -f output/results.json"],
+    );
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![data_step]),
+        step_plan_reply(vec![confirm.clone()]),
+        step_plan_reply(vec![confirm.clone()]),
+        step_plan_reply(vec![confirm.clone()]),
+        step_plan_reply(vec![confirm.clone()]),
+        step_plan_reply(vec![confirm.clone()]),
+    ]);
+    let mut execution = ScriptedClient::new(Vec::new());
+    let _ = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI);
+    let recorded = events(&cfg);
+    assert!(
+        recorded.iter().any(|event| {
+            event["event"] == "step_short_circuited" && event["reason"] == "pre_satisfied_verified"
+        }),
+        "{recorded:?}"
+    );
+    assert!(!recorded.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+    assert_eq!(execution.unused(), 0);
+}
+
+#[test]
+fn marked_data_implement_step_unchanged_skips_pre_satisfied_and_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("output")).unwrap();
+    std::fs::write(root.join("output/results.json"), "{}\n").unwrap();
+    let cfg = config(root, "data");
+    let plan = two_phase_plan("data");
+    let path = write_plan_file(root, &plan, true);
+    let data_step = step(
+        "implement-existing",
+        "implement",
+        &["output/results.json"],
+        &["test -f output/results.json"],
+    );
+    let confirm = step(
+        "confirm",
+        "verify",
+        &["output/results.json"],
+        &["test -f output/results.json"],
+    );
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![data_step]),
+        step_plan_reply(vec![confirm.clone()]),
+        step_plan_reply(vec![confirm.clone()]),
+        step_plan_reply(vec![confirm]),
+    ]);
+    let mut execution = ScriptedClient::new(vec![final_reply()]);
+    let result = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string());
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(execution.unused(), 0);
+    let recorded = events(&cfg);
+    assert!(
+        !recorded.iter().any(|event| {
+            event["event"] == "step_short_circuited" && event["reason"] == "pre_satisfied_verified"
+        }),
+        "{recorded:?}"
+    );
+    assert!(recorded.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+    assert!(!recorded.iter().any(|event| {
+        event["event"] == "ultra_phase_start" && event["phase_id"] == "confirm-regressions"
+    }));
+}
+
+#[test]
+fn a_marked_follow_up_that_edits_the_expected_file_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("README.md"), "before\n").unwrap();
+    let cfg = config(root, "generic");
+    let plan = two_phase_plan("generic");
+    let path = write_plan_file(root, &plan, true);
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![step(
+            "implement-readme",
+            "implement",
+            &["README.md"],
+            &[],
+        )]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+    ]);
+    let mut execution =
+        ScriptedClient::new(vec![write_reply("README.md", "after\n"), final_reply()]);
+    let result = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string());
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).unwrap(),
+        "after\n"
+    );
+    let recorded = events(&cfg);
+    assert!(!recorded.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+}
+
+#[test]
+fn continued_follow_up_that_changes_nothing_fails_at_the_phase_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("README.md"), "before\n").unwrap();
+    let state = root.join("state");
+    let round_one = format!("sha256:{}", "a".repeat(64));
+    let round_two = format!("sha256:{}", "b".repeat(64));
+    let previous = capture_baseline(
+        root,
+        &state,
+        &round_one,
+        1,
+        "run-001",
+        FollowUpScope::any_file(),
+        None,
+    )
+    .unwrap();
+    // The earlier round changed README.md; the carried baseline still holds the
+    // pre-follow-up content, so the host diff would call this round changed.
+    std::fs::write(root.join("README.md"), "round one\n").unwrap();
+    let carried = carry_baseline(
+        root,
+        &state,
+        &previous,
+        &round_two,
+        2,
+        "run-001",
+        FollowUpScope::any_file(),
+    )
+    .unwrap();
+    assert_eq!(carried.entries, previous.entries);
+
+    let cfg = config(root, "generic");
+    let plan = two_phase_plan("generic");
+    let path = write_plan_file(root, &plan, true);
+    let mut planner = ScriptedClient::new(vec![step_plan_reply(vec![step(
+        "no-op",
+        "report",
+        &[],
+        &[],
+    )])]);
+    let mut execution = ScriptedClient::new(Vec::new());
+    let error = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string())
+        .unwrap_err();
+    assert!(error.contains("follow_up_no_change"), "{error}");
+    let recorded = events(&cfg);
+    assert!(
+        !recorded.iter().any(|event| {
+            event["event"] == "ultra_phase_start" && event["phase_id"] == "confirm-regressions"
+        }),
+        "{recorded:?}"
+    );
+    assert!(!recorded.iter().any(|event| {
+        event["event"] == "step_short_circuited" && event["reason"] == "pre_satisfied_verified"
+    }));
+}
+
+#[test]
+fn host_verdict_requires_a_target_change_for_named_files_and_a_change_for_any_file() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    let hash = format!("sha256:{}", "c".repeat(64));
+    let named_state = tempfile::tempdir().unwrap();
+    let any_state = tempfile::tempdir().unwrap();
+    let named = capture_baseline(
+        root,
+        named_state.path(),
+        &hash,
+        1,
+        "run-001",
+        FollowUpScope::only_these_files(["README.md".to_string()]).unwrap(),
+        None,
+    )
+    .unwrap();
+    let any = capture_baseline(
+        root,
+        any_state.path(),
+        &format!("sha256:{}", "d".repeat(64)),
+        1,
+        "run-001",
+        FollowUpScope::any_file(),
+        None,
+    )
+    .unwrap();
+    let pinned = PinnedContractChecks {
+        contract_absent: true,
+        deliverables: vec!["README.md".to_string()],
+        ..PinnedContractChecks::default()
+    };
+    let outcome = || HostChildOutcome {
+        ok: true,
+        output: Some("done".to_string()),
+        error: None,
+        stop_reason: None,
+        verification: Ok(()),
+    };
+    let verdict_named = evaluate_host_verdict(
+        root,
+        &named,
+        &pinned,
+        outcome(),
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(!verdict_named.passed);
+    assert_eq!(verdict_named.stop_reason, FOLLOW_UP_NO_TARGET_CHANGE_REASON);
+    assert_eq!(
+        verdict_named.error_message,
+        FOLLOW_UP_NO_TARGET_CHANGE_REASON
+    );
+    let verdict_any = evaluate_host_verdict(
+        root,
+        &any,
+        &pinned,
+        outcome(),
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(!verdict_any.passed);
+    assert_eq!(verdict_any.stop_reason, FOLLOW_UP_NO_CHANGE_REASON);
+    assert_eq!(verdict_any.error_message, FOLLOW_UP_NO_CHANGE_REASON);
+    assert_eq!(named.scope.permission, FollowUpPermission::OnlyTheseFiles);
+
+    std::fs::write(root.join("README.md"), "changed\n").unwrap();
+    let passed_named = evaluate_host_verdict(
+        root,
+        &named,
+        &pinned,
+        outcome(),
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(passed_named.passed, "{}", passed_named.stop_reason);
+    let passed_any = evaluate_host_verdict(
+        root,
+        &any,
+        &pinned,
+        outcome(),
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(passed_any.passed, "{}", passed_any.stop_reason);
+}

@@ -5507,13 +5507,24 @@ fn check_again_api_failure_success_lock_release_and_verdict_record() {
     assert_eq!(lease.json()["status"], "idle");
 
     std::fs::remove_file(execution.join("other.txt")).unwrap();
+    let unchanged = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    assert_eq!(unchanged.json()["state"], "failed", "{}", unchanged.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
+
+    std::fs::write(execution.join("README.md"), "updated\n").unwrap();
     let passed = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/check-again"),
         Some(&serde_json::json!({})),
     );
     assert_eq!(passed.status, 200, "{}", passed.body);
-    assert_eq!(passed.json()["state"], "passed");
+    assert_eq!(passed.json()["state"], "passed", "{}", passed.body);
     let events =
         std::fs::read_to_string(runs_dir(&workspace).join(&id).join("events.jsonl")).unwrap();
     assert!(events.contains("\"event\":\"follow_up_host_verdict\""));
