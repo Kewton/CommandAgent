@@ -2,6 +2,7 @@
 /.anvil/
 .env
 /workspace/temp/
+/workspace/tmp/
 workspace/management/runs/*/artifacts/**/node_modules/
 workspace/management/runs/*/artifacts/**/.next/
 workspace/management/runs/*/artifacts/**/target/
