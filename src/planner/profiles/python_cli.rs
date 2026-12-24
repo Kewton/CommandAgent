@@ -31,6 +31,7 @@ mod entry_cardinality;
 pub mod entry_identity;
 pub(crate) mod failure_detail;
 pub mod help_binding;
+pub(crate) mod launch_form;
 pub mod manifest;
 pub mod program_location;
 pub(crate) mod readme_verify;

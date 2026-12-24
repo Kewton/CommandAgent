@@ -7,7 +7,7 @@ use crate::planner::profile::canonical_profile_name;
 use crate::planner::step_plan::{PlanStep, StepKind, StepPlan};
 use crate::planner::verify::VerificationReport;
 
-use super::program_location;
+use super::launch_form;
 
 pub(crate) const CHECK_COMMAND: &str = "anvil-cli-check:readme_structure";
 const VERIFY_INSTRUCTION: &str =
@@ -132,13 +132,28 @@ fn canonicalize_step(step: &mut PlanStep, eval_events_path: Option<&Path>) -> us
 // literals and README output values are forbidden here. Acceptance C3 owns
 // comparison of documented output claims with observed CLI output.
 fn verify_readme_structure(root: &Path, profile: Option<&str>, goal: Option<&str>) -> Vec<String> {
-    let programs = match allowed_programs(root, profile, goal) {
-        Ok(programs) => programs,
+    let locations = match launch_form::allowed_locations(root, profile, goal) {
+        Ok(locations) => locations,
         Err(reason) => return vec![format!("cli_readme_structure:program_location:{reason}")],
     };
     let Ok(readme) = std::fs::read_to_string(root.join("README.md")) else {
         return vec!["cli_readme_structure:readme_missing".to_string()];
     };
+    if profile.is_some_and(is_manifest_cli_profile) {
+        let programs = locations
+            .into_iter()
+            .map(|location| location.entrypoint)
+            .collect::<Vec<_>>();
+        return verify_readme_structure_legacy(&readme, &programs);
+    }
+    let programs = locations
+        .into_iter()
+        .map(|location| launch_form::LaunchProgram::load(root, location))
+        .collect::<Vec<_>>();
+    verify_readme_structure_python_cli(&readme, &programs)
+}
+
+fn verify_readme_structure_legacy(readme: &str, programs: &[String]) -> Vec<String> {
     let mut fenced = false;
     let mut in_section = false;
     let mut invocation_found = false;
@@ -153,14 +168,41 @@ fn verify_readme_structure(root: &Path, profile: Option<&str>, goal: Option<&str
             fenced = !fenced;
             continue;
         }
-        if cli_invocation(trimmed, fenced, &programs) {
+        if cli_invocation(trimmed, fenced, programs) {
             invocation_found = true;
             section_invocation_found |= in_section;
         }
     }
 
+    readme_structure_result(invocation_found, section_invocation_found)
+}
+
+fn verify_readme_structure_python_cli(
+    readme: &str,
+    programs: &[launch_form::LaunchProgram],
+) -> Vec<String> {
+    let mut invocation_found = false;
+    let mut section_invocation_found = false;
+
+    for line in markdown_lines(readme) {
+        let Some(form) = programs.iter().find_map(|program| {
+            launch_form::classify_line(&line.text, &program.location, &program.console_scripts)
+        }) else {
+            continue;
+        };
+        if form.is_new() && !(line.in_section && (line.in_closed_fence || line.prompt)) {
+            continue;
+        }
+        invocation_found = true;
+        section_invocation_found |= line.in_section;
+    }
+
+    readme_structure_result(invocation_found, section_invocation_found)
+}
+
+fn readme_structure_result(invocation_found: bool, section_invocation_found: bool) -> Vec<String> {
     if !invocation_found {
-        vec!["cli_readme_structure:cli_invocation_missing".to_string()]
+        vec![launch_form::CLI_INVOCATION_MISSING.to_string()]
     } else if !section_invocation_found {
         vec!["cli_readme_structure:usage_section_missing".to_string()]
     } else {
@@ -168,29 +210,60 @@ fn verify_readme_structure(root: &Path, profile: Option<&str>, goal: Option<&str
     }
 }
 
-fn allowed_programs(
-    root: &Path,
-    profile: Option<&str>,
-    goal: Option<&str>,
-) -> Result<Vec<String>, String> {
-    if profile.is_some_and(is_manifest_cli_profile) {
-        return Ok(vec!["cli/main.py".to_string()]);
+struct MarkdownLine {
+    text: String,
+    in_section: bool,
+    in_closed_fence: bool,
+    prompt: bool,
+}
+
+fn markdown_lines(readme: &str) -> Vec<MarkdownLine> {
+    let raw = readme.lines().collect::<Vec<_>>();
+    let mut lines = Vec::with_capacity(raw.len());
+    let mut in_section = false;
+    let mut index = 0;
+    while index < raw.len() {
+        let trimmed = raw[index].trim();
+        if let Some(marker) = fence_marker(trimmed) {
+            let mut end = index + 1;
+            while end < raw.len() && !raw[end].trim().starts_with(marker) {
+                end += 1;
+            }
+            let closed = end < raw.len();
+            let block_end = if closed { end } else { raw.len() };
+            for line in &raw[index + 1..block_end] {
+                lines.push(MarkdownLine {
+                    text: (*line).to_string(),
+                    in_section,
+                    in_closed_fence: closed,
+                    prompt: line.trim().starts_with("$ "),
+                });
+            }
+            index = if closed { end + 1 } else { raw.len() };
+            continue;
+        }
+        if let Some(level) = markdown_heading_level(trimmed) {
+            in_section = level >= 2;
+        }
+        lines.push(MarkdownLine {
+            text: raw[index].to_string(),
+            in_section,
+            in_closed_fence: false,
+            prompt: trimmed.starts_with("$ "),
+        });
+        index += 1;
     }
-    let mut programs = Vec::new();
-    if let Some(goal) = goal {
-        let location =
-            program_location::resolve(root, goal).map_err(|issue| issue.reason().to_string())?;
-        programs.push(location.entrypoint);
+    lines
+}
+
+fn fence_marker(trimmed: &str) -> Option<&'static str> {
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
     }
-    if root.join("cli/main.py").is_file() && !programs.iter().any(|path| path == "cli/main.py") {
-        programs.push("cli/main.py".to_string());
-    }
-    if programs.is_empty() {
-        let location =
-            program_location::resolve(root, "").map_err(|issue| issue.reason().to_string())?;
-        programs.push(location.entrypoint);
-    }
-    Ok(programs)
 }
 
 fn markdown_heading_level(line: &str) -> Option<usize> {

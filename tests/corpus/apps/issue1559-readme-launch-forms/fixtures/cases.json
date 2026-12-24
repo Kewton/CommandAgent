@@ -1,0 +1,200 @@
+{
+  "cases": [
+    {
+      "id": "direct-path-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "direct-path-outside-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-outside-fence.md",
+      "expect": "pass"
+    },
+    {
+      "id": "direct-path-dot",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-dot.md",
+      "expect": "pass"
+    },
+    {
+      "id": "module-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "module-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "env-module-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "env-module-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "env-dot-module-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "env-dot-module-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "env-direct-path-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "env-direct-path-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "console-script-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-app.toml",
+      "readme": "console-script-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "prompt-module",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "prompt-module.md",
+      "expect": "pass"
+    },
+    {
+      "id": "subsection-module",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "subsection-module.md",
+      "expect": "pass"
+    },
+    {
+      "id": "python-alias-module",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "python-alias-module.md",
+      "expect": "pass"
+    },
+    {
+      "id": "other-package-module",
+      "files": ["src/widget/main.py"],
+      "pyproject": "pyproject-widget.toml",
+      "readme": "other-package-module.md",
+      "expect": "pass"
+    },
+    {
+      "id": "recorded-shape-usage",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-app.toml",
+      "readme": "recorded-shape-usage.md",
+      "expect": "pass"
+    },
+    {
+      "id": "other-module",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "other-module.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "other-module-arg",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "other-module-arg.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "other-script-name",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-app.toml",
+      "readme": "other-script-name.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "script-mapped-other-module",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-script-other-module.toml",
+      "readme": "script-mapped-other-module.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "script-no-pyproject",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "script-no-pyproject.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "module-outside-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "module-outside-fence.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "env-module-outside-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "env-module-outside-fence.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "module-outside-section",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "module-outside-section.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "runner-arg",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "runner-arg.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "code-flag",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "code-flag.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "other-env-assignment",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "other-env-assignment.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "wrong-pythonpath",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "wrong-pythonpath.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "prose-mention",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "prose-mention.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "unclosed-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "unclosed-fence.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "script-outside-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-app.toml",
+      "readme": "script-outside-fence.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    }
+  ]
+}
