@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 
 mod conditional_response;
+mod route_selection;
 use conditional_response::ResponseCheck;
+pub(super) use route_selection::select_route;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ClientMutation {
@@ -24,10 +26,7 @@ pub(super) fn failure(root: &Path) -> Option<String> {
     }
     let routes = api_routes(root);
     for mutation in mutations {
-        let Some((path, content)) = routes
-            .iter()
-            .find(|(path, _)| route_matches(path, &mutation.route))
-        else {
+        let Some((path, content)) = select_route(&routes, &mutation.route) else {
             return Some(format!(
                 "api_contract_failure: {} {} used by {} has no matching App Router route",
                 mutation.method, mutation.route, mutation.source
@@ -432,5 +431,139 @@ if (!response.ok) throw new Error("post failed");
         );
 
         assert_eq!(failure(root.path()), None);
+    }
+
+    #[test]
+    fn static_route_exporting_method_passes_next_to_dynamic_route_without_it() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/app/page.tsx",
+            r#"
+const resetResponse = await fetch("/api/todos/reset", { method: "POST" });
+if (!resetResponse.ok) throw new Error("reset failed");
+"#,
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/[id]/route.ts",
+            "export async function PATCH() {}\nexport async function DELETE() {}\n",
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/reset/route.ts",
+            "export async function POST() {}\n",
+        );
+
+        assert_eq!(failure(root.path()), None);
+    }
+
+    #[test]
+    fn removing_static_route_restores_the_dynamic_route_failure() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/app/page.tsx",
+            r#"
+const resetResponse = await fetch("/api/todos/reset", { method: "POST" });
+if (!resetResponse.ok) throw new Error("reset failed");
+"#,
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/[id]/route.ts",
+            "export async function PATCH() {}\nexport async function DELETE() {}\n",
+        );
+
+        let reason = failure(root.path()).expect("missing POST must fail");
+
+        assert!(reason.contains("POST /api/todos/reset"), "{reason}");
+        assert!(
+            reason.contains("is not exported by src/app/api/todos/[id]/route.ts"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn static_route_without_method_fails_and_names_the_static_file() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/app/page.tsx",
+            r#"
+const resetResponse = await fetch("/api/todos/reset", { method: "POST" });
+if (!resetResponse.ok) throw new Error("reset failed");
+"#,
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/[id]/route.ts",
+            "export async function POST() {}\nexport async function DELETE() {}\n",
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/reset/route.ts",
+            "export async function GET() {}\n",
+        );
+
+        let reason = failure(root.path()).expect("missing POST must fail");
+
+        assert!(
+            reason.contains("is not exported by src/app/api/todos/reset/route.ts"),
+            "{reason}"
+        );
+        assert!(!reason.contains("[id]"), "{reason}");
+    }
+
+    #[test]
+    fn missing_route_failure_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/app/page.tsx",
+            r#"
+const resetResponse = await fetch("/api/todos/reset", { method: "POST" });
+if (!resetResponse.ok) throw new Error("reset failed");
+"#,
+        );
+        write(
+            root.path(),
+            "src/app/api/other/route.ts",
+            "export async function POST() {}\n",
+        );
+
+        let reason = failure(root.path()).expect("missing route must fail");
+
+        assert!(
+            reason.contains(
+                "POST /api/todos/reset used by src/app/page.tsx has no matching App Router route"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn unchecked_mutation_still_fails_on_the_static_route() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/app/page.tsx",
+            r#"await fetch("/api/todos/reset", { method: "POST" });"#,
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/[id]/route.ts",
+            "export async function POST() {}\n",
+        );
+        write(
+            root.path(),
+            "src/app/api/todos/reset/route.ts",
+            "export async function POST() {}\n",
+        );
+
+        let reason = failure(root.path()).expect("unchecked response must fail");
+
+        assert!(reason.contains("does not check Response.ok"), "{reason}");
+        assert!(reason.contains("used by src/app/page.tsx"), "{reason}");
     }
 }

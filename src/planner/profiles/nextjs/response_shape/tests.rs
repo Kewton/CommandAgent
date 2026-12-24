@@ -220,6 +220,31 @@ fn s3_candidate_reports_body_mismatch_without_weakening_http_status_check() {
 }
 
 #[test]
+fn static_route_shape_takes_precedence_over_dynamic_route() {
+    let root = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        (
+            "src/app/page.tsx",
+            "const res = await fetch(\"/api/todos/reset\");\nconst json = await res.json();\nsetItems(json.items);\n",
+        ),
+        (
+            "src/app/api/todos/[id]/route.ts",
+            "export async function GET() { return Response.json({ data: [] }); }\n",
+        ),
+        (
+            "src/app/api/todos/reset/route.ts",
+            "export async function GET() { return Response.json({ items: [] }); }\n",
+        ),
+    ] {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    assert_eq!(super::super::api_contract::failure(root.path()), None);
+}
+
+#[test]
 fn historical_shapes_and_matching_controls() {
     let prefix = "const res = await fetch('/api/items'); const json = await res.json();";
     for (read, returned, mismatch) in [
