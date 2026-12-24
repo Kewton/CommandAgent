@@ -1330,3 +1330,156 @@ for line in sys.stdin:
     assert_eq!(report.status, "pass", "{report:?}");
     assert!(report.reasons.is_empty(), "{report:?}");
 }
+
+#[test]
+fn created_empty_directory_is_removed_by_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+print(args.folder + ":" + sys.stdin.read())
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI with a folder option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(
+        value["details"]["leftover_directories"],
+        serde_json::json!([])
+    );
+    assert_eq!(workspace_root_names(dir.path()), vec!["src".to_string()]);
+}
+
+#[test]
+fn created_non_empty_directory_is_left_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+with open(os.path.join(args.folder, "item.txt"), "w", encoding="utf-8") as handle:
+    handle.write("created")
+print(args.folder + ":" + sys.stdin.read())
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI with a folder option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    let leftovers = value["details"]["leftover_directories"]
+        .as_array()
+        .expect("leftover directories are recorded");
+    let names = leftovers
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"alpha"), "{names:?}");
+    assert!(names.contains(&"bravo"), "{names:?}");
+    assert!(
+        names.iter().all(|name| !name.contains('/')),
+        "only names are recorded: {names:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("alpha/item.txt")).unwrap(),
+        "created"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("bravo/item.txt")).unwrap(),
+        "created"
+    );
+}
+
+#[test]
+fn preexisting_directory_is_never_touched_by_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--folder", required=True)
+args = parser.parse_args()
+os.makedirs(args.folder, exist_ok=True)
+with open(os.path.join(args.folder, "item.txt"), "w", encoding="utf-8") as handle:
+    handle.write("created")
+print(args.folder + ":" + sys.stdin.read())
+"#,
+    );
+    std::fs::create_dir_all(dir.path().join("alpha")).unwrap();
+    std::fs::write(dir.path().join("alpha/keep.txt"), "keep me").unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI with a folder option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("alpha/keep.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(!dir.path().join("alpha/item.txt").exists());
+    let value = evidence(dir.path(), &report);
+    let names = value["details"]["leftover_directories"]
+        .as_array()
+        .expect("leftover directories are recorded")
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .collect::<Vec<_>>();
+    assert!(!names.contains(&"alpha"), "{names:?}");
+}
+
+#[test]
+fn created_symlink_is_removed_without_touching_target() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import os
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--link", required=True)
+args = parser.parse_args()
+if not os.path.lexists(args.link):
+    os.symlink("target_dir", args.link)
+print(args.link + ":" + sys.stdin.read())
+"#,
+    );
+    std::fs::create_dir_all(dir.path().join("target_dir")).unwrap();
+    std::fs::write(dir.path().join("target_dir/keep.txt"), "keep me").unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI with a link option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("target_dir/keep.txt")).unwrap(),
+        "keep me"
+    );
+    for name in ["alpha", "bravo", "alpha_probe_0"] {
+        assert!(
+            std::fs::symlink_metadata(dir.path().join(name)).is_err(),
+            "{name} link must be removed"
+        );
+    }
+    let value = evidence(dir.path(), &report);
+    assert_eq!(
+        value["details"]["leftover_directories"],
+        serde_json::json!([])
+    );
+}

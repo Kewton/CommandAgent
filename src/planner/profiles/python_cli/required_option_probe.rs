@@ -12,7 +12,9 @@
 //! not affect the input, subcommands (`{add,list}`) treated as choices,
 //! required mutually exclusive groups that are reported partial, and a CLI
 //! that writes `X.txt` from `--output X` leaving that file (not cleaned, by
-//! design). Two known limits: in the legacy `--pattern` entry a
+//! design), and a directory the CLI created and filled from a passed value
+//! being left in place (only empty created directories are removed; leftover
+//! names are recorded in evidence). Two known limits: in the legacy `--pattern` entry a
 //! positional file declared inside `add_argument_group` (not listed under
 //! `positional arguments:`) is not passed, so the run reports partial (not
 //! checked) even if the CLI ignores `--pattern`; and a parenthesized word
@@ -61,6 +63,7 @@ pub(super) fn probe(
             entrypoint,
             &parsed.declarations,
             "mutually_exclusive_group",
+            Vec::new(),
         )?));
     }
     let declarations = parsed.declarations;
@@ -77,15 +80,17 @@ pub(super) fn probe(
     )? {
         Derivation::Ready(derived) => derived,
         Derivation::NotChecked(reason) => {
+            let leftover_directories = cleanup.cleanup_created();
             return Ok(Some(write_not_checked_report(
                 root,
                 entrypoint,
                 &declarations,
                 &reason,
+                leftover_directories,
             )?));
         }
     };
-    run_checks(root, entrypoint, derived, legacy_pattern)
+    run_checks(root, entrypoint, derived, legacy_pattern, &mut cleanup)
 }
 
 fn write_not_checked_report(
@@ -93,6 +98,7 @@ fn write_not_checked_report(
     entrypoint: &Path,
     declarations: &[RequiredArgDecl],
     reason: &str,
+    leftover_directories: Vec<String>,
 ) -> anyhow::Result<ProfileBehaviorProbeReport> {
     let details = json!({
         "mode": MODE,
@@ -100,6 +106,7 @@ fn write_not_checked_report(
         "not_checked_reason": reason,
         "required_options": option_names(declarations),
         "required_positionals": positional_names(declarations),
+        "leftover_directories": leftover_directories,
     });
     write_behavior_report(
         root,
@@ -114,6 +121,7 @@ fn run_checks(
     entrypoint: &Path,
     derived: DerivedValues,
     legacy_pattern: bool,
+    cleanup: &mut required_option_values::ProbeWorkspaceCleanup,
 ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
     let first = run_argv(
         root,
@@ -136,6 +144,7 @@ fn run_checks(
     let mut unknown_args = derived.argv(false, false);
     unknown_args.push(INVALID_OPTION.to_string());
     let unknown = run_argv(root, entrypoint, &unknown_args, derived.stdin(false))?;
+    let leftover_directories = cleanup.cleanup_created();
 
     let mut reasons = Vec::new();
     if first.exit_code != Some(0) {
@@ -227,6 +236,7 @@ fn run_checks(
         "unknown_stderr": crate::eval_events::body_tail_snippet(&unknown.stderr),
         "changed_by_input": first.stdout != second.stdout,
         "changed_by_value": first.stdout != third.stdout,
+        "leftover_directories": leftover_directories,
     });
     if reasons.is_empty() {
         Ok(Some(write_behavior_report(

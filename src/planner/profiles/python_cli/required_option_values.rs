@@ -188,24 +188,33 @@ impl ProbeWorkspaceCleanup {
             self.observed.insert(value.to_string(), exists);
         }
     }
-}
-
-impl Drop for ProbeWorkspaceCleanup {
-    fn drop(&mut self) {
-        for word in &self.cleanup_words {
-            if self.observed.get(word) != Some(&false) {
+    pub(super) fn cleanup_created(&mut self) -> Vec<String> {
+        let words = std::mem::take(&mut self.cleanup_words);
+        let mut leftover = Vec::new();
+        for word in words {
+            if self.observed.get(&word) != Some(&false) {
                 continue;
             }
-            let path = self.root.join(word);
+            let path = self.root.join(&word);
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
             if metadata.is_dir() {
-                let _ = std::fs::remove_dir_all(&path);
+                if std::fs::remove_dir(&path).is_err() {
+                    leftover.push(word);
+                }
             } else {
                 let _ = std::fs::remove_file(&path);
             }
         }
+        leftover.sort();
+        leftover
+    }
+}
+
+impl Drop for ProbeWorkspaceCleanup {
+    fn drop(&mut self) {
+        let _ = self.cleanup_created();
     }
 }
 
@@ -510,19 +519,19 @@ pub(super) fn derive(
                 "required_arguments_missing".to_string(),
             ));
         }
-        if lower.contains("can't open") || lower.contains("no such file") {
-            if let Some(index) = find_arg_for_error(&lower, declarations, &values) {
-                if declarations[index].legacy_pattern {
-                    converged = true;
-                    break;
-                }
-                if value_appears_in_message(&lower, &values[index])
-                    && !trials[index].tried.contains(&ValueKind::File)
-                {
-                    trials[index].kind = Some(ValueKind::File);
-                    trials[index].tried.push(ValueKind::File);
-                    continue;
-                }
+        if (lower.contains("can't open") || lower.contains("no such file"))
+            && let Some(index) = find_arg_for_error(&lower, declarations, &values)
+        {
+            if declarations[index].legacy_pattern {
+                converged = true;
+                break;
+            }
+            if value_appears_in_message(&lower, &values[index])
+                && !trials[index].tried.contains(&ValueKind::File)
+            {
+                trials[index].kind = Some(ValueKind::File);
+                trials[index].tried.push(ValueKind::File);
+                continue;
             }
         }
         converged = true;
@@ -938,7 +947,7 @@ fn scan_usage_groups(usage: &str, legacy_pattern: bool) -> UsageScan {
                     probe += 1;
                 }
                 if let Some(end_index) = end {
-                    let has_pipe = chars[start + 1..end_index].iter().any(|ch| *ch == '|');
+                    let has_pipe = chars[start + 1..end_index].contains(&'|');
                     if !has_pipe {
                         cleaned.push('(');
                         index += 1;
