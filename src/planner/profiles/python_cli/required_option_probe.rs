@@ -8,14 +8,15 @@
 //! refused. Known limits that stay `failed`: a number that only affects layout
 //! (`--width` on short lines), numbers that do not change the result (`--seed`,
 //! `--timeout`, `--retries`), choices that give the same result for the input
-//! (`--encoding` on ASCII input), and a config-file option whose content does
-//! not affect the input.
+//! (`--encoding` on ASCII input), a config-file option whose content does
+//! not affect the input, and subcommands (`{add,list}`) treated as choices.
 
 use std::path::Path;
 
 use serde_json::json;
 
 use super::argv_probe::INVALID_OPTION;
+use super::help_binding;
 use super::required_option_values::{self, Derivation, DerivedValues, RequiredArgDecl, ValueKind};
 use super::{CliRun, run_cli, write_behavior_report};
 use crate::planner::profile::ProfileBehaviorProbeReport;
@@ -35,13 +36,28 @@ pub(super) fn probe(
         return Ok(None);
     }
     let help_text = format!("{}\n{}", help.stdout, help.stderr);
-    let Some(declarations) = required_option_values::parse_required_args(&help_text) else {
+    // The original entry point: a request naming --pattern and help listing
+    // --pattern probes that option even when it is optional.
+    let legacy_pattern = required_option_values::request_names(goal, "--pattern")
+        && help_binding::extract_options(&help_text)
+            .iter()
+            .any(|option| option == "--pattern");
+    let Some(declarations) =
+        required_option_values::parse_required_args(&help_text, legacy_pattern)
+    else {
         return Ok(None);
     };
     if declarations.is_empty() {
         return Ok(None);
     }
-    let derived = match required_option_values::derive(root, entrypoint, &declarations, goal)? {
+    let mut cleanup = required_option_values::ProbeWorkspaceCleanup::new(root);
+    let derived = match required_option_values::derive(
+        root,
+        entrypoint,
+        &declarations,
+        goal,
+        &mut cleanup,
+    )? {
         Derivation::Ready(derived) => derived,
         Derivation::NotChecked(reason) => {
             return Ok(Some(write_not_checked_report(
@@ -52,7 +68,7 @@ pub(super) fn probe(
             )?));
         }
     };
-    run_checks(root, entrypoint, derived)
+    run_checks(root, entrypoint, derived, legacy_pattern)
 }
 
 fn write_not_checked_report(
@@ -80,6 +96,7 @@ fn run_checks(
     root: &Path,
     entrypoint: &Path,
     derived: DerivedValues,
+    legacy_pattern: bool,
 ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
     let first = run_argv(
         root,
@@ -140,7 +157,7 @@ fn run_checks(
     if first.stdout == third.stdout {
         reasons.push("python_cli_behavior_probe_failed:stdout_not_changed_by_value".to_string());
     }
-    if derived.selected_kind == ValueKind::Text {
+    if legacy_pattern && derived.selected_kind == ValueKind::Text {
         check_filtered_output(
             "first",
             &first.stdout,
@@ -215,7 +232,7 @@ fn required_option_names(derived: &DerivedValues) -> Vec<String> {
     derived
         .args
         .iter()
-        .filter(|arg| arg.decl.is_option)
+        .filter(|arg| arg.decl.is_option && arg.decl.required)
         .map(|arg| arg.decl.name.clone())
         .collect()
 }
@@ -224,7 +241,7 @@ fn required_positional_names(derived: &DerivedValues) -> Vec<String> {
     derived
         .args
         .iter()
-        .filter(|arg| !arg.decl.is_option)
+        .filter(|arg| !arg.decl.is_option && arg.decl.required)
         .map(|arg| arg.decl.name.clone())
         .collect()
 }
@@ -232,7 +249,7 @@ fn required_positional_names(derived: &DerivedValues) -> Vec<String> {
 fn option_names(declarations: &[RequiredArgDecl]) -> Vec<String> {
     declarations
         .iter()
-        .filter(|decl| decl.is_option)
+        .filter(|decl| decl.is_option && decl.required)
         .map(|decl| decl.name.clone())
         .collect()
 }
@@ -240,7 +257,7 @@ fn option_names(declarations: &[RequiredArgDecl]) -> Vec<String> {
 fn positional_names(declarations: &[RequiredArgDecl]) -> Vec<String> {
     declarations
         .iter()
-        .filter(|decl| !decl.is_option)
+        .filter(|decl| !decl.is_option && decl.required)
         .map(|decl| decl.name.clone())
         .collect()
 }

@@ -5,7 +5,8 @@
 //! - a number that only affects layout, e.g. `--width` on short lines;
 //! - numbers that do not change the result, e.g. `--seed`, `--timeout`, `--retries`;
 //! - choices that give the same result for the input, e.g. `--encoding` on ASCII input;
-//! - a config-file option whose content does not affect the input.
+//! - a config-file option whose content does not affect the input;
+//! - subcommands `{add,list}` are treated as choices (failed, as before).
 
 use std::path::Path;
 
@@ -525,4 +526,368 @@ fn refused_text_number_and_file_values_are_partial_not_checked() {
     let value = evidence(dir.path(), &report);
     assert_eq!(value["status"], "partial");
     assert_eq!(value["ok"], false);
+}
+
+fn workspace_root_names(dir: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name != ".commandagent")
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+#[test]
+fn request_named_optional_pattern_ignored_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern")
+parser.parse_args()
+for line in sys.stdin:
+    print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn request_named_optional_pattern_with_required_file_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern")
+parser.add_argument("file")
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    for line in handle:
+        if args.pattern in line:
+            print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--pattern");
+}
+
+#[test]
+fn required_pattern_fixed_missing_file_after_parse_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", required=True)
+parser.parse_args()
+open("fixed-missing-file.txt", encoding="utf-8").read()
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(1)")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn required_pattern_parser_error_after_parse_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", required=True)
+args = parser.parse_args()
+parser.error("not implemented")
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(2)")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn required_prefix_text_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--prefix", required=True)
+args = parser.parse_args()
+for line in sys.stdin:
+    print(args.prefix + line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that prefixes each line");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--prefix");
+    assert_eq!(value["details"]["option_kind"], "text");
+}
+
+#[test]
+fn required_exclude_text_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--exclude", required=True)
+args = parser.parse_args()
+for line in sys.stdin:
+    if args.exclude not in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that excludes matching lines");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--exclude");
+    assert_eq!(value["details"]["option_kind"], "text");
+}
+
+#[test]
+fn required_prefix_ignored_option_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--prefix", required=True)
+parser.parse_args()
+for line in sys.stdin:
+    print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that prefixes each line");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn required_positional_file_only_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    print(handle.read().upper(), end="")
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that uppercases a file");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "file");
+    assert_eq!(value["details"]["option_kind"], "file");
+    assert_eq!(value["details"]["option_is_positional"], true);
+}
+
+#[test]
+fn required_positional_file_not_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+parser.parse_args()
+print("fixed text")
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that reads a file");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn required_output_keeps_preexisting_workspace_file() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--output", required=True)
+args = parser.parse_args()
+text = sys.stdin.read()
+with open(args.output, "w", encoding="utf-8") as handle:
+    handle.write(text)
+print(args.output + ":" + text)
+"#,
+    );
+    std::fs::write(dir.path().join("alpha"), "keep me").unwrap();
+    let before = workspace_root_names(dir.path());
+    assert!(before.iter().any(|name| name == "alpha"));
+
+    let report = run_probe(dir.path(), "Create a CLI that writes to an output name");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(workspace_root_names(dir.path()), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("alpha")).unwrap(),
+        "keep me"
+    );
+}
+
+#[test]
+fn required_output_cleans_created_workspace_files() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--output", required=True)
+args = parser.parse_args()
+text = sys.stdin.read()
+with open(args.output, "w", encoding="utf-8") as handle:
+    handle.write(text)
+print(args.output + ":" + text)
+"#,
+    );
+    let before = workspace_root_names(dir.path());
+    assert!(before.iter().any(|name| name == "src"));
+
+    let report = run_probe(dir.path(), "Create a CLI that writes to an output name");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(workspace_root_names(dir.path()), before);
+}
+
+#[test]
+fn required_word_text_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--word", required=True)
+args = parser.parse_args()
+for line in sys.stdin:
+    print(args.word + "=" + line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that tags each line with a word");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--word");
+    assert_eq!(value["details"]["option_kind"], "text");
+}
+
+#[test]
+fn required_number_option_with_positional_file_uses_numeric_file_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--count", required=True, type=int)
+parser.add_argument("file")
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+print(lines[args.count - 1])
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that prints one numbered line");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--count");
+    assert_eq!(value["details"]["option_kind"], "number");
+    let file = value["details"]["first_fixture_file"].as_str().unwrap();
+    let content = std::fs::read_to_string(dir.path().join(file)).unwrap();
+    assert!(content.contains("1 one"), "{content}");
+    assert!(content.contains("4 four"), "{content}");
 }

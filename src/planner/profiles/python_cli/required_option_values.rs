@@ -4,12 +4,16 @@
 //! required, `{a,b}` declares the choices, and everything else is resolved by
 //! probing the program's own answer (invalid int/float, missing file) rather
 //! than from option names or metavar words. A request naming an option is only
-//! supporting evidence for which declared option to vary.
+//! supporting evidence for which declared option to vary, except the retained
+//! legacy entry point that selects a help-listed `--pattern` when requested.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use super::{display_path, run_cli};
 
+pub(super) const LEGACY_PATTERN_OPTION: &str = "--pattern";
 pub(super) const TEXT_VALUE_A: &str = "alpha";
 pub(super) const TEXT_VALUE_B: &str = "bravo";
 pub(super) const INPUT_A: &str = "alpha one\nneutral zulu\nbravo two\n";
@@ -31,6 +35,7 @@ pub(super) struct RequiredArgDecl {
     pub(super) is_option: bool,
     pub(super) takes_value: bool,
     pub(super) shape: ValueShape,
+    pub(super) required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,13 +89,13 @@ impl DerivedValues {
             if !arg.decl.takes_value {
                 continue;
             }
-            let value = if index == self.selected {
-                if value_b {
-                    arg.value_b.clone()
-                } else {
-                    arg.value_a.clone()
-                }
-            } else if !arg.decl.is_option && arg.kind == Some(ValueKind::File) && input_b {
+            let positional_file = !arg.decl.is_option && arg.kind == Some(ValueKind::File);
+            let use_b = if index == self.selected {
+                value_b || (input_b && positional_file)
+            } else {
+                input_b && positional_file
+            };
+            let value = if use_b {
                 arg.value_b.clone()
             } else {
                 arg.value_a.clone()
@@ -122,7 +127,68 @@ pub(super) enum Derivation {
     NotChecked(String),
 }
 
-pub(super) fn parse_required_args(help_text: &str) -> Option<Vec<RequiredArgDecl>> {
+pub(super) struct ProbeWorkspaceCleanup {
+    root: PathBuf,
+    preexisting: BTreeSet<OsString>,
+    passed: BTreeSet<String>,
+}
+
+impl ProbeWorkspaceCleanup {
+    pub(super) fn new(root: &Path) -> Self {
+        let preexisting: BTreeSet<OsString> = std::fs::read_dir(root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            root: root.to_path_buf(),
+            preexisting,
+            passed: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn note_values<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
+        for value in values {
+            if is_simple_workspace_name(value) {
+                self.passed.insert(value.to_string());
+            }
+        }
+    }
+}
+
+impl Drop for ProbeWorkspaceCleanup {
+    fn drop(&mut self) {
+        for value in &self.passed {
+            let name = OsString::from(value);
+            if self.preexisting.contains(&name) {
+                continue;
+            }
+            let path = self.root.join(value);
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+pub(super) fn request_names(goal: &str, option: &str) -> bool {
+    request_named_options(goal)
+        .iter()
+        .any(|name| name == option)
+}
+
+pub(super) fn parse_required_args(
+    help_text: &str,
+    legacy_pattern: bool,
+) -> Option<Vec<RequiredArgDecl>> {
     let usage = usage_text(help_text)?;
     let tokens = usage_tokens(&usage);
     if tokens.is_empty() {
@@ -162,6 +228,7 @@ pub(super) fn parse_required_args(help_text: &str) -> Option<Vec<RequiredArgDecl
                 is_option: true,
                 takes_value,
                 shape,
+                required: true,
             });
         } else {
             decls.push(RequiredArgDecl {
@@ -169,9 +236,20 @@ pub(super) fn parse_required_args(help_text: &str) -> Option<Vec<RequiredArgDecl
                 is_option: false,
                 takes_value: true,
                 shape: parse_shape(token),
+                required: true,
             });
         }
         index += 1;
+    }
+    if legacy_pattern
+        && !decls
+            .iter()
+            .any(|decl| decl.is_option && decl.name == LEGACY_PATTERN_OPTION)
+    {
+        decls.insert(
+            0,
+            optional_option_declaration(help_text, &usage, LEGACY_PATTERN_OPTION),
+        );
     }
     Some(decls)
 }
@@ -181,6 +259,7 @@ pub(super) fn derive(
     entrypoint: &Path,
     declarations: &[RequiredArgDecl],
     goal: &str,
+    cleanup: &mut ProbeWorkspaceCleanup,
 ) -> anyhow::Result<Derivation> {
     for decl in declarations {
         if let ValueShape::Choices(choices) = &decl.shape {
@@ -222,30 +301,37 @@ pub(super) fn derive(
         .map(|(index, _)| index)
         .expect("at least one value argument exists");
 
-    let mut trials = declarations
-        .iter()
-        .enumerate()
-        .map(|(index, decl)| Trial {
-            kind: if decl.takes_value {
-                Some(match &decl.shape {
-                    ValueShape::Choices(_) => ValueKind::Choice,
-                    ValueShape::Unknown => ValueKind::Text,
-                })
-            } else {
-                None
-            },
-            tried: if decl.takes_value {
-                match &decl.shape {
-                    ValueShape::Choices(_) => vec![ValueKind::Choice],
-                    ValueShape::Unknown => vec![ValueKind::Text],
-                }
-            } else {
-                Vec::new()
-            },
-            text_candidate: format!("alpha_probe_{index}"),
+    let mut reserved = BTreeSet::new();
+    let text_value_a = choose_free_word(root, TEXT_VALUE_A, &mut reserved);
+    let text_value_b = choose_free_word(root, TEXT_VALUE_B, &mut reserved);
+    let text_input_a = format!("{text_value_a} one\nneutral zulu\n{text_value_b} two\n");
+    let text_input_b = format!("{text_value_a} three\nneutral zulu\n{text_value_b} four\n");
+    let mut trials = Vec::new();
+    for (index, decl) in declarations.iter().enumerate() {
+        let kind = if decl.takes_value {
+            Some(match &decl.shape {
+                ValueShape::Choices(_) => ValueKind::Choice,
+                ValueShape::Unknown => ValueKind::Text,
+            })
+        } else {
+            None
+        };
+        let tried = if decl.takes_value {
+            match &decl.shape {
+                ValueShape::Choices(_) => vec![ValueKind::Choice],
+                ValueShape::Unknown => vec![ValueKind::Text],
+            }
+        } else {
+            Vec::new()
+        };
+        let text_candidate = choose_free_word(root, &format!("alpha_probe_{index}"), &mut reserved);
+        trials.push(Trial {
+            kind,
+            tried,
+            text_candidate,
             fixture: None,
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     let mut legacy_positional_used = false;
     let mut converged = false;
     for _ in 0..16 {
@@ -262,42 +348,63 @@ pub(super) fn derive(
             .enumerate()
             .map(|(index, decl)| trial_value(decl, &trials[index]))
             .collect::<Vec<_>>();
+        cleanup.note_values(values.iter().map(String::as_str));
         let args = build_argv(declarations, &values);
         let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
         let run = run_cli(root, entrypoint, &borrowed, INPUT_A)?;
         let lower = run.stderr.to_ascii_lowercase();
-        let has_invalid_number =
-            lower.contains("invalid int value") || lower.contains("invalid float value");
-        let has_file_error = lower.contains("can't open") || lower.contains("no such file");
-        let argparse_refusal = run.exit_code == Some(2) && lower.contains("error:");
-        if !(has_invalid_number || has_file_error || argparse_refusal) {
-            converged = true;
-            break;
+        if let Some(index) = refused_argument_index(&lower, declarations) {
+            let passed = &values[index];
+            let has_invalid_number =
+                lower.contains("invalid int value") || lower.contains("invalid float value");
+            let has_file_error = lower.contains("can't open") || lower.contains("no such file");
+            if has_invalid_number && !trials[index].tried.contains(&ValueKind::Number) {
+                trials[index].kind = Some(ValueKind::Number);
+                trials[index].tried.push(ValueKind::Number);
+                continue;
+            }
+            if has_file_error {
+                if value_appears_in_message(&lower, passed)
+                    && !trials[index].tried.contains(&ValueKind::File)
+                {
+                    trials[index].kind = Some(ValueKind::File);
+                    trials[index].tried.push(ValueKind::File);
+                    continue;
+                }
+                if !value_appears_in_message(&lower, passed) {
+                    converged = true;
+                    break;
+                }
+            }
+            if let Some(next) = [ValueKind::Text, ValueKind::Number, ValueKind::File]
+                .into_iter()
+                .find(|kind| !trials[index].tried.contains(kind))
+            {
+                trials[index].kind = Some(next);
+                trials[index].tried.push(next);
+                continue;
+            }
+            return Ok(Derivation::NotChecked(
+                "argparse_refused_text_number_file".to_string(),
+            ));
         }
-        let Some(index) = find_arg_for_error(&lower, declarations, &values) else {
-            return Ok(Derivation::NotChecked("kind_unknown".to_string()));
-        };
-        if has_invalid_number && !trials[index].tried.contains(&ValueKind::Number) {
-            trials[index].kind = Some(ValueKind::Number);
-            trials[index].tried.push(ValueKind::Number);
-            continue;
+        if lower.contains("the following arguments are required") {
+            return Ok(Derivation::NotChecked(
+                "required_arguments_missing".to_string(),
+            ));
         }
-        if has_file_error && !trials[index].tried.contains(&ValueKind::File) {
-            trials[index].kind = Some(ValueKind::File);
-            trials[index].tried.push(ValueKind::File);
-            continue;
+        if lower.contains("can't open") || lower.contains("no such file") {
+            if let Some(index) = find_arg_for_error(&lower, declarations, &values)
+                && value_appears_in_message(&lower, &values[index])
+                && !trials[index].tried.contains(&ValueKind::File)
+            {
+                trials[index].kind = Some(ValueKind::File);
+                trials[index].tried.push(ValueKind::File);
+                continue;
+            }
         }
-        if let Some(next) = [ValueKind::Text, ValueKind::Number, ValueKind::File]
-            .into_iter()
-            .find(|kind| !trials[index].tried.contains(kind))
-        {
-            trials[index].kind = Some(next);
-            trials[index].tried.push(next);
-            continue;
-        }
-        return Ok(Derivation::NotChecked(
-            "argparse_refused_text_number_file".to_string(),
-        ));
+        converged = true;
+        break;
     }
     if !converged {
         return Ok(Derivation::NotChecked("kind_unknown".to_string()));
@@ -305,10 +412,21 @@ pub(super) fn derive(
 
     let selected_kind = trials[selected].kind.unwrap_or(ValueKind::Text);
     let (input_a, input_b) = if selected_kind == ValueKind::Text {
-        (INPUT_A.to_string(), INPUT_B.to_string())
+        (text_input_a.clone(), text_input_b.clone())
     } else {
         (NUMBER_INPUT_A.to_string(), NUMBER_INPUT_B.to_string())
     };
+    let fixture_content = match selected_kind {
+        ValueKind::Number => (NUMBER_INPUT_A, NUMBER_INPUT_B),
+        ValueKind::Text => (text_input_a.as_str(), text_input_b.as_str()),
+        ValueKind::Choice | ValueKind::File => (INPUT_A, INPUT_B),
+    };
+    for trial in &trials {
+        if let Some((first, second)) = &trial.fixture {
+            std::fs::write(root.join(first), fixture_content.0)?;
+            std::fs::write(root.join(second), fixture_content.1)?;
+        }
+    }
     let number_b = (NUMBER_INPUT_A
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -330,7 +448,7 @@ pub(super) fn derive(
                 ),
                 ValueShape::Unknown => (String::new(), String::new()),
             },
-            Some(ValueKind::Text) => (TEXT_VALUE_A.to_string(), TEXT_VALUE_B.to_string()),
+            Some(ValueKind::Text) => (text_value_a.clone(), text_value_b.clone()),
             Some(ValueKind::Number) => ("1".to_string(), number_b.clone()),
             Some(ValueKind::File) => {
                 let pair = trials[index]
@@ -351,6 +469,10 @@ pub(super) fn derive(
             value_b,
         });
     }
+    cleanup.note_values(
+        args.iter()
+            .flat_map(|arg| [arg.value_a.as_str(), arg.value_b.as_str()]),
+    );
     let value_a = args[selected].value_a.clone();
     let value_b = args[selected].value_b.clone();
     let request_names_selected = declarations[selected].is_option
@@ -408,6 +530,20 @@ fn build_argv(declarations: &[RequiredArgDecl], values: &[String]) -> Vec<String
     args
 }
 
+fn refused_argument_index(lower_stderr: &str, declarations: &[RequiredArgDecl]) -> Option<usize> {
+    let marker = "error: argument ";
+    let start = lower_stderr.find(marker)? + marker.len();
+    let rest = &lower_stderr[start..];
+    let label = rest
+        .split_once(':')
+        .map(|(label, _)| label.trim())
+        .unwrap_or(rest);
+    declarations.iter().position(|decl| {
+        let name = decl.name.to_ascii_lowercase();
+        label == name || label.split('/').any(|part| part.trim() == name)
+    })
+}
+
 fn find_arg_for_error(
     lower_stderr: &str,
     declarations: &[RequiredArgDecl],
@@ -420,7 +556,7 @@ fn find_arg_for_error(
         }
         let candidate = values[index].to_ascii_lowercase();
         if !candidate.is_empty()
-            && lower_stderr.contains(&candidate)
+            && value_appears_in_message(lower_stderr, &candidate)
             && best.is_none_or(|(_, length)| candidate.len() > length)
         {
             best = Some((index, candidate.len()));
@@ -435,6 +571,30 @@ fn find_arg_for_error(
         }
     }
     None
+}
+
+fn value_appears_in_message(lower_stderr: &str, value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    if value.is_empty() {
+        return false;
+    }
+    if lower_stderr.contains(&format!("'{value}'"))
+        || lower_stderr.contains(&format!("\"{value}\""))
+    {
+        return true;
+    }
+    if value.chars().count() == 1 && value.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    lower_stderr.match_indices(&value).any(|(start, _)| {
+        let before = lower_stderr[..start].chars().next_back();
+        let after = lower_stderr[start + value.len()..].chars().next();
+        value_boundary(before) && value_boundary(after)
+    })
+}
+
+fn value_boundary(ch: Option<char>) -> bool {
+    ch.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
 }
 
 fn split_option_token(token: &str) -> (String, Option<ValueShape>) {
@@ -456,6 +616,77 @@ fn request_named_options(goal: &str) -> Vec<String> {
         })
         .collect::<String>();
     super::help_binding::extract_options(&sanitized)
+}
+
+fn is_simple_workspace_name(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+}
+
+fn workspace_path_exists(root: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(root.join(name)).is_ok()
+}
+
+fn choose_free_word(root: &Path, preferred: &str, reserved: &mut BTreeSet<String>) -> String {
+    let mut attempt = 1usize;
+    loop {
+        let candidate = if attempt == 1 {
+            preferred.to_string()
+        } else {
+            format!("{preferred}_{attempt}")
+        };
+        attempt += 1;
+        if reserved.contains(&candidate) || workspace_path_exists(root, &candidate) {
+            continue;
+        }
+        reserved.insert(candidate.clone());
+        return candidate;
+    }
+}
+
+fn optional_option_declaration(help_text: &str, usage: &str, option: &str) -> RequiredArgDecl {
+    let takes_value = option_takes_value(help_text, option).unwrap_or(true);
+    let shape = if takes_value {
+        option_shape_in_usage(usage, option).unwrap_or(ValueShape::Unknown)
+    } else {
+        ValueShape::Unknown
+    };
+    RequiredArgDecl {
+        name: option.to_string(),
+        is_option: true,
+        takes_value,
+        shape,
+        required: false,
+    }
+}
+
+fn option_shape_in_usage(usage: &str, option: &str) -> Option<ValueShape> {
+    let cleaned = usage.replace(['[', ']'], " ");
+    let tokens = cleaned.split_whitespace().collect::<Vec<_>>();
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some((name, value)) = token.split_once('=') {
+            if name == option && !value.is_empty() {
+                return Some(parse_shape(value));
+            }
+            continue;
+        }
+        if *token != option {
+            continue;
+        }
+        let next = tokens.get(index + 1)?;
+        if next.starts_with('-')
+            || next.starts_with('|')
+            || next.starts_with('(')
+            || next.starts_with(')')
+        {
+            return None;
+        }
+        return Some(parse_shape(next));
+    }
+    None
 }
 
 fn write_fixture_pair(
