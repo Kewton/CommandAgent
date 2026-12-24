@@ -18,17 +18,21 @@ routing を含む）、Gemini、OpenAI、Anthropic を利用しながら、実�
 
 ## 主要な用語
 
-| 用語 | 1 行の意味 |
-| --- | --- |
-| **Gate 1** | 実行前の確認カード。依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。 |
-| **Profile** | そのタスク種別のガイダンスと、最低限必要なチェックの集合（`generic`、`nextjs`、`python-cli`、`data`）。 |
-| **Pack** | 正確な版とハッシュで固定され、Gate 1 の確認内容に凍結される検証知識。 |
-| **Trial** | 管理 GUI が Gate 1 の正確な確認の後に委譲する `commandagent` の実行 1 本。 |
+すべての **Run**（ゴールから検証済みの結果または正直な失敗までの
+`commandagent` の実行 1 回）は、4 つの標準的な概念を通ります。
 
-CLI の Gate 1 確認カードは既定で英語で表示され、`ja*` ロケール
-（`LANG=ja_JP.UTF-8`）、`--lang ja`、またはトップレベルの `lang = "ja"` で
-日本語になります。`--lang en` とトップレベルの `lang = "en"` は `ja*` ロケールを
-上書きします。管理 GUI のラベルは現在も日本語で表示されます。カードの構成は毎回
+| 概念 | 1 行の意味 |
+| --- | --- |
+| **承認（Approval）** | 実行前承認（Pre-flight Approval、Gate 1 確認カード）が依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。 |
+| **スタックテンプレート（Stack Template）** | スタックプリセット（Stack Preset、`profile`）がタスク種別のガイダンスと最低限のチェックを供給し、固定ルールパック（Pinned Rule Pack、`pack`）が版とハッシュで固定された検証知識を追加します。 |
+| **検証ステータス（Verification Status）** | Run が実際に獲得した、証拠に裏付けられた水準（`assurance`。例: `static`、`partial`、`full`）。最終判定とは別に報告されます。 |
+| **管理ポリシー（Admin Policy）** | Run に対する運用者所有の境界: 管理ポリシーディレクトリ（Admin Policy Directory、`operator root`）、費用上限（Spend Cap、`run budget`）、固定カスタムツール（Pinned Custom Tools、`profile tools`）。 |
+
+CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードは既定で英語で表示され、
+`ja*` ロケール（`LANG=ja_JP.UTF-8`）、`--lang ja`、またはトップレベルの
+`lang = "ja"` で日本語になります。`--lang en` とトップレベルの `lang = "en"` は
+`ja*` ロケールを上書きします。管理 GUI は同じ Run を `/try/` から委譲し、ラベルは
+現在も日本語（委譲された Run は `トライアル`）で表示されます。カードの構成は毎回
 同じなので、
 [訳の表](docs/guide/ja/tutorial.md#依頼を入力して-gate-1-カードを読む)
 が日本語の各ラベルとその意味を対応付けます。
@@ -47,7 +51,7 @@ CLI の Gate 1 確認カードは既定で英語で表示され、`ja*` ロケ�
   <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、Gate 1 確認カード、/confirm、phase 分割された実行" width="900">
 </p>
 
-**GUI — 管理 GUI から Trial を 1 本委譲する**
+**GUI — 管理 GUI から Run を 1 本委譲する**
 
 <p align="center">
   <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、結果" width="900">
@@ -55,7 +59,7 @@ CLI の Gate 1 確認カードは既定で英語で表示され、`ja*` ロケ�
 
 GUI の **概要** は製品のランディングページです。**Goal → 実行前確認 →
 計画・実装 → 検証・修復 → 検証済み結果または正直な失敗**の流れを示し、
-local-first、Gate 1、限定された書き込み、evidence、
+local-first、実行前承認（Pre-flight Approval、Gate 1）、限定された書き込み、evidence、
 [4 つの拡張レイヤー](docs/guide/ja/extensions.md)を説明してから、実データの
 準備状態と active session を表示します。`/try/` で開始し、`/try/status/` で
 実行中を確認し、`/try/history/` で履歴を探し、`/try/history/detail/` で終端
@@ -145,16 +149,16 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 1. [CLI 入門](docs/user/getting-started-cli.md) — provider、config、doctor と
    プロバイダ到達性チェック、最初の Gate 1 確認
 2. [詳細チュートリアル](docs/guide/ja/tutorial.md) — 実際の画面で追う 20 分の
-   ウォークスルー: 最初の REPL 依頼から Gate 1〜4、GUI Trial 1 本
+   ウォークスルー: 最初の REPL 依頼から Gate 1〜4、GUI Run 1 本
 3. [CLI リファレンス](docs/guide/ja/cli-reference.md) — 全公開フラグ、既定値、
    排他関係
 
 ほかの入口:
 
 - [GUI 入門](docs/user/getting-started-gui.md) — セットアップ状態、サンプル
-  Trial、Gate 1、分離された実行状況・履歴・結果ページ、コピー可能な作業
-  ディレクトリ（既定ではセッションごとに分離され、`--execution-root` 配下で
-  既存の相対ディレクトリを選ぶことも可能）
+  Run、実行前承認（Pre-flight Approval、Gate 1）、分離された実行状況・履歴・
+  結果ページ、コピー可能な作業ディレクトリ（既定ではセッションごとに分離され、
+  `--execution-root` 配下で既存の相対ディレクトリを選ぶことも可能）
 - [拡張](docs/guide/ja/extensions.md) — 4 レイヤー、pack/profile の供給、
   境界付き draft profile 登録、assurance 境界、非公開拡張からレビューまで。
   [供給ライフサイクル詳細](docs/user/gui-extensions.md)
@@ -325,8 +329,9 @@ commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 
-REPL では、実行は必ず Gate 1 を通ります。依頼をスラッシュなしの平文で入力し、
-Gate 1 カードを確認して、表示された hash とともに `/confirm <hash>` を入力します。
+REPL では、Run は必ず実行前承認（Pre-flight Approval、Gate 1）を通ります。依頼を
+スラッシュなしの平文で入力し、Gate 1 カードを確認して、表示された hash とともに
+`/confirm <hash>` を入力します。
 次のコマンドは REPL でそのまま動作し、状態の確認や TUI の操作を行うものです。
 
 | コマンド | 用途 |

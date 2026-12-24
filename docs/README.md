@@ -5,6 +5,30 @@ contributor material in [`dev/`](dev/) and repository-level contracts kept at
 stable paths. Start with the root [English](../README.md) or
 [Japanese](../README.ja.md) README if you are new to the project.
 
+## Terminology crosswalk
+
+User-facing documentation leads with standard concepts. Contract documents,
+JSON fields, routes, and historical records keep the internal names below.
+
+The four-concept model is **Approval** (Pre-flight Approval), **Stack
+Template**, **Verification Status**, and **Admin Policy**. **Stack Template**
+is the 4-concept name covering a **Stack Preset** (`profile`) and a **Pinned
+Rule Pack** (`pack`).
+
+| Internal contract term | User-facing term | Notes |
+| --- | --- | --- |
+| `Gate 1` | Pre-flight Approval | The confirmation card before any Run; card text and `ConfirmationIdentity` / `card_hash` keep the internal name. |
+| `Trial` (GUI) / `Run` (CLI) | Run | One execution from goal to verified result or honest failure. GUI routes stay under `/try/` and the app labels keep `トライアル`. |
+| `assurance` | Verification Status / Level | Values the product prints include `static`, `partial`, `full`, and reduced or failed states such as `reduced` and `failed`; the JSON key stays `assurance`. |
+| `Profile` | Stack Preset | Part of the 4-concept Stack Template. |
+| `Pack` | Pinned Rule Pack | Part of the 4-concept Stack Template; pinned by exact version and hash. |
+| `operator root` | Admin Policy Directory | Part of Admin Policy. |
+| `run budget` | Spend Cap | Part of Admin Policy; the JSON key stays `run_budget`. |
+| `profile tools` | Pinned Custom Tools | Part of Admin Policy. |
+| `Gate 2` | Run monitoring | The delegated execution and file-backed monitoring period; it is not acceptance. |
+| `Gate 3` | Verification result | Terminal evidence satisfied the fixed acceptance contract; read the verdict and Verification Status separately. |
+| `Gate 4` | Failure and recovery | Required evidence is missing or failed; preserve evidence and choose an explicit recovery or close action. |
+
 ## Repository layout
 
 The repository mixes product code, documentation, and maintainer-only internal
