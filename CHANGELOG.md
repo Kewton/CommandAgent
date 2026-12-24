@@ -8,6 +8,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-24
+
+### Added
+
+- GUI: Trials can run on an OpenAI-compatible endpoint such as vLLM or CommandInfer. The operator pins it when the GUI server starts with `--openai-compatible-base-url`, and optionally `--openai-compatible-api-key-env` and `--openai-compatible-context-budget`. The browser cannot choose or change the endpoint, Gate 1 shows it and binds it into the confirmation, and the key value is not accepted over HTTP or shown. Without the base URL flag nothing changes. (#1137)
+
+### Changed
+
+- GUI: session polling runs only while the page that shows the session is visible, and the monitor reuses its last ETag when it reconnects. (#1507)
+- python-cli: one function decides the program location, from the request and the existing project only, and the contract, scaffold, pending list, repair targets and README check all use it. A name in the request that conflicts with an existing program asks for a correction. (#1541)
+- GUI dependencies: Next.js 16.5.3 and `semver` 7.8.6, which clear the known advisories. (#1506)
+
+### Fixed
+
+- GUI: Gate 1 accepts an ordinary request without a registered family term, as unmeasured, for the six registered profile and intent pairs. Rejections now say how to fix the request. (#1501)
+- GUI: a follow-up request after a successful Trial runs instead of stopping with "UltraPlan must have 2-8 phases". The history shows each run of a session separately. (#1502)
+- GUI: the Trial screens no longer show misleading results for the behaviour probe, changed files, timing and Recovery. A value that was not recorded is shown as unrecorded instead of 0. (#1505)
+- python-cli: the behaviour probe passes a required `--pattern` option when the request names it, so a correct program no longer fails the built-in sample. (#1503)
+- Next.js: a setup step that owns config files such as `postcss.config.js` together with `package.json` keeps them, so plan admission no longer fails three times. (#1504)
+- Planner: a later phase that would overwrite a check script registered by an earlier phase is sent back for correction within the existing three attempts, instead of ending the run. (#1540)
+- python-cli: a working program is no longer judged an unfinished scaffold only because a usage example in its documentation contains "hello world". Other markers such as `TODO` still count wherever they appear. (#1542)
+- python-cli: plan shaping keeps the output that a setup step owns. (#1539)
+- GUI: before a follow-up request runs, the person chooses whether only named files or any file in the work folder may change. When it ends, the host compares the changed files with that choice, reruns the pinned checks and shows the verdict; without a verdict the session is shown as pending, never as a success. Sending a follow-up proposal again replaces the pending one, and confirming the older hash is refused with 412; before, the second proposal was refused with 409. (#1538)
+- python-cli: the README check during a step accepts `python3 -m <module>`, `PYTHONPATH=src` in front of it, and a console script from `pyproject.toml`, when they start the resolved program. Before, a follow-up that only asked for a README example failed although the README was right. The repair text now names the accepted forms. (#1559)
+- Follow-ups: a follow-up that did not change what it was asked to change is no longer reported as passed. The edit step waits for a real change and then runs until the model says it is done, instead of ending after its first edit, and the host verdict needs a change: at least one named file, or any file when any file is allowed. With any file allowed, a change to another file still counts, so the result lists the changed files. A follow-up that only asks to check something therefore ends as "nothing changed", not as passed. Both phases tell the model not to create check files that were not asked for, and a planning retry after an empty reply keeps the request, its permission and its targets. (#1561)
+- Next.js: a verify command that performs setup, such as `npm install`, is sent back to the planner within the existing three attempts instead of ending the run later. (#1550)
+- Next.js: when several route files match a request, the API contract check uses the one Next.js would serve, so an app with `todos/reset/route.ts` next to `todos/[id]/route.ts` is no longer reported as failed. (#1549)
+- A final acceptance repair no longer ends after a read-only or compile-only command before anything has changed, and the model and the saved repair text keep the last line of a Python traceback. The repair, turn and time limits are the same. (#1551)
+- A server that a host-run command started in the background is stopped when that command ends, so a leftover `next dev` no longer holds its port and blocks the next run. Without a terminal, the busy-port message now says what to do. (#1552)
+
+### Known limitations
+
+- python-cli: a request that names two modules (for example `wc.py` and `utils.py`) asks for a correction. While two programs exist, the final repair continues until the model says it is done. (#1541)
+- python-cli: some correct programs can still be judged unfinished, for example a source that starts with a byte-order mark. (#1542)
+- A wrong check written on a setup step stays required and can fail the plan. (#1539)
+- The terminal `/directive` has no file selection and always allows any file, as does "any file" in the GUI. If such a documentation request also rewrites the program, the follow-up still passes when the pinned checks pass; the result lists the changed files. A change made after the follow-up accepted its work but before its process ended is not seen. After a server restart or a run that died, the work folder stays locked until the Recovery procedure is followed. (#1538)
+- A follow-up whose edit is finished and correct can still be reported as failed, when the model keeps checking its work until the progress limit, or when a check command it wrote is malformed. The reason names the cause. (#1561)
+- With automatic Recovery turned on (off by default), a follow-up that allows any file can still pass without the requested file changed, when a check failed and Recovery changed another file. (#1561)
+- python-cli: a working program can still be judged unfinished when its text contains a word such as "TODO" or "placeholder", even in documentation. Only "hello world" in documentation is exempt. (#1542)
+- python-cli: the behavior probe supplies a value only for a required `--pattern` option. A working program with another required option can fail the probe. (#1503)
+- A process that leaves its command's process group, for example with `setsid`, is not stopped. (#1552)
+- Next.js: a catch-all route such as `[...slug]` that would match several URL segments is still not treated as a match. (#1549)
+
 ## [0.1.24] - 2026-12-23
 
 ### Added
