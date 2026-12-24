@@ -115,8 +115,8 @@ commandagent> Create a CLI --pattern filter command
 The CLI card is rendered in English by default. Run under a Japanese locale
 (`LANG=ja_JP.UTF-8`), start with `--lang ja`, or set a top-level `lang = "ja"` in
 `config.toml` to render the same card in Japanese; `--lang en` and top-level
-`lang = "en"` override a Japanese locale. The recording above was captured with
-`--lang ja`, so it shows the Japanese card. The management GUI labels remain
+`lang = "en"` override a Japanese locale. The recording above shows the Japanese
+card (a Japanese locale or `--lang ja`). The management GUI labels remain
 Japanese. The card
 sections are always the same:
 
