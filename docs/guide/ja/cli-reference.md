@@ -50,9 +50,9 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | --- | --- | --- | --- | --- |
 | `--init` | なし | オフ | ローカルプロバイダを検出するか API キーを設定する対話型の初回セットアップウィザードを実行し、既存ファイルを上書きせずに設定を書きます。 | [設定雛形](#設定雛形) |
 | `--doctor` | なし | オフ | 設定ファイル、プロバイダ readiness、interaction probe、ローカル環境を診断します。設定されたプロバイダによっては、そのホストへ到達確認を行います（例: OpenAI の /v1/models または Responses、Ollama、LM Studio）。API キーがない確認は試行しません。 | [スラッシュ `/doctor`](slash-commands.md#コマンド一覧) |
-| `--prompt` | `<PROMPT>` | なし | TUI に入らず、minimal loop のプロンプトを 1 件実行します。 | [例](#例) |
+| `--prompt` | `<PROMPT>` | なし | TUI に入らず、minimal loop の Run をこの prompt で 1 件実行します。 | [例](#例) |
 | `--extensions` | なし | オフ | extension root 配下の profile、overlay、pack、利用可否の理由、journal の最終記録を一覧表示します。 | [排他関係](#排他関係と組み合わせ) |
-| `--packs` | なし | オフ | compatible な承認済み pack と `--extension-root` 配下の conformant な pack を供給元付きで一覧表示します。`--profile` と `--intent` が必要です。 | [排他関係](#排他関係と組み合わせ) |
+| `--packs` | なし | オフ | compatible な承認済み固定ルールパック（Pinned Rule Pack）と `--extension-root` 配下の conformant な pack を供給元付きで一覧表示します。`--profile` と `--intent` が必要です。 | [排他関係](#排他関係と組み合わせ) |
 | `--pack-verify` | `<DIR>` | なし | 1 個の pack directory を strict conformance 検査し、`pack_conformance` と同じ JSON report を表示します。 | [排他関係](#排他関係と組み合わせ) |
 | `--pack-pin` | `<DIR>` | なし | green conformance 後に `pack.sha256` を作成し、同一 pin は変更せず、古い pin は拒否します。 | [排他関係](#排他関係と組み合わせ) |
 | `--workflow` | `<PATH>` | なし | 宣言的な workflow-circle 定義を実行します。`--intent` とは排他です。 | [例](#例) |
@@ -64,10 +64,10 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--run-ultra-plan` | `<RUN_ULTRA_PLAN>` パス | なし | 既存の UltraPlan YAML ファイルを実行します。 | [排他関係と組み合わせ](#排他関係と組み合わせ) |
 | `--validate-plan` | `<PATH>` | なし | step-plan または UltraPlan YAML を実行せずに検証し、エラーには行番号と列番号を表示します。 | [Plan YAML の編集](plan-yaml.md) |
 | `--setup-interaction-probe` | なし | オフ | 管理対象の Playwright interaction probe をインストールまたは検証します。 | [Probe 利用不可](troubleshooting.md#preflight-interaction-probe-unavailable) |
-| `--runs` | 任意の `<ID>` | オフ | プロバイダクライアントを作らず、最近の run 一覧または ID 指定した 1 件を表示します。 | [スラッシュ `/runs`](slash-commands.md#コマンド一覧) |
+| `--runs` | 任意の `<ID>` | オフ | プロバイダクライアントを作らず、最近の Run 一覧または ID 指定した 1 件の Run を表示します。 | [スラッシュ `/runs`](slash-commands.md#コマンド一覧) |
 | `--ux-demo` | なし | オフ | オフラインのプレゼンテーション UX デモを実行します。 | [排他関係と組み合わせ](#排他関係と組み合わせ) |
 | `--model-probe` | なし | オフ | 限定的なモデル動作プローブ一式を実行します。 | [モデルプローブ](model-probe.md) |
-| `--operator-check` | なし | オフ | provider を呼ばず、何も残さずに、この設定で非対話の `--prompt` run の受理が operator root の宣言（profile tools・structured stages・run budget）を受け付けるかを確かめ、pin の値を表示します。隔離の probe は、システムの一時ディレクトリの下に一時領域を作って消し、loopback の socket を持ち、sandbox の中で子プロセスを起動します。すべての検査が通れば exit 0、1 つでも通らなければ 1 です。 | [operator root を run なしで確かめる](profile-tools.md#run-なしで-operator-root-を確かめる) |
+| `--operator-check` | なし | オフ | provider を呼ばず、何も残さずに、この設定で非対話の `--prompt` Run の受理が管理ポリシー（Admin Policy）の宣言（管理ポリシーディレクトリ = operator root、固定カスタムツール = profile tools、structured stages、費用上限 = run budget）を受け付けるかを確かめ、pin の値を表示します。隔離の probe は、システムの一時ディレクトリの下に一時領域を作って消し、loopback の socket を持ち、sandbox の中で子プロセスを起動します。すべての検査が通れば exit 0、1 つでも通らなければ 1 です。 | [operator root を run なしで確かめる](profile-tools.md#run-なしで-operator-root-を確かめる) |
 | `--completions` | `<SHELL>`: `bash`、`elvish`、`fish`、`powershell`、`zsh` | なし | 現在の Clap 定義から補完スクリプトを生成し、stdout に出力します。 | [シェル補完と man ページ](#シェル補完と-man-ページ) |
 | `--generate-man` | なし | オフ | 現在の Clap 定義から `commandagent(1)` man ページを生成し、stdout に出力します。 | [シェル補完と man ページ](#シェル補完と-man-ページ) |
 | `--init-config` | なし | オフ | 既存ファイルを上書きせず、雛形から `.commandagent/config.toml` を作成します。 | [設定雛形](#設定雛形) |
@@ -97,15 +97,15 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
 | --- | --- | --- | --- | --- |
-| `--pack` | `<ID@VERSION>` | preset の `pack`、その後なし | exact version の pack を有効化します。preset と矛盾する pack は run 前に拒否します。 | [Pack 選択](configuration.md#pack-選択) |
+| `--pack` | `<ID@VERSION>` | preset の `pack`、その後なし | exact version の固定ルールパック（Pinned Rule Pack）を有効化します。preset と矛盾する pack は Run 前に拒否します。 | [Pack 選択](configuration.md#pack-選択) |
 | `--pack-hash` | `<SHA256>` | 検証済み `pack.sha256` | 選択 pack の exact-byte hash を固定します。`--pack` が必要です。 | [Pack 選択](configuration.md#pack-選択) |
-| `--extension-root` | `<DIR>` | トップレベル `extension_root`、その後なし | ローカル pack と `profiles/<id>/manifest.toml` の draft profile を読み込みます。外部 profile は draft に強制され exact-byte hash で固定されます。 | [Pack 選択](configuration.md#pack-選択) |
+| `--extension-root` | `<DIR>` | トップレベル `extension_root`、その後なし | ローカルの固定ルールパック（Pinned Rule Pack）と `profiles/<id>/manifest.toml` の draft profile（スタックプリセット = Stack Preset）を読み込みます。外部 profile は draft に強制され exact-byte hash で固定されます。 | [Pack 選択](configuration.md#pack-選択) |
 | `--prompt-layout` | `<stable\|legacy>` | `legacy` | A/B 測定用のプロンプトセクション順序を選びます。 | [解決の優先順位](configuration.md#解決の優先順位) |
 | `--plan-preset` | `<profile\|none>` | 通常は `none`。明示的な `data` の fix/investigate では `profile` | planner 層の UltraPlan preset 選択を上書きします。`data/fix` は F1–F3 ステップを合成でき、`nextjs/fix` は none 相当のままです。 | [解決の優先順位](configuration.md#解決の優先順位) |
 | `--intent` | `<create\|fix\|investigate>` | ゴールから推論 | ゴールに基づく解決ではなく intent を固定します。 | [例](#例) |
 | `--request-pattern` | `<off\|jev>` | オフ | direct の `--prompt` の依頼を TypeSafe jev（鍵は JEV_API_KEY）で判定し、依頼の進め方の案内を足します。既定はオフです。 | [設定](configuration.md#トップレベルキー) |
 | `--origin` | `<PATH>` | なし | `--workflow` に、既存の失敗した origin run のワークスペースを渡します。 | [例](#例) |
-| `--profile` | `<PROFILE>` | 推論後に `generic` | 組み込み profile または外部 draft ID を明示します。外部 ID には `profiles/<id>/manifest.toml` を宣言する extension root が必要です。 | [プロファイル推論](slash-commands.md#プロファイル推論) |
+| `--profile` | `<PROFILE>` | 推論後に `generic` | スタックプリセット（Stack Preset、profile）または外部 draft ID を明示します。外部 ID には `profiles/<id>/manifest.toml` を宣言する extension root が必要です。 | [プロファイル推論](slash-commands.md#プロファイル推論) |
 | `--style` | `<STYLE>` | `default` | plan の表示／生成スタイルを渡します。 | [インラインフラグ](slash-commands.md#インラインフラグ) |
 | `--recovery-plan-auto-runs` | `<0..20>` 整数 | `0` | 直接 action、対応する REPL command、resume の UltraPlan 実行失敗後、検証済み Recovery Plan を最大この回数だけ実行します。初回実行は含まず、Plan 総実行数は最大 `1 + N`、`0` は手動 Recovery を維持します。 | [Plan YAML](plan-yaml.md) |
 
@@ -127,7 +127,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
 | --- | --- | --- | --- | --- |
-| `--lang` | `<en\|ja>` | `LC_ALL`／`LC_MESSAGES`／`LANG`、なければ `en` | CLI Gate 1 確認カードの言語（en または ja）を選びます。優先順位: このフラグ > トップレベル `lang` > `LC_ALL`／`LC_MESSAGES`／`LANG` > 既定 `en`（`ja*` ロケールでは `ja`）。 | [トップレベルキー](configuration.md#トップレベルキー) |
+| `--lang` | `<en\|ja>` | `LC_ALL`／`LC_MESSAGES`／`LANG`、なければ `en` | CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードの言語（en または ja）を選びます。優先順位: このフラグ > トップレベル `lang` > `LC_ALL`／`LC_MESSAGES`／`LANG` > 既定 `en`（`ja*` ロケールでは `ja`）。 | [トップレベルキー](configuration.md#トップレベルキー) |
 | `--events` | なし | オフ | 選択した `--runs <ID>` の event timeline を表示します。 | [トラブルシューティング](troubleshooting.md) |
 | `--filter` | `<phase\|tool\|provider>` | なし | `--events` を 1 つの event family に絞ります。 | [トラブルシューティング](troubleshooting.md) |
 | `--json` | なし | オフ | `--doctor`、`--extensions`、`--runs`、または `--operator-check` の出力を安定した機械可読 JSON として表示します。 | [スラッシュ `/doctor`](slash-commands.md#コマンド一覧) |
