@@ -66,7 +66,6 @@ impl Server {
                 stream.flush().expect("flush");
             }
             Arc::try_unwrap(requests)
-                .ok()
                 .expect("single owner")
                 .into_inner()
                 .unwrap()
