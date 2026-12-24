@@ -51,10 +51,15 @@ Choose [k]ill / [a]bort:
   kill の選択は安全に失敗します。
 - それ以外の回答では `preflight aborted: port N is busy` で中止します。
 - `--yes` を使うと `--yes never auto-kills processes` で失敗します。
-- TTY がない場合は `no TTY available for [k]ill/[a]bort` で失敗します。
+- TTY がない場合（GUI など）は
+  `preflight: port N is busy: <owner>; stop the process using port N or use a
+  different port, then retry` で失敗します。
 
 既知のサービスを自分で停止または再設定するか、ゴール中の要求ポートを変更する方法を推奨します。
 不明な PID を特定せずに終了しないでください。
+
+CommandAgent が実行したコマンドを終了するときは、そのコマンドが作ったプロセスグループを
+終了します。そのグループから離れた子孫は追いかけません。これは既知の制限です。
 
 ## `preflight: interaction probe unavailable`
 
