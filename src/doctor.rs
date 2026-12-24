@@ -1071,12 +1071,18 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
                 "source": source,
             }),
         ));
-        checks.extend(openai_compatible_checks(
-            &compatible.base_url,
-            compatible.api_key_env.clone(),
-            api_token,
-            &roles,
-        ));
+        let skip_commandinfer_offline_probe = config.offline
+            && compatible.commandinfer.declared
+            && compatible.commandinfer.host_kind
+                == Some(crate::config::commandinfer::HostKind::Remote);
+        if !skip_commandinfer_offline_probe {
+            checks.extend(openai_compatible_checks(
+                &compatible.base_url,
+                compatible.api_key_env.clone(),
+                api_token,
+                &roles,
+            ));
+        }
     }
 
     if config.provider == Provider::Openai || config.planner_provider == Provider::Openai {
@@ -1173,6 +1179,203 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
             },
         ));
     }
+    checks.extend(commandinfer_checks(config));
+}
+
+/// New CommandInfer diagnostics (Issue #1516). They report the host kind,
+/// negotiated model, and budget, and never print the URL. Non-CommandInfer
+/// configurations keep their existing doctor output unless the environment
+/// names `COMMANDINFER_BASE_URL`.
+fn commandinfer_checks(config: &Config) -> Vec<DoctorCheck> {
+    use crate::config::commandinfer::{EnvProbe, Outcome};
+    if let Some(compatible) = &config.openai_compatible {
+        if compatible.commandinfer.declared {
+            return vec![commandinfer_status_check(config, &compatible.commandinfer)];
+        }
+        return Vec::new();
+    }
+    match crate::config::commandinfer::env_probe(config.offline) {
+        EnvProbe::Unset => Vec::new(),
+        EnvProbe::Invalid => vec![DoctorCheck::new(
+            "provider.commandinfer.configuration",
+            "provider",
+            "CommandInfer configuration",
+            CheckStatus::Fail,
+            "COMMANDINFER_BASE_URL is not a usable http(s) base URL without credentials, query, or fragment (value not shown)",
+            Some(
+                "set COMMANDINFER_BASE_URL to an http(s) base URL without embedded credentials or query"
+                    .to_string(),
+            ),
+            json!({ "valid": false }),
+        )],
+        EnvProbe::Probed {
+            host_kind,
+            outcome,
+            negotiated_model,
+            max_model_len,
+            headroom,
+            safe_context_budget,
+        } => {
+            let host = host_kind.as_str();
+            match outcome {
+                Outcome::Negotiated => {
+                    let model = negotiated_model.as_deref().unwrap_or("<none>");
+                    let max_detail = match max_model_len {
+                        Some(value) => format!(
+                            "max_model_len={value}; headroom={}",
+                            headroom.unwrap_or(crate::config::commandinfer::headroom_for(value))
+                        ),
+                        None => "max_model_len=not reported".to_string(),
+                    };
+                    vec![DoctorCheck::new(
+                        "provider.commandinfer.detected",
+                        "provider",
+                        "CommandInfer server",
+                        CheckStatus::Pass,
+                        format!(
+                            "host={host}; model={model}; {max_detail}; suggested_context_budget={safe_context_budget} (declared by {})",
+                            crate::config::commandinfer::BASE_URL_ENV
+                        ),
+                        None,
+                        json!({
+                            "host_kind": host,
+                            "model": negotiated_model,
+                            "max_model_len": max_model_len,
+                            "headroom": headroom,
+                            "suggested_context_budget": safe_context_budget,
+                        }),
+                    )]
+                }
+                other => {
+                    let detail = match other {
+                        Outcome::OfflineSkipped => {
+                            "reason=offline; non-loopback host was not probed".to_string()
+                        }
+                        Outcome::NotNegotiated { reason } => format!("reason={reason}"),
+                        _ => "reason=not negotiated".to_string(),
+                    };
+                    vec![DoctorCheck::new(
+                        "provider.commandinfer.detected",
+                        "provider",
+                        "CommandInfer server",
+                        CheckStatus::Warn,
+                        format!("not negotiated (host={host}; {detail}); suggested_context_budget={safe_context_budget}"),
+                        Some("start the CommandInfer server and rerun commandagent --doctor".to_string()),
+                        json!({
+                            "host_kind": host,
+                            "negotiated": false,
+                            "suggested_context_budget": safe_context_budget,
+                        }),
+                    )]
+                }
+            }
+        }
+    }
+}
+
+fn commandinfer_status_check(
+    config: &Config,
+    status: &crate::config::commandinfer::Status,
+) -> DoctorCheck {
+    use crate::config::commandinfer::Outcome;
+    let host = status
+        .host_kind
+        .map(|kind| kind.as_str())
+        .unwrap_or("loopback");
+    let model = status
+        .negotiated_model
+        .as_deref()
+        .unwrap_or(config.model.as_str());
+    let budget = config.context_budget;
+    let source = &config.field_sources.context_budget;
+    let mut output_margin = None;
+    let (check_status, message, remediation) = match &status.outcome {
+        Outcome::Negotiated => {
+            let mut check_status = CheckStatus::Pass;
+            let mut margin_warning = String::new();
+            let max_detail = match status.max_model_len {
+                Some(max_len) => {
+                    let headroom = status
+                        .headroom
+                        .unwrap_or(crate::config::commandinfer::headroom_for(max_len));
+                    if !status.budget_clamped && budget > max_len.saturating_sub(headroom) {
+                        let margin = max_len.saturating_sub(budget);
+                        output_margin = Some(margin);
+                        check_status = CheckStatus::Warn;
+                        margin_warning = format!(
+                            "; warning: output margin {margin} is below recommended headroom {headroom}"
+                        );
+                    }
+                    let source_model = if status.multiple_role_models {
+                        status
+                            .max_model_len_model
+                            .as_deref()
+                            .map(|model| format!(" (model={model})"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "max_model_len={max_len}{source_model}; headroom={headroom}; clamped={}",
+                        status.budget_clamped
+                    )
+                }
+                None => "max_model_len=not reported; budget unchanged".to_string(),
+            };
+            (
+                check_status,
+                format!(
+                    "host={host}; model={model}; {max_detail}; run-wide context_budget={budget} (source={source}){margin_warning}"
+                ),
+                None,
+            )
+        }
+        Outcome::OfflineSkipped => (
+            CheckStatus::Warn,
+            format!(
+                "not negotiated (host={host}; reason=offline; non-loopback host was not probed); model={model}; context_budget={budget}"
+            ),
+            Some("rerun online or point the server at a loopback host".to_string()),
+        ),
+        Outcome::NotNegotiated { reason } => (
+            CheckStatus::Warn,
+            format!(
+                "not negotiated (host={host}; reason={reason}); keeping model={model}; context_budget={budget}"
+            ),
+            Some("start the CommandInfer server and rerun commandagent --doctor".to_string()),
+        ),
+        Outcome::NotDeclared => (
+            CheckStatus::Pass,
+            format!("not declared; host={host}; model={model}; context_budget={budget}"),
+            None,
+        ),
+    };
+    DoctorCheck::new(
+        "provider.commandinfer.negotiation",
+        "provider",
+        "CommandInfer negotiation",
+        check_status,
+        message,
+        remediation,
+        json!({
+            "declared": status.declared,
+            "host_kind": status.host_kind.map(|kind| kind.as_str()),
+            "negotiated": matches!(&status.outcome, Outcome::Negotiated),
+            "model": model,
+            "max_model_len": status.max_model_len,
+            "max_model_len_model": status.max_model_len_model,
+            "multiple_role_models": status.multiple_role_models,
+            "headroom": status.headroom,
+            "context_budget": budget,
+            "context_budget_scope": "run-wide",
+            "context_budget_source": source,
+            "output_margin": output_margin,
+            "clamped": status.budget_clamped,
+            "chat_timeout_secs": config.chat_timeout_secs,
+            "chat_timeout_source": config.chat_timeout_source,
+            "timeout_default_applied": status.timeout_default_applied,
+        }),
+    )
 }
 
 /// Why no provider check is sent, when none is. A provider check is a send no run budget counts,

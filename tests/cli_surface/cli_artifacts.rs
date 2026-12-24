@@ -134,7 +134,9 @@ fn run_init_config_env(
         ])
         .args(extra)
         .current_dir(directory)
-        .env("HOME", home.path());
+        .env("HOME", home.path())
+        .env_remove("COMMANDINFER_BASE_URL")
+        .env_remove("VLLM_BASE_URL");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -387,10 +389,11 @@ fn init_config_rejects_invalid_host_urls_without_writing() {
 }
 
 #[test]
-fn init_config_ignores_commandinfer_and_vllm_environment_hosts() {
+fn init_config_probes_commandinfer_environment_host_and_writes_preset() {
     let directory = tempfile::tempdir().unwrap();
-    let vllm = StubServer::responding(r#"{"data":[{"id":"env-vllm:latest"}]}"#);
-    let commandinfer = StubServer::responding(r#"{"data":[{"id":"env-commandinfer:latest"}]}"#);
+    let commandinfer = StubServer::responding(
+        r#"{"data":[{"id":"env-commandinfer:latest","max_model_len":8192}]}"#,
+    );
     let closed_ollama = StubServer::closing();
     let closed_lm_studio = StubServer::closing();
     let output = run_init_config_env(
@@ -398,15 +401,65 @@ fn init_config_ignores_commandinfer_and_vllm_environment_hosts() {
         &closed_ollama.url,
         &closed_lm_studio.url,
         &[],
-        &[
-            ("VLLM_BASE_URL", vllm.url.as_str()),
-            ("COMMANDINFER_BASE_URL", commandinfer.url.as_str()),
-        ],
+        &[("COMMANDINFER_BASE_URL", commandinfer.url.as_str())],
+    );
+    let combined = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{combined}");
+    assert!(
+        commandinfer.connections() >= 1,
+        "init-config did not probe COMMANDINFER_BASE_URL"
+    );
+    assert!(!combined.contains(&commandinfer.url), "{combined}");
+    assert!(
+        !combined.contains(&format!("127.0.0.1:{}", commandinfer.port())),
+        "{combined}"
+    );
+
+    let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
+    let parsed = contents.parse::<toml::Value>().unwrap();
+    assert_eq!(
+        parsed["default_preset"].as_str(),
+        Some("default"),
+        "{contents}"
+    );
+    assert_eq!(
+        parsed["preset"]["default"]["provider"].as_str(),
+        Some("commandinfer"),
+        "{contents}"
+    );
+    assert_eq!(
+        parsed["preset"]["default"]["base_url"].as_str(),
+        Some("${COMMANDINFER_BASE_URL}"),
+        "{contents}"
+    );
+    assert_eq!(
+        parsed["preset"]["default"]["model"].as_str(),
+        Some("env-commandinfer:latest"),
+        "{contents}"
+    );
+    assert_eq!(
+        parsed["preset"]["default"]["context_budget"].as_integer(),
+        Some(6144),
+        "{contents}"
+    );
+    assert!(!contents.contains(&commandinfer.url), "{contents}");
+}
+
+#[test]
+fn init_config_never_connects_to_vllm_environment_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let vllm = StubServer::responding(r#"{"data":[{"id":"env-vllm:latest"}]}"#);
+    let closed_ollama = StubServer::closing();
+    let closed_lm_studio = StubServer::closing();
+    let output = run_init_config_env(
+        directory.path(),
+        &closed_ollama.url,
+        &closed_lm_studio.url,
+        &[],
+        &[("VLLM_BASE_URL", vllm.url.as_str())],
     );
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(vllm.connections(), 0);
-    assert_eq!(commandinfer.connections(), 0);
-
     let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
     let parsed = contents.parse::<toml::Value>().unwrap();
     assert!(parsed.get("default_preset").is_none(), "{contents}");
@@ -414,6 +467,55 @@ fn init_config_ignores_commandinfer_and_vllm_environment_hosts() {
         contents.contains("# default_preset = \"default\""),
         "{contents}"
     );
+}
+
+#[test]
+fn init_config_offline_skips_non_loopback_commandinfer_and_never_echoes_url_or_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let commandinfer = StubServer::responding(r#"{"data":[{"id":"env-commandinfer:latest"}]}"#);
+    let closed_ollama = StubServer::closing();
+    let closed_lm_studio = StubServer::closing();
+    let non_loopback = format!("http://0.0.0.0:{}", commandinfer.port());
+    let output = run_init_config_env(
+        directory.path(),
+        &closed_ollama.url,
+        &closed_lm_studio.url,
+        &["--offline"],
+        &[("COMMANDINFER_BASE_URL", non_loopback.as_str())],
+    );
+    let combined = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(output.status.success(), "{combined}");
+    assert_eq!(commandinfer.connections(), 0);
+    assert!(!combined.contains("0.0.0.0"), "{combined}");
+    assert!(!combined.contains(&non_loopback), "{combined}");
+    let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
+    assert!(
+        contents.contains("# default_preset = \"default\""),
+        "{contents}"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let credential_url = format!(
+        "http://user:issue1516-secret@0.0.0.0:{}",
+        commandinfer.port()
+    );
+    let output = run_init_config_env(
+        directory.path(),
+        &closed_ollama.url,
+        &closed_lm_studio.url,
+        &["--offline"],
+        &[("COMMANDINFER_BASE_URL", credential_url.as_str())],
+    );
+    let combined = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(!output.status.success(), "{combined}");
+    assert_eq!(commandinfer.connections(), 0);
+    assert!(
+        combined.contains("COMMANDINFER_BASE_URL must be an http(s) base URL without credentials"),
+        "{combined}"
+    );
+    assert!(!combined.contains("issue1516-secret"), "{combined}");
+    assert!(!combined.contains("0.0.0.0"), "{combined}");
+    assert!(!directory.path().join(".commandagent/config.toml").exists());
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub use crate::planner::adjudication::contract::IntentId;
 use crate::planner::intent::detect_intent;
 use crate::planner::profile::{ProfileInference, infer_profile, resolve_profile_runtime};
 
+pub mod commandinfer;
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
 pub mod credentials_store;
@@ -81,24 +82,26 @@ pub struct OpenAiCompatibleConfig {
     classifier: bool,
     openrouter_provider: Option<openrouter_routing::ResolvedOpenRouterRouting>,
     pub classifier_disable_thinking: bool,
+    pub commandinfer: commandinfer::Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderSelection {
     BuiltIn(Provider),
     OpenAiCompatible,
+    CommandInfer,
 }
 
 impl ProviderSelection {
     const fn provider(self) -> Provider {
         match self {
             Self::BuiltIn(provider) => provider,
-            Self::OpenAiCompatible => Provider::LmStudio,
+            Self::OpenAiCompatible | Self::CommandInfer => Provider::LmStudio,
         }
     }
 
     const fn is_openai_compatible(self) -> bool {
-        matches!(self, Self::OpenAiCompatible)
+        matches!(self, Self::OpenAiCompatible | Self::CommandInfer)
     }
 }
 
@@ -689,17 +692,17 @@ impl Config {
             })?;
         }
         let ProviderResolution {
-            model,
+            mut model,
             provider,
             openai_api,
             tool_protocol,
             planner_provider,
-            planner_model,
+            mut planner_model,
             planner_think,
             ollama_think,
             classifier_provider,
-            classifier_model,
-            openai_compatible,
+            mut classifier_model,
+            mut openai_compatible,
         } = resolve_providers(&cli, &preset, &provider_options)
             .map_err(|error| default_preset::add_hint(error, default_preset_active))?;
         let secret_sources = build_secret_sources(&workspace_root, openai_compatible.as_ref());
@@ -714,7 +717,7 @@ impl Config {
                 return Err(anyhow::Error::new(failure));
             }
         }
-        let context_budget = cli
+        let mut context_budget = cli
             .context_budget
             .map(|value| sourced(value, "flag"))
             .or_else(|| {
@@ -731,7 +734,7 @@ impl Config {
                     .as_ref()
                     .and_then(|preset| preset.chat_timeout_secs.clone())
             });
-        let (chat_timeout_secs, chat_timeout_source) = match chat_timeout {
+        let (mut chat_timeout_secs, mut chat_timeout_source) = match chat_timeout {
             Some(value) => (value.value, value.source),
             None => resolve_chat_timeout(
                 None,
@@ -740,6 +743,26 @@ impl Config {
                 classifier_provider.value,
             ),
         };
+        let explicit_commandinfer = [
+            provider.value,
+            planner_provider.value,
+            classifier_provider.value,
+        ]
+        .into_iter()
+        .any(|selection| selection == ProviderSelection::CommandInfer);
+        commandinfer::apply(
+            &mut openai_compatible,
+            explicit_commandinfer,
+            &workspace_root,
+            preset.as_ref(),
+            cli.offline,
+            &mut context_budget,
+            &mut model,
+            &mut planner_model,
+            &mut classifier_model,
+            &mut chat_timeout_secs,
+            &mut chat_timeout_source,
+        )?;
         let num_predict = num_predict::resolve(&cli, &preset);
         let step_wall_clock_cap = preset_keys::resolve_step_wall_clock_cap(&cli, &preset);
         let prompt_layout = resolve_from_config_file(
@@ -1470,6 +1493,7 @@ fn parse_provider_value(
         "gemini" => Ok(ProviderSelection::BuiltIn(Provider::Gemini)),
         "anthropic" => Ok(ProviderSelection::BuiltIn(Provider::Anthropic)),
         "openai-compatible" => Ok(ProviderSelection::OpenAiCompatible),
+        "commandinfer" => Ok(ProviderSelection::CommandInfer),
         _ => bail!(
             "{}:{} {key} expects provider ollama|lm-studio|openai|openai-compatible|gemini|anthropic",
             path.display(),
