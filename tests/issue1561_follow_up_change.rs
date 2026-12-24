@@ -13,16 +13,20 @@ use commandagent::config::{
 use commandagent::planner::run_ultra_plan_file_with_ui;
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
 use commandagent::planner::ultra_plan::{
-    UltraPhase, UltraPlan, parse_confirmed_continuation_mark, render_ultra_plan,
+    UltraPhase, UltraPlan, parse_confirmed_continuation_mark, parse_ultra_plan, render_ultra_plan,
 };
 use commandagent::providers::{AssistantReply, ChatClient};
 use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
 use commandagent::tui::NOOP_UI;
+use commandagent::tui::boundary_shell::directive;
 use commandagent::tui::boundary_shell::directive::follow_up_scope::{
     FOLLOW_UP_NO_CHANGE_REASON, FOLLOW_UP_NO_TARGET_CHANGE_REASON, FollowUpPermission,
     FollowUpScope, HostChildOutcome, PinnedContractChecks, SnapshotLimits, capture_baseline,
     carry_baseline, evaluate_host_verdict,
+};
+use commandagent::tui::boundary_shell::directive_regression::{
+    freeze_from_full, prepare_modification_continuation,
 };
 use serde_json::{Value, json};
 
@@ -752,5 +756,87 @@ fn host_verdict_appends_no_change_after_a_child_failure_without_changes() {
             "{}",
             verdict.stop_reason
         );
+    }
+}
+
+#[test]
+fn both_phase_instructions_carry_host_check_and_limited_scope_sentences() {
+    for limited in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let events = root.join("events.jsonl");
+        std::fs::write(
+            &events,
+            format!(
+                "{}\n",
+                json!({
+                    "event": "tui_command_stop",
+                    "ok": true,
+                    "status": "completed",
+                    "assurance_level": "full",
+                    "final_acceptance_status": "full_success",
+                    "effective_profile": "python-cli",
+                    "profile": "python-cli",
+                })
+            ),
+        )
+        .unwrap();
+        let freeze = freeze_from_full(
+            &root.join("boundary-regression-freezes"),
+            &events,
+            "run-001",
+            "python-cli",
+            "create",
+            &["C1".to_string()],
+        )
+        .unwrap();
+        let selection =
+            limited.then(|| FollowUpScope::only_these_files(["README.md".to_string()]).unwrap());
+        let directive = directive::persist_for_gate_with_selection(
+            &root.join("boundary-directives"),
+            "update README.md",
+            "run-001",
+            1,
+            "gate_3",
+            selection.as_ref(),
+            directive::DirectiveWriteContext {
+                events_path: Some(&events),
+                workspace_root: Some(root),
+            },
+        )
+        .unwrap();
+        let continuation = prepare_modification_continuation(
+            root,
+            &directive,
+            freeze,
+            "create a Python CLI",
+            None,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(continuation.plan_path).unwrap();
+        let plan = parse_ultra_plan(&text).unwrap();
+        let first = &plan.phases[0].prompt;
+        let second = &plan.phases[1].prompt;
+        for phase in [first, second] {
+            assert!(
+                phase.contains("The host re-runs the registered checks"),
+                "{phase}"
+            );
+            assert!(phase.contains("Do not create check files"), "{phase}");
+        }
+        assert!(
+            first.contains(
+                "The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations. Plan the edit the confirmed request asks for, in the existing files."
+            ),
+            "{first}"
+        );
+        let limited_sentence =
+            "Do not plan steps that create or change files other than the files you may change.";
+        if limited {
+            assert!(first.contains(limited_sentence), "{first}");
+        } else {
+            assert!(!first.contains(limited_sentence), "{first}");
+        }
+        assert!(!second.contains(limited_sentence), "{second}");
     }
 }

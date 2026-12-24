@@ -10,8 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::directive::follow_up_scope::{
-    FollowUpScope, PinnedContractChecks, capture_baseline, carry_baseline, continuing_follow_up,
-    load_baseline, read_follow_up_events, state_root_from_directive_path,
+    FollowUpPermission, FollowUpScope, PinnedContractChecks, capture_baseline, carry_baseline,
+    continuing_follow_up, load_baseline, read_follow_up_events, state_root_from_directive_path,
 };
 use super::directive::{
     DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective, render,
@@ -480,9 +480,16 @@ pub fn prepare_modification_continuation(
     let scope = baseline.scope.clone();
     let scope_guidance = scope.phase_guidance();
     let rendered_directive = render(directive, DEFAULT_MAX_RENDERED_BYTES)?;
+    let limited_scope_instruction = match scope.permission {
+        FollowUpPermission::OnlyTheseFiles => {
+            "Do not plan steps that create or change files other than the files you may change.\n"
+        }
+        FollowUpPermission::AnyFile => "",
+    };
     let mut prompt = format!(
         "Apply the confirmed post-full modification in the existing workspace, starting from the deliverables it already holds. Preserve every frozen contract check.\n\
-{scope_guidance}\n\
+The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations. Plan the edit the confirmed request asks for, in the existing files.\n\
+{limited_scope_instruction}{scope_guidance}\n\
 The follow-up request is the confirmed human directive below. Start from the existing files; do not recreate the project. A step that rewrites an existing file must be needed by the confirmed request; leave every file outside the confirmed targets unchanged.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",
