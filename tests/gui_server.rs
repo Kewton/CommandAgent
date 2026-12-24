@@ -9682,7 +9682,7 @@ fn copy_recovered_artifacts(source: &std::path::Path, destination: &std::path::P
         if from.is_dir() {
             copy_recovered_artifacts(&from, &to);
         } else {
-            std::fs::copy(&from, &to).unwrap();
+            exec_fixture::copy(&from, &to);
         }
     }
 }
