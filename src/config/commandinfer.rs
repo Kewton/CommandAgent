@@ -341,18 +341,16 @@ pub(super) fn apply(
             if let Some(max_len) = selected.max_model_len {
                 let (capacity_budget, clamped, headroom) = safe_context_budget(Some(max_len));
                 let headroom = headroom.unwrap_or(headroom_for(max_len));
-                let capacity = max_len.saturating_sub(headroom).max(1);
                 status.headroom = Some(headroom);
                 if context_budget.source != "default" {
-                    if context_budget.value > capacity {
+                    if context_budget.value > max_len {
                         bail!(
-                            "context_budget {} (from {}) exceeds CommandInfer server capacity {} (max_model_len={}, output headroom={}); lower context_budget to {} or less, or raise the server's max_model_len",
+                            "context_budget {} (from {}) exceeds CommandInfer server max_model_len {} (recommended headroom {}); lower context_budget to {} or less, or raise the server's max_model_len",
                             context_budget.value,
                             context_budget.source,
-                            capacity,
                             max_len,
                             headroom,
-                            capacity
+                            max_len
                         );
                     }
                 } else {

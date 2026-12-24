@@ -126,8 +126,8 @@ fn detected_commandinfer_preset(detection: &detect::Detection) -> Option<(String
     if !detect::model_id_writable(&model) {
         return None;
     }
-    let base = detect::validate_base_url(detection.commandinfer_base.as_deref()?)?;
-    let parsed = reqwest::Url::parse(&base).ok()?;
+    let normalized = detect::validate_base_url(detection.commandinfer_base.as_deref()?)?;
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
     let host = if detect::is_loopback(&parsed) {
         "loopback"
     } else {
@@ -142,7 +142,11 @@ fn detected_commandinfer_preset(detection: &detect::Detection) -> Option<(String
     text.push_str("default_preset = \"default\"\n\n");
     text.push_str("[preset.default]\n");
     text.push_str("provider = \"commandinfer\"\n");
-    text.push_str(&format!("base_url = \"{base}\"\n"));
+    text.push_str(&format!(
+        "base_url = \"${{{}}}\"",
+        crate::config::commandinfer::BASE_URL_ENV
+    ));
+    text.push('\n');
     text.push_str(&format!("model = \"{model}\"\n"));
     if clamped {
         text.push_str(&format!("context_budget = {budget}\n"));

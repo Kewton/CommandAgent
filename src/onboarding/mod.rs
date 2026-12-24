@@ -863,6 +863,43 @@ enum ConfigResult {
     Stopped,
 }
 
+fn apply_commandinfer_config(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    base: &Path,
+    model: &str,
+    context_budget: Option<usize>,
+) -> anyhow::Result<ConfigResult> {
+    let outcome =
+        write_config::write_commandinfer_config(base, model, context_budget, &ctx.create_ops)?;
+    match outcome {
+        write_config::ConfigOutcome::Written(path) => {
+            terminal.print_line(&format!("Created config at {}.", path.display()));
+            Ok(ConfigResult::Written)
+        }
+        write_config::ConfigOutcome::Existing { path, fragment } => {
+            terminal.print_line(&format!(
+                "{} already exists; add this fragment manually:",
+                path.display()
+            ));
+            terminal.print_line(&fragment);
+            Ok(ConfigResult::Stopped)
+        }
+        write_config::ConfigOutcome::Unsupported(path) => {
+            terminal.print_line(&format!(
+                "Could not write {} on this platform; add this fragment manually:",
+                path.display()
+            ));
+            if let Some(fragment) =
+                write_config::commandinfer_preset_toml("default", model, context_budget)
+            {
+                terminal.print_line(&fragment);
+            }
+            Ok(ConfigResult::Stopped)
+        }
+    }
+}
+
 fn apply_config(
     terminal: &mut dyn Terminal,
     ctx: &Context,
@@ -947,6 +984,37 @@ fn run_wizard(
     let base = choose_config_base(ctx)?;
     match &choices[selected] {
         Choice::Local { kind, models } => {
+            let commandinfer_from_env = *kind == LocalKind::CommandInfer
+                && detect::validated_env_url(ctx.env, crate::config::commandinfer::BASE_URL_ENV)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if commandinfer_from_env {
+                let Some(model) = models
+                    .iter()
+                    .find(|model| model.writable)
+                    .map(detect::ProbedModel::display)
+                else {
+                    terminal.print_line("No usable model ID was detected for that provider.");
+                    print_shortest_guidance(terminal, ctx.offline);
+                    return Ok(WizardDisposition::Exit);
+                };
+                terminal.print_line(&commandinfer_summary(models, &detection));
+                let (budget, clamped, _) = crate::config::commandinfer::safe_context_budget(
+                    detection.commandinfer_max_model_len,
+                );
+                let config = apply_commandinfer_config(
+                    terminal,
+                    ctx,
+                    &base,
+                    &model,
+                    clamped.then_some(budget),
+                )?;
+                return Ok(match config {
+                    ConfigResult::Written => WizardDisposition::ContinueRepl,
+                    ConfigResult::Stopped => WizardDisposition::Exit,
+                });
+            }
             let Some((draft, ollama_host)) = local_draft(*kind, models, &detection) else {
                 terminal.print_line("No usable model ID was detected for that provider.");
                 print_shortest_guidance(terminal, ctx.offline);
@@ -992,6 +1060,8 @@ mod issue1516_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    use clap::Parser;
 
     use super::*;
     use crate::config::credentials_store::StoreState;
@@ -1133,9 +1203,178 @@ mod issue1516_tests {
         assert!(!terminal.out.contains("127.0.0.1"), "{}", terminal.out);
         let text = std::fs::read_to_string(home.path().join(".commandagent/config.toml"))
             .expect("config text");
-        assert!(text.contains("provider = \"openai-compatible\""), "{text}");
-        assert!(text.contains("base_url = \"http://127.0.0.1:"), "{text}");
+        assert!(text.contains("provider = \"commandinfer\""), "{text}");
+        assert!(
+            text.contains("base_url = \"${COMMANDINFER_BASE_URL}\""),
+            "{text}"
+        );
         assert!(text.contains("model = \"ci-model\""), "{text}");
+        assert!(text.contains("context_budget = 6144"), "{text}");
+        assert!(!text.contains(&base), "config wrote the URL value: {text}");
+    }
+
+    #[test]
+    fn explicit_init_commandinfer_preset_never_overwrites_existing_config() {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "ci-model", "max_model_len": 8192 }]
+        })
+        .to_string();
+        let (base, stop, handle) = serve_models(body);
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(home.path().join(".commandagent")).unwrap();
+        let existing = "existing = true\n";
+        std::fs::write(home.path().join(".commandagent/config.toml"), existing).unwrap();
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            base.clone(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: false,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_secs(3),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[""]);
+        let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
+            .expect("wizard runs");
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(exit);
+        assert!(terminal.out.contains("already exists"), "{}", terminal.out);
+        assert!(
+            terminal.out.contains("provider = \"commandinfer\""),
+            "{}",
+            terminal.out
+        );
+        assert!(
+            terminal
+                .out
+                .contains("base_url = \"${COMMANDINFER_BASE_URL}\""),
+            "{}",
+            terminal.out
+        );
+        assert!(!terminal.out.contains(&base), "{}", terminal.out);
+        let text = std::fs::read_to_string(home.path().join(".commandagent/config.toml"))
+            .expect("existing config");
+        assert_eq!(text, existing);
+    }
+
+    #[test]
+    fn commandinfer_next_start_child() {
+        if std::env::var_os("ISSUE1516_NEXT_START").is_none() {
+            return;
+        }
+        let workspace = std::env::var("ISSUE1516_NEXT_START_WORKSPACE").expect("workspace");
+        let offline = std::env::var("ISSUE1516_NEXT_START_OFFLINE").is_ok();
+        let state = std::path::Path::new(&workspace).join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let mut args = vec![
+            "commandagent".to_string(),
+            "--cwd".to_string(),
+            workspace.clone(),
+            "--state-dir".to_string(),
+            state.to_string_lossy().to_string(),
+        ];
+        if offline {
+            args.push("--offline".to_string());
+        }
+        let config = crate::config::Config::from_cli(Cli::parse_from(args)).expect("next start");
+        assert!(crate::config::commandinfer::is_commandinfer(&config));
+        assert_eq!(config.context_budget, 6_144);
+        assert_eq!(config.field_sources.context_budget, "preset:default");
+        if offline {
+            assert_eq!(config.chat_timeout_secs, 180);
+        } else {
+            assert_eq!(config.chat_timeout_secs, 600);
+            assert_eq!(config.chat_timeout_source, "default:commandinfer_loopback");
+        }
+    }
+
+    fn run_next_start_child(home: &Path, workspace: &Path, env: &[(&str, &str)], offline: bool) {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "onboarding::issue1516_tests::commandinfer_next_start_child",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", home)
+            .env("ISSUE1516_NEXT_START", "1")
+            .env("ISSUE1516_NEXT_START_WORKSPACE", workspace);
+        if offline {
+            command.env("ISSUE1516_NEXT_START_OFFLINE", "1");
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command.output().expect("spawn next start child");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn next_start_after_init_keeps_budget_and_applies_loopback_timeout_at_runtime() {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "ci-model", "max_model_len": 8192 }]
+        })
+        .to_string();
+        let (base, stop, handle) = serve_models(body);
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            base.clone(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: false,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_secs(3),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[""]);
+        let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
+            .expect("wizard runs");
+        assert!(!exit);
+        run_next_start_child(
+            home.path(),
+            workspace.path(),
+            &[("COMMANDINFER_BASE_URL", base.as_str())],
+            false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        run_next_start_child(
+            home.path(),
+            workspace.path(),
+            &[("COMMANDINFER_BASE_URL", "http://192.0.2.10:8000")],
+            true,
+        );
     }
 
     #[test]

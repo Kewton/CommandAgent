@@ -1288,13 +1288,24 @@ fn commandinfer_status_check(
         .unwrap_or(config.model.as_str());
     let budget = config.context_budget;
     let source = &config.field_sources.context_budget;
+    let mut output_margin = None;
     let (check_status, message, remediation) = match &status.outcome {
         Outcome::Negotiated => {
+            let mut check_status = CheckStatus::Pass;
+            let mut margin_warning = String::new();
             let max_detail = match status.max_model_len {
                 Some(max_len) => {
                     let headroom = status
                         .headroom
                         .unwrap_or(crate::config::commandinfer::headroom_for(max_len));
+                    if !status.budget_clamped && budget > max_len.saturating_sub(headroom) {
+                        let margin = max_len.saturating_sub(budget);
+                        output_margin = Some(margin);
+                        check_status = CheckStatus::Warn;
+                        margin_warning = format!(
+                            "; warning: output margin {margin} is below recommended headroom {headroom}"
+                        );
+                    }
                     format!(
                         "max_model_len={max_len}; headroom={headroom}; clamped={}",
                         status.budget_clamped
@@ -1303,9 +1314,9 @@ fn commandinfer_status_check(
                 None => "max_model_len=not reported; budget unchanged".to_string(),
             };
             (
-                CheckStatus::Pass,
+                check_status,
                 format!(
-                    "host={host}; model={model}; {max_detail}; run-wide context_budget={budget} (source={source})"
+                    "host={host}; model={model}; {max_detail}; run-wide context_budget={budget} (source={source}){margin_warning}"
                 ),
                 None,
             )
@@ -1347,6 +1358,7 @@ fn commandinfer_status_check(
             "context_budget": budget,
             "context_budget_scope": "run-wide",
             "context_budget_source": source,
+            "output_margin": output_margin,
             "clamped": status.budget_clamped,
             "chat_timeout_secs": config.chat_timeout_secs,
             "chat_timeout_source": config.chat_timeout_source,

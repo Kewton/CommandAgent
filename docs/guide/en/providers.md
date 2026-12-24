@@ -479,18 +479,21 @@ timeout:
   `min(65536, max_model_len - headroom)` with
   `headroom = clamp(max_model_len / 4, 1024, 8192)`. Without `max_model_len`
   the existing resolution is kept and `--doctor` says it was not reported.
-- An explicit `context_budget` (flag or preset) above the server capacity is
-  refused with an error naming the capacity; it is never shrunk silently.
-  `context_budget` is one run-wide value: a clamp negotiated for a CommandInfer
-  role also applies to roles on other providers, and `--doctor` reports it as
-  `run-wide context_budget`.
+- An explicit `context_budget` (flag or preset) above `max_model_len` is
+  refused with an error; a value between `max_model_len - headroom` and
+  `max_model_len` is kept unchanged and `--doctor` warns that the output margin
+  is below the recommended headroom. `context_budget` is one run-wide value: a
+  clamp negotiated for a CommandInfer role also applies to roles on other
+  providers, and `--doctor` reports it as `run-wide context_budget`.
 - A loopback CommandInfer provider defaults `chat_timeout_secs` to `600`;
   an explicit value wins. Remote hosts keep the remote default.
 - `--init-config`, `--init`, and `--doctor` detect CommandInfer from
   `COMMANDINFER_BASE_URL` and report the negotiated model and safe
-  `context_budget` without printing the URL or credentials. `--offline` never
-  probes a non-loopback host, and invalid or credential-bearing URLs are
-  refused without echoing them.
+  `context_budget` without printing the URL or credentials. `--init` and
+  `--init-config` write a `provider = "commandinfer"` preset with
+  `base_url = "${COMMANDINFER_BASE_URL}"`, never the URL value, and never
+  overwrite an existing config. `--offline` never probes a non-loopback host,
+  and invalid or credential-bearing URLs are refused without echoing them.
 - A probe failure (connection refused, timeout, non-2xx, unparsable JSON, or a
   warming-up server) never fails the run: it warns once with the host kind only
   and keeps the configured model and context budget. `--doctor` reports the

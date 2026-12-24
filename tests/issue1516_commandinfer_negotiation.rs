@@ -171,6 +171,25 @@ fn commandinfer_preset(base_url: &str, extra: &str) -> String {
     )
 }
 
+fn doctor_negotiation_check(dir: &Path) -> commandagent::doctor::DoctorCheck {
+    let cwd = dir.to_string_lossy().to_string();
+    let state = dir.join("state").to_string_lossy().to_string();
+    let cli = Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &cwd,
+        "--state-dir",
+        &state,
+        "--doctor",
+    ]);
+    diagnose_cli(&cli)
+        .expect("doctor report")
+        .checks
+        .into_iter()
+        .find(|check| check.id == "provider.commandinfer.negotiation")
+        .expect("commandinfer negotiation check")
+}
+
 #[test]
 fn safe_context_budget_clamps_default_with_headroom() {
     assert_eq!(safe_context_budget(Some(8_192)), (6_144, true, Some(2_048)));
@@ -231,34 +250,60 @@ fn negotiates_model_and_clamps_default_budget_on_loopback() {
 }
 
 #[test]
-fn explicit_budget_within_capacity_is_kept_and_above_is_refused() {
+fn explicit_budget_above_headroom_is_kept_and_above_max_model_len_is_refused() {
     let server = MockServer::start("200 OK", models_body("ci-served", Some(8_192)));
     let dir = tempfile::tempdir().unwrap();
-    write_preset(
-        dir.path(),
-        &commandinfer_preset(
-            &server.base_url(),
-            "model = \"ci-served\"\ncontext_budget = 4000\n",
-        ),
-    );
-    let config = config_from(dir.path(), &[]).expect("within capacity");
-    assert_eq!(config.context_budget, 4_000);
-    assert_eq!(config.field_sources.context_budget, "preset:ci");
-    assert_eq!(config.chat_timeout_secs, 600);
+    for (budget, margin) in [(4_000_isize, None), (7_000, Some(1_192)), (8_192, Some(0))] {
+        write_preset(
+            dir.path(),
+            &commandinfer_preset(
+                &server.base_url(),
+                &format!("model = \"ci-served\"\ncontext_budget = {budget}\n"),
+            ),
+        );
+        let config = config_from(dir.path(), &[]).expect("explicit budget accepted");
+        assert_eq!(config.context_budget as isize, budget);
+        assert_eq!(config.field_sources.context_budget, "preset:ci");
+        assert_eq!(config.chat_timeout_secs, 600);
+        let status = &config.openai_compatible.as_ref().unwrap().commandinfer;
+        assert!(!status.budget_clamped);
+        let check = doctor_negotiation_check(dir.path());
+        match margin {
+            Some(margin) => {
+                assert_eq!(check.status, CheckStatus::Warn, "{}", check.message);
+                assert!(
+                    check.message.contains(&format!(
+                        "output margin {margin} is below recommended headroom 2048"
+                    )),
+                    "{}",
+                    check.message
+                );
+                assert_eq!(check.details["output_margin"], margin);
+            }
+            None => {
+                assert_eq!(check.status, CheckStatus::Pass, "{}", check.message);
+                assert!(
+                    !check.message.contains("output margin"),
+                    "{}",
+                    check.message
+                );
+            }
+        }
+    }
 
     write_preset(
         dir.path(),
         &commandinfer_preset(
             &server.base_url(),
-            "model = \"ci-served\"\ncontext_budget = 7000\n",
+            "model = \"ci-served\"\ncontext_budget = 8193\n",
         ),
     );
     let error = format!("{:#}", config_from(dir.path(), &[]).unwrap_err());
     assert!(
-        error.contains("exceeds CommandInfer server capacity 6144"),
+        error.contains("exceeds CommandInfer server max_model_len 8192"),
         "{error}"
     );
-    assert!(error.contains("max_model_len=8192"), "{error}");
+    assert!(error.contains("recommended headroom 2048"), "{error}");
     assert!(error.contains("lower context_budget"), "{error}");
     assert!(!error.contains("127.0.0.1"), "{error}");
 }
@@ -482,11 +527,13 @@ fn init_config_and_doctor_report_negotiated_model_and_safe_budget() {
     assert!(contents.contains("model = \"ci-served\""), "{contents}");
     assert!(contents.contains("context_budget = 6144"), "{contents}");
     assert!(
-        contents.contains(&format!("base_url = \"{}\"", server.base_url())),
+        contents.contains("base_url = \"${COMMANDINFER_BASE_URL}\""),
         "{contents}"
     );
+    assert!(!contents.contains(&server.base_url()), "{contents}");
 
     let doctor = binary(&home, &workspace, &["--doctor", "--json"])
+        .env("COMMANDINFER_BASE_URL", server.base_url())
         .output()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap_or_else(|_| {

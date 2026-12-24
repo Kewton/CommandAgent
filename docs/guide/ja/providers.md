@@ -409,16 +409,19 @@ URL の形や model 名からは判定しません。CommandInfer の宣言は�
   `headroom = clamp(max_model_len / 4, 1024, 8192)` として
   `min(65536, max_model_len - headroom)` です。`max_model_len` がない場合は従来の解決を
   維持し、`--doctor` が未報告と表示します。
-- 明示した `context_budget`（flag または preset）が server の容量を超える場合は、容量を
-  名指しした error で拒否します。暗黙に縮小することはありません。`context_budget` は
-  run 全体で 1 つの値であり、CommandInfer role で交渉した clamp は別 provider の role にも
+- 明示した `context_budget`（flag または preset）が `max_model_len` を超える場合は error で
+  拒否します。`max_model_len - headroom` から `max_model_len` の間の値は変更せずに受け付け、
+  `--doctor` は output margin が推奨 headroom より小さいことを警告します。`context_budget`
+  は run 全体で 1 つの値であり、CommandInfer role で交渉した clamp は別 provider の role にも
   適用されます。`--doctor` は `run-wide context_budget` として報告します。
 - loopback の CommandInfer provider は `chat_timeout_secs` の既定値を `600` にします。
   明示値が優先です。remote host は remote の既定値のままです。
 - `--init-config`、`--init`、`--doctor` は `COMMANDINFER_BASE_URL` から CommandInfer を
   検出し、URL や認証情報を表示せずに交渉した model と安全な `context_budget` を報告します。
-  `--offline` は非 loopback host を probe せず、不正または認証情報を含む URL は値を echo
-  せずに拒否します。
+  `--init` と `--init-config` は `provider = "commandinfer"` の preset を
+  `base_url = "${COMMANDINFER_BASE_URL}"` で書き、URL の値は書き込まず、既存の config は
+  上書きしません。`--offline` は非 loopback host を probe せず、不正または認証情報を含む
+  URL は値を echo せずに拒否します。
 - probe の失敗（接続拒否、timeout、非 2xx、解釈できない JSON、起動中の server）は run を
   失敗させません。host 種別だけの警告を 1 回出し、設定した model と context budget を
   維持します。`--doctor` は URL ではなく host 種別（`loopback` または `remote`）を報告します。
