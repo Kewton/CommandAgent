@@ -13,16 +13,15 @@ Reduced from the recorded snapshot to what the route-precedence check needs:
   (no `POST`); bodies reduced to `Response.json({ items: [] })`.
 - `src/app/api/todos/reset/route.ts`: method export `POST` kept; body reduced to
   `Response.json({ items: [] })`.
-- `src/lib/client-store.ts`: reduced to the `"use client"` directive and the
-  single `POST /api/todos/reset` call with its `Response.ok` guard that the
-  check reads.
-- `src/lib/types.ts`: kept verbatim from the recorded snapshot.
+- `src/lib/client-store.ts`: only the call lines are kept as recorded; the rest
+  was rewritten (the recorded `!response.ok` branch showed error state and
+  returned, while the fixture throws; the function shapes differ).
 - `package.json`: host-authored minimal Next.js/React/TypeScript metadata
   required by the profile dependency check; no scripts or Tailwind/PostCSS
   dependencies.
 
 Dropped from the snapshot: page, layout, CSS, Tailwind and PostCSS config,
-store/server-store and the declaration file. The first version's
+store/server-store, types and the declaration file. The first version's
 host-authored `tsconfig.json` is also dropped; the named invariant test passed
 without it. The test in `tests/corpus_regression.rs` checks that the Next.js
 invariant verifier accepts this app.
