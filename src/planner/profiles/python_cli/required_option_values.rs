@@ -243,13 +243,16 @@ pub(super) fn parse_required_args(help_text: &str, legacy_pattern: bool) -> Opti
     let mut decls = Vec::new();
     let mut index = 1;
     while index < tokens.len() {
-        let token = tokens[index]
-            .trim_matches(|ch| matches!(ch, '(' | ')' | '|'))
-            .to_string();
-        if token.is_empty() || token == "|" {
+        let raw = tokens[index].as_str();
+        if raw.is_empty()
+            || raw
+                .chars()
+                .all(|ch| matches!(ch, '|' | '(' | ')' | '[' | ']'))
+        {
             index += 1;
             continue;
         }
+        let token = raw.to_string();
         if token.starts_with('-') && token.len() > 1 {
             let (name, attached_shape) = split_option_token(&token);
             let spec = spec_for_name(&specs, &name);
@@ -302,6 +305,14 @@ pub(super) fn parse_required_args(help_text: &str, legacy_pattern: bool) -> Opti
                 legacy_pattern: legacy_decl,
             });
         } else {
+            if legacy_pattern
+                && !positional_names
+                    .iter()
+                    .any(|positional| positional == &token)
+            {
+                index += 1;
+                continue;
+            }
             decls.push(RequiredArgDecl {
                 name: token.clone(),
                 is_option: false,
@@ -690,7 +701,7 @@ fn refused_argument_index(lower_stderr: &str, declarations: &[RequiredArgDecl]) 
         }
         decl.aliases.iter().any(|alias| {
             let alias = alias.to_ascii_lowercase();
-            name == alias || parts.iter().any(|part| *part == alias)
+            parts.iter().any(|part| *part == alias)
         })
     })
 }
@@ -903,6 +914,11 @@ fn scan_usage_groups(usage: &str, legacy_pattern: bool) -> UsageScan {
                 index += 1;
             }
             '(' if bracket_depth == 0 => {
+                if index > 0 && !chars[index - 1].is_whitespace() {
+                    cleaned.push('(');
+                    index += 1;
+                    continue;
+                }
                 let start = index;
                 let mut depth = 0usize;
                 let mut end = None;
@@ -922,6 +938,12 @@ fn scan_usage_groups(usage: &str, legacy_pattern: bool) -> UsageScan {
                     probe += 1;
                 }
                 if let Some(end_index) = end {
+                    let has_pipe = chars[start + 1..end_index].iter().any(|ch| *ch == '|');
+                    if !has_pipe {
+                        cleaned.push('(');
+                        index += 1;
+                        continue;
+                    }
                     let length = chars[start..=end_index].len();
                     cleaned.push_str(&" ".repeat(length));
                     if !legacy_pattern {

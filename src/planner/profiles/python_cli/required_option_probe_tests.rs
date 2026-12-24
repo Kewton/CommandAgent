@@ -1169,3 +1169,164 @@ for line in sys.stdin:
     assert_eq!(report.status, "pass", "{report:?}");
     assert!(report.reasons.is_empty(), "{report:?}");
 }
+
+#[test]
+fn required_text_and_number_options_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--name", required=True)
+parser.add_argument("--count", required=True, type=int)
+args = parser.parse_args()
+for line in sys.stdin:
+    print(args.name + ":" + str(args.count) + ":" + line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI with a name and count");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--name");
+}
+
+#[test]
+fn legacy_pattern_with_required_number_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", required=True)
+parser.add_argument("--max", required=True, type=int)
+args = parser.parse_args()
+shown = 0
+for line in sys.stdin:
+    if args.pattern in line and shown < args.max:
+        print(line.rstrip("\n"))
+        shown += 1
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn optional_pattern_with_file_type_positional_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern")
+parser.add_argument("file", type=argparse.FileType("r"))
+args = parser.parse_args()
+for line in args.file:
+    if args.pattern in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn ignored_text_and_number_options_fail_not_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--name", required=True)
+parser.add_argument("--count", required=True, type=int)
+parser.parse_args()
+for line in sys.stdin:
+    print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI with a name and count");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn legacy_uppercase_usage_with_program_words_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+
+if "--help" in sys.argv:
+    print("Usage: python main.py --pattern TEXT")
+    raise SystemExit(0)
+argv = sys.argv[1:]
+pattern = ""
+index = 0
+while index < len(argv):
+    if argv[index] == "--pattern" and index + 1 < len(argv):
+        pattern = argv[index + 1]
+        index += 2
+    else:
+        print("unknown argument: " + argv[index], file=sys.stderr)
+        raise SystemExit(2)
+if not pattern:
+    print("missing --pattern", file=sys.stderr)
+    raise SystemExit(2)
+for line in sys.stdin:
+    if pattern in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn required_parenthesized_metavar_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--size", required=True, type=int, metavar="N(MB)")
+args = parser.parse_args()
+for line in sys.stdin:
+    print(str(args.size) + ":" + line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), "Create a CLI that tags lines with a size");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}

@@ -9,8 +9,10 @@
 //! (`--width` on short lines), numbers that do not change the result (`--seed`,
 //! `--timeout`, `--retries`), choices that give the same result for the input
 //! (`--encoding` on ASCII input), a config-file option whose content does
-//! not affect the input, subcommands (`{add,list}`) treated as choices, and
-//! required mutually exclusive groups that are reported partial.
+//! not affect the input, subcommands (`{add,list}`) treated as choices,
+//! required mutually exclusive groups that are reported partial, and a CLI
+//! that writes `X.txt` from `--output X` leaving that file (not cleaned, by
+//! design).
 
 use std::path::Path;
 
