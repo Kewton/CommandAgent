@@ -37,6 +37,23 @@ impl MockServer {
         F: Fn(&str) -> (&'static str, String) + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        Self::start_listener(listener, responder)
+    }
+
+    fn start_preferred_port<F>(port: u16, responder: F) -> Self
+    where
+        F: Fn(&str) -> (&'static str, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .or_else(|_| TcpListener::bind("127.0.0.1:0"))
+            .expect("bind mock");
+        Self::start_listener(listener, responder)
+    }
+
+    fn start_listener<F>(listener: TcpListener, responder: F) -> Self
+    where
+        F: Fn(&str) -> (&'static str, String) + Send + 'static,
+    {
         let port = listener.local_addr().expect("mock address").port();
         listener.set_nonblocking(true).expect("nonblocking mock");
         let stop = Arc::new(AtomicBool::new(false));
@@ -1136,4 +1153,223 @@ fn init_config_uses_max_model_len_of_chosen_model_only() {
     let contents = std::fs::read_to_string(workspace.join(".commandagent/config.toml")).unwrap();
     assert!(contents.contains("model = \"ci-good\""), "{contents}");
     assert!(contents.contains("context_budget = 6144"), "{contents}");
+}
+
+fn multi_models_body(entries: &[(&str, Option<usize>)]) -> String {
+    let data = entries
+        .iter()
+        .map(|(id, max_model_len)| match max_model_len {
+            Some(max_len) => serde_json::json!({ "id": id, "max_model_len": max_len }),
+            None => serde_json::json!({ "id": id }),
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({ "object": "list", "data": data }).to_string()
+}
+
+#[test]
+fn explicit_roles_keep_classifier_inherited_from_planner() {
+    let server = MockServer::start("200 OK", multi_models_body(&[("a", None), ("b", None)]));
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "model = \"a\"\nplanner_model = \"b\"\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("config resolves");
+    assert_eq!(config.model, "a");
+    assert_eq!(config.field_sources.model, "preset:ci");
+    assert_eq!(config.planner_model, "b");
+    assert_eq!(config.field_sources.planner_model, "preset:ci");
+    assert_eq!(config.classifier_model, "b");
+    assert_eq!(config.field_sources.classifier_model, "default:planner");
+}
+
+#[test]
+fn classifier_only_explicit_model_does_not_choose_executor() {
+    let server = MockServer::start(
+        "200 OK",
+        multi_models_body(&[("first", None), ("small", None)]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "classifier_model = \"small\"\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("config resolves");
+    assert_eq!(config.model, "first");
+    assert_eq!(config.field_sources.model, "commandinfer:negotiated");
+    assert_eq!(config.planner_model, "first");
+    assert_eq!(
+        config.field_sources.planner_model,
+        "commandinfer:negotiated"
+    );
+    assert_eq!(config.classifier_model, "small");
+    assert_eq!(config.field_sources.classifier_model, "preset:ci");
+}
+
+#[test]
+fn budget_uses_smallest_max_model_len_across_commandinfer_role_models() {
+    let server = MockServer::start(
+        "200 OK",
+        multi_models_body(&[("a", Some(8_192)), ("b", Some(4_096))]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &commandinfer_preset(&server.base_url(), "model = \"a\"\nplanner_model = \"b\"\n"),
+    );
+    let config = config_from(dir.path(), &[]).expect("config resolves");
+    assert_eq!(config.model, "a");
+    assert_eq!(config.planner_model, "b");
+    assert_eq!(config.classifier_model, "b");
+    assert_eq!(config.context_budget, 3_072);
+    assert_eq!(
+        config.field_sources.context_budget,
+        "default:commandinfer_clamped"
+    );
+    let status = &config.openai_compatible.as_ref().unwrap().commandinfer;
+    assert_eq!(status.max_model_len, Some(4_096));
+    assert_eq!(status.headroom, Some(1_024));
+}
+
+#[test]
+fn cli_provider_override_child() {
+    let Ok(mode) = std::env::var("ISSUE1516_CHILD_MODE") else {
+        return;
+    };
+    if mode != "cli_override" {
+        return;
+    }
+    let workspace = std::path::PathBuf::from(
+        std::env::var("ISSUE1516_CHILD_WORKSPACE").expect("child workspace"),
+    );
+    let base_url = std::env::var("ISSUE1516_CLI_BASE_URL").expect("cli base url");
+    let cwd = workspace.to_string_lossy().to_string();
+    let state = workspace.join("state").to_string_lossy().to_string();
+    std::fs::create_dir_all(&state).unwrap();
+    let parsed = commandagent::provider_cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &cwd,
+        "--state-dir",
+        &state,
+        "--provider",
+        "openai-compatible",
+        "--base-url",
+        &base_url,
+        "--model",
+        "x",
+    ])
+    .expect("parse provider cli");
+    let config = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+        .expect("config resolves");
+    assert!(!is_commandinfer(&config));
+    assert_eq!(config.chat_timeout_secs, 180);
+    assert_eq!(config.chat_timeout_source, "default:remote_provider");
+    assert_eq!(config.context_budget, 6_144);
+    assert_eq!(config.field_sources.context_budget, "preset:default");
+    let compatible = config.openai_compatible.as_ref().expect("compatible");
+    assert!(!compatible.commandinfer.declared);
+    assert_eq!(compatible.base_url, base_url);
+}
+
+#[test]
+fn cli_provider_override_wins_over_init_written_commandinfer_preset() {
+    let env_server = MockServer::start("200 OK", models_body("env-model", Some(8_192)));
+    let overlay =
+        MockServer::start_preferred_port(9000, |_| ("200 OK", models_body("x", Some(8_192))));
+    let overlay_url = overlay.base_url();
+    let workspace = tempfile::tempdir().unwrap();
+    write_preset(
+        workspace.path(),
+        "default_preset = \"default\"\n\n[preset.default]\nprovider = \"commandinfer\"\nbase_url = \"${COMMANDINFER_BASE_URL}\"\nmodel = \"ci-model\"\ncontext_budget = 6144\n",
+    );
+    run_child_test(
+        "cli_provider_override_child",
+        workspace.path(),
+        "cli_override",
+        &[
+            ("COMMANDINFER_BASE_URL", env_server.base_url().as_str()),
+            ("ISSUE1516_CLI_BASE_URL", overlay_url.as_str()),
+        ],
+    );
+    assert!(
+        overlay.requests().is_empty(),
+        "CLI override was probed: {:?}",
+        overlay.requests()
+    );
+    assert!(
+        env_server.requests().is_empty(),
+        "environment URL was probed: {:?}",
+        env_server.requests()
+    );
+}
+
+fn doctor_env_check(server_url: &str, case: &str) -> serde_json::Value {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    let state = workspace.join("state");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+        .env("HOME", &home)
+        .env("PATH", "")
+        .env_remove("VLLM_BASE_URL")
+        .env("COMMANDINFER_BASE_URL", server_url)
+        .args([
+            "--doctor",
+            "--json",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "{case} doctor json: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "provider.commandinfer.detected")
+        .unwrap_or_else(|| panic!("{case}: missing commandinfer detected check"))
+        .clone()
+}
+
+#[test]
+fn doctor_env_probe_does_not_borrow_another_models_max_model_len() {
+    let server = MockServer::start(
+        "200 OK",
+        multi_models_body(&[("ci-good", None), ("other", Some(8_192))]),
+    );
+    let check = doctor_env_check(&server.base_url(), "env-no-borrow");
+    assert_eq!(check["status"], "pass");
+    let message = check["message"].as_str().unwrap();
+    assert!(message.contains("model=ci-good"), "{message}");
+    assert!(message.contains("max_model_len=not reported"), "{message}");
+    assert!(
+        message.contains("suggested_context_budget=65536"),
+        "{message}"
+    );
+    assert!(!message.contains("other"), "{message}");
+}
+
+#[test]
+fn doctor_env_probe_without_writable_model_reports_not_negotiated() {
+    let server = MockServer::start("200 OK", multi_models_body(&[("bad id", Some(8_192))]));
+    let check = doctor_env_check(&server.base_url(), "env-unwritable");
+    assert_eq!(check["status"], "warn");
+    let message = check["message"].as_str().unwrap();
+    assert!(message.contains("not negotiated"), "{message}");
+    assert!(!message.contains("bad id"), "{message}");
+    assert!(
+        message.contains("suggested_context_budget=65536"),
+        "{message}"
+    );
 }

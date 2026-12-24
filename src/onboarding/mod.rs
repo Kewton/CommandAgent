@@ -1277,6 +1277,7 @@ mod issue1516_tests {
         }
         let workspace = std::env::var("ISSUE1516_NEXT_START_WORKSPACE").expect("workspace");
         let offline = std::env::var("ISSUE1516_NEXT_START_OFFLINE").is_ok();
+        let missing_env = std::env::var("ISSUE1516_NEXT_START_MISSING_ENV").is_ok();
         let state = std::path::Path::new(&workspace).join("state");
         std::fs::create_dir_all(&state).unwrap();
         let mut args = vec![
@@ -1288,6 +1289,18 @@ mod issue1516_tests {
         ];
         if offline {
             args.push("--offline".to_string());
+        }
+        if missing_env {
+            let error = format!(
+                "{:#}",
+                crate::config::Config::from_cli(Cli::parse_from(args))
+                    .expect_err("missing env must stop config resolution")
+            );
+            assert!(
+                error.contains("COMMANDINFER_BASE_URL is not set"),
+                "{error}"
+            );
+            return;
         }
         let config = crate::config::Config::from_cli(Cli::parse_from(args)).expect("next start");
         assert!(crate::config::commandinfer::is_commandinfer(&config));
@@ -1301,7 +1314,13 @@ mod issue1516_tests {
         }
     }
 
-    fn run_next_start_child(home: &Path, workspace: &Path, env: &[(&str, &str)], offline: bool) {
+    fn run_next_start_child(
+        home: &Path,
+        workspace: &Path,
+        env: &[(&str, &str)],
+        offline: bool,
+        missing_env: bool,
+    ) {
         let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
         command
             .args([
@@ -1315,6 +1334,9 @@ mod issue1516_tests {
             .env("ISSUE1516_NEXT_START_WORKSPACE", workspace);
         if offline {
             command.env("ISSUE1516_NEXT_START_OFFLINE", "1");
+        }
+        if missing_env {
+            command.env("ISSUE1516_NEXT_START_MISSING_ENV", "1");
         }
         for (key, value) in env {
             command.env(key, value);
@@ -1366,6 +1388,7 @@ mod issue1516_tests {
             workspace.path(),
             &[("COMMANDINFER_BASE_URL", base.as_str())],
             false,
+            false,
         );
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
@@ -1374,7 +1397,9 @@ mod issue1516_tests {
             workspace.path(),
             &[("COMMANDINFER_BASE_URL", "http://192.0.2.10:8000")],
             true,
+            false,
         );
+        run_next_start_child(home.path(), workspace.path(), &[], false, true);
     }
 
     #[test]

@@ -743,8 +743,16 @@ impl Config {
                 classifier_provider.value,
             ),
         };
+        let explicit_commandinfer = [
+            provider.value,
+            planner_provider.value,
+            classifier_provider.value,
+        ]
+        .into_iter()
+        .any(|selection| selection == ProviderSelection::CommandInfer);
         commandinfer::apply(
             &mut openai_compatible,
+            explicit_commandinfer,
             &workspace_root,
             preset.as_ref(),
             cli.offline,

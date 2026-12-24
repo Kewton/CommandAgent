@@ -510,7 +510,10 @@ api_key_env = "VLLM_API_KEY"
 
 The `/v1/models` probe sends no credentials, so a server that requires
 authentication (401) is never negotiated; `api_key_env` applies only to later
-chat requests.
+chat requests. The written `base_url = "${COMMANDINFER_BASE_URL}"` is a
+reference, not a stored URL: a later start still needs `COMMANDINFER_BASE_URL`
+in the environment, and without it config resolution stops because
+`COMMANDINFER_BASE_URL` is not set.
 
 ## Ollama host and models
 

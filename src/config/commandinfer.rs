@@ -76,26 +76,16 @@ pub fn is_commandinfer(config: &Config) -> bool {
         .is_some_and(|compatible| compatible.commandinfer.declared)
 }
 
-/// Whether the resolved declaration is CommandInfer: the preset's raw
-/// `base_url` string references `${COMMANDINFER_BASE_URL}`, or a resolved
-/// preset role uses `provider = "commandinfer"`. Expanded values never decide it.
-fn declaration(root: &Path, preset: Option<&PresetConfig>, active_base_url: &str) -> bool {
-    preset_declares_provider(preset)
-        || preset_base_url_references_commandinfer(root, preset, active_base_url)
-}
-
-fn preset_declares_provider(preset: Option<&PresetConfig>) -> bool {
-    let Some(preset) = preset else {
-        return false;
-    };
-    [
-        preset.provider.as_ref(),
-        preset.planner_provider.as_ref(),
-        preset.classifier_provider.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|selection| selection.value == super::ProviderSelection::CommandInfer)
+/// Whether the resolved declaration is CommandInfer: a resolved role uses
+/// `provider = "commandinfer"`, or the preset's raw `base_url` string references
+/// `${COMMANDINFER_BASE_URL}`. Expanded values never decide it.
+fn declaration(
+    explicit_provider: bool,
+    root: &Path,
+    preset: Option<&PresetConfig>,
+    active_base_url: &str,
+) -> bool {
+    explicit_provider || preset_base_url_references_commandinfer(root, preset, active_base_url)
 }
 
 fn preset_base_url_references_commandinfer(
@@ -139,10 +129,6 @@ fn preset_base_url_references_commandinfer(
         return raw.contains(&needle);
     }
     false
-}
-
-fn is_default_model_source(source: &str) -> bool {
-    source == "default" || source == "default:planner"
 }
 
 /// Output-token headroom kept below `max_model_len`: a quarter of the window,
@@ -253,6 +239,7 @@ fn probe(base_url: &str) -> Result<Vec<crate::providers::lm_studio::ModelMetadat
 #[allow(clippy::too_many_arguments, reason = "wires resolved config fields")]
 pub(super) fn apply(
     compatible: &mut Option<OpenAiCompatibleConfig>,
+    explicit_provider: bool,
     workspace_root: &Path,
     preset: Option<&PresetConfig>,
     offline: bool,
@@ -266,7 +253,12 @@ pub(super) fn apply(
     let Some(compatible) = compatible.as_mut() else {
         return Ok(());
     };
-    if !declaration(workspace_root, preset, &compatible.base_url) {
+    if !declaration(
+        explicit_provider,
+        workspace_root,
+        preset,
+        &compatible.base_url,
+    ) {
         return Ok(());
     }
     let normalized = super::normalize_openai_compatible_base_url(&compatible.base_url)?;
@@ -297,48 +289,82 @@ pub(super) fn apply(
     }
     match cached_probe(&normalized, kind) {
         Ok(entries) => {
-            let configured = [
-                (ProviderRole::Executor, &*model),
-                (ProviderRole::Planner, &*planner_model),
-                (ProviderRole::Classifier, &*classifier_model),
-            ]
-            .into_iter()
-            .find_map(|(role, role_model)| {
-                (compatible.applies_to(role) && !is_default_model_source(&role_model.source))
-                    .then(|| role_model.value.clone())
-            });
-            let selected = match configured.as_deref() {
-                Some(id) => entries.iter().find(|entry| entry.id == id),
-                None => entries
-                    .iter()
-                    .find(|entry| crate::onboarding::detect::model_id_writable(&entry.id)),
-            };
-            let Some(selected) = selected else {
-                status.outcome = Outcome::NotNegotiated {
-                    reason: if configured.is_some() {
-                        "configured model is not served".to_string()
-                    } else {
-                        "no usable model reported".to_string()
-                    },
+            let first_writable = entries
+                .iter()
+                .find(|entry| crate::onboarding::detect::model_id_writable(&entry.id))
+                .map(|entry| entry.id.clone());
+            let mut final_models = [
+                model.value.clone(),
+                planner_model.value.clone(),
+                classifier_model.value.clone(),
+            ];
+            let mut final_sources = [
+                model.source.clone(),
+                planner_model.source.clone(),
+                classifier_model.source.clone(),
+            ];
+            let applies = [
+                compatible.applies_to(ProviderRole::Executor),
+                compatible.applies_to(ProviderRole::Planner),
+                compatible.applies_to(ProviderRole::Classifier),
+            ];
+            if applies[0] && final_sources[0] == "default" {
+                let Some(first) = first_writable else {
+                    status.outcome = Outcome::NotNegotiated {
+                        reason: "no usable model reported".to_string(),
+                    };
+                    compatible.commandinfer = status;
+                    return Ok(());
                 };
-                compatible.commandinfer = status;
-                return Ok(());
-            };
-            let negotiated = selected.id.clone();
-            for (role, role_model) in [
-                (ProviderRole::Executor, &mut *model),
-                (ProviderRole::Planner, &mut *planner_model),
-                (ProviderRole::Classifier, &mut *classifier_model),
-            ] {
-                if compatible.applies_to(role) && is_default_model_source(&role_model.source) {
-                    role_model.value = negotiated.clone();
-                    role_model.source = "commandinfer:negotiated".to_string();
+                if final_models[0] != first {
+                    final_models[0] = first;
+                    final_sources[0] = "commandinfer:negotiated".to_string();
                 }
             }
-            status.negotiated_model = Some(negotiated);
-            status.max_model_len = selected.max_model_len;
+            if applies[1] && final_sources[1] == "default" && final_models[1] != final_models[0] {
+                final_models[1] = final_models[0].clone();
+                final_sources[1] = final_sources[0].clone();
+            }
+            if applies[2]
+                && final_sources[2] == "default:planner"
+                && final_models[2] != final_models[1]
+            {
+                final_models[2] = final_models[1].clone();
+                final_sources[2] = final_sources[1].clone();
+            }
+            let mut representative = None;
+            let mut min_max_model_len = None;
+            for index in 0..3 {
+                if !applies[index] {
+                    continue;
+                }
+                let Some(entry) = entries.iter().find(|entry| entry.id == final_models[index])
+                else {
+                    status.outcome = Outcome::NotNegotiated {
+                        reason: "configured model is not served".to_string(),
+                    };
+                    compatible.commandinfer = status;
+                    return Ok(());
+                };
+                if representative.is_none() {
+                    representative = Some(final_models[index].clone());
+                }
+                if let Some(max_len) = entry.max_model_len {
+                    min_max_model_len = Some(
+                        min_max_model_len.map_or(max_len, |current: usize| current.min(max_len)),
+                    );
+                }
+            }
+            model.value = final_models[0].clone();
+            model.source = final_sources[0].clone();
+            planner_model.value = final_models[1].clone();
+            planner_model.source = final_sources[1].clone();
+            classifier_model.value = final_models[2].clone();
+            classifier_model.source = final_sources[2].clone();
+            status.negotiated_model = representative;
+            status.max_model_len = min_max_model_len;
             status.outcome = Outcome::Negotiated;
-            if let Some(max_len) = selected.max_model_len {
+            if let Some(max_len) = min_max_model_len {
                 let (capacity_budget, clamped, headroom) = safe_context_budget(Some(max_len));
                 let headroom = headroom.unwrap_or(headroom_for(max_len));
                 status.headroom = Some(headroom);
@@ -424,18 +450,27 @@ pub(crate) fn env_probe(offline: bool) -> EnvProbe {
     }
     match cached_probe(&base, kind) {
         Ok(entries) => {
-            let selected = entries
+            let Some(selected) = entries
                 .iter()
                 .find(|entry| crate::onboarding::detect::model_id_writable(&entry.id))
-                .or_else(|| entries.first());
-            let max_model_len = selected
-                .and_then(|entry| entry.max_model_len)
-                .or_else(|| entries.iter().find_map(|entry| entry.max_model_len));
+            else {
+                return EnvProbe::Probed {
+                    host_kind: kind,
+                    outcome: Outcome::NotNegotiated {
+                        reason: "no usable model reported".to_string(),
+                    },
+                    negotiated_model: None,
+                    max_model_len: None,
+                    headroom: None,
+                    safe_context_budget: DEFAULT_CONTEXT_BUDGET,
+                };
+            };
+            let max_model_len = selected.max_model_len;
             let (budget, _, headroom) = safe_context_budget(max_model_len);
             EnvProbe::Probed {
                 host_kind: kind,
                 outcome: Outcome::Negotiated,
-                negotiated_model: selected.map(|entry| entry.id.clone()),
+                negotiated_model: Some(selected.id.clone()),
                 max_model_len,
                 headroom,
                 safe_context_budget: budget,

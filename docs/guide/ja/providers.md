@@ -436,7 +436,10 @@ api_key_env = "VLLM_API_KEY"
 ```
 
 `/v1/models` の probe は認証情報を送らないため、認証を要求する server（401）は交渉されません。
-`api_key_env` は後続の chat request にだけ適用されます。
+`api_key_env` は後続の chat request にだけ適用されます。書き込まれた
+`base_url = "${COMMANDINFER_BASE_URL}"` は URL そのものではなく参照であり、次の起動でも
+環境に `COMMANDINFER_BASE_URL` が必要です。ない場合、`COMMANDINFER_BASE_URL` が設定されて
+いないため config の解決が停止します。
 
 ## Ollama のホストとモデル
 
