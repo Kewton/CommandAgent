@@ -423,7 +423,7 @@ fn evaluate_host_verdict_inner(
     } else {
         error_message.clone()
     };
-    let append_no_change = (!child_ok || child_verification_error.is_some())
+    let append_no_change = !child_ok
         && comparison_error.is_none()
         && !inspection_incomplete
         && diff.changed_files.is_empty();
