@@ -371,11 +371,12 @@ fn evaluate_host_verdict_inner(
         && confirmed
         && check_failure.is_none()
         && !inspection_incomplete;
+    let no_change_sentence = match baseline.scope.permission {
+        FollowUpPermission::OnlyTheseFiles => FOLLOW_UP_NO_TARGET_CHANGE_REASON,
+        FollowUpPermission::AnyFile => FOLLOW_UP_NO_CHANGE_REASON,
+    };
     let change_failure = if existing_passed && diff.changed_files.is_empty() {
-        Some(match baseline.scope.permission {
-            FollowUpPermission::OnlyTheseFiles => FOLLOW_UP_NO_TARGET_CHANGE_REASON,
-            FollowUpPermission::AnyFile => FOLLOW_UP_NO_CHANGE_REASON,
-        })
+        Some(no_change_sentence)
     } else {
         None
     };
@@ -422,6 +423,23 @@ fn evaluate_host_verdict_inner(
     } else {
         error_message.clone()
     };
+    let append_no_change = (!child_ok || child_verification_error.is_some())
+        && comparison_error.is_none()
+        && !inspection_incomplete
+        && diff.changed_files.is_empty();
+    let with_no_change = |text: String| {
+        if append_no_change && !text.contains(no_change_sentence) {
+            if text.is_empty() {
+                no_change_sentence.to_string()
+            } else {
+                format!("{text}; {no_change_sentence}")
+            }
+        } else {
+            text
+        }
+    };
+    let error_message = with_no_change(error_message);
+    let stop_reason = with_no_change(stop_reason);
     let confirmation_source = if pinned.contract_absent
         && pinned.contract.is_none()
         && pinned.pin_error.is_none()

@@ -46,10 +46,18 @@ impl FollowUpContinuationGuard {
         if !marked {
             return None;
         }
-        let entries =
-            snapshot_workspace_for_follow_up_run(root, events_path, SnapshotLimits::default())
-                .ok()
-                .map(|snapshot| snapshot.entries);
+        let snapshot =
+            snapshot_workspace_for_follow_up_run(root, events_path, SnapshotLimits::default());
+        if snapshot.is_err() {
+            crate::eval_events::emit(
+                events_path,
+                serde_json::json!({
+                    "event": "follow_up_start_snapshot_unavailable",
+                    "reason": "inspection incomplete",
+                }),
+            );
+        }
+        let entries = snapshot.ok().map(|snapshot| snapshot.entries);
         let previous = FOLLOW_UP_RUN.with(|cell| {
             cell.replace(Some(FollowUpRun {
                 root: root.to_path_buf(),
@@ -139,6 +147,23 @@ fn relative_key(root: &Path, raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The current snapshot for a comparison that needs entry kinds or directory
+/// contents; computed at most once per call and only when the snapshot decides.
+fn current_snapshot<'a>(
+    cache: &'a mut Option<Option<BTreeMap<String, SnapshotEntry>>>,
+    root: &Path,
+    events_path: Option<&Path>,
+) -> Option<&'a BTreeMap<String, SnapshotEntry>> {
+    if cache.is_none() {
+        let snapshot =
+            snapshot_workspace_for_follow_up_run(root, events_path, SnapshotLimits::default())
+                .ok()
+                .map(|snapshot| snapshot.entries);
+        *cache = Some(snapshot);
+    }
+    cache.as_ref().and_then(Option::as_ref)
+}
+
 /// The start hash of one normalized path: only a regular non-sensitive file has
 /// one; an absent or non-file path is `None`, matching a current reading of `None`.
 fn start_hash(entries: &BTreeMap<String, SnapshotEntry>, key: &str) -> Option<String> {
@@ -182,13 +207,43 @@ pub(crate) fn implement_step_requires_change(
     let Some(entries) = start_entries(root) else {
         return false;
     };
+    let events_path = run_events_path(root);
+    let mut current_cache: Option<Option<BTreeMap<String, SnapshotEntry>>> = None;
     let changed = expected_paths.iter().any(|path| {
         let Some(key) = relative_key(root, path) else {
             return false;
         };
-        let start = start_hash(&entries, &key);
-        let current = current_hash(path);
-        current != start
+        let prefix = format!("{key}/");
+        let start_has_children = entries.keys().any(|entry| entry.starts_with(&prefix));
+        let now_is_directory =
+            std::fs::metadata(root.join(&key)).is_ok_and(|metadata| metadata.is_dir());
+        if start_has_children || now_is_directory {
+            let Some(current) = current_snapshot(&mut current_cache, root, events_path.as_deref())
+            else {
+                return true;
+            };
+            let start_children = entries
+                .iter()
+                .filter(|(entry, _)| entry.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            let current_children = current
+                .iter()
+                .filter(|(entry, _)| entry.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            return current_children != start_children;
+        }
+        match entries.get(&key) {
+            Some(entry) if entry.kind == "file" && !entry.sensitive => {
+                current_hash(path) != entry.sha256
+            }
+            Some(entry) => {
+                match current_snapshot(&mut current_cache, root, events_path.as_deref()) {
+                    Some(current) => current.get(&key) != Some(entry),
+                    None => false,
+                }
+            }
+            None => start_hash(&entries, &key) != current_hash(path),
+        }
     });
     !changed
 }

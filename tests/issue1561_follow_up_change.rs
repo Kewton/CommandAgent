@@ -94,6 +94,47 @@ fn write_reply(path: &str, content: &str) -> anyhow::Result<AssistantReply> {
     })
 }
 
+fn read_reply(path: &str) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new("Read", json!({ "path": path }))],
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn bash_reply(command: &str) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new("Bash", json!({ "command": command }))],
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn contract_config(root: &Path) -> Config {
+    let contract = root.join("completion-contract.json");
+    std::fs::write(
+        &contract,
+        json!({
+            "required_paths": ["README.md"],
+            "verify_commands": ["python3 verify_check.py"],
+            "goal": "fixture"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    std::fs::write(root.join("verify_check.py"), "print('ok')\n").unwrap();
+    let mut cfg = config(root, "generic");
+    cfg.completion_contract_path = Some(contract);
+    cfg
+}
+
+fn repeated_final_replies(count: usize) -> Vec<anyhow::Result<AssistantReply>> {
+    (0..count).map(|_| final_reply()).collect()
+}
+
 fn config(root: &Path, profile: &str) -> Config {
     let state_dir = root.join("state");
     let eval_events_path = root.join(".commandagent/runs/issue1561/events.jsonl");
@@ -284,11 +325,17 @@ fn marked_data_implement_step_unchanged_skips_pre_satisfied_and_fails() {
         step_plan_reply(vec![confirm.clone()]),
         step_plan_reply(vec![confirm]),
     ]);
-    let mut execution = ScriptedClient::new(vec![final_reply()]);
-    let result = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
-        .map_err(|error| error.to_string());
-    assert!(result.is_err(), "{result:?}");
-    assert_eq!(execution.unused(), 0);
+    let mut execution = ScriptedClient::new(repeated_final_replies(60));
+    let error = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string())
+        .unwrap_err();
+    assert!(error.contains("follow_up_no_change"), "{error}");
+    assert!(!error.contains("scripted client exhausted"), "{error}");
+    assert!(
+        execution.unused() > 0,
+        "the loop limit ended the step before the replies ran out: unused {}",
+        execution.unused()
+    );
     let recorded = events(&cfg);
     assert!(
         !recorded.iter().any(|event| {
@@ -481,4 +528,229 @@ fn host_verdict_requires_a_target_change_for_named_files_and_a_change_for_any_fi
         SnapshotLimits::default(),
     );
     assert!(passed_any.passed, "{}", passed_any.stop_reason);
+}
+
+#[test]
+fn directory_expected_paths_accept_a_change_inside() {
+    for (expected, existing) in [("docs", true), ("docs/", true), ("guide", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let inside = if existing { "docs/a.md" } else { "guide/a.md" };
+        if existing {
+            std::fs::create_dir_all(root.join("docs")).unwrap();
+            std::fs::write(root.join("docs/a.md"), "before\n").unwrap();
+        }
+        let cfg = config(root, "generic");
+        let plan = two_phase_plan("generic");
+        let path = write_plan_file(root, &plan, true);
+        let mut planner = ScriptedClient::new(vec![
+            step_plan_reply(vec![step("implement-dir", "implement", &[expected], &[])]),
+            step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+            step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+        ]);
+        let mut execution = ScriptedClient::new(vec![
+            write_reply(inside, "after\n"),
+            final_reply(),
+            final_reply(),
+        ]);
+        let result =
+            run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+                .map_err(|error| error.to_string());
+        assert!(result.is_ok(), "{expected}: {result:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(inside)).unwrap(),
+            "after\n"
+        );
+        let recorded = events(&cfg);
+        assert!(
+            !recorded.iter().any(|event| {
+                event["event"] == "step_completion_blocked"
+                    && event["reason"] == "follow_up_no_change"
+            }),
+            "{expected}: {recorded:?}"
+        );
+    }
+}
+
+#[test]
+fn directory_expected_path_unchanged_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/a.md"), "before\n").unwrap();
+    let cfg = config(root, "generic");
+    let plan = two_phase_plan("generic");
+    let path = write_plan_file(root, &plan, true);
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![step("implement-dir", "implement", &["docs"], &[])]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+    ]);
+    let mut execution = ScriptedClient::new(repeated_final_replies(60));
+    let error = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string())
+        .unwrap_err();
+    assert!(error.contains("follow_up_no_change"), "{error}");
+    assert!(execution.unused() > 0);
+    let recorded = events(&cfg);
+    assert!(recorded.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+}
+
+fn contract_follow_up(
+    marked: bool,
+    read_only: bool,
+) -> (Result<String, String>, Vec<Value>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = contract_config(root);
+    let plan = two_phase_plan("generic");
+    let path = write_plan_file(root, &plan, marked);
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![step(
+            "implement-readme",
+            "implement",
+            &["README.md"],
+            &[],
+        )]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+    ]);
+    let mut replies = vec![if read_only {
+        read_reply("README.md")
+    } else {
+        bash_reply("python3 verify_check.py")
+    }];
+    replies.extend(repeated_final_replies(60));
+    let mut execution = ScriptedClient::new(replies);
+    let result = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string());
+    let recorded = events(&cfg);
+    let unused = execution.unused();
+    (result, recorded, unused)
+}
+
+#[test]
+fn read_only_marked_fails_while_unmarked_ends_early() {
+    let (unmarked, events, unused) = contract_follow_up(false, true);
+    assert!(unmarked.is_ok(), "{unmarked:?}");
+    assert!(unused > 0, "unmarked ended early: unused {unused}");
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["event"] == "step_short_circuited" })
+    );
+
+    let (marked, events, unused) = contract_follow_up(true, true);
+    let error = marked.unwrap_err();
+    assert!(!error.contains("scripted client exhausted"), "{error}");
+    assert!(unused > 0, "the limit ended the step: unused {unused}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["event"] == "step_short_circuited" })
+    );
+    assert!(events.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+}
+
+#[test]
+fn bash_only_marked_fails_while_unmarked_ends_early() {
+    let (unmarked, events, unused) = contract_follow_up(false, false);
+    assert!(unmarked.is_ok(), "{unmarked:?}");
+    assert!(unused > 0, "unmarked ended early: unused {unused}");
+    assert!(!events.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+
+    let (marked, events, unused) = contract_follow_up(true, false);
+    let error = marked.unwrap_err();
+    assert!(!error.contains("scripted client exhausted"), "{error}");
+    assert!(unused > 0, "the limit ended the step: unused {unused}");
+    assert!(events.iter().any(|event| {
+        event["event"] == "step_completion_blocked" && event["reason"] == "follow_up_no_change"
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["event"] == "step_short_circuited" })
+    );
+}
+
+#[test]
+fn host_verdict_appends_no_change_after_a_child_failure_without_changes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    let named_state = tempfile::tempdir().unwrap();
+    let any_state = tempfile::tempdir().unwrap();
+    let named = capture_baseline(
+        root,
+        named_state.path(),
+        &format!("sha256:{}", "e".repeat(64)),
+        1,
+        "run-001",
+        FollowUpScope::only_these_files(["README.md".to_string()]).unwrap(),
+        None,
+    )
+    .unwrap();
+    let any = capture_baseline(
+        root,
+        any_state.path(),
+        &format!("sha256:{}", "f".repeat(64)),
+        1,
+        "run-001",
+        FollowUpScope::any_file(),
+        None,
+    )
+    .unwrap();
+    let pinned = PinnedContractChecks {
+        contract_absent: true,
+        deliverables: vec!["README.md".to_string()],
+        ..PinnedContractChecks::default()
+    };
+    for (baseline, sentence) in [
+        (&named, FOLLOW_UP_NO_TARGET_CHANGE_REASON),
+        (&any, FOLLOW_UP_NO_CHANGE_REASON),
+    ] {
+        let verdict = evaluate_host_verdict(
+            root,
+            baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: false,
+                output: None,
+                error: Some("child failed"),
+                stop_reason: Some("model_stagnation:read_only_loop"),
+                verification: Err("incomplete".to_string()),
+            },
+            &["N1".to_string()],
+            SnapshotLimits::default(),
+        );
+        assert!(!verdict.passed);
+        assert!(
+            verdict.error_message.contains("incomplete"),
+            "{}",
+            verdict.error_message
+        );
+        assert!(
+            verdict.error_message.contains(sentence),
+            "{}",
+            verdict.error_message
+        );
+        assert!(
+            verdict
+                .stop_reason
+                .contains("model_stagnation:read_only_loop"),
+            "{}",
+            verdict.stop_reason
+        );
+        assert!(
+            verdict.stop_reason.contains(sentence),
+            "{}",
+            verdict.stop_reason
+        );
+    }
 }
