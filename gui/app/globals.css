@@ -205,6 +205,19 @@ a.runtime-badge:focus-visible {
   box-shadow: 0 0 0 0.2rem rgba(22, 163, 74, 0.1);
 }
 
+.live-label[data-status="verdict_pending"] {
+  color: var(--warning);
+}
+
+.live-label[data-status="verdict_pending"]::before {
+  content: "! ";
+}
+
+.live-label[data-status="verdict_pending"] i {
+  background: var(--warning);
+  box-shadow: 0 0 0 0.2rem color-mix(in srgb, var(--warning) 12%, transparent);
+}
+
 .runtime-badge.session-recovery_required {
   border-color: color-mix(in srgb, var(--warning) 40%, var(--line));
   color: var(--warning);

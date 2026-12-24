@@ -367,7 +367,9 @@ permission choice before the proposal receipt can be prepared:
 list, or **作業フォルダー内の任意のファイル変更を許可** (`any_file`, whose
 targets are `[]`). Suggested existing paths may be shown preselected, but the
 permission itself is never preselected. Text typed into the target field without
-pressing **対象に追加** keeps **選択内容で確認用に準備** disabled. The chosen
+pressing **対象に追加** keeps **選択内容で確認用に準備** disabled when
+**指定したファイルだけ変更を許可** is selected; with
+**作業フォルダー内の任意のファイル変更を許可** the button stays enabled. The chosen
 permission and targets are bound into the proposal and sent again on
 confirmation. Gate 4 directives require no selection, so their confirmation
 body remains `{}`. A stale `412 trial_confirmation_stale` clears the receipt so
@@ -467,7 +469,8 @@ disappeared. Treat it as a possible live process:
 5. To continue after the procedure, copy the artifacts of `sessions/<session-id>`
    into an ordinary folder inside the execution root (for example
    `recovered-<session-id>`), then choose that folder as the work folder of a
-   new Trial. Leave the original in place. Copy artifacts only: exclude
+   new Trial. A Trial with a person-chosen work folder has its artifacts in that
+   folder. Leave the original in place. Copy artifacts only: exclude
    `.commandagent/` and the old-name host-managed `.anvil/` folder. Frozen
    checks and the last-success snapshot do not carry over.
 

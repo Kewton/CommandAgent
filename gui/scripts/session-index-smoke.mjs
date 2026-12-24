@@ -1315,7 +1315,15 @@ async function probeStage4FollowUpScreens(browser, origin, basePath) {
     const statusUrl = new URL(`${prefix}try/status/?session=${id}`, origin).href;
     const gotoDetail = async (session) => {
       currentSession = session;
-      await page.goto(detailUrl, { waitUntil: "networkidle" });
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await page.goto(detailUrl, { waitUntil: "networkidle" });
+          break;
+        } catch (reason) {
+          if (attempt >= 2 || !String(reason).includes("ERR_ABORTED")) throw reason;
+          await page.waitForTimeout(50);
+        }
+      }
       await page.locator("[data-testid='terminal-gate']").waitFor();
     };
     const waitForConfirmationResponse = () => page.waitForResponse((response) => {
@@ -1461,9 +1469,41 @@ async function probeStage4FollowUpScreens(browser, origin, basePath) {
     await page.goto(statusUrl, { waitUntil: "networkidle" });
     await page.locator("[data-testid='session-progress']").waitFor();
     await summary.waitFor();
-    const pendingStatusLabel = await page
-      .locator("[data-testid='session-progress'] .live-label")
-      .innerText();
+    const pendingLiveStyle = await page.evaluate(() => {
+      const live = document.querySelector("[data-testid='session-progress'] .live-label");
+      const dot = live?.querySelector("i");
+      const colorProbe = (value) => {
+        const node = document.createElement("span");
+        node.style.color = value;
+        document.body.append(node);
+        const color = getComputedStyle(node).color;
+        node.remove();
+        return color;
+      };
+      const running = document.createElement("span");
+      running.className = "live-label connected";
+      const runningDot = document.createElement("i");
+      running.append(runningDot);
+      document.body.append(running);
+      const runningColor = getComputedStyle(runningDot).backgroundColor;
+      running.remove();
+      return {
+        text: live?.innerText ?? "",
+        labelColor: live ? getComputedStyle(live).color : "",
+        markColor: dot ? getComputedStyle(dot).backgroundColor : "",
+        marker: live ? getComputedStyle(live, "::before").content : "",
+        warning: colorProbe("var(--warning)"),
+        success: colorProbe("var(--success)"),
+        runningColor,
+      };
+    });
+    const pendingStatusLabel = pendingLiveStyle.text;
+    const pendingLiveColorsOk =
+      pendingLiveStyle.markColor === pendingLiveStyle.warning &&
+      pendingLiveStyle.labelColor === pendingLiveStyle.warning &&
+      pendingLiveStyle.markColor !== pendingLiveStyle.runningColor &&
+      pendingLiveStyle.markColor !== pendingLiveStyle.success &&
+      pendingLiveStyle.marker.includes("!");
     const pendingStateField = await page.locator("[data-testid='follow-up-state']").innerText();
     const pendingCheckAgain = page.locator("[data-testid='follow-up-check-again']");
     const pendingSingleButton = (await pendingCheckAgain.count()) === 1;
@@ -1530,6 +1570,7 @@ async function probeStage4FollowUpScreens(browser, origin, basePath) {
         anyConfirmationBodyOk &&
         passedCheckAgainOk &&
         pendingStatusLabel.includes("判定待ち") &&
+        pendingLiveColorsOk &&
         pendingStateField === "verdict_pending" &&
         pendingSingleButton &&
         pendingCheckAgainEnabled &&
@@ -1563,6 +1604,8 @@ async function probeStage4FollowUpScreens(browser, origin, basePath) {
       any_file_confirmation_body_ok: anyConfirmationBodyOk,
       passed_check_again_ok: passedCheckAgainOk,
       pending_status_label: pendingStatusLabel,
+      pending_live_colors_ok: pendingLiveColorsOk,
+      pending_live_colors: pendingLiveStyle,
       pending_state_field: pendingStateField,
       pending_single_button: pendingSingleButton,
       pending_check_again_enabled: pendingCheckAgainEnabled,

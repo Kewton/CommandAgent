@@ -32,7 +32,10 @@ export function TrialGateTwo({ run }: { run: TrialRunState }) {
           <span className="panel-index">Gate 2 / ファイルに基づく進行状況</span>
           <h2>{created.id}</h2>
         </div>
-        <span className={`live-label ${monitor.status === "connected" ? "connected" : ""}`}>
+        <span
+          className={`live-label ${monitor.status === "connected" ? "connected" : ""}`}
+          data-status={session?.status ?? "starting"}
+        >
           <i /> 実行: {trialStatusLabel(session?.status ?? "starting")}
         </span>
       </header>
