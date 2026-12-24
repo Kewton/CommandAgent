@@ -7,14 +7,96 @@
 [![CI](https://github.com/Kewton/CommandAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/Kewton/CommandAgent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/license/mit)
 
-**最小ループまたは構造化されたプランで、ゴールを検証済みのコードへ変える
-ローカルファーストなコーディングエージェントです。**
+**ローカルまたはプライベートな推論と自動パイプラインのための、検証可能で
+サンドボックス化され、予算上限付きのコーディングエージェントランタイムです。**
 
 CommandAgent は信頼できるローカルワークスペース内で動作し、モデル
 プロバイダーとして Ollama、LM Studio、汎用の OpenAI 互換サーバー（OpenRouter の
-routing を含む）、Gemini、OpenAI、Anthropic を利用しながら、実装を検証に結び付けます。1つのプロンプトから始めることも、再利用できる YAML プランを
-生成することも、UltraPlan で大きなゴールをフェーズに分割して途中の失敗を
-修復することもできます。
+routing を含む）、CommandInfer、Gemini、OpenAI、Anthropic を利用しながら、
+最小ループまたは構造化されたプランでゴールをコードへ変えます。1 つの
+プロンプトから始めることも、再利用できる YAML プランを生成することも、
+UltraPlan で大きなゴールをフェーズに分割して途中の失敗を修復することも
+できます。保証は実装されている範囲でのみ適用されます。
+
+- **検証可能** — Run は実際に確かめた範囲を検証ステータス（Verification Status、
+  `assurance`）として判定とは別に報告します。Run は `reduced` や `static` で
+  終わることもあり、失敗することもあります。プロセスの終了コード `0` だけでは
+  判定も検証ステータスも上がりません。証拠が欠けている場合や失敗した場合は
+  失敗または未検証として報告され、検証済みの成功として扱われることはありません。
+- **サンドボックス化** — OS サンドボックスのバックエンドが利用でき、実際に
+  適用される場合に限ります: macOS は Seatbelt（`sandbox-exec`）、Linux は
+  Landlock（kernel 5.13 以降）。バックエンドは実行開始時に判定され、Landlock の
+  ABI1（kernel 5.13）未満、入れ子のサンドボックスで Seatbelt が使えない場合、
+  Windows では `unavailable` と報告します。`commandagent --doctor` で確認
+  できます。バックエンドごとの制約は [SECURITY.md](SECURITY.md) を参照して
+  ください。
+- **予算上限付き** — 運用者が費用上限（Spend Cap、`run budget`）を宣言した
+  場合です。基準はプロバイダーが請求した金額（v1）または宣言した tariff（v2）
+  です。既定では上限は適用されず、Run は運用者の宣言を選択するだけです。
+  [run budget ガイド](docs/guide/ja/profile-tools.md)を参照してください。
+
+## いつ使うか（When to use CommandAgent）
+
+- **向いている用途: 自動パイプラインと CI／ヘッドレス実行。** 直接コマンドに
+  `--summary-json` を付けると、機械可読な `verdict`、`assurance`、停止理由、
+  evidence のパスと定義済みの終了コードが得られます。
+  [ヘッドレス実行](docs/user/headless.md)を参照してください。
+- **向いている用途: ローカルまたはプライベートな GPU 推論。** Ollama、
+  LM Studio、CommandInfer（preset で `provider = "commandinfer"` と宣言）を
+  手元のハードウェアで動かせます。
+  [プロバイダガイド](docs/guide/ja/providers.md)を参照してください。
+- **向いている用途: 監査と統制のあるワークフロー。** 実行前承認（Pre-flight
+  Approval、Gate 1）、管理ポリシー（Admin Policy）の境界（管理ポリシー
+  ディレクトリ、費用上限、固定カスタムツール）、証拠に裏付けられた検証
+  ステータスにより、何が承認され何が実際に検証されたかを運用者側に記録
+  できます。[SECURITY.md](SECURITY.md) と
+  [用語の対応表](docs/README.md#terminology-crosswalk)を参照してください。
+- **置き換えを目指さないもの: 自由形式の対話的なチャットコーディング。**
+  開かれた会話型のコーディング支援が欲しい場合は、実行前承認と証拠を中心に
+  作られたランタイムより、対話型のコーディング CLI のほうが適しています。
+- **すべてのプラットフォームで使えるわけではありません。** Windows
+  ネイティブのビルドはありません。対応する OS サンドボックスのバックエンドを
+  適用できない環境では `unavailable` と報告します
+  （[サポート対象プラットフォーム](#サポート対象プラットフォーム)を参照）。
+
+## 60 秒でわかる流れ
+
+1. **実行前に固定される承認。** ローカルで REPL を起動し、平文で依頼を入力し、
+   Gate 1 カードを読んで、表示された正確なハッシュで確認します。
+
+   ```bash
+   commandagent --provider ollama --model "<your-model>"
+   ```
+
+   ```text
+   commandagent> Create a CLI --pattern filter command
+   commandagent> /confirm sha256:<card-hash>
+   ```
+
+   `/confirm` の前に何も実行されません。カードは依頼、書き込み範囲、モデル、
+   必須チェックを固定します。同じ流れは
+   [CLI 入門](docs/user/getting-started-cli.md)で順に説明しています。
+2. **OS サンドボックスと準備状態。** ファイルを変更する Run の前に
+   `commandagent --doctor` でサンドボックスのバックエンドとプロバイダー
+   到達性を確認します。macOS は Seatbelt、Linux は Landlock（kernel 5.13 以降）、
+   バックエンドを適用できない環境では `unavailable` です。
+   [SECURITY.md](SECURITY.md)を参照してください。
+3. **運用者側の上限。** operator root の下に費用上限（`run budget`、v1 は
+   プロバイダー請求額、v2 は宣言した tariff）を宣言します。Run はその宣言を
+   選択するだけです。
+   [run budget ガイド](docs/guide/ja/profile-tools.md)を参照してください。
+4. **検証の判定と機械可読な出力。** ヘッドレス実行は終了コード `0` で終わっても、
+   実際に確かめた範囲と受入が確認されたかを結果に報告します。
+
+   ```bash
+   commandagent --yes --no-footer --summary-json \
+     --profile nextjs --ultra-plan-run "Create the app"
+   ```
+
+   最後の JSON 行と終了コードは[ヘッドレス実行](docs/user/headless.md)のとおりに
+   読みます。`verdict` と `assurance` は別に報告され、プロセスの成功だけで受入が
+   上がることはありません。最終的な受入が確認されていない Run は成功ではなく
+   未検証（unverified）として報告されます。
 
 ## 主要な用語
 
