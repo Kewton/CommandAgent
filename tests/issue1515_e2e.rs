@@ -585,10 +585,15 @@ fn contract_file_rewritten_to_true_mid_run_does_not_count() {
     let root = tempfile::tempdir().unwrap();
     prepare_workspace(root.path());
     std::fs::remove_file(root.path().join("src/answer.txt")).unwrap();
+    std::fs::write(
+        root.path().join("check_contract.py"),
+        "print('contract check passed')\n",
+    )
+    .unwrap();
     let contract_path = root.path().join("contract.json");
     std::fs::write(
         &contract_path,
-        r#"{"required_paths":["src/answer.txt"],"goal":"Create the answer"}"#,
+        r#"{"required_paths":["src/answer.txt"],"verify_commands":["python3 check_contract.py"],"goal":"Create the answer"}"#,
     )
     .unwrap();
     let server = Server::spawn(|index, _| match index {
@@ -700,7 +705,7 @@ fn scripted_write(path: &str, content: &str) -> commandagent::providers::Assista
 
 fn ultra_plan_with_two_phases() -> commandagent::planner::ultra_plan::UltraPlan {
     commandagent::planner::ultra_plan::UltraPlan {
-        goal: "Create a small app".to_string(),
+        goal: "Write the answer file".to_string(),
         profile: "generic".to_string(),
         style: "default".to_string(),
         intent: "create".to_string(),
@@ -743,10 +748,11 @@ fn ultra_final_check_runs_the_declaration() {
         "--verify-cmd",
         "python3 verify.py",
         "--ultra-plan-run",
-        "Create a small app",
+        "Write the answer file",
     ]);
     let mut config = commandagent::config::Config::from_cli(parsed).unwrap();
     config.eval_events_path = Some(events_path.clone());
+    config.yes = true;
     let mut step_plan = commandagent::planner::step_plan::StepPlan::single("Write src/answer.txt");
     step_plan.steps[0].kind = "implement".to_string();
     step_plan.steps[0]
@@ -769,12 +775,12 @@ fn ultra_final_check_runs_the_declaration() {
         &config,
         &commandagent::tui::NOOP_UI,
     );
-    assert!(result.is_ok(), "{result:?}");
     let events = std::fs::read_to_string(&events_path)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect::<Vec<_>>();
+    assert!(result.is_ok(), "{result:?}\n{events:#?}");
     assert!(
         events.iter().any(|event| {
             event["event"] == "declared_verify_result"
