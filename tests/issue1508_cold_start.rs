@@ -17,7 +17,7 @@ use commandagent::planner::generate_step_plan;
 use commandagent::provider_call::{
     ProviderCallOutcome, ProviderCallScope, ProviderChatRequest, chat_with_cancel,
 };
-use commandagent::providers::{ChatClient, client_from_config};
+use commandagent::providers::client_from_config;
 use commandagent::state::{ConversationMessage, SessionSnapshot};
 use commandagent::tui::NOOP_UI;
 use serde_json::Value;
@@ -412,7 +412,8 @@ fn waits_on_503_without_retry_after_then_completes() {
     assert_eq!(outcome.result.expect("turn completes").content, "ok");
     assert_eq!(server.requests().len(), 2);
     assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
-    let waits = named(&events(&events_path), "provider_cold_start_wait");
+    let all = events(&events_path);
+    let waits = named(&all, "provider_cold_start_wait");
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0]["attempt"], 1);
     assert_events_scrubbed(
@@ -665,12 +666,52 @@ fn permanent_4xx_fails_promptly_without_retry_and_records_typed_event() {
         assert_eq!(permanent[0]["status"], expected_status);
         assert_eq!(permanent[0]["attempt"], 1);
         assert_eq!(permanent[0]["ceiling_secs"], 5);
+        assert_eq!(permanent[0]["waited_secs"], 0);
         assert!(named(&all, "provider_cold_start_wait").is_empty());
         assert_events_scrubbed(
             &std::fs::read_to_string(&events_path).unwrap(),
             &server.base_url(),
         );
     }
+}
+
+#[test]
+fn permanent_failure_after_cold_start_wait_reports_waited_seconds() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_responder = calls.clone();
+    let server = MockServer::start_responder(move |request| {
+        if !request.starts_with("POST /v1/chat/completions ") {
+            return MockReply::new("404 Not Found", "{}");
+        }
+        let mut count = calls_responder.lock().unwrap();
+        *count += 1;
+        if *count == 1 {
+            MockReply::s503().retry_after(1)
+        } else {
+            MockReply::new("404 Not Found", r#"{"error":"model not found"}"#)
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    write_preset(
+        dir.path(),
+        &openai_compatible_preset(&server.base_url(), "cold_start_timeout_secs = 5\n"),
+    );
+    let (config, events_path) = config_with_events(dir.path(), &[]);
+    let started = Instant::now();
+    let outcome = run_chat_outcome(&config, || false);
+    let elapsed = started.elapsed();
+    let error = format!("{:#}", outcome.result.unwrap_err());
+    assert!(error.contains("404"), "{error}");
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    let all = events(&events_path);
+    let permanent = named(&all, "provider_cold_start_permanent_failure");
+    assert_eq!(permanent.len(), 1, "{all:?}");
+    assert_eq!(permanent[0]["status"], 404);
+    assert!(permanent[0]["waited_secs"].as_u64().unwrap() >= 1);
+    assert_events_scrubbed(
+        &std::fs::read_to_string(&events_path).unwrap(),
+        &server.base_url(),
+    );
 }
 
 #[test]
@@ -1015,7 +1056,6 @@ fn slow_503_response_time_counts_toward_the_cold_start_ceiling() {
 fn slow_models_response_time_counts_toward_the_cold_start_ceiling() {
     let models_calls = Arc::new(Mutex::new(0usize));
     let models_calls_responder = models_calls.clone();
-    let models = models_body("ci-served");
     let server = MockServer::start_responder(move |request| {
         if request.starts_with("GET /v1/models ") {
             let mut count = models_calls_responder.lock().unwrap();

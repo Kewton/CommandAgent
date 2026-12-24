@@ -878,6 +878,14 @@ impl LmStudioClient {
         };
     }
 
+    fn cold_start_waited_secs(&self) -> u64 {
+        self.cold_start_progress
+            .borrow()
+            .started
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
     fn emit_cold_start_event(
         &self,
         event: &str,
@@ -1286,7 +1294,7 @@ impl LmStudioClient {
                     if cold_start_enabled
                         && cold_start::is_permanent_failure_status(status.as_u16())
                     {
-                        let waited_secs = self.cold_start_progress.borrow().waited.as_secs();
+                        let waited_secs = self.cold_start_waited_secs();
                         self.emit_cold_start_event(
                             "provider_cold_start_permanent_failure",
                             status.as_u16(),
