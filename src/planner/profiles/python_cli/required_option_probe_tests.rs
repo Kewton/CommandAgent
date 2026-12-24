@@ -1,3 +1,12 @@
+//! Required-option behavior probe tests.
+//!
+//! Known limits that intentionally stay `failed` because the output does not
+//! change (the probe reports the fact, not that the option is ignored):
+//! - a number that only affects layout, e.g. `--width` on short lines;
+//! - numbers that do not change the result, e.g. `--seed`, `--timeout`, `--retries`;
+//! - choices that give the same result for the input, e.g. `--encoding` on ASCII input;
+//! - a config-file option whose content does not affect the input.
+
 use std::path::Path;
 
 use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport};
@@ -7,15 +16,24 @@ use super::required_option_probe;
 
 const GOAL: &str = "--pattern で行を絞り込む CLI コマンドを作ってください";
 const FIXTURES: &str = "tests/corpus/apps/python-cli-required-option-probe/fixtures";
+const ISSUE1563_FIXTURES: &str = "tests/corpus/apps/issue1563-required-option-kinds/fixtures";
 
-fn stage_fixture(dir: &Path, fixture: &str) {
+fn stage_fixture_from(dir: &Path, base: &str, fixture: &str) {
     let target = dir.join("src/app/main.py");
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(FIXTURES)
+        .join(base)
         .join(fixture);
     let content = std::fs::read_to_string(source).unwrap();
     std::fs::write(target, content).unwrap();
+}
+
+fn stage_fixture(dir: &Path, fixture: &str) {
+    stage_fixture_from(dir, FIXTURES, fixture);
+}
+
+fn stage_issue1563_fixture(dir: &Path, fixture: &str) {
+    stage_fixture_from(dir, ISSUE1563_FIXTURES, fixture);
 }
 
 fn stage_script(dir: &Path, script: &str) {
@@ -149,17 +167,12 @@ fn required_option_not_named_in_request_is_not_guessed() {
 
     let report = run_probe(dir.path(), "Create a CLI that filters lines");
 
-    assert_eq!(report.status, "failed", "{report:?}");
-    assert!(
-        report
-            .reasons
-            .iter()
-            .any(|reason| reason.contains("first_exit_code:Some(2)")),
-        "{:?}",
-        report.reasons
-    );
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
     let value = evidence(dir.path(), &report);
-    assert!(value["details"].get("mode").is_none(), "{value}");
+    assert_eq!(value["details"]["option"], "--pattern");
+    assert_eq!(value["details"]["option_kind"], "text");
+    assert_eq!(value["details"]["request_names_option"], false);
 }
 
 #[test]
@@ -253,7 +266,8 @@ fn probe_returns_none_when_request_names_no_pattern_option() {
 
     let result = required_option_probe::probe(dir.path(), &entrypoint, "Create a CLI").unwrap();
 
-    assert!(result.is_none());
+    let report = result.expect("a help-declared required option is probed without request naming");
+    assert_eq!(report.status, "pass", "{report:?}");
 }
 
 #[test]
@@ -268,17 +282,37 @@ fn readme_pattern_is_never_a_value_source() {
 
     let report = run_probe(dir.path(), "Create a CLI that filters lines");
 
+    assert_eq!(report.status, "pass", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--pattern");
+    assert_ne!(value["details"]["first_option_value"], "default");
+    assert_ne!(value["details"]["second_option_value"], "default");
+}
+
+#[test]
+fn readme_value_does_not_hide_an_ignored_option() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "ignores_pattern_cli.py");
+    std::fs::write(
+        dir.path().join("README.md"),
+        "Use --pattern to filter lines:\n\n```bash\npython3 src/app/main.py data.txt --pattern default\n```\n",
+    )
+    .unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI that filters lines");
+
     assert_eq!(report.status, "failed", "{report:?}");
     assert!(
         report
             .reasons
             .iter()
-            .any(|reason| reason.contains("first_exit_code:Some(2)")),
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
         "{:?}",
         report.reasons
     );
     let value = evidence(dir.path(), &report);
-    assert!(value["details"].get("mode").is_none(), "{value}");
+    assert_ne!(value["details"]["first_option_value"], "default");
+    assert_ne!(value["details"]["second_option_value"], "default");
 }
 
 #[test]
@@ -337,4 +371,158 @@ with open(args.file, encoding="utf-8") as handle:
 
     assert_eq!(report.status, "pass", "{report:?}");
     assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn working_required_text_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "working_text_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI that filters lines by keyword");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    let details = &value["details"];
+    assert_eq!(details["option"], "--keyword");
+    assert_eq!(details["option_kind"], "text");
+    assert_eq!(details["request_names_option"], false);
+    assert_eq!(details["first_option_value"], "alpha");
+    assert_eq!(details["second_option_value"], "bravo");
+    assert_eq!(details["changed_by_input"], true);
+    assert_eq!(details["changed_by_value"], true);
+}
+
+#[test]
+fn working_required_number_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "working_number_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required number option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    let details = &value["details"];
+    assert_eq!(details["option"], "--count");
+    assert_eq!(details["option_kind"], "number");
+    assert_eq!(details["first_option_value"], "1");
+    assert_eq!(details["second_option_value"], "4");
+    assert_eq!(details["changed_by_input"], true);
+    assert_eq!(details["changed_by_value"], true);
+}
+
+#[test]
+fn working_required_choice_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "working_choice_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required choice option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    let details = &value["details"];
+    assert_eq!(details["option"], "--order");
+    assert_eq!(details["option_kind"], "choice");
+    assert_eq!(details["first_option_value"], "asc");
+    assert_eq!(details["second_option_value"], "desc");
+    assert_eq!(details["changed_by_input"], true);
+    assert_eq!(details["changed_by_value"], true);
+}
+
+#[test]
+fn working_required_file_option_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "working_file_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required file option");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    let details = &value["details"];
+    assert_eq!(details["option"], "--prefix-file");
+    assert_eq!(details["option_kind"], "file");
+    assert_eq!(details["changed_by_input"], true);
+    assert_eq!(details["changed_by_value"], true);
+    let first = details["first_option_value"].as_str().unwrap();
+    let second = details["second_option_value"].as_str().unwrap();
+    assert_ne!(first, second);
+    let first_text = std::fs::read_to_string(dir.path().join(first)).unwrap();
+    let second_text = std::fs::read_to_string(dir.path().join(second)).unwrap();
+    assert_ne!(first_text, second_text);
+    assert!(first_text.contains("alpha one"), "{first_text}");
+    assert!(second_text.contains("alpha three"), "{second_text}");
+}
+
+#[test]
+fn required_option_that_ignores_value_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "ignores_option_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required number option");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn broken_required_number_option_cli_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "broken_option_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required number option");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(1)")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn single_choice_option_is_partial_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "underivable_single_choice_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required choice option");
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    assert_eq!(
+        report.reasons,
+        vec!["python_cli_behavior_probe_not_checked:single_choice".to_string()]
+    );
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["status"], "partial");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["details"]["not_checked_reason"], "single_choice");
+}
+
+#[test]
+fn refused_text_number_and_file_values_are_partial_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1563_fixture(dir.path(), "underivable_refused_value_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI with a required option");
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    assert_eq!(
+        report.reasons,
+        vec!["python_cli_behavior_probe_not_checked:argparse_refused_text_number_file".to_string()]
+    );
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["status"], "partial");
+    assert_eq!(value["ok"], false);
 }

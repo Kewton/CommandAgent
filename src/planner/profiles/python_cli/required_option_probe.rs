@@ -1,53 +1,107 @@
+//! Behaviour probe for a CLI whose `--help` declares required options/positionals.
+//!
+//! Values come from the program's own declaration (see `required_option_values`).
+//! When the declaration shows a required argument but no valid value can be
+//! derived, the result is the existing `partial` status (not checked), never
+//! `pass` or `failed`. The three checks per value kind are: output changes with
+//! the input, output changes with the option value, and an unknown option is
+//! refused. Known limits that stay `failed`: a number that only affects layout
+//! (`--width` on short lines), numbers that do not change the result (`--seed`,
+//! `--timeout`, `--retries`), choices that give the same result for the input
+//! (`--encoding` on ASCII input), and a config-file option whose content does
+//! not affect the input.
+
 use std::path::Path;
 
 use serde_json::json;
 
 use super::argv_probe::INVALID_OPTION;
-use super::help_binding;
-use super::{CliRun, display_path, run_cli, write_behavior_report};
+use super::required_option_values::{self, Derivation, DerivedValues, RequiredArgDecl, ValueKind};
+use super::{CliRun, run_cli, write_behavior_report};
 use crate::planner::profile::ProfileBehaviorProbeReport;
 
-const PATTERN_OPTION: &str = "--pattern";
-const PATTERN_VALUE_A: &str = "alpha";
-const PATTERN_VALUE_B: &str = "bravo";
-const INPUT_A: &str = "alpha one\nneutral zulu\nbravo two\n";
-const INPUT_B: &str = "alpha three\nneutral zulu\nbravo four\n";
+const MODE: &str = "required_option_pattern";
 
 pub(super) fn probe(
     root: &Path,
     entrypoint: &Path,
     goal: &str,
 ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
-    if !request_names_pattern(goal) {
-        return Ok(None);
-    }
     let help = run_cli(root, entrypoint, &["--help"], "")?;
+    // Non-zero help (or no readable usage) falls back to the unchanged
+    // no-argument probe so a CLI that works without arguments is not judged
+    // from help it cannot produce.
     if help.exit_code != Some(0) {
         return Ok(None);
     }
     let help_text = format!("{}\n{}", help.stdout, help.stderr);
-    if !help_binding::extract_options(&help_text)
-        .iter()
-        .any(|option| option == PATTERN_OPTION)
-    {
+    let Some(declarations) = required_option_values::parse_required_args(&help_text) else {
+        return Ok(None);
+    };
+    if declarations.is_empty() {
         return Ok(None);
     }
-    let positional_required = usage_requires_positional(&help_text);
-    let (first_file, second_file) = if positional_required {
-        let (first, second) = write_pattern_inputs(root)?;
-        (Some(first), Some(second))
-    } else {
-        (None, None)
+    let derived = match required_option_values::derive(root, entrypoint, &declarations, goal)? {
+        Derivation::Ready(derived) => derived,
+        Derivation::NotChecked(reason) => {
+            return Ok(Some(write_not_checked_report(
+                root,
+                entrypoint,
+                &declarations,
+                &reason,
+            )?));
+        }
     };
-    let base_a = first_file.iter().cloned().collect::<Vec<String>>();
-    let base_b = second_file.iter().cloned().collect::<Vec<String>>();
+    run_checks(root, entrypoint, derived)
+}
 
-    let first = run_with_pattern(root, entrypoint, &base_a, PATTERN_VALUE_A, INPUT_A)?;
-    let second = run_with_pattern(root, entrypoint, &base_b, PATTERN_VALUE_A, INPUT_B)?;
-    let third = run_with_pattern(root, entrypoint, &base_a, PATTERN_VALUE_B, INPUT_A)?;
-    let mut unknown_args = pattern_args(&base_a, PATTERN_VALUE_A);
+fn write_not_checked_report(
+    root: &Path,
+    entrypoint: &Path,
+    declarations: &[RequiredArgDecl],
+    reason: &str,
+) -> anyhow::Result<ProfileBehaviorProbeReport> {
+    let details = json!({
+        "mode": MODE,
+        "entrypoint": entrypoint.to_string_lossy(),
+        "not_checked_reason": reason,
+        "required_options": option_names(declarations),
+        "required_positionals": positional_names(declarations),
+    });
+    write_behavior_report(
+        root,
+        "partial",
+        vec![format!("python_cli_behavior_probe_not_checked:{reason}")],
+        Some(details),
+    )
+}
+
+fn run_checks(
+    root: &Path,
+    entrypoint: &Path,
+    derived: DerivedValues,
+) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+    let first = run_argv(
+        root,
+        entrypoint,
+        &derived.argv(false, false),
+        derived.stdin(false),
+    )?;
+    let second = run_argv(
+        root,
+        entrypoint,
+        &derived.argv(true, false),
+        derived.stdin(true),
+    )?;
+    let third = run_argv(
+        root,
+        entrypoint,
+        &derived.argv(false, true),
+        derived.stdin(false),
+    )?;
+    let mut unknown_args = derived.argv(false, false);
     unknown_args.push(INVALID_OPTION.to_string());
-    let unknown = run_with(root, entrypoint, &unknown_args, INPUT_A)?;
+    let unknown = run_argv(root, entrypoint, &unknown_args, derived.stdin(false))?;
 
     let mut reasons = Vec::new();
     if first.exit_code != Some(0) {
@@ -86,37 +140,44 @@ pub(super) fn probe(
     if first.stdout == third.stdout {
         reasons.push("python_cli_behavior_probe_failed:stdout_not_changed_by_value".to_string());
     }
-    check_filtered_output(
-        "first",
-        &first.stdout,
-        INPUT_A,
-        PATTERN_VALUE_A,
-        &mut reasons,
-    );
-    check_filtered_output(
-        "second",
-        &second.stdout,
-        INPUT_B,
-        PATTERN_VALUE_A,
-        &mut reasons,
-    );
-    check_filtered_output(
-        "third",
-        &third.stdout,
-        INPUT_A,
-        PATTERN_VALUE_B,
-        &mut reasons,
-    );
+    if derived.selected_kind == ValueKind::Text {
+        check_filtered_output(
+            "first",
+            &first.stdout,
+            derived.stdin(false),
+            &derived.value_a,
+            &mut reasons,
+        );
+        check_filtered_output(
+            "second",
+            &second.stdout,
+            derived.stdin(true),
+            &derived.value_a,
+            &mut reasons,
+        );
+        check_filtered_output(
+            "third",
+            &third.stdout,
+            derived.stdin(false),
+            &derived.value_b,
+            &mut reasons,
+        );
+    }
 
     let details = json!({
-        "mode": "required_option_pattern",
+        "mode": MODE,
         "entrypoint": entrypoint.to_string_lossy(),
-        "option": PATTERN_OPTION,
-        "first_option_value": PATTERN_VALUE_A,
-        "second_option_value": PATTERN_VALUE_B,
-        "positional_file_required": positional_required,
-        "first_fixture_file": first_file,
-        "second_fixture_file": second_file,
+        "option": derived.selected_name(),
+        "option_is_positional": derived.selected_is_positional(),
+        "option_kind": derived.selected_kind.as_str(),
+        "request_names_option": derived.request_names_selected,
+        "first_option_value": derived.value_a.clone(),
+        "second_option_value": derived.value_b.clone(),
+        "positional_file_required": derived.positional_fixture_a.is_some(),
+        "first_fixture_file": derived.positional_fixture_a.clone(),
+        "second_fixture_file": derived.positional_fixture_b.clone(),
+        "required_options": required_option_names(&derived),
+        "required_positionals": required_positional_names(&derived),
         "first_exit_code": first.exit_code,
         "second_exit_code": second.exit_code,
         "third_exit_code": third.exit_code,
@@ -150,40 +211,41 @@ pub(super) fn probe(
     }
 }
 
-fn request_names_pattern(goal: &str) -> bool {
-    let sanitized = goal
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '`' | '"' | '\'') {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect::<String>();
-    help_binding::extract_options(&sanitized)
+fn required_option_names(derived: &DerivedValues) -> Vec<String> {
+    derived
+        .args
         .iter()
-        .any(|option| option == PATTERN_OPTION)
+        .filter(|arg| arg.decl.is_option)
+        .map(|arg| arg.decl.name.clone())
+        .collect()
 }
 
-fn pattern_args(base: &[String], value: &str) -> Vec<String> {
-    let mut args = base.to_vec();
-    args.push(PATTERN_OPTION.to_string());
-    args.push(value.to_string());
-    args
+fn required_positional_names(derived: &DerivedValues) -> Vec<String> {
+    derived
+        .args
+        .iter()
+        .filter(|arg| !arg.decl.is_option)
+        .map(|arg| arg.decl.name.clone())
+        .collect()
 }
 
-fn run_with_pattern(
-    root: &Path,
-    entrypoint: &Path,
-    base: &[String],
-    value: &str,
-    stdin_text: &str,
-) -> anyhow::Result<CliRun> {
-    run_with(root, entrypoint, &pattern_args(base, value), stdin_text)
+fn option_names(declarations: &[RequiredArgDecl]) -> Vec<String> {
+    declarations
+        .iter()
+        .filter(|decl| decl.is_option)
+        .map(|decl| decl.name.clone())
+        .collect()
 }
 
-fn run_with(
+fn positional_names(declarations: &[RequiredArgDecl]) -> Vec<String> {
+    declarations
+        .iter()
+        .filter(|decl| !decl.is_option)
+        .map(|decl| decl.name.clone())
+        .collect()
+}
+
+fn run_argv(
     root: &Path,
     entrypoint: &Path,
     args: &[String],
@@ -191,16 +253,6 @@ fn run_with(
 ) -> anyhow::Result<CliRun> {
     let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
     run_cli(root, entrypoint, &borrowed, stdin_text)
-}
-
-fn write_pattern_inputs(root: &Path) -> anyhow::Result<(String, String)> {
-    let dir = crate::runtime_paths::evidence_dir(root).join("python-cli-fixtures");
-    std::fs::create_dir_all(&dir)?;
-    let first = dir.join("pattern-input-a.txt");
-    let second = dir.join("pattern-input-b.txt");
-    std::fs::write(&first, INPUT_A)?;
-    std::fs::write(&second, INPUT_B)?;
-    Ok((display_path(root, &first), display_path(root, &second)))
 }
 
 fn check_filtered_output(
@@ -224,116 +276,4 @@ fn check_filtered_output(
             ));
         }
     }
-}
-
-fn usage_requires_positional(help_text: &str) -> bool {
-    let tokens = usage_tokens(help_text);
-    let positionals = positional_names(help_text);
-    let mut previous_was_option = false;
-    for token in tokens.iter().skip(1) {
-        if token.starts_with('-') {
-            previous_was_option = true;
-            continue;
-        }
-        if positionals.iter().any(|name| token == name) {
-            return true;
-        }
-        if positionals.is_empty()
-            && !previous_was_option
-            && token.chars().any(|ch| ch.is_ascii_lowercase())
-        {
-            return true;
-        }
-        previous_was_option = false;
-    }
-    false
-}
-
-fn usage_text(help_text: &str) -> String {
-    let mut out = String::new();
-    let mut in_usage = false;
-    for line in help_text.lines() {
-        let trimmed = line.trim();
-        if !in_usage {
-            if let Some(rest) = trimmed.strip_prefix("usage:") {
-                in_usage = true;
-                out.push_str(rest);
-                out.push(' ');
-            }
-            continue;
-        }
-        if trimmed.is_empty() {
-            break;
-        }
-        out.push_str(trimmed);
-        out.push(' ');
-    }
-    out
-}
-
-fn usage_tokens(help_text: &str) -> Vec<String> {
-    let text = usage_text(help_text);
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-    for ch in text.chars() {
-        match ch {
-            '[' => {
-                if depth == 0 && !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-                depth += 1;
-            }
-            ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    current.clear();
-                }
-            }
-            _ if depth > 0 => {}
-            _ if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
-fn positional_names(help_text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut in_section = false;
-    let mut entry_indent: Option<usize> = None;
-    for line in help_text.lines() {
-        let trimmed = line.trim();
-        if !in_section {
-            if trimmed.eq_ignore_ascii_case("positional arguments:") {
-                in_section = true;
-            }
-            continue;
-        }
-        if trimmed.is_empty() {
-            if !names.is_empty() {
-                break;
-            }
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if indent == 0 && trimmed.ends_with(':') {
-            break;
-        }
-        let expected = *entry_indent.get_or_insert(indent);
-        if indent != expected {
-            continue;
-        }
-        if let Some(name) = trimmed.split_whitespace().next() {
-            names.push(name.to_string());
-        }
-    }
-    names
 }
