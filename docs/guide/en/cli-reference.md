@@ -130,7 +130,7 @@ public set.
 
 | Flag | Argument | Default when omitted | Description | Related |
 | --- | --- | --- | --- | --- |
-| `--lang` | `<en\|ja>` | `LC_ALL`/`LANG`, else `ja` | Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LANG > default ja. | [Top-level keys](configuration.md#top-level-keys) |
+| `--lang` | `<en\|ja>` | `LC_ALL`/`LC_MESSAGES`/`LANG`, else `en` | Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LC_MESSAGES/LANG > default en (ja for ja* locales). | [Top-level keys](configuration.md#top-level-keys) |
 | `--events` | none | off | Show the selected run's events in chronological order. Requires `--runs <ID>`. | [Troubleshooting](troubleshooting.md) |
 | `--filter` | `<phase\|tool\|provider>` | none | Filter a selected run's events by phase, tool, or provider. | [Troubleshooting](troubleshooting.md) |
 | `--json` | none | off | Render --doctor, --extensions, --runs, or --operator-check output as stable machine-readable JSON. | [Slash `/doctor`](slash-commands.md#command-reference) |

@@ -19,7 +19,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | フィールド | 実装されている順序 |
 | --- | --- |
 | `prompt_layout`、`plan_preset` | CLI > preset > トップレベルキー > 計算値／組み込み既定値 |
-| `lang` | CLI `--lang` > トップレベルキー > `LC_ALL`／`LANG`（`en*` -> `en`、`ja*` -> `ja`、それ以外は `ja`） |
+| `lang` | CLI `--lang` > トップレベルキー > `LC_ALL`／`LC_MESSAGES`／`LANG`（`ja*` -> `ja`、それ以外は `en`） |
 | `narration` | `--quiet` > preset > トップレベルキー > `normal` |
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
@@ -293,7 +293,7 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 | `stream` | `"on"` または `"off"` | `--stream` |
 | `prompt_layout` | `"stable"` または `"legacy"` | `--prompt-layout` |
 | `plan_preset` | `"none"` または `"profile"` | `--plan-preset` |
-| `lang` | `"en"` または `"ja"`。CLI Gate 1 確認カードの言語を選びます（未設定・`C`・`POSIX` は既定 `ja`） | `--lang` |
+| `lang` | `"en"` または `"ja"`。CLI Gate 1 確認カードの言語を選びます（既定 `en`、`ja*` ロケールでは `ja`） | `--lang` |
 | `request_pattern` | `"off"` または `"jev"`。jev は direct の `--prompt` の依頼を判定して案内を足します | `--request-pattern` |
 | `request_pattern_threshold` | `0` から `1` の数（既定 `0.8`）。jev の確信度がこれ未満なら案内を足しません | なし |
 | `request_pattern_endpoint` | userinfo を含まない `http` または `https` の URL（既定 `https://api.typesafe.ai/v1/systemone`） | なし |

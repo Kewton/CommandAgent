@@ -127,7 +127,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
 | --- | --- | --- | --- | --- |
-| `--lang` | `<en\|ja>` | `LC_ALL`／`LANG`、なければ `ja` | CLI Gate 1 確認カードの言語（en または ja）を選びます。優先順位: このフラグ > トップレベル `lang` > `LC_ALL`／`LANG` > 既定 `ja`。 | [トップレベルキー](configuration.md#トップレベルキー) |
+| `--lang` | `<en\|ja>` | `LC_ALL`／`LC_MESSAGES`／`LANG`、なければ `en` | CLI Gate 1 確認カードの言語（en または ja）を選びます。優先順位: このフラグ > トップレベル `lang` > `LC_ALL`／`LC_MESSAGES`／`LANG` > 既定 `en`（`ja*` ロケールでは `ja`）。 | [トップレベルキー](configuration.md#トップレベルキー) |
 | `--events` | なし | オフ | 選択した `--runs <ID>` の event timeline を表示します。 | [トラブルシューティング](troubleshooting.md) |
 | `--filter` | `<phase\|tool\|provider>` | なし | `--events` を 1 つの event family に絞ります。 | [トラブルシューティング](troubleshooting.md) |
 | `--json` | なし | オフ | `--doctor`、`--extensions`、`--runs`、または `--operator-check` の出力を安定した機械可読 JSON として表示します。 | [スラッシュ `/doctor`](slash-commands.md#コマンド一覧) |
