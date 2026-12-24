@@ -19,14 +19,14 @@ use super::{DEFAULT_POLL_INTERVAL, GraceClock, terminate_process_group_with_grac
 pub(super) const POST_KILL_GROUP_GONE_BOUND: Duration = Duration::from_millis(500);
 
 #[cfg(unix)]
-type LivenessProbe = dyn Fn(i32) -> Option<bool>;
+type LivenessReader = dyn Fn(i32) -> Option<bool>;
 
 #[cfg(all(test, unix))]
-type LivenessReader = fn(i32) -> Option<bool>;
+type TestLivenessReader = fn(i32) -> Option<bool>;
 
 #[cfg(all(test, unix))]
 thread_local! {
-    static TEST_LIVENESS_READER: std::cell::Cell<Option<LivenessReader>> =
+    static TEST_LIVENESS_READER: std::cell::Cell<Option<TestLivenessReader>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -34,10 +34,10 @@ thread_local! {
 /// process table. `None` means the member list could not be read.
 #[cfg(all(test, unix))]
 pub(super) fn with_liveness_reader_for_test<T>(
-    reader: LivenessReader,
+    reader: TestLivenessReader,
     f: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<LivenessReader>);
+    struct Restore(Option<TestLivenessReader>);
     impl Drop for Restore {
         fn drop(&mut self) {
             TEST_LIVENESS_READER.with(|cell| cell.set(self.0));
@@ -89,7 +89,7 @@ fn stop_leftover_group_with_reader<F, C>(
     grace: Duration,
     is_force_cancelled: F,
     clock: &C,
-    liveness: &LivenessProbe,
+    liveness: &LivenessReader,
 ) -> io::Result<()>
 where
     F: Fn() -> bool,
@@ -130,7 +130,7 @@ pub(super) fn wait_for_group_gone(pid: u32) {
 }
 
 #[cfg(unix)]
-fn wait_for_group_gone_with_reader(pgid: i32, liveness: &LivenessProbe) {
+fn wait_for_group_gone_with_reader(pgid: i32, liveness: &LivenessReader) {
     if pgid <= 1 {
         return;
     }
