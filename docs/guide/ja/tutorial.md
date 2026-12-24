@@ -109,10 +109,11 @@ commandagent> Create a CLI --pattern filter command
 
 ![ターミナルの Gate 1 カード](../../assets/tutorial/cli-gate1.png)
 
-CLI のカードは既定で日本語です。`--lang en`、`config.toml` のトップレベル
-`lang = "en"`、または英語のロケール（`LANG=en_US.UTF-8`）で同じカードを英語で
-表示できます。`--lang ja` と `LC_ALL=C` は日本語のままです。管理 GUI のラベルは
-日本語のままです。カードの構成は毎回同じです。
+CLI のカードは既定で英語です。日本語のロケール（`LANG=ja_JP.UTF-8`）で実行するか、
+`--lang ja` を指定するか、`config.toml` のトップレベル `lang = "ja"` を設定すると、
+同じカードを日本語で表示できます。`--lang en` とトップレベルの `lang = "en"` は
+日本語のロケールを上書きします。管理 GUI のラベルは日本語のままです。カードの構成は
+毎回同じです。
 
 | 節（日本語 / English） | 意味 |
 | --- | --- |

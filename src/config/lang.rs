@@ -75,6 +75,7 @@ pub(super) fn resolve_with(
     root: &Path,
     cli_lang: Option<LangArg>,
     lc_all: Option<&str>,
+    lc_messages: Option<&str>,
     lang: Option<&str>,
 ) -> anyhow::Result<GateOneLocale> {
     let config = configured(root)?;
@@ -82,6 +83,7 @@ pub(super) fn resolve_with(
         cli_locale(cli_lang),
         config,
         lc_all,
+        lc_messages,
         lang,
     ))
 }
@@ -92,6 +94,7 @@ pub(super) fn resolve_with_home(
     home: Option<&Path>,
     cli_lang: Option<LangArg>,
     lc_all: Option<&str>,
+    lc_messages: Option<&str>,
     lang: Option<&str>,
 ) -> anyhow::Result<GateOneLocale> {
     let paths = super::default_preset::config_paths_with_home(root, home);
@@ -100,14 +103,22 @@ pub(super) fn resolve_with_home(
         cli_locale(cli_lang),
         config,
         lc_all,
+        lc_messages,
         lang,
     ))
 }
 
 pub(crate) fn resolve(root: &Path, cli_lang: Option<LangArg>) -> anyhow::Result<GateOneLocale> {
     let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
     let lang = std::env::var("LANG").ok();
-    resolve_with(root, cli_lang, lc_all.as_deref(), lang.as_deref())
+    resolve_with(
+        root,
+        cli_lang,
+        lc_all.as_deref(),
+        lc_messages.as_deref(),
+        lang.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -132,7 +143,14 @@ mod tests {
         std::fs::write(config_dir.join("config.toml"), "lang = \"en\"\n").unwrap();
 
         assert_eq!(
-            resolve_with(dir.path(), None, Some("ja_JP.UTF-8"), Some("ja_JP.UTF-8")).unwrap(),
+            resolve_with(
+                dir.path(),
+                None,
+                Some("ja_JP.UTF-8"),
+                None,
+                Some("ja_JP.UTF-8")
+            )
+            .unwrap(),
             GateOneLocale::En
         );
         let cli = parse_cli(&["--lang", "ja"]);
@@ -141,10 +159,57 @@ mod tests {
                 dir.path(),
                 cli.lang,
                 Some("en_US.UTF-8"),
+                None,
                 Some("en_US.UTF-8")
             )
             .unwrap(),
             GateOneLocale::Ja
+        );
+    }
+
+    #[test]
+    fn environment_resolution_defaults_to_english_and_uses_lc_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_with(dir.path(), None, None, None, None).unwrap(),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            resolve_with(
+                dir.path(),
+                None,
+                Some("C.UTF-8"),
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8")
+            )
+            .unwrap(),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            resolve_with(
+                dir.path(),
+                None,
+                None,
+                Some("ja_JP.UTF-8"),
+                Some("en_US.UTF-8")
+            )
+            .unwrap(),
+            GateOneLocale::Ja
+        );
+        assert_eq!(
+            resolve_with(dir.path(), None, None, None, Some("ja_JP.UTF-8")).unwrap(),
+            GateOneLocale::Ja
+        );
+        assert_eq!(
+            resolve_with(
+                dir.path(),
+                Some(LangArg::En),
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8")
+            )
+            .unwrap(),
+            GateOneLocale::En
         );
     }
 
@@ -154,7 +219,7 @@ mod tests {
         let config_dir = dir.path().join(".commandagent");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(config_dir.join("config.toml"), "lang = \"fr\"\n").unwrap();
-        let error = resolve_with(dir.path(), None, None, None).unwrap_err();
+        let error = resolve_with(dir.path(), None, None, None, None).unwrap_err();
         assert!(error.to_string().contains("lang en|ja"), "{error}");
     }
 
@@ -164,7 +229,7 @@ mod tests {
         let config_dir = dir.path().join(".commandagent");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(config_dir.join("config.toml"), "lang = \"fr\"\n").unwrap();
-        let error = resolve_with(dir.path(), Some(LangArg::En), None, None).unwrap_err();
+        let error = resolve_with(dir.path(), Some(LangArg::En), None, None, None).unwrap_err();
         assert!(error.to_string().contains("lang en|ja"), "{error}");
 
         let cwd = dir.path().to_str().unwrap();
@@ -201,6 +266,7 @@ mod tests {
                 Some(home.path()),
                 None,
                 Some("ja_JP.UTF-8"),
+                None,
                 Some("ja_JP.UTF-8")
             )
             .unwrap(),
@@ -216,6 +282,7 @@ mod tests {
                 Some(home.path()),
                 None,
                 Some("en_US.UTF-8"),
+                None,
                 Some("en_US.UTF-8")
             )
             .unwrap(),

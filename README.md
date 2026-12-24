@@ -25,11 +25,11 @@ break a larger goal into phases and repair failures along the way.
 | **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
 | **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
 
-CLI Gate 1 confirmation cards default to Japanese and render in English with
-`--lang en`, top-level `lang = "en"`, or `LANG=en_US.UTF-8`; `--lang ja`,
-`LC_ALL=C`, and an unset locale keep the Japanese labels. The management GUI
-currently renders its labels in Japanese. The card layout is always the same,
-so the
+CLI Gate 1 confirmation cards default to English and render in Japanese under a
+`ja*` locale (`LANG=ja_JP.UTF-8`), with `--lang ja`, or with top-level
+`lang = "ja"`; `--lang en` and top-level `lang = "en"` override a `ja*`
+locale. The management GUI currently renders its labels in Japanese. The card
+layout is always the same, so the
 [section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
 maps every Japanese label to its meaning.
 

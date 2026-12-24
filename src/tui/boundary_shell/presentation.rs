@@ -1150,20 +1150,42 @@ mod tests {
     }
 
     #[test]
-    fn ja_c_and_unset_resolution_render_the_existing_japanese_card() {
+    fn ja_env_resolution_renders_the_japanese_card_and_c_unset_render_english() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let identity = identity(PackSelection::None);
         let locator = PackLocator::new(root);
-        let existing = render_gate_one(&identity, &locator).unwrap();
+        let japanese = render_gate_one(&identity, &locator).unwrap();
+        let english = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
         for locale in [
             GateOneLocale::Ja,
-            GateOneLocale::resolve(None, None, Some("C"), None),
-            GateOneLocale::resolve(None, None, Some("POSIX"), None),
-            GateOneLocale::resolve(None, None, None, None),
-            GateOneLocale::resolve(None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, None, None, Some("ja_JP.UTF-8")),
+            GateOneLocale::resolve(None, None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(
+                Some(GateOneLocale::Ja),
+                None,
+                Some("C"),
+                None,
+                Some("en_US.UTF-8"),
+            ),
         ] {
             let rendered = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
-            assert_eq!(rendered, existing);
+            assert_eq!(rendered, japanese);
+        }
+        for locale in [
+            GateOneLocale::resolve(
+                None,
+                None,
+                Some("C"),
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8"),
+            ),
+            GateOneLocale::resolve(None, None, Some("POSIX"), None, None),
+            GateOneLocale::resolve(None, None, Some("C.UTF-8"), None, None),
+            GateOneLocale::resolve(None, None, None, None, None),
+            GateOneLocale::resolve(None, None, None, None, Some("en_US.UTF-8")),
+        ] {
+            let rendered = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
+            assert_eq!(rendered, english);
         }
     }
 

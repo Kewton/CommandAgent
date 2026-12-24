@@ -112,10 +112,11 @@ commandagent> Create a CLI --pattern filter command
 
 ![Gate 1 card in the terminal](../../assets/tutorial/cli-gate1.png)
 
-The CLI card is rendered in Japanese by default. Start with `--lang en`, set a
-top-level `lang = "en"` in `config.toml`, or run under an English locale
-(`LANG=en_US.UTF-8`) to render the same card in English; `--lang ja` and
-`LC_ALL=C` keep Japanese. The management GUI labels remain Japanese. The card
+The CLI card is rendered in English by default. Run under a Japanese locale
+(`LANG=ja_JP.UTF-8`), start with `--lang ja`, or set a top-level `lang = "ja"` in
+`config.toml` to render the same card in Japanese; `--lang en` and top-level
+`lang = "en"` override a Japanese locale. The management GUI labels remain
+Japanese. The card
 sections are always the same:
 
 | Section (Japanese / English) | Meaning |

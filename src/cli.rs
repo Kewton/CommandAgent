@@ -739,7 +739,7 @@ pub struct Cli {
         value_enum,
         value_name = "en|ja",
         help_heading = "Display",
-        help = "Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LANG > default ja."
+        help = "Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LC_MESSAGES/LANG > default en (ja for ja* locales)."
     )]
     pub lang: Option<LangArg>,
     #[arg(
