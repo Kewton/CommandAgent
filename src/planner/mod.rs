@@ -72,6 +72,7 @@ pub mod ultra_preset;
 pub mod verify;
 pub(crate) mod verify_assertion;
 pub(crate) mod verify_command_shape;
+pub(crate) mod verify_phase_admission;
 pub(crate) mod verify_producer_lint;
 pub(crate) mod verify_semantics;
 pub mod profiles {

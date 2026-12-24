@@ -1,0 +1,30 @@
+{
+  "goal": "Implement the Next.js ToDo app: shared types, JSON store, route handlers, and a UI that adds and completes todos through the API.",
+  "steps": [
+    {
+      "id": "create-app",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Create index.html and app.js for a simple ToDo app: an input, add and complete buttons, a visible list, and handlers that update the stored todos.",
+      "expected_paths": [
+        "index.html",
+        "app.js"
+      ],
+      "verify": [
+        "grep -q \"button\" index.html"
+      ]
+    },
+    {
+      "id": "create-smoke-check",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Create smoke-check.js as the deterministic smoke check for the app and run it with node.",
+      "expected_paths": [
+        "smoke-check.js"
+      ],
+      "verify": [
+        "node smoke-check.js"
+      ]
+    }
+  ]
+}

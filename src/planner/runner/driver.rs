@@ -23,9 +23,11 @@ use super::{
     scan_relative_imports, signals, step_plan_quality_report, step_plan_quality_warnings,
     ultra_plan_phase_signal_text, workspace_relative_handoff_path,
 };
+use crate::planner::lint::lint_template_contract;
 use crate::planner::python_cli_plan_synthesis::{
     SHAPING_OWNER_LOSS_CATEGORY, append_profile_contract, push_shaping_owner_loss,
 };
+use crate::planner::verify_phase_admission::append_phase_verify_refusals;
 
 pub(super) const STEP_TURN_MAX_ITERATIONS: usize = 8;
 pub(super) const STEP_REPAIR_MAX_ITERATIONS: usize = 6;
@@ -529,10 +531,8 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     attempt,
                     &sanitizer_report,
                 );
-                let mut lint_report = crate::planner::lint::lint_template_contract(
-                    &plan,
-                    Some(&config.workspace_root),
-                );
+                let mut lint_report = lint_template_contract(&plan, Some(&config.workspace_root));
+                append_phase_verify_refusals(&mut lint_report, &plan, config);
                 sanitizer_report.append_policy_errors(&mut lint_report);
                 crate::planner::python_cli_plan_synthesis::append_entrypoint_placement_lint(
                     &mut lint_report,
