@@ -158,8 +158,9 @@ pub(super) fn group_has_live_member(pgid: i32) -> Option<bool> {
 /// only wait for their parents, so the unreaped zombie leader is excluded.
 /// macOS lists only the group's own pids with `proc_listpgrppids` (including
 /// the zombie leader), grows the buffer if it filled it, and checks each pid
-/// with `proc_pidinfo`. A pid that `proc_pidinfo` cannot read with `ESRCH`
-/// has exited and is skipped.
+/// with `proc_pidinfo` using the argument that also reports exiting processes
+/// and zombies. An exiting process still counts as live until it becomes a
+/// zombie; a pid absent with `ESRCH` is truly gone and is skipped.
 #[cfg(target_os = "macos")]
 fn platform_group_has_live_member(pgid: i32) -> Option<bool> {
     use std::mem::size_of;
@@ -205,15 +206,18 @@ fn platform_group_has_live_member(pgid: i32) -> Option<bool> {
             unsafe {
                 *libc::__error() = 0;
             }
+            // The third argument 1 also reads exiting processes and zombies: an
+            // exiting process reports status 2 and still holds resources until
+            // it becomes a zombie (status 5, excluded below).
             // SAFETY: `info` is writable for `size` bytes and outlives the call.
             let read = unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
             };
             // SAFETY: `__error` returns this thread's errno slot for the call above.
             let read_errno = unsafe { *libc::__error() };
             if read != size {
                 if read_errno == libc::ESRCH {
-                    // The pid exited (a zombie leader returns 0 with ESRCH).
+                    // With the full-status read, ESRCH means the pid is gone.
                     continue;
                 }
                 return None;

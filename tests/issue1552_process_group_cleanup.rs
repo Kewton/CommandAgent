@@ -25,6 +25,20 @@ impl Drop for ChildGroupGuard {
 }
 
 const LISTENER: &str = r#"
+import socket, sys, time
+
+port = int(sys.argv[1])
+ready = sys.argv[2]
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", port))
+listener.listen(8)
+open(ready, "w").close()
+while True:
+    time.sleep(0.2)
+"#;
+
+const STUBBORN_LISTENER: &str = r#"
 import signal, socket, sys, time
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -53,9 +67,9 @@ fn free_port_excluding(excluded: Option<u16>) -> u16 {
     }
 }
 
-fn write_listener(dir: &Path) -> PathBuf {
+fn write_listener(dir: &Path, source: &str) -> PathBuf {
     let path = dir.join("listener.py");
-    fs::write(&path, LISTENER).unwrap();
+    fs::write(&path, source).unwrap();
     path
 }
 
@@ -101,7 +115,27 @@ fn leftover_listening_grandchild_is_stopped_and_port_is_free() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let script = write_listener(dir.path());
+    let script = write_listener(dir.path(), LISTENER);
+    let port = free_port_excluding(None);
+    let ready = dir.path().join("ready");
+    let mut command =
+        command_leaving_listener_on_port(&script, port, &ready, "printf parent-ok; exit 0");
+
+    let output = run_with_timeout(&mut command, Duration::from_secs(30)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    assert!(output.success(), "{output:?}");
+    assert_eq!(output.stdout, b"parent-ok");
+    assert_port_free(port);
+}
+
+#[test]
+fn term_ignoring_listening_grandchild_is_stopped_and_port_is_free() {
+    let _port_lock = PORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_listener(dir.path(), STUBBORN_LISTENER);
     let port = free_port_excluding(None);
     let ready = dir.path().join("ready");
     let mut command =
@@ -121,7 +155,7 @@ fn unrelated_process_listening_on_port_is_not_signalled() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let script = write_listener(dir.path());
+    let script = write_listener(dir.path(), LISTENER);
     let unrelated_port = free_port_excluding(None);
     let child_port = free_port_excluding(Some(unrelated_port));
     let unrelated_ready = dir.path().join("unrelated.ready");
