@@ -89,7 +89,9 @@ command is. Arbitrary commands are trusted as approved; commands that run
 nothing are refused. Known test runners (`cargo test`, `go test`, `pytest`,
 `python -m unittest`, and `node --test`) read their own test counts: zero tests
 does not count as passing, and all-skipped or all-ignored runs fail as zero
-executed tests. An unreadable count is recorded as `cannot be checked` (status
+executed tests for runners whose output reports pass/fail or ignored counts
+(`go test` reads only package results and cannot tell an all-skipped package
+apart). An unreadable count is recorded as `cannot be checked` (status
 `not_recorded` with its note) and never counts as passed or full; output cut at
 the 24,000-byte cap is recorded as `cannot be checked`, not as zero. Each command
 has a 120 s time limit and runs through the existing verifier environment and
