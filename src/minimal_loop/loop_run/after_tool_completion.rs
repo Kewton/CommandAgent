@@ -56,9 +56,48 @@ fn is_direct_prompt(options: &RunSessionOptions) -> bool {
 
 /// Whether satisfied required paths may end the run after a tool batch. A
 /// direct prompt may not, whether its required paths existed at the start or
-/// were created since.
-pub(super) fn after_tool_stop_allowed(options: &RunSessionOptions) -> bool {
-    !is_direct_prompt(options)
+/// were created since. A final acceptance repair may not end before a file was
+/// edited or changed in that repair.
+pub(super) fn after_tool_stop_allowed(
+    options: &RunSessionOptions,
+    edit_or_change_seen: bool,
+) -> bool {
+    if is_direct_prompt(options) {
+        return false;
+    }
+    !is_final_acceptance_repair(options) || edit_or_change_seen
+}
+
+fn is_final_acceptance_repair(options: &RunSessionOptions) -> bool {
+    options.final_repair.is_some()
+}
+
+/// Whether the paths changed during this repair include a real edit. By-products
+/// follow the existing side-effect path and workspace-policy exclusions. A prior
+/// bound-artifact hold that is no longer holding also means a real change.
+pub(super) fn has_change(changed_paths: &[String], previous_blocking_reason: Option<&str>) -> bool {
+    previous_blocking_reason == Some("final_repair_artifact_unchanged")
+        || changed_paths.iter().any(|path| is_real_change_path(path))
+}
+
+fn is_real_change_path(path: &str) -> bool {
+    let normalized = path.trim().trim_start_matches("./").replace('\\', "/");
+    let hidden = normalized
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .any(|component| {
+            component.starts_with(".commandagent-eval-")
+                || !crate::tools::workspace_policy::WorkspacePolicy::Normal
+                    .allows_component(component)
+        });
+    let side_effect = crate::planner::side_effect_paths::diagnose_expected_path(&normalized, "")
+        .is_some_and(|diagnosis| diagnosis.should_drop());
+    let bytecode = normalized
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, extension)| matches!(extension, "pyc" | "pyo"));
+    !(hidden || side_effect || bytecode)
 }
 
 pub(super) struct AfterToolStop {
@@ -72,9 +111,9 @@ pub(super) fn stop(
     eval_events_path: Option<&Path>,
     options: &RunSessionOptions,
     required_paths: &[String],
-    _initially_missing_paths: &[String],
+    edit_or_change_seen: bool,
 ) -> Option<AfterToolStop> {
-    if !after_tool_stop_allowed(options) {
+    if !after_tool_stop_allowed(options, edit_or_change_seen) {
         return None;
     }
     eval_events::emit(

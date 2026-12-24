@@ -1,0 +1,8 @@
+{
+  "issue": "#1551",
+  "kind": "synthetic",
+  "owner": "src/minimal_loop/loop_run/after_tool_completion.rs and src/planner/profiles/python_cli/failure_detail.rs",
+  "recorded_source": "Issue #1551 recorded runs 01a2a48f and 01a2a490, copied into the worktree with host, user, and personal paths removed",
+  "derived_fixture": "fixtures/events.json lists the two shapes as ordered event tokens; tests/final_acceptance_repair_no_edit.rs builds the workspaces at run time with scripted clients and no network, model, or credential.",
+  "fixture_sha256": {}
+}

@@ -8,7 +8,8 @@ use super::super::{
     run_session_with_outcome_with_options,
 };
 use super::{
-    after_tool_stop_allowed, looks_like_action_prompt, required_paths_satisfied_after_tool, stop,
+    after_tool_stop_allowed, has_change, looks_like_action_prompt,
+    required_paths_satisfied_after_tool, stop,
 };
 use crate::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
@@ -40,9 +41,10 @@ fn ends_after_tool(
     required: &[String],
     initially_missing: &[String],
     progress_seen: bool,
+    edit_or_change_seen: bool,
 ) -> bool {
     required_paths_satisfied_after_tool(root, required, initially_missing, progress_seen)
-        && after_tool_stop_allowed(options)
+        && after_tool_stop_allowed(options, edit_or_change_seen)
 }
 
 #[test]
@@ -53,7 +55,8 @@ fn direct_prompt_does_not_end_after_tool_for_preexisting_or_created_paths() {
     let direct = RunSessionOptions::default();
     assert_eq!(direct.scope, RunSessionScope::MinimalLoop);
     assert_eq!(direct.step_kind, None);
-    assert!(!after_tool_stop_allowed(&direct));
+    assert!(!after_tool_stop_allowed(&direct, false));
+    assert!(!after_tool_stop_allowed(&direct, true));
     // (required, initially missing, progress seen, paths satisfied)
     let table: [(&[&str], &[&str], bool, bool); 8] = [
         // Every required path existed at the start (Issue #913).
@@ -83,10 +86,19 @@ fn direct_prompt_does_not_end_after_tool_for_preexisting_or_created_paths() {
             satisfied,
             "{required:?} {initially_missing:?} progress={progress}"
         );
-        assert!(
-            !ends_after_tool(dir.path(), &direct, &required, &initially_missing, progress),
-            "{required:?} {initially_missing:?} progress={progress}"
-        );
+        for edited in [false, true] {
+            assert!(
+                !ends_after_tool(
+                    dir.path(),
+                    &direct,
+                    &required,
+                    &initially_missing,
+                    progress,
+                    edited
+                ),
+                "{required:?} {initially_missing:?} progress={progress} edited={edited}"
+            );
+        }
     }
 }
 
@@ -109,33 +121,45 @@ fn plan_steps_keep_the_after_tool_stop_for_preexisting_paths() {
                 ..RunSessionOptions::plan_step(kind)
             },
         ] {
-            assert!(
-                ends_after_tool(dir.path(), &options, &required, &[], true),
-                "{kind:?} {:?} {:?}",
-                options.scope,
-                options.step_kind
-            );
-            // A plan step that created a missing path keeps the stop too.
-            assert!(
-                ends_after_tool(
-                    dir.path(),
-                    &options,
-                    &created,
-                    &paths(&["created.md"]),
-                    false
-                ),
-                "{kind:?} {:?} {:?}",
-                options.scope,
-                options.step_kind
-            );
+            for edited in [false, true] {
+                assert!(
+                    ends_after_tool(dir.path(), &options, &required, &[], true, edited),
+                    "{kind:?} {:?} {:?} edited={edited}",
+                    options.scope,
+                    options.step_kind
+                );
+                // A plan step that created a missing path keeps the stop too.
+                assert!(
+                    ends_after_tool(
+                        dir.path(),
+                        &options,
+                        &created,
+                        &paths(&["created.md"]),
+                        false,
+                        edited
+                    ),
+                    "{kind:?} {:?} {:?} edited={edited}",
+                    options.scope,
+                    options.step_kind
+                );
+            }
         }
     }
     let final_repair = RunSessionOptions::final_acceptance_repair();
+    assert!(!ends_after_tool(
+        dir.path(),
+        &final_repair,
+        &required,
+        &[],
+        true,
+        false
+    ));
     assert!(ends_after_tool(
         dir.path(),
         &final_repair,
         &required,
         &[],
+        true,
         true
     ));
 }
@@ -147,12 +171,12 @@ fn stop_emits_the_unchanged_event_only_when_allowed() {
     let required = paths(&["dates.py", "tests/test_dates.py"]);
     let direct = RunSessionOptions::default();
     // A direct prompt emits nothing, whether the paths existed or were created.
-    assert!(stop(Some(&events), &direct, &required, &[]).is_none());
-    assert!(stop(Some(&events), &direct, &required, &paths(&["dates.py"])).is_none());
+    assert!(stop(Some(&events), &direct, &required, false).is_none());
+    assert!(stop(Some(&events), &direct, &required, true).is_none());
     assert!(!events.exists());
 
     let implement = RunSessionOptions::plan_step(RunSessionStepKind::Implement);
-    let outcome = stop(Some(&events), &implement, &required, &paths(&["dates.py"]))
+    let outcome = stop(Some(&events), &implement, &required, false)
         .unwrap()
         .into_outcome(paths(&["dates.py"]), 3, 2, 0, None, None);
     assert_eq!(
@@ -178,7 +202,107 @@ fn stop_emits_the_unchanged_event_only_when_allowed() {
     );
     assert_eq!(values[0]["required_paths"], json!(required));
 
-    assert!(stop(None, &implement, &required, &[]).is_some());
+    assert!(stop(None, &implement, &required, false).is_some());
+}
+
+#[test]
+fn final_acceptance_repair_without_edit_does_not_emit_the_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let required = paths(&["pyproject.toml", "src/app/main.py"]);
+    let final_repair = RunSessionOptions::final_acceptance_repair();
+
+    assert!(
+        stop(
+            Some(&events),
+            &final_repair,
+            &required,
+            has_change(&[], None)
+        )
+        .is_none()
+    );
+    assert!(!events.exists());
+    assert!(
+        stop(
+            Some(&events),
+            &final_repair,
+            &required,
+            has_change(
+                &paths(&[
+                    "src/__pycache__/main.cpython-312.pyc",
+                    ".next/cache/webpack.pack",
+                    "node_modules/pkg/index.js"
+                ]),
+                Some("read_only_stagnation")
+            )
+        )
+        .is_none()
+    );
+    assert!(!events.exists());
+
+    let outcome = stop(
+        Some(&events),
+        &final_repair,
+        &required,
+        has_change(&paths(&["src/app/main.py"]), None),
+    )
+    .unwrap()
+    .into_outcome(paths(&["src/app/main.py"]), 2, 2, 0, None, None);
+    assert_eq!(
+        outcome.stop_reason,
+        RunStopReason::RequiredArtifactsSatisfiedAfterTool
+    );
+    let lines = std::fs::read_to_string(&events).unwrap();
+    assert!(lines.contains("\"reason\":\"required_artifacts_satisfied_after_tool\""));
+}
+
+#[test]
+fn released_bound_artifact_hold_counts_as_a_real_change() {
+    assert!(has_change(&[], Some("final_repair_artifact_unchanged")));
+    assert!(!has_change(&[], Some("read_only_stagnation")));
+}
+
+#[test]
+fn has_change_ignores_by_products_and_counts_source_edits() {
+    for by_product in [
+        "__pycache__",
+        "src/__pycache__/main.cpython-312.pyc",
+        "src/app/main.pyc",
+        "src/app/main.pyo",
+        ".next",
+        ".next/cache/webpack.pack",
+        "node_modules",
+        "node_modules/pkg/index.js",
+        ".venv/bin/python",
+        "venv/bin/python",
+        "target/debug/app",
+        "coverage/lcov.info",
+        ".cache/tool",
+        ".commandagent/evidence/python-cli-behavior.json",
+        ".commandagent-eval-x/state.json",
+        ".anvil/run.json",
+        "dist/bundle.js",
+        "build/out.js",
+        "out/result.txt",
+    ] {
+        assert!(
+            !has_change(&[by_product.to_string()], None),
+            "by-product counted: {by_product}"
+        );
+    }
+    for source in [
+        "src/app/main.py",
+        "src/lib/store.ts",
+        "pyproject.toml",
+        "tests/smoke_check.py",
+        "src/helper.py",
+    ] {
+        assert!(
+            has_change(&[source.to_string()], None),
+            "source ignored: {source}"
+        );
+    }
+    assert!(!has_change(&[], None));
 }
 
 const REPAIR_REQUESTS: [&str; 14] = [
@@ -379,6 +503,50 @@ fn plan_implement_step_still_ends_after_a_successful_bash_on_existing_paths() {
         RunStopReason::RequiredArtifactsSatisfiedAfterTool
     );
     assert_eq!(outcome.final_text, "required artifacts satisfied: dates.py");
+    assert_eq!(client.remaining(), 1, "the final reply is not consumed");
+}
+
+#[test]
+fn final_acceptance_repair_does_not_end_after_a_read_only_bash_on_existing_paths() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"app\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/app/main.py"), "print('broken')\n").unwrap();
+    let required = paths(&["pyproject.toml", "src/app/main.py"]);
+    let mut client = Scripted::new(vec![
+        tool_reply("Bash", json!({"command": "python3 -m compileall -q src"})),
+        tool_reply(
+            "Write",
+            json!({"path": "src/app/main.py", "content": "print('fixed')\n"}),
+        ),
+        AssistantReply::text("unused final"),
+    ]);
+    let mut session = SessionSnapshot::new();
+    let outcome = run_session_with_outcome_with_options(
+        &mut client,
+        &mut session,
+        "Repair the final acceptance failure",
+        &required,
+        &config(dir.path()),
+        &NOOP_UI,
+        RunSessionOptions::final_acceptance_repair(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        outcome.stop_reason,
+        RunStopReason::RequiredArtifactsSatisfiedAfterTool
+    );
+    assert_eq!(
+        outcome.changed_paths,
+        paths(&["src/app/main.py"]),
+        "the compile-only batch did not stop; the later Write did"
+    );
     assert_eq!(client.remaining(), 1, "the final reply is not consumed");
 }
 

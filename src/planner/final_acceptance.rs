@@ -21,6 +21,8 @@ mod recovery_probe_context;
 
 #[path = "final_acceptance/issue1541_program_location_tests.rs"]
 mod issue1541_program_location_tests;
+#[path = "final_acceptance/issue1551_tests.rs"]
+mod issue1551_tests;
 use super::{
     BTreeMap, BTreeSet, Cell, ChatClient, CompileError, CompletionContract, Config, Duration,
     InteractionUi, PROFILE_REPAIR_FILE_EXCERPT_MAX_CHARS, Path, PathBuf, PromptLayout,
@@ -40,6 +42,7 @@ use super::{
     ultra_final_acceptance_report_with_deterministic_remedies, verification_missing_signals,
     workspace_relative_handoff_path,
 };
+use crate::planner::profiles::python_cli::failure_detail;
 
 pub(super) const FINAL_ACCEPTANCE_REPAIR_MAX_ATTEMPTS: usize = 2;
 
@@ -1324,7 +1327,7 @@ Missing paths:\n{missing}\n\n\
 Dependency failures:\n{dependencies}\n\n\
 Compile errors:\n{compile_errors}\n\n\
 Command failures:\n{command_failures}\n\n\
-Profile failures:\n{profile_failures}\n\n{artifact_diagnostics}\
+Profile failures:\n{profile_failures}\n\n{profile_behavior_detail}{artifact_diagnostics}\
 {behavioral_probe_context}\
 {restart_attachment_guidance}\
 {adherence_guidance}\
@@ -1350,6 +1353,7 @@ Final acceptance failure:\n\
         compile_errors = compile_errors,
         command_failures = command_failures,
         profile_failures = profile_failures,
+        profile_behavior_detail = failure_detail::prompt_section(root, report),
         artifact_diagnostics = artifact_diagnostics::repair_section(report),
         behavioral_probe_context = behavioral_probe_context,
         restart_attachment_guidance = restart_attachment_guidance,
@@ -1434,7 +1438,7 @@ Missing paths:\n{missing}\n\n\
 Dependency failures:\n{dependencies}\n\n\
 Compile errors:\n{compile_errors}\n\n\
 Command failures:\n{command_failures}\n\n\
-Profile failures:\n{profile_failures}\n\n{artifact_diagnostics}\
+Profile failures:\n{profile_failures}\n\n{profile_behavior_detail}{artifact_diagnostics}\
 {behavioral_probe_context}\
 {restart_attachment_guidance}\
 {adherence_guidance}\
@@ -1460,6 +1464,7 @@ Bounded repair rules:\n\
         compile_errors = compile_errors,
         command_failures = command_failures,
         profile_failures = profile_failures,
+        profile_behavior_detail = failure_detail::prompt_section(root, report),
         artifact_diagnostics = artifact_diagnostics::repair_section(report),
         behavioral_probe_context = behavioral_probe_context,
         restart_attachment_guidance = restart_attachment_guidance,
@@ -1821,6 +1826,7 @@ pub(super) fn final_acceptance_recovery_failure_evidence_base(
         capability_evidence_remedy_lines(&pending_keys)
     };
     merge_unique_strings(&mut evidence, &pending_evidence);
+    evidence.extend(root.and_then(|root| failure_detail::evidence_line(root, report)));
     evidence.extend(
         compile_error_repair_guidance(&report.compile_errors)
             .into_iter()

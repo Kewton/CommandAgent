@@ -1,0 +1,120 @@
+#![cfg(test)]
+
+use super::*;
+use serde_json::json;
+
+fn report_with_traceback_evidence(root: &Path) -> VerificationReport {
+    let evidence_dir = root.join(".commandagent/evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    std::fs::write(
+        evidence_dir.join("python-cli-behavior.json"),
+        json!({
+            "details": {
+                "first_stderr": "Traceback (most recent call last):\n  File \"src/app/main.py\", line 12, in main\n    run()\nTypeError: unsupported operand type(s) for |: 'type' and 'NoneType'"
+            },
+            "reasons": ["python_cli_behavior_probe_failed:first_exit_code:Some(1)"],
+            "status": "failed"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut report = VerificationReport::pass();
+    report.push_profile_failure(
+        "python_cli_behavior_probe_failed:first_exit_code:Some(1)".to_string(),
+    );
+    report.push_profile_failure(
+        "profile behavior evidence: .commandagent/evidence/python-cli-behavior.json".to_string(),
+    );
+    report
+}
+
+fn plan() -> UltraPlan {
+    UltraPlan {
+        goal: "Build a small CLI".to_string(),
+        profile: "python-cli".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: Vec::new(),
+    }
+}
+
+#[test]
+fn repair_prompts_and_saved_evidence_keep_the_last_traceback_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = report_with_traceback_evidence(dir.path());
+    let context = UltraRunContext::default();
+    let expected_paths = ["pyproject.toml".to_string(), "src/app/main.py".to_string()];
+    let line = "TypeError: unsupported operand type(s) for |: 'type' and 'NoneType'";
+
+    for layout in [PromptLayout::Stable, PromptLayout::Legacy] {
+        let prompt = final_acceptance_repair_prompt_with_events(
+            dir.path(),
+            layout,
+            &plan(),
+            &report,
+            &context,
+            "test_or_evidence",
+            &expected_paths,
+            &[],
+            (1, 2),
+            false,
+            false,
+            None,
+        );
+        assert!(
+            prompt.contains("Profile behavior failure detail:"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(line), "{prompt}");
+    }
+
+    let evidence = final_acceptance_recovery_failure_evidence_with_context(
+        dir.path(),
+        "python-cli",
+        "Build a small CLI",
+        &report,
+        "repair failed",
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|item| item == &format!("profile behavior failure: {line}")),
+        "{evidence:?}"
+    );
+}
+
+#[test]
+fn profile_behavior_detail_is_absent_without_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = VerificationReport::pass();
+    let context = UltraRunContext::default();
+    let prompt = final_acceptance_repair_prompt_with_events(
+        dir.path(),
+        PromptLayout::Stable,
+        &plan(),
+        &report,
+        &context,
+        "test_or_evidence",
+        &[],
+        &[],
+        (1, 2),
+        false,
+        false,
+        None,
+    );
+    assert!(
+        !prompt.contains("Profile behavior failure detail:"),
+        "{prompt}"
+    );
+    assert!(
+        final_acceptance_recovery_failure_evidence_with_context(
+            dir.path(),
+            "python-cli",
+            "Build a small CLI",
+            &report,
+            "repair failed",
+        )
+        .iter()
+        .all(|item| !item.starts_with("profile behavior failure:"))
+    );
+}
