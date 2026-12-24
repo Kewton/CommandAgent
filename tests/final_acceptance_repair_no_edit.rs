@@ -109,6 +109,7 @@ struct ScriptedClient {
     repair_prompts: Arc<Mutex<Vec<String>>>,
     pyc_root: Option<PathBuf>,
     pyc_seen: Arc<Mutex<Vec<bool>>>,
+    repair_error: Option<String>,
 }
 
 impl ScriptedClient {
@@ -126,11 +127,17 @@ impl ScriptedClient {
             repair_prompts: Arc::new(Mutex::new(Vec::new())),
             pyc_root: None,
             pyc_seen: Arc::new(Mutex::new(Vec::new())),
+            repair_error: None,
         }
     }
 
     fn with_pyc_root(mut self, root: PathBuf) -> Self {
         self.pyc_root = Some(root);
+        self
+    }
+
+    fn with_repair_error(mut self, error: &str) -> Self {
+        self.repair_error = Some(error.to_string());
         self
     }
 }
@@ -191,6 +198,9 @@ impl ChatClient for ScriptedClient {
                     .lock()
                     .unwrap()
                     .push(last.content.clone());
+            }
+            if let Some(error) = &self.repair_error {
+                return Err(anyhow::anyhow!("{error}"));
             }
             let mut replies = self.repair_replies.lock().unwrap();
             return Ok(replies
@@ -254,6 +264,7 @@ struct Flow {
     events: Vec<Value>,
     repair_prompts: Vec<String>,
     pyc_seen: Vec<bool>,
+    saved_markdown: Vec<String>,
 }
 
 impl Flow {
@@ -285,13 +296,14 @@ impl Flow {
 }
 
 fn run_flow(repair_replies: Vec<AssistantReply>) -> Flow {
-    run_flow_with(repair_replies, BROKEN_CLI, None)
+    run_flow_with(repair_replies, BROKEN_CLI, None, None)
 }
 
 fn run_flow_with(
     repair_replies: Vec<AssistantReply>,
     main_cli: &'static str,
     helper: Option<(&'static str, &'static str)>,
+    repair_error: Option<&str>,
 ) -> Flow {
     let dir = tempfile::tempdir().unwrap();
     assert!(
@@ -333,6 +345,9 @@ fn run_flow_with(
         tool_reply(vec![write_call("src/app/main.py", main_cli)]),
     )
     .with_pyc_root(dir.path().to_path_buf());
+    if let Some(error) = repair_error {
+        execution = execution.with_repair_error(error);
+    }
     let repair_prompts = execution.repair_prompts.clone();
     let pyc_seen = execution.pyc_seen.clone();
     let phase = |id: &str, prompt: &str| UltraPhase {
@@ -362,11 +377,23 @@ fn run_flow_with(
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
+    let repairs_dir = dir.path().join(".commandagent/repairs");
+    let mut saved_markdown = std::fs::read_dir(&repairs_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    saved_markdown.sort();
     Flow {
         result,
         events,
         repair_prompts: repair_prompts.lock().unwrap().clone(),
         pyc_seen: pyc_seen.lock().unwrap().clone(),
+        saved_markdown,
     }
 }
 
@@ -452,6 +479,7 @@ fn bash_fix_outside_starting_paths_costs_one_extra_reply_and_passes() {
         ],
         HELPER_CLI,
         Some(("OK = False\n", "OK = True\n")),
+        None,
     );
 
     assert!(flow.result.is_ok(), "{:?}", flow.result);
@@ -471,6 +499,30 @@ fn bash_fix_outside_starting_paths_costs_one_extra_reply_and_passes() {
         2,
         "a Bash-only helper fix outside the starting paths costs one extra model reply"
     );
+}
+
+#[test]
+fn repair_error_saves_markdown_with_last_traceback_line() {
+    let flow = run_flow_with(
+        Vec::new(),
+        BROKEN_CLI,
+        None,
+        Some("repair provider timeout"),
+    );
+
+    assert!(flow.result.is_err(), "{:?}", flow.result);
+    assert_eq!(flow.named("final_acceptance_repair_failed").len(), 1);
+    let markdown = flow
+        .saved_markdown
+        .iter()
+        .find(|markdown| markdown.contains("kind: final_acceptance_repair_failed"))
+        .expect("saved final acceptance repair failure markdown");
+    assert!(
+        markdown
+            .contains("profile behavior failure: TypeError: unsupported operand type(s) for |: "),
+        "{markdown}"
+    );
+    assert!(markdown.contains("repair provider timeout"), "{markdown}");
 }
 
 #[test]

@@ -154,6 +154,54 @@ fn prompt_and_saved_evidence_use_only_the_failing_input_traceback() {
 }
 
 #[test]
+fn repair_failure_evidence_redacts_and_bounds_the_traceback_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let evidence_dir = dir.path().join(".commandagent/evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let long = "x".repeat(900);
+    std::fs::write(
+        evidence_dir.join("python-cli-behavior.json"),
+        json!({
+            "details": {
+                "first_exit_code": 1,
+                "first_stderr": format!(
+                    "Traceback (most recent call last):\nTypeError: boom sk-live-secret {long}"
+                )
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut report = VerificationReport::pass();
+    report.push_profile_failure(
+        "python_cli_behavior_probe_failed:first_exit_code:Some(1)".to_string(),
+    );
+    report.push_profile_failure(
+        "profile behavior evidence: .commandagent/evidence/python-cli-behavior.json".to_string(),
+    );
+
+    let evidence = final_acceptance_recovery_failure_evidence_for_plan(
+        dir.path(),
+        &plan(),
+        &report,
+        "repair failed",
+    );
+    let marker = crate::sensitive_data::active_marker();
+    let line = evidence
+        .iter()
+        .find(|item| item.starts_with("profile behavior failure: "))
+        .expect("a traceback failure line");
+    assert!(line.contains(&marker), "{line}");
+    assert!(!line.contains("sk-live-secret"), "{line}");
+    assert!(!line.contains(&long), "{line}");
+    assert!(
+        line.chars().count() <= 540,
+        "bounded line too long: {}",
+        line.chars().count()
+    );
+}
+
+#[test]
 fn profile_behavior_detail_is_absent_without_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let report = VerificationReport::pass();

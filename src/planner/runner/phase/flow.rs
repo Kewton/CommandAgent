@@ -23,7 +23,6 @@ use super::{
     emit_ultra_plan_raw_output_shape, eval_events, evidence_repair_retry_mode,
     evidence_repair_zero_edit_eligible, exhaustion_reason_with_pending_contract_state,
     final_acceptance_app_behavior_failure_kind, final_acceptance_evidence_regeneration_target,
-    final_acceptance_recovery_failure_evidence,
     final_acceptance_recovery_failure_evidence_with_context, final_acceptance_recovery_reason,
     final_acceptance_recovery_repair_targets, final_acceptance_repair_expected_paths,
     final_acceptance_repair_prompt_with_events, final_acceptance_repair_signals,
@@ -48,9 +47,10 @@ use super::{
 #[allow(unused_imports, reason = "names used by test modules")]
 use super::{
     Path, PathBuf, StepPlan, capability_evidence_remedy_lines,
-    generate_step_plan_with_ui_for_phase, render_ultra_plan, resolve_plan_file_path,
-    restart_hook_attachment_guidance,
+    final_acceptance_recovery_failure_evidence, generate_step_plan_with_ui_for_phase,
+    render_ultra_plan, resolve_plan_file_path, restart_hook_attachment_guidance,
 };
+use crate::planner::runner::final_acceptance::final_acceptance_recovery_failure_evidence_for_plan;
 
 #[path = "../../ultra_plan_flow/before_phase.rs"]
 mod before_phase;
@@ -1154,9 +1154,9 @@ pub fn run_ultra_plan_with_ui(
                     let repair_targets =
                         final_acceptance_recovery_repair_targets(&acceptance_report, repair_target);
                     let missing_signals = verification_missing_signals(&acceptance_report);
-                    let failure_evidence = final_acceptance_recovery_failure_evidence(
-                        &plan.profile,
-                        &plan.goal,
+                    let failure_evidence = final_acceptance_recovery_failure_evidence_for_plan(
+                        &config.workspace_root,
+                        plan,
                         &acceptance_report,
                         &err_text,
                     );
