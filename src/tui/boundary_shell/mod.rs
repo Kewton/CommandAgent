@@ -1858,6 +1858,7 @@ mod tests {
             .unwrap();
         let result = second_shell
             .dispatch_directive(&continuation, || {
+                std::fs::write(dir.path().join("notes.txt"), "changed\n").unwrap();
                 crate::eval_events::emit(
                     Some(&events),
                     json!({
@@ -1900,6 +1901,56 @@ mod tests {
     }
 
     #[test]
+    fn gate_three_unchanged_follow_up_dispatch_fails() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let (mut shell, identity) = gate_three_shell(dir.path(), &events);
+        let directive = shell
+            .begin_directive("README.md を更新", "run-001", 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(dir.path(), &events, &identity, &directive)
+            .unwrap();
+        let error = shell
+            .dispatch_directive(&continuation, || {
+                crate::eval_events::emit(
+                    Some(&events),
+                    json!({
+                        "event": "tui_command_stop",
+                        "ok": true,
+                        "status": "completed",
+                        "assurance_level": "full",
+                        "final_acceptance_status": "full_success",
+                        "effective_profile": "ingest",
+                        "profile": "ingest",
+                    }),
+                );
+                Ok("modified".to_string())
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                crate::tui::boundary_shell::directive::follow_up_scope::FOLLOW_UP_NO_CHANGE_REASON
+            ),
+            "{error:#}"
+        );
+        let text = std::fs::read_to_string(&events).unwrap();
+        let verdict = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .rfind(|event| event["event"] == "follow_up_host_verdict")
+            .expect("host verdict");
+        assert_eq!(verdict["ok"], false);
+        assert_eq!(
+            verdict["stop_reason"],
+            crate::tui::boundary_shell::directive::follow_up_scope::FOLLOW_UP_NO_CHANGE_REASON
+        );
+    }
+
+    #[test]
     fn gate_three_fake_result_after_executed_round_is_excluded_from_history() {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
@@ -1915,6 +1966,7 @@ mod tests {
             .unwrap();
         shell
             .dispatch_directive(&continuation, || {
+                std::fs::write(dir.path().join("notes.txt"), "changed\n").unwrap();
                 crate::eval_events::emit(
                     Some(&events),
                     json!({
@@ -2182,6 +2234,7 @@ mod tests {
                 let mut turn = crate::eval_events::provider_turn::ExecutionTelemetry::new(Some(
                     closure_events.as_path(),
                 ));
+                std::fs::write(dir.path().join("notes.txt"), "changed\n").unwrap();
                 crate::eval_events::emit(
                     Some(&closure_events),
                     json!({

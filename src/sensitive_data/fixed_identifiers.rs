@@ -367,6 +367,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "fixture",
     "follow_up_child_outcome",
     "follow_up_host_verdict",
+    "follow_up_start_snapshot_unavailable",
     "foreign_toolchain_detected",
     "full",
     "function",

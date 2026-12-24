@@ -10,8 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::directive::follow_up_scope::{
-    FollowUpScope, PinnedContractChecks, capture_baseline, carry_baseline, continuing_follow_up,
-    load_baseline, read_follow_up_events, state_root_from_directive_path,
+    FollowUpPermission, FollowUpScope, PinnedContractChecks, capture_baseline, carry_baseline,
+    continuing_follow_up, load_baseline, read_follow_up_events, state_root_from_directive_path,
 };
 use super::directive::{
     DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective, render,
@@ -480,9 +480,16 @@ pub fn prepare_modification_continuation(
     let scope = baseline.scope.clone();
     let scope_guidance = scope.phase_guidance();
     let rendered_directive = render(directive, DEFAULT_MAX_RENDERED_BYTES)?;
+    let limited_scope_instruction = match scope.permission {
+        FollowUpPermission::OnlyTheseFiles => {
+            "Do not plan steps that create or change files other than the files you may change.\n"
+        }
+        FollowUpPermission::AnyFile => "",
+    };
     let mut prompt = format!(
         "Apply the confirmed post-full modification in the existing workspace, starting from the deliverables it already holds. Preserve every frozen contract check.\n\
-{scope_guidance}\n\
+The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations that the confirmed request does not ask for. Plan the change the confirmed request asks for.\n\
+{limited_scope_instruction}{scope_guidance}\n\
 The follow-up request is the confirmed human directive below. Start from the existing files; do not recreate the project. A step that rewrites an existing file must be needed by the confirmed request; leave every file outside the confirmed targets unchanged.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",
@@ -497,7 +504,8 @@ Frozen checks: {}",
     prompt.push_str(&rendered_directive);
     let confirmation_prompt = format!(
         "Re-run the frozen contract checks in the existing workspace and repair only regressions. Preserve every frozen contract check.\n\
-{scope_guidance}\n\
+The host re-runs the registered checks after this phase. Do not create check files or substitute tests. If nothing fails, no edit is needed. Only fix real regressions and restore out-of-scope changes.\n\
+{limited_scope_instruction}{scope_guidance}\n\
 If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The list may be truncated. If you changed other out-of-target files, restore them too. The host does not restore files for you.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",
@@ -527,12 +535,14 @@ directive_round: {}\n\
 directive_hash: {}\n\
 directive_target_run_id: {}\n\
 regression_freeze_hash: {}\n\
-regression_check_ids: {}\n",
+regression_check_ids: {}\n\
+{}: \"1\"\n",
         directive.artifact().round,
         crate::planner::ultra_plan::quote_yaml_string(directive.hash()),
         crate::planner::ultra_plan::quote_yaml_string(&directive.artifact().target_run_id),
         crate::planner::ultra_plan::quote_yaml_string(freeze.hash()),
-        crate::planner::ultra_plan::quote_yaml_string(&freeze.artifact.check_ids.join(",")),
+        crate::planner::ultra_plan::quote_yaml_string(&freeze.artifact().check_ids.join(",")),
+        crate::planner::ultra_plan::CONFIRMED_CONTINUATION_HEADER,
     );
     rendered.push_str(&crate::planner::ultra_plan::render_ultra_plan(&plan));
     let directory = crate::runtime_paths::plans_dir(workspace);

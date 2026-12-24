@@ -777,39 +777,55 @@ fn workspace_change_after_pinned_checks_is_not_success() {
     assert!(!sheet.full);
 }
 
-#[test]
-fn host_checks_that_create_generated_output_show_no_difference() {
+fn generated_output_follow_up(change: bool) -> (tempfile::TempDir, anyhow::Result<String>) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root = temp.path().to_path_buf();
     let events = root.join("events.jsonl");
-    let (mut shell, identity) = gate_three_shell(root, &events);
+    let (mut shell, identity) = gate_three_shell(&root, &events);
     std::fs::write(
         root.join("test_sample.py"),
         "def test_sample():\n    assert 1 + 1 == 2\n",
     )
     .unwrap();
-    write_contract(root, &["test_sample.py"], "python3 -m pytest -q", None);
+    write_contract(&root, &["test_sample.py"], "python3 -m pytest -q", None);
     let directive = shell
         .begin_directive("test_sample.py を確かめる", "run-001", 1)
         .unwrap()
         .clone();
     shell.confirm_directive(directive.hash()).unwrap();
     let continuation = shell
-        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .prepare_confirmed_continuation(&root, &events, &identity, &directive)
         .unwrap();
+    let closure_root = root.clone();
     let closure_events = events.clone();
-    let output = shell
-        .dispatch_directive(&continuation, || {
-            emit_full_follow_up_stop(&closure_events);
-            Ok("modified".to_string())
-        })
-        .unwrap();
+    let result = shell.dispatch_directive(&continuation, || {
+        if change {
+            std::fs::write(
+                closure_root.join("test_sample.py"),
+                "def test_sample():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
+            )
+            .unwrap();
+        }
+        emit_full_follow_up_stop(&closure_events);
+        Ok("modified".to_string())
+    });
+    (temp, result)
+}
+
+#[test]
+fn host_checks_that_create_generated_output_show_no_difference() {
+    let (temp, result) = generated_output_follow_up(true);
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let output = result.unwrap();
     assert_eq!(output, "modified");
     let recorded = event_lines(&events);
     let verdict = event_position(&recorded, "follow_up_host_verdict");
     assert_eq!(recorded[verdict]["ok"], Value::Bool(true), "{recorded:?}");
-    assert_eq!(recorded[verdict]["changed_file_count"], 0);
-    assert_eq!(recorded[verdict]["changed_files"], json!([]));
+    assert_eq!(
+        recorded[verdict]["changed_files"],
+        json!(["test_sample.py"])
+    );
     let excluded = recorded[verdict]["excluded_locations"].as_array().unwrap();
     assert!(
         excluded.iter().any(|value| value == ".pytest_cache")
@@ -830,6 +846,41 @@ fn host_checks_that_create_generated_output_show_no_difference() {
             .excluded_locations
             .iter()
             .any(|value| { value == ".pytest_cache" || value == "__pycache__" })
+    );
+}
+
+#[test]
+fn host_checks_that_create_generated_output_only_are_not_passed() {
+    let (temp, result) = generated_output_follow_up(false);
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    assert!(result.is_err(), "unchanged follow-up must not pass");
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(false), "{recorded:?}");
+    assert_eq!(recorded[verdict]["changed_file_count"], 0);
+    assert_eq!(recorded[verdict]["changed_files"], json!([]));
+    assert_eq!(
+        recorded[verdict]["stop_reason"],
+        json!(
+            commandagent::tui::boundary_shell::directive::follow_up_scope::FOLLOW_UP_NO_CHANGE_REASON
+        ),
+        "{recorded:?}"
+    );
+    let excluded = recorded[verdict]["excluded_locations"].as_array().unwrap();
+    assert!(
+        excluded.iter().any(|value| value == ".pytest_cache")
+            || excluded.iter().any(|value| value == "__pycache__"),
+        "{recorded:?}"
+    );
+    let projection =
+        commandagent::tui::boundary_shell::directive::follow_up_scope::project_follow_up_from_path(
+            Some(&events),
+        )
+        .unwrap();
+    assert_eq!(
+        projection.state,
+        commandagent::tui::boundary_shell::directive::follow_up_scope::FollowUpVerdictState::Failed
     );
 }
 
@@ -971,8 +1022,40 @@ fn only_these_files_marks_out_of_target_changes_and_reports_thirty_paths() {
         &["N1".to_string()],
         SnapshotLimits::default(),
     );
-    assert!(restored.passed, "{}", restored.error_message);
+    assert!(!restored.passed);
+    assert_eq!(
+        restored.stop_reason,
+        commandagent::tui::boundary_shell::directive::follow_up_scope::FOLLOW_UP_NO_TARGET_CHANGE_REASON
+    );
+    assert_eq!(
+        restored.error_message,
+        commandagent::tui::boundary_shell::directive::follow_up_scope::FOLLOW_UP_NO_TARGET_CHANGE_REASON
+    );
     assert!(restored.diff.out_of_target_files.is_empty());
+
+    std::fs::write(root.join("README.md"), "after\n").unwrap();
+    let changed = evaluate_host_verdict(
+        root,
+        &baseline,
+        &pinned,
+        HostChildOutcome {
+            ok: true,
+            output: Some("modified".to_string()),
+            error: None,
+            stop_reason: None,
+            verification: Ok(()),
+        },
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(changed.passed, "{}", changed.error_message);
+    assert!(changed.diff.out_of_target_files.is_empty());
+    assert!(
+        changed
+            .diff
+            .changed_files
+            .contains(&"README.md".to_string())
+    );
     assert_eq!(scope.permission, FollowUpPermission::OnlyTheseFiles);
 }
 

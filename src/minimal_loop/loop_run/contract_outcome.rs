@@ -4,6 +4,9 @@
 //! that only it can touch.
 use super::*;
 
+#[path = "contract_stop_outcome.rs"]
+mod contract_stop_outcome;
+
 /// Where the contract was verified; it carries what differs between sites.
 pub(super) enum ContractSite {
     /// Text-only reply: the reply text is the final text and is popped on repair.
@@ -22,6 +25,7 @@ pub(super) struct ContractStop {
 pub(super) struct ContractRepair {
     pub(super) pop_reply: bool,
     feedback: VerifyFailureFeedback,
+    defer_only: bool,
 }
 
 pub(super) enum ContractTransition {
@@ -36,33 +40,48 @@ pub(super) fn map_contract_outcome(
     verify_attempts: usize,
 ) -> ContractTransition {
     let pop_reply = matches!(site, ContractSite::AssistantFinal { .. });
+    let defer_after_tool = matches!(site, ContractSite::AfterToolBatch)
+        && crate::planner::ultra_plan::follow_up_continuation::session_step_defers_early_ends();
     match outcome {
-        ContractVerificationOutcome::Satisfied => ContractTransition::Stop(ContractStop {
-            final_text: match site {
-                ContractSite::AssistantFinal { reply_text } => reply_text,
-                ContractSite::AfterToolBatch => {
-                    format!(
-                        "completion contract satisfied: {}",
-                        required_paths.join(", ")
-                    )
-                }
-            },
-            stop_reason: RunStopReason::CompletionContractSatisfied,
-            observation: ContractObservation::default(),
-            satisfied_event: Some(json!({
-                "event": "loop_stop",
-                "reason": "completion_contract_satisfied",
-                "required_paths": required_paths,
-                "verify_attempts": verify_attempts,
-            })),
-        }),
+        ContractVerificationOutcome::Satisfied => {
+            if defer_after_tool {
+                return ContractTransition::Repair(
+                    contract_stop_outcome::defer_final_answer_repair(),
+                );
+            }
+            ContractTransition::Stop(ContractStop {
+                final_text: match site {
+                    ContractSite::AssistantFinal { reply_text } => reply_text,
+                    ContractSite::AfterToolBatch => {
+                        format!(
+                            "completion contract satisfied: {}",
+                            required_paths.join(", ")
+                        )
+                    }
+                },
+                stop_reason: RunStopReason::CompletionContractSatisfied,
+                observation: ContractObservation::default(),
+                satisfied_event: Some(json!({
+                    "event": "loop_stop",
+                    "reason": "completion_contract_satisfied",
+                    "required_paths": required_paths,
+                    "verify_attempts": verify_attempts,
+                })),
+            })
+        }
         ContractVerificationOutcome::NeedsRepair(feedback) => {
             ContractTransition::Repair(ContractRepair {
                 pop_reply,
                 feedback,
+                defer_only: false,
             })
         }
         ContractVerificationOutcome::ObservationIncomplete(observation) => {
+            if defer_after_tool {
+                return ContractTransition::Repair(
+                    contract_stop_outcome::defer_final_answer_repair(),
+                );
+            }
             ContractTransition::Stop(ContractStop {
                 final_text: match site {
                     ContractSite::AssistantFinal { reply_text } => reply_text,
@@ -79,42 +98,15 @@ pub(super) fn map_contract_outcome(
     }
 }
 
-impl ContractStop {
-    pub(super) fn emit(&self, eval_events_path: Option<&Path>) {
-        if let Some(event) = &self.satisfied_event {
-            eval_events::emit(eval_events_path, event.clone());
-        }
-    }
-
-    pub(super) fn into_outcome(
-        self,
-        changed_paths: Vec<String>,
-        iterations: usize,
-        tool_calls: usize,
-        verify_attempts: usize,
-        last_blocking_reason: Option<String>,
-        last_provider_error: Option<String>,
-    ) -> RunSessionOutcome {
-        RunSessionOutcome {
-            final_text: self.final_text,
-            stop_reason: self.stop_reason,
-            changed_paths,
-            iterations,
-            tool_calls,
-            missing_required_paths: self.observation.missing_paths,
-            missing_capabilities: self.observation.missing_capabilities,
-            missing_evidence: self.observation.missing_evidence,
-            missing_obligations: self.observation.missing_obligations,
-            verify_attempts,
-            last_blocking_reason,
-            last_provider_error,
-        }
-    }
-}
-
 impl ContractRepair {
     /// Records the failure in the repair state and returns the feedback text.
+    /// A defer-only repair clears the stale repair record and keeps the loop
+    /// going; the final answer re-runs the checks.
     pub(super) fn apply(self, state: &mut VerifyRepairState, changed_paths: &[String]) -> String {
+        if self.defer_only {
+            *state = VerifyRepairState::default();
+            return self.feedback.feedback;
+        }
         state.pending_error_context = self.feedback.error_context.clone();
         state.pending_signature = Some(self.feedback.signature);
         state.pending_target = Some(self.feedback.target);

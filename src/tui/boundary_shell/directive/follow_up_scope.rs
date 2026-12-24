@@ -62,6 +62,12 @@ fn map_is_empty(map: &BTreeMap<String, String>) -> bool {
 
 pub const ACCEPTANCE_SNAPSHOT_MISMATCH_REASON: &str =
     "could not confirm. Make another follow-up request.";
+/// Issue #1561: a named-file follow-up that changed no named file is not complete.
+pub const FOLLOW_UP_NO_TARGET_CHANGE_REASON: &str =
+    "No named file changed; the follow-up is not complete.";
+/// Issue #1561: an any-file follow-up that changed nothing is not complete.
+pub const FOLLOW_UP_NO_CHANGE_REASON: &str =
+    "Nothing changed in the work folder; the follow-up is not complete.";
 const ACCEPTANCE_SNAPSHOT_SCHEMA_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,13 +364,23 @@ fn evaluate_host_verdict_inner(
     }
     let acceptance_mismatch = check_failure.as_deref() == Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
     let scope_ok = comparison_error.is_none() && diff.out_of_target_files.is_empty();
-    let passed = child_ok
+    let existing_passed = child_ok
         && child_verification_ok
         && comparison_error.is_none()
         && scope_ok
         && confirmed
         && check_failure.is_none()
         && !inspection_incomplete;
+    let no_change_sentence = match baseline.scope.permission {
+        FollowUpPermission::OnlyTheseFiles => FOLLOW_UP_NO_TARGET_CHANGE_REASON,
+        FollowUpPermission::AnyFile => FOLLOW_UP_NO_CHANGE_REASON,
+    };
+    let change_failure = if existing_passed && diff.changed_files.is_empty() {
+        Some(no_change_sentence)
+    } else {
+        None
+    };
+    let passed = existing_passed && change_failure.is_none();
     let base_error = comparison_error
         .clone()
         .or_else(|| {
@@ -389,6 +405,8 @@ fn evaluate_host_verdict_inner(
         }
     } else if let Some(base) = base_error {
         append_changed_files(&base, &diff)
+    } else if let Some(reason) = change_failure {
+        reason.to_string()
     } else {
         append_changed_files("follow-up host verdict failed", &diff)
     };
@@ -398,11 +416,30 @@ fn evaluate_host_verdict_inner(
         ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()
     } else if let Some(error) = comparison_error.as_deref() {
         append_changed_files(error, &diff)
+    } else if let Some(reason) = change_failure {
+        reason.to_string()
     } else if let Some(reason) = child_stop_reason {
         compose_child_stop_reason(reason, &diff)
     } else {
         error_message.clone()
     };
+    let append_no_change = !child_ok
+        && comparison_error.is_none()
+        && !inspection_incomplete
+        && diff.changed_files.is_empty();
+    let with_no_change = |text: String| {
+        if append_no_change && !text.contains(no_change_sentence) {
+            if text.is_empty() {
+                no_change_sentence.to_string()
+            } else {
+                format!("{text}; {no_change_sentence}")
+            }
+        } else {
+            text
+        }
+    };
+    let error_message = with_no_change(error_message);
+    let stop_reason = with_no_change(stop_reason);
     let confirmation_source = if pinned.contract_absent
         && pinned.contract.is_none()
         && pinned.pin_error.is_none()
@@ -2083,14 +2120,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn contract_absent_stand_in_names_the_child_acceptance_source() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    fn contract_absent_stand_in_verdict(root: &Path, change: bool) -> HostVerdict {
+        let state = tempfile::tempdir().unwrap();
         let baseline = capture_baseline(
             root,
-            &root.join("state"),
+            state.path(),
             &format!("sha256:{}", "a".repeat(64)),
             1,
             "run-001",
@@ -2098,12 +2132,15 @@ mod tests {
             None,
         )
         .unwrap();
+        if change {
+            std::fs::write(root.join("README.md"), "changed\n").unwrap();
+        }
         let pinned = PinnedContractChecks {
             contract_absent: true,
             deliverables: vec!["README.md".to_string()],
             ..PinnedContractChecks::default()
         };
-        let verdict = evaluate_host_verdict(
+        evaluate_host_verdict(
             root,
             &baseline,
             &pinned,
@@ -2116,7 +2153,15 @@ mod tests {
             },
             &["N1".to_string()],
             SnapshotLimits::default(),
-        );
+        )
+    }
+
+    #[test]
+    fn contract_absent_stand_in_names_the_child_acceptance_source() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let verdict = contract_absent_stand_in_verdict(root, true);
         assert!(verdict.passed, "{}", verdict.stop_reason);
         assert_eq!(
             verdict.confirmation_source.as_deref(),
@@ -2128,6 +2173,17 @@ mod tests {
                 .iter()
                 .any(|item| { item.id == "child_last_acceptance" && item.result == "passed" })
         );
+    }
+
+    #[test]
+    fn contract_absent_stand_in_unchanged_is_not_passed() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let verdict = contract_absent_stand_in_verdict(root, false);
+        assert!(!verdict.passed);
+        assert_eq!(verdict.stop_reason, FOLLOW_UP_NO_CHANGE_REASON);
+        assert_eq!(verdict.error_message, FOLLOW_UP_NO_CHANGE_REASON);
     }
 
     #[test]
@@ -2219,11 +2275,9 @@ mod tests {
             None,
             Some(&snapshot),
         );
-        assert!(unchanged.passed, "{}", unchanged.stop_reason);
-        assert_eq!(
-            unchanged.confirmation_source.as_deref(),
-            Some("confirmed by the child's last acceptance")
-        );
+        assert!(!unchanged.passed);
+        assert_eq!(unchanged.stop_reason, FOLLOW_UP_NO_CHANGE_REASON);
+        assert_eq!(unchanged.error_message, FOLLOW_UP_NO_CHANGE_REASON);
 
         std::fs::write(root.join("README.md"), "changed\n").unwrap();
         let changed = evaluate_host_verdict_with_capture(
@@ -2250,6 +2304,64 @@ mod tests {
                 .check_results
                 .iter()
                 .any(|item| { item.id == "child_last_acceptance" && item.result == "not run" })
+        );
+    }
+
+    #[test]
+    fn contract_absent_pinned_acceptance_accepts_the_follow_up_change() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let hash = format!("sha256:{}", "c".repeat(64));
+        let baseline = capture_baseline(
+            root,
+            state.path(),
+            &hash,
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        std::fs::write(root.join("README.md"), "changed\n").unwrap();
+        let pinned = PinnedContractChecks {
+            contract_absent: true,
+            deliverables: vec!["README.md".to_string()],
+            ..PinnedContractChecks::default()
+        };
+        let limits = SnapshotLimits::default();
+        let accepted = capture_against_baseline(root, &baseline, limits).unwrap();
+        persist_acceptance_snapshot(state.path(), &hash, 1, "run-001", &accepted.entries).unwrap();
+        let snapshot = load_acceptance_snapshot(state.path(), &hash, 1, "run-001")
+            .unwrap()
+            .unwrap();
+        let changed = evaluate_host_verdict_with_capture(
+            root,
+            &baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: true,
+                output: Some("done".to_string()),
+                error: None,
+                stop_reason: None,
+                verification: Ok(()),
+            },
+            &["N1".to_string()],
+            limits,
+            None,
+            Some(&snapshot),
+        );
+        assert!(changed.passed, "{}", changed.stop_reason);
+        assert_eq!(
+            changed.confirmation_source.as_deref(),
+            Some("confirmed by the child's last acceptance")
+        );
+        assert!(
+            changed
+                .check_results
+                .iter()
+                .any(|item| { item.id == "child_last_acceptance" && item.result == "passed" })
         );
     }
 
@@ -2565,11 +2677,9 @@ mod tests {
             SnapshotLimits::default(),
         )
         .unwrap();
-        assert!(unchanged.passed, "{}", unchanged.stop_reason);
-        assert_eq!(
-            unchanged.confirmation_source.as_deref(),
-            Some("confirmed by the child's last acceptance")
-        );
+        assert!(!unchanged.passed);
+        assert_eq!(unchanged.stop_reason, FOLLOW_UP_NO_CHANGE_REASON);
+        assert_eq!(unchanged.error_message, FOLLOW_UP_NO_CHANGE_REASON);
 
         let changed_workspace = tempfile::tempdir().unwrap();
         let changed_state = tempfile::tempdir().unwrap();
@@ -2585,6 +2695,7 @@ mod tests {
             false,
         );
         let baseline = load_baseline(changed_state.path(), &changed_hash).unwrap();
+        std::fs::write(changed_workspace.path().join("README.md"), "changed\n").unwrap();
         let captured = capture_against_baseline(
             changed_workspace.path(),
             &baseline,
@@ -2599,16 +2710,57 @@ mod tests {
             &captured.entries,
         )
         .unwrap();
-        std::fs::write(changed_workspace.path().join("README.md"), "changed\n").unwrap();
         let records = load_check_again_records(
             changed_state.path(),
             changed_workspace.path(),
             &changed_events,
         )
         .unwrap();
-        let changed = run_check_again(
+        let passed = run_check_again(
             changed_workspace.path(),
             &changed_events,
+            &records,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        assert!(passed.passed, "{}", passed.stop_reason);
+        assert_eq!(
+            passed.confirmation_source.as_deref(),
+            Some("confirmed by the child's last acceptance")
+        );
+
+        let later_workspace = tempfile::tempdir().unwrap();
+        let later_state = tempfile::tempdir().unwrap();
+        let later_events = later_state.path().join("events.jsonl");
+        let later_hash = format!("sha256:{}", "6".repeat(64));
+        contract_free_check_again_fixture(
+            later_workspace.path(),
+            later_state.path(),
+            &later_events,
+            &later_hash,
+            true,
+            "data",
+            false,
+        );
+        let baseline = load_baseline(later_state.path(), &later_hash).unwrap();
+        let captured =
+            capture_against_baseline(later_workspace.path(), &baseline, SnapshotLimits::default())
+                .unwrap();
+        persist_acceptance_snapshot(
+            later_state.path(),
+            &later_hash,
+            1,
+            "run-001",
+            &captured.entries,
+        )
+        .unwrap();
+        std::fs::write(later_workspace.path().join("README.md"), "changed\n").unwrap();
+        let records =
+            load_check_again_records(later_state.path(), later_workspace.path(), &later_events)
+                .unwrap();
+        let changed = run_check_again(
+            later_workspace.path(),
+            &later_events,
             &records,
             SnapshotLimits::default(),
         )

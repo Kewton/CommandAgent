@@ -27,6 +27,7 @@ use crate::planner::lint::lint_template_contract;
 use crate::planner::python_cli_plan_synthesis::{
     SHAPING_OWNER_LOSS_CATEGORY, append_profile_contract, push_shaping_owner_loss,
 };
+use crate::planner::ultra_plan::follow_up_continuation;
 use crate::planner::verify_phase_admission::append_phase_verify_refusals;
 
 pub(super) const STEP_TURN_MAX_ITERATIONS: usize = 8;
@@ -1954,21 +1955,6 @@ pub(super) fn fallback_step_plan_for_setup_phase(goal: &str, config: &Config) ->
         .then_some(plan)
 }
 
-pub(super) fn phase_id_and_task_text(goal: &str) -> Option<String> {
-    let mut out = Vec::new();
-    for line in goal.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("Phase id:") || trimmed.starts_with("Phase task:") {
-            out.push(trimmed.to_string());
-        }
-    }
-    (!out.is_empty()).then(|| out.join("\n"))
-}
-
-pub(super) fn compact_single_line(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 pub(super) fn emit_ultra_plan_raw_output_shape(
     config: &Config,
     provider: &str,
@@ -2296,12 +2282,7 @@ pub(super) fn schema_retry_issue_hints(error: &str) -> Vec<&'static str> {
 }
 
 pub(super) fn build_empty_step_plan_compact_prompt(goal: &str, attempt: usize) -> String {
-    let minimal_context = phase_id_and_task_text(goal).unwrap_or_else(|| {
-        compact_single_line(goal)
-            .chars()
-            .take(600)
-            .collect::<String>()
-    });
+    let minimal_context = follow_up_continuation::compact_retry_minimal_context(goal);
     format!(
         "Compact StepPlan recovery after empty planner output on attempt {attempt}/3.\n\
 Do not use prior chat history. Return only one JSON object and no markdown fences.\n\n\

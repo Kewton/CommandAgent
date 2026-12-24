@@ -4599,7 +4599,7 @@ setup() {{\n\
   printf '%s\\n' '{{\"event\":\"plan_final_contract\",\"completion_contract_path\":\".commandagent/test-contract.json\",\"required_final_artifacts\":[],\"completion_contract_generated\":true}}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n\
 }}\n\
 case \" $* \" in\n\
-  *\" --run-ultra-plan \"*) sleep 1; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+  *\" --run-ultra-plan \"*) sleep 1; mkdir -p cli; printf '%s\\n' 'print(\"updated\")' > cli/main.py; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
   *\" --ultra-plan-run \"*) sleep 1; setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
   *) setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
 esac\n"
@@ -5507,13 +5507,24 @@ fn check_again_api_failure_success_lock_release_and_verdict_record() {
     assert_eq!(lease.json()["status"], "idle");
 
     std::fs::remove_file(execution.join("other.txt")).unwrap();
+    let unchanged = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    assert_eq!(unchanged.json()["state"], "failed", "{}", unchanged.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
+
+    std::fs::write(execution.join("README.md"), "updated\n").unwrap();
     let passed = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/check-again"),
         Some(&serde_json::json!({})),
     );
     assert_eq!(passed.status, 200, "{}", passed.body);
-    assert_eq!(passed.json()["state"], "passed");
+    assert_eq!(passed.json()["state"], "passed", "{}", passed.body);
     let events =
         std::fs::read_to_string(runs_dir(&workspace).join(&id).join("events.jsonl")).unwrap();
     assert!(events.contains("\"event\":\"follow_up_host_verdict\""));
