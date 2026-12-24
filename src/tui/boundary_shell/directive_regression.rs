@@ -488,7 +488,7 @@ pub fn prepare_modification_continuation(
     };
     let mut prompt = format!(
         "Apply the confirmed post-full modification in the existing workspace, starting from the deliverables it already holds. Preserve every frozen contract check.\n\
-The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations. Plan the edit the confirmed request asks for, in the existing files.\n\
+The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations that the confirmed request does not ask for. Plan the change the confirmed request asks for.\n\
 {limited_scope_instruction}{scope_guidance}\n\
 The follow-up request is the confirmed human directive below. Start from the existing files; do not recreate the project. A step that rewrites an existing file must be needed by the confirmed request; leave every file outside the confirmed targets unchanged.\n\
 Regression freeze: {}\n\

@@ -826,7 +826,7 @@ fn both_phase_instructions_carry_host_check_and_limited_scope_sentences() {
         }
         assert!(
             first.contains(
-                "The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations. Plan the edit the confirmed request asks for, in the existing files."
+                "The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations that the confirmed request does not ask for. Plan the change the confirmed request asks for."
             ),
             "{first}"
         );
