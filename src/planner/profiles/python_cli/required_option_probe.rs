@@ -12,7 +12,7 @@
 //! not affect the input, subcommands (`{add,list}`) treated as choices,
 //! required mutually exclusive groups that are reported partial, and a CLI
 //! that writes `X.txt` from `--output X` leaving that file (not cleaned, by
-//! design). Two pre-existing limits stay: in the legacy `--pattern` entry a
+//! design). Two known limits: in the legacy `--pattern` entry a
 //! positional file declared inside `add_argument_group` (not listed under
 //! `positional arguments:`) is not passed, so the run reports partial (not
 //! checked) even if the CLI ignores `--pattern`; and a parenthesized word
