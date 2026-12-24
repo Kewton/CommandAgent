@@ -1,0 +1,55 @@
+case_id = "issue1538-follow-up-contract"
+source = "Issue #1538: follow-up directive contract covering permission targets, confirmation bodies, host verdict states, check-again behavior, and after-restart recovery copy path."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/follow-up-contract.json = [
+  "\"id\": \"only_these_files\"",
+  "\"targets_required\": true",
+  "\"id\": \"any_file\"",
+  "\"targets\": []",
+  "\"gate_4\": \"{}\"",
+  "\"stale\": \"412 trial_confirmation_stale clears the receipt\"",
+  "\"verdict_pending\"",
+  "\"passed\"",
+  "\"failed\"",
+  "\"changed_files\"",
+  "\"out_of_target_files\"",
+  "\"excluded_locations\"",
+  "\"check_results\"",
+  "\"confirmation_source\"",
+  "\"failed_child\": \"never reports success\"",
+  "\"body\": \"{}\"",
+  "\"single_button\": true",
+  "\"passing\": \"reloads the session so result and title match\"",
+  "\"failed\": \"records an explicit failed verdict\"",
+  "\"no_end_record\": \"RecoveryRequired and 409 trial_workspace_recovery_required\"",
+  "\"copy_to_new_trial\": \"copy artifacts excluding .commandagent/ and .anvil/ into recovered-<id>\""
+]
+
+[fixture_ordered]
+fixtures/follow-up-contract.json = [
+  "\"states\": [",
+  "\"verdict_pending\"",
+  "\"passed\"",
+  "\"failed\""
+]
