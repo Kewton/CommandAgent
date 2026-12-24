@@ -84,6 +84,76 @@ fn repair_prompts_and_saved_evidence_keep_the_last_traceback_line() {
 }
 
 #[test]
+fn prompt_and_saved_evidence_use_only_the_failing_input_traceback() {
+    let dir = tempfile::tempdir().unwrap();
+    let evidence_dir = dir.path().join(".commandagent/evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    std::fs::write(
+        evidence_dir.join("python-cli-behavior.json"),
+        json!({
+            "details": {
+                "first_exit_code": 0,
+                "first_stderr": "Warning: input one printed a deprecation notice\n",
+                "second_exit_code": 1,
+                "second_stderr": "Traceback (most recent call last):\n  File \"src/app/main.py\", line 7\n    run()\nTypeError: second input failed"
+            },
+            "reasons": ["python_cli_behavior_probe_failed:second_exit_code:Some(1)"],
+            "status": "failed"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut report = VerificationReport::pass();
+    report.push_profile_failure(
+        "python_cli_behavior_probe_failed:second_exit_code:Some(1)".to_string(),
+    );
+    report.push_profile_failure(
+        "profile behavior evidence: .commandagent/evidence/python-cli-behavior.json".to_string(),
+    );
+
+    for layout in [PromptLayout::Stable, PromptLayout::Legacy] {
+        let prompt = final_acceptance_repair_prompt_with_events(
+            dir.path(),
+            layout,
+            &plan(),
+            &report,
+            &UltraRunContext::default(),
+            "test_or_evidence",
+            &[],
+            &[],
+            (1, 2),
+            false,
+            false,
+            None,
+        );
+        assert!(
+            prompt.contains("TypeError: second input failed"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("deprecation notice"), "{prompt}");
+    }
+    let evidence = final_acceptance_recovery_failure_evidence_with_context(
+        dir.path(),
+        "python-cli",
+        "Build a small CLI",
+        &report,
+        "repair failed",
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|line| line == "profile behavior failure: TypeError: second input failed"),
+        "{evidence:?}"
+    );
+    assert!(
+        evidence
+            .iter()
+            .all(|line| !line.contains("deprecation notice")),
+        "{evidence:?}"
+    );
+}
+
+#[test]
 fn profile_behavior_detail_is_absent_without_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let report = VerificationReport::pass();

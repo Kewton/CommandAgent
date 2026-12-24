@@ -381,18 +381,45 @@ fn plan_steps_keep_the_shared_action_vocabulary() {
 #[derive(Clone)]
 struct Scripted {
     replies: Arc<Mutex<Vec<AssistantReply>>>,
+    pyc_probe: Option<(std::path::PathBuf, Arc<Mutex<Vec<bool>>>)>,
 }
 
 impl Scripted {
     fn new(replies: Vec<AssistantReply>) -> Self {
         Self {
             replies: Arc::new(Mutex::new(replies)),
+            pyc_probe: None,
         }
+    }
+
+    fn observing_pyc(mut self, root: &Path) -> (Self, Arc<Mutex<Vec<bool>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        self.pyc_probe = Some((root.to_path_buf(), seen.clone()));
+        (self, seen)
     }
 
     fn remaining(&self) -> usize {
         self.replies.lock().unwrap().len()
     }
+}
+
+fn compiled_pyc_files(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "pyc") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root.join("src"), &mut out);
+    out
 }
 
 impl ChatClient for Scripted {
@@ -415,6 +442,11 @@ impl ChatClient for Scripted {
         _tools: &[ToolSpec],
         _native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        if let Some((root, seen)) = &self.pyc_probe {
+            seen.lock()
+                .unwrap()
+                .push(!compiled_pyc_files(root).is_empty());
+        }
         let mut replies = self.replies.lock().unwrap();
         if replies.is_empty() {
             anyhow::bail!("scripted client exhausted");
@@ -517,8 +549,12 @@ fn final_acceptance_repair_does_not_end_after_a_read_only_bash_on_existing_paths
     )
     .unwrap();
     std::fs::write(dir.path().join("src/app/main.py"), "print('broken')\n").unwrap();
+    assert!(
+        compiled_pyc_files(dir.path()).is_empty(),
+        "fresh temp directory must not start with a .pyc"
+    );
     let required = paths(&["pyproject.toml", "src/app/main.py"]);
-    let mut client = Scripted::new(vec![
+    let client = Scripted::new(vec![
         tool_reply("Bash", json!({"command": "python3 -m compileall -q src"})),
         tool_reply(
             "Write",
@@ -526,6 +562,7 @@ fn final_acceptance_repair_does_not_end_after_a_read_only_bash_on_existing_paths
         ),
         AssistantReply::text("unused final"),
     ]);
+    let (mut client, pyc_seen) = client.observing_pyc(dir.path());
     let mut session = SessionSnapshot::new();
     let outcome = run_session_with_outcome_with_options(
         &mut client,
@@ -548,6 +585,15 @@ fn final_acceptance_repair_does_not_end_after_a_read_only_bash_on_existing_paths
         "the compile-only batch did not stop; the later Write did"
     );
     assert_eq!(client.remaining(), 1, "the final reply is not consumed");
+    assert_eq!(
+        *pyc_seen.lock().unwrap(),
+        vec![false, true],
+        "compileall wrote the .pyc after the first turn and before the edit"
+    );
+    assert!(
+        !compiled_pyc_files(dir.path()).is_empty(),
+        "compileall must leave a .pyc behind"
+    );
 }
 
 #[test]

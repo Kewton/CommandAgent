@@ -7,11 +7,11 @@ use crate::planner::verify::VerificationReport;
 use crate::tools::path_guard::resolve_existing;
 
 const MAX_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
-const STDERR_KEYS: [&str; 4] = [
-    "first_stderr",
-    "second_stderr",
-    "third_stderr",
-    "unknown_stderr",
+const PROBE_STDERRS: [(&str, &str); 4] = [
+    ("first_exit_code", "first_stderr"),
+    ("second_exit_code", "second_stderr"),
+    ("third_exit_code", "third_stderr"),
+    ("unknown_exit_code", "unknown_stderr"),
 ];
 
 pub(crate) fn prompt_section(root: &Path, report: &VerificationReport) -> String {
@@ -39,12 +39,7 @@ fn last_failure_line(root: &Path, report: &VerificationReport) -> Option<String>
     }
     let value = serde_json::from_str::<Value>(&std::fs::read_to_string(&full).ok()?).ok()?;
     let details = value.get("details")?;
-    let stderr = STDERR_KEYS.iter().find_map(|key| {
-        details
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-    })?;
+    let stderr = failing_stderr(details)?;
     let line = stderr
         .lines()
         .rev()
@@ -52,6 +47,37 @@ fn last_failure_line(root: &Path, report: &VerificationReport) -> Option<String>
         .find(|line| !line.is_empty())?;
     let bounded = eval_events::body_snippet(line);
     (!bounded.is_empty()).then_some(bounded)
+}
+
+fn failing_stderr(details: &Value) -> Option<&str> {
+    let mut recorded_exit = false;
+    for (exit_key, stderr_key) in PROBE_STDERRS {
+        let Some(exit) = details.get(exit_key) else {
+            continue;
+        };
+        recorded_exit = true;
+        if exit.as_i64() == Some(0) {
+            continue;
+        }
+        if let Some(text) = non_empty_text(details, stderr_key) {
+            return Some(text);
+        }
+    }
+    if recorded_exit {
+        // There is a failing input, but its stderr has no line: never use a
+        // successful input's warning for it.
+        return None;
+    }
+    PROBE_STDERRS
+        .iter()
+        .find_map(|(_, stderr_key)| non_empty_text(details, stderr_key))
+}
+
+fn non_empty_text<'a>(details: &'a Value, key: &str) -> Option<&'a str> {
+    details
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -99,6 +125,81 @@ mod tests {
                 && section.contains("TypeError: unsupported operand type(s)"),
             "{section}"
         );
+    }
+
+    #[test]
+    fn failing_input_stderr_wins_over_a_successful_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent/evidence")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join(".commandagent/evidence/python-cli-behavior.json"),
+            json!({
+                "details": {
+                    "first_exit_code": 0,
+                    "first_stderr": "Warning: deprecated option\n",
+                    "second_exit_code": 1,
+                    "second_stderr": "Traceback (most recent call last):\n  File \"src/app/main.py\", line 2\n    boom()\nTypeError: broken input"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = report_with_evidence(".commandagent/evidence/python-cli-behavior.json");
+
+        assert_eq!(
+            last_failure_line(dir.path(), &report).as_deref(),
+            Some("TypeError: broken input")
+        );
+        let section = prompt_section(dir.path(), &report);
+        assert!(section.contains("TypeError: broken input"), "{section}");
+        assert!(!section.contains("deprecated option"), "{section}");
+        let saved = evidence_line(dir.path(), &report).unwrap_or_default();
+        assert!(saved.contains("TypeError: broken input"), "{saved}");
+        assert!(!saved.contains("deprecated option"), "{saved}");
+    }
+
+    #[test]
+    fn failing_input_with_empty_stderr_never_uses_a_successful_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent/evidence")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join(".commandagent/evidence/python-cli-behavior.json"),
+            json!({
+                "details": {
+                    "first_exit_code": 1,
+                    "first_stderr": "",
+                    "second_exit_code": 1,
+                    "second_stderr": "ValueError: bad amount\n"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = report_with_evidence(".commandagent/evidence/python-cli-behavior.json");
+        assert_eq!(
+            last_failure_line(dir.path(), &report).as_deref(),
+            Some("ValueError: bad amount")
+        );
+
+        std::fs::write(
+            dir.path()
+                .join(".commandagent/evidence/python-cli-behavior.json"),
+            json!({
+                "details": {
+                    "first_exit_code": 0,
+                    "first_stderr": "Warning: don't use this\n",
+                    "second_exit_code": 1,
+                    "second_stderr": ""
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(last_failure_line(dir.path(), &report).is_none());
+        assert!(prompt_section(dir.path(), &report).is_empty());
+        assert!(evidence_line(dir.path(), &report).is_none());
     }
 
     #[test]

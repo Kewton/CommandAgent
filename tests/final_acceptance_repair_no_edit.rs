@@ -97,6 +97,8 @@ struct ScriptedClient {
     repair_replies: Arc<Mutex<VecDeque<AssistantReply>>>,
     phase_fallback: AssistantReply,
     repair_prompts: Arc<Mutex<Vec<String>>>,
+    pyc_root: Option<PathBuf>,
+    pyc_seen: Arc<Mutex<Vec<bool>>>,
 }
 
 impl ScriptedClient {
@@ -112,8 +114,34 @@ impl ScriptedClient {
             repair_replies: Arc::new(Mutex::new(repair_replies.into())),
             phase_fallback,
             repair_prompts: Arc::new(Mutex::new(Vec::new())),
+            pyc_root: None,
+            pyc_seen: Arc::new(Mutex::new(Vec::new())),
         }
     }
+
+    fn with_pyc_root(mut self, root: PathBuf) -> Self {
+        self.pyc_root = Some(root);
+        self
+    }
+}
+
+fn compiled_pyc_files(root: &std::path::Path) -> Vec<PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "pyc") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root.join("src"), &mut out);
+    out
 }
 
 impl ChatClient for ScriptedClient {
@@ -140,6 +168,12 @@ impl ChatClient for ScriptedClient {
             .iter()
             .any(|message| message.content.contains(REPAIR_MARKER));
         if repairing {
+            if let Some(root) = &self.pyc_root {
+                self.pyc_seen
+                    .lock()
+                    .unwrap()
+                    .push(!compiled_pyc_files(root).is_empty());
+            }
             if let Some(last) = messages.iter().rev().find(|message| {
                 !message.content.trim().is_empty() && message.content.contains(REPAIR_MARKER)
             }) {
@@ -209,6 +243,7 @@ struct Flow {
     result: anyhow::Result<String>,
     events: Vec<Value>,
     repair_prompts: Vec<String>,
+    pyc_seen: Vec<bool>,
 }
 
 impl Flow {
@@ -241,6 +276,10 @@ impl Flow {
 
 fn run_flow(repair_replies: Vec<AssistantReply>) -> Flow {
     let dir = tempfile::tempdir().unwrap();
+    assert!(
+        compiled_pyc_files(dir.path()).is_empty(),
+        "fresh temp directory must not start with a .pyc"
+    );
     let events_path = dir.path().join(".commandagent/runs/issue1551/events.jsonl");
     let cfg = config(dir.path().to_path_buf(), events_path.clone());
     let scaffold_plan = r#"{"goal":"Scaffold Python CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/app/main.py for a Python CLI","expected_paths":["pyproject.toml","src/app/main.py"],"verify":[]}]}"#;
@@ -269,8 +308,10 @@ fn run_flow(repair_replies: Vec<AssistantReply>) -> Flow {
         execution_replies,
         repair_replies,
         tool_reply(vec![write_call("src/app/main.py", BROKEN_CLI)]),
-    );
+    )
+    .with_pyc_root(dir.path().to_path_buf());
     let repair_prompts = execution.repair_prompts.clone();
+    let pyc_seen = execution.pyc_seen.clone();
     let phase = |id: &str, prompt: &str| UltraPhase {
         id: id.to_string(),
         prompt: prompt.to_string(),
@@ -302,6 +343,7 @@ fn run_flow(repair_replies: Vec<AssistantReply>) -> Flow {
         result,
         events,
         repair_prompts: repair_prompts.lock().unwrap().clone(),
+        pyc_seen: pyc_seen.lock().unwrap().clone(),
     }
 }
 
@@ -335,6 +377,11 @@ fn compile_only_final_repair_does_not_end_before_edit() {
         }),
         "{:?}",
         flow.repair_prompts
+    );
+    assert!(
+        flow.pyc_seen.len() >= 2 && flow.pyc_seen[..2].iter().all(|seen| *seen),
+        "compileall must write a .pyc after plan/deps compile and before the repair edit: {:?}",
+        flow.pyc_seen
     );
 }
 
