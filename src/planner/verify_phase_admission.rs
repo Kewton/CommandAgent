@@ -1,14 +1,15 @@
 //! Surface the phase verify-command refusal inside the planner retry budget.
 use crate::config::Config;
 use crate::planner::lint::{PlanLintError, PlanLintReport};
-use crate::planner::lint_rejection::VerifyLintRejection;
 use crate::planner::step_plan::{ExpectedResult, StepKind, StepPlan};
 
-pub(crate) fn lint_template_contract(plan: &StepPlan, config: &Config) -> PlanLintReport {
-    let mut report =
-        crate::planner::lint::lint_template_contract(plan, Some(&config.workspace_root));
+pub(crate) fn append_phase_verify_refusals(
+    report: &mut PlanLintReport,
+    plan: &StepPlan,
+    config: &Config,
+) {
     if !phase_admission_applies(config) {
-        return report;
+        return;
     }
     for refusal in phase_verify_refusals(plan) {
         if !report
@@ -19,7 +20,6 @@ pub(crate) fn lint_template_contract(plan: &StepPlan, config: &Config) -> PlanLi
             report.errors.push(refusal);
         }
     }
-    report
 }
 
 fn phase_admission_applies(config: &Config) -> bool {
@@ -39,15 +39,11 @@ fn phase_admission_applies(config: &Config) -> bool {
     {
         return false;
     }
-    let admits_generated = |profile: &str| {
-        matches!(
-            profile,
-            crate::planner::profile_descriptor::NEXTJS_PROFILE_ID
-                | crate::planner::profile_descriptor::GENERIC_PROFILE_ID
-        )
-    };
-    admits_generated(contract.profile.as_deref().unwrap_or_default())
-        && admits_generated(&config.profile)
+    matches!(
+        contract.profile.as_deref().unwrap_or_default(),
+        crate::planner::profile_descriptor::NEXTJS_PROFILE_ID
+            | crate::planner::profile_descriptor::GENERIC_PROFILE_ID
+    )
 }
 
 fn phase_verify_refusals(plan: &StepPlan) -> Vec<PlanLintError> {
@@ -59,26 +55,17 @@ fn phase_verify_refusals(plan: &StepPlan) -> Vec<PlanLintError> {
             continue;
         }
         for (command_index, command) in step.verify.iter().enumerate() {
-            let Err(error) = crate::planner::verify::normalize_planner_verify_command(command)
-            else {
-                continue;
-            };
-            let violation_kind = crate::planner::verify::diagnose_verify_command(command)
-                .violation
-                .map(|kind| kind.as_str())
-                .unwrap_or("verify_policy")
-                .to_string();
-            refusals.push(PlanLintError {
-                category: "verify_policy".to_string(),
-                message: error.to_string(),
-                verify_rejection: Some(VerifyLintRejection {
-                    step_id: step.id.clone(),
-                    command_index,
-                    original_command: command.clone(),
-                    normalized_commands: Vec::new(),
-                    violation_kind,
-                }),
-            });
+            if let Err(failure) = crate::planner::lint_rejection::lint_verify_command(
+                &step.id,
+                command_index,
+                command,
+            ) {
+                refusals.push(PlanLintError {
+                    category: "verify_policy".to_string(),
+                    message: failure.message,
+                    verify_rejection: Some(*failure.rejection),
+                });
+            }
         }
     }
     refusals
@@ -105,6 +92,20 @@ mod tests {
     use clap::Parser;
     use std::collections::VecDeque;
     use std::path::Path;
+
+    fn admission_report(plan: &StepPlan, config: &Config) -> PlanLintReport {
+        let mut report =
+            crate::planner::lint::lint_template_contract(plan, Some(&config.workspace_root));
+        append_phase_verify_refusals(&mut report, plan, config);
+        report
+    }
+
+    fn fixture_plan(name: &str) -> StepPlan {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/apps/issue1550-planner-setup-verify-admission")
+            .join(name);
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
 
     fn step(id: &str, kind: &str, verify: &[&str]) -> PlanStep {
         step_with_paths(id, kind, &["src/app/page.tsx"], verify)
@@ -266,13 +267,13 @@ mod tests {
         };
 
         let (nextjs, _guard) = generated_contract_config(root.path(), "nextjs", goal);
-        let report = lint_template_contract(&invalid, &nextjs);
+        let report = admission_report(&invalid, &nextjs);
         assert!(!report.is_pass(), "{report:?}");
         assert!(report.has_category("verify_policy"));
         assert!(report.primary_message().contains("allowed alternatives"));
 
         let (generic, _guard) = generated_contract_config(root.path(), "generic", goal);
-        let report = lint_template_contract(&invalid, &generic);
+        let report = admission_report(&invalid, &generic);
         assert!(report.has_category("verify_policy"), "{report:?}");
 
         let root = tempfile::tempdir().unwrap();
@@ -283,7 +284,7 @@ mod tests {
             "completion-contract-ultra-plan-run.json",
         );
         configured.completion_contract_path = Some(path);
-        let report = lint_template_contract(&invalid, &configured);
+        let report = admission_report(&invalid, &configured);
         assert!(
             report.is_pass(),
             "configured contract keeps runtime behavior: {report:?}"
@@ -306,7 +307,7 @@ mod tests {
             goal: "Implement the app".into(),
             steps: vec![step("setup-app", "setup", &["npm install"])],
         };
-        assert!(lint_template_contract(&plan, &nextjs).is_pass());
+        assert!(admission_report(&plan, &nextjs).is_pass());
     }
 
     #[test]
@@ -322,7 +323,7 @@ mod tests {
                 &["npm run build | grep error"],
             )],
         };
-        let report = lint_template_contract(&plan, &nextjs);
+        let report = admission_report(&plan, &nextjs);
         let verify_errors: Vec<_> = report
             .errors
             .iter()
@@ -394,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_returns_recorded_setup_verify_refusal_and_accepts_corrected_plan() {
+    fn driver_returns_reconstructed_setup_verify_refusal_and_accepts_corrected_plan() {
         let root = tempfile::tempdir().unwrap();
         let goal = "Phase id: core-implementation\nPhase task: Implement the Next.js ToDo app.";
         let (config, _guard) = generated_contract_config(root.path(), "nextjs", goal);
@@ -470,5 +471,42 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("allowed alternatives"), "{text}");
+    }
+
+    #[test]
+    fn driver_nextjs_profile_refuses_reconstructed_plan_fixture_with_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let goal = "Phase id: core-implementation\nPhase task: Implement the Next.js ToDo app.";
+        let (config, _guard) = generated_contract_config(root.path(), "nextjs", goal);
+        let plan = fixture_plan("reconstructed-attempt-2-plan.json");
+        let reply = serde_json::to_string(&plan).unwrap();
+        let mut replay = Replay::new(vec![reply.clone(), reply.clone(), reply]);
+        let error = crate::planner::runner::generate_step_plan_with_ui_for_phase(
+            &mut replay,
+            goal,
+            &config,
+            &crate::tui::NOOP_UI,
+            Some("core-implementation"),
+            false,
+            false,
+        )
+        .expect_err("the reconstructed nextjs refusal must stop after three attempts");
+        assert_eq!(replay.requests().len(), 3);
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("verify command may not perform setup or start a dev server"),
+            "{text}"
+        );
+        assert!(text.contains("allowed alternatives"), "{text}");
+        let events = std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+        assert!(
+            events.contains("\"planner_stage\":\"verify_policy\""),
+            "{events}"
+        );
+        assert!(
+            events.contains("\"original_command\":\"npm install\""),
+            "{events}"
+        );
+        assert!(events.contains("\"step_id\":\"verify-build-and-contract\""));
     }
 }

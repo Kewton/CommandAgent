@@ -333,8 +333,8 @@ fn run_flow(plans: Vec<StepPlan>) -> Flow {
 const REASON: &str = "verify command may not perform setup or start a dev server; allowed alternatives: put dependency setup in a setup step, then verify with `npm run build` or `test -f relative/path`";
 
 #[test]
-fn issue1550_recorded_plan_is_returned_with_reason_and_alternatives_then_corrected_plan_continues()
-{
+fn issue1550_reconstructed_plan_is_returned_with_reason_and_alternatives_then_corrected_plan_continues()
+ {
     let Flow {
         config,
         planner,
@@ -342,7 +342,7 @@ fn issue1550_recorded_plan_is_returned_with_reason_and_alternatives_then_correct
         _root,
         ..
     } = run_flow(vec![
-        fixture("recorded-plan.json"),
+        fixture("reconstructed-attempt-2-plan.json"),
         fixture("corrected-plan.json"),
     ]);
     let result = result.unwrap_or_else(|error| panic!("corrected plan must continue: {error:#}"));
@@ -384,7 +384,7 @@ fn issue1550_recorded_plan_is_returned_with_reason_and_alternatives_then_correct
 
 #[test]
 fn issue1550_three_invalid_attempts_stop_with_the_same_reason() {
-    let recorded = fixture("recorded-plan.json");
+    let reconstructed = fixture("reconstructed-attempt-2-plan.json");
     let Flow {
         config,
         planner,
@@ -392,7 +392,11 @@ fn issue1550_three_invalid_attempts_stop_with_the_same_reason() {
         result,
         _root,
         ..
-    } = run_flow(vec![recorded.clone(), recorded.clone(), recorded]);
+    } = run_flow(vec![
+        reconstructed.clone(),
+        reconstructed.clone(),
+        reconstructed,
+    ]);
     let error = result.expect_err("three invalid attempts must stop");
     let text = format!("{error:#}");
     assert!(text.contains(REASON), "{text}");
@@ -416,16 +420,16 @@ fn issue1550_three_invalid_attempts_stop_with_the_same_reason() {
 }
 
 #[test]
-fn issue1550_recorded_plan_fixture_contains_the_refused_command() {
+fn issue1550_reconstructed_plan_fixture_contains_the_refused_command() {
     let raw = serde_json::from_slice::<Value>(
-        &std::fs::read(fixture_path("recorded-plan.json")).unwrap(),
+        &std::fs::read(fixture_path("reconstructed-attempt-2-plan.json")).unwrap(),
     )
     .unwrap();
     let steps = raw["steps"].as_array().unwrap();
     let verify_step = steps
         .iter()
         .find(|step| step["id"] == "verify-build-and-contract")
-        .expect("recorded verify step");
+        .expect("reconstructed verify step");
     assert_eq!(verify_step["kind"], "verify");
     assert_eq!(verify_step["verify"], json!(["npm install"]));
 
@@ -443,14 +447,14 @@ fn issue1550_recorded_plan_fixture_contains_the_refused_command() {
         .flat_map(|step| step.verify.iter().map(String::as_str))
         .collect();
     assert!(verify_commands.contains(&"node smoke-check.js"));
-    let recorded_plan = fixture("recorded-plan.json");
-    let recorded_verify: Vec<&str> = recorded_plan
+    let reconstructed_plan = fixture("reconstructed-attempt-2-plan.json");
+    let reconstructed_verify: Vec<&str> = reconstructed_plan
         .steps
         .iter()
         .flat_map(|step| step.verify.iter().map(String::as_str))
         .collect();
     assert_eq!(
-        recorded_verify,
+        reconstructed_verify,
         ["grep -q \"button\" index.html", "npm install"]
     );
 }
