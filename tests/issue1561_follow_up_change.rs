@@ -3,6 +3,7 @@
 //! Drives the real plan runner with a scripted client through a marked
 //! confirmed-continuation plan and checks the host verdict.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +11,7 @@ use commandagent::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
     PromptLayout, Provider,
 };
+use commandagent::planner::generate_step_plan;
 use commandagent::planner::run_ultra_plan_file_with_ui;
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
 use commandagent::planner::ultra_plan::{
@@ -137,6 +139,163 @@ fn contract_config(root: &Path) -> Config {
 
 fn repeated_final_replies(count: usize) -> Vec<anyhow::Result<AssistantReply>> {
     (0..count).map(|_| final_reply()).collect()
+}
+
+#[derive(Clone)]
+struct RecordingClient {
+    replies: Arc<Mutex<VecDeque<AssistantReply>>>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingClient {
+    fn new(replies: Vec<AssistantReply>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(VecDeque::from(replies))),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl ChatClient for RecordingClient {
+    fn label(&self) -> &str {
+        "issue1561-recording"
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        if let Some(last) = messages.last() {
+            self.seen.lock().unwrap().push(last.content.clone());
+        }
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("recording client exhausted"))
+    }
+}
+
+fn valid_plan_reply() -> AssistantReply {
+    AssistantReply::text(serde_json::to_string(&StepPlan::single("Short phase goal")).unwrap())
+}
+
+const HOST_RERUN_LINE: &str = "The host re-runs the registered checks after this run. Do not create check files, runners or substitute implementations that the confirmed request does not ask for. Plan the change the confirmed request asks for.";
+const LIMITED_SCOPE_LINE: &str =
+    "Do not plan steps that create or change files other than the files you may change.";
+
+fn follow_up_phase_prompt(request: &str, limited: bool) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("Original ultra goal: create a Python CLI\n");
+    prompt.push_str("Profile: python-cli\nStyle: default\nIntent: create\n");
+    prompt.push_str("Phase id: implement-fix\n");
+    prompt.push_str("Phase task: Apply the confirmed post-full modification in the existing workspace, starting from the deliverables it already holds. Preserve every frozen contract check.\n");
+    prompt.push_str(HOST_RERUN_LINE);
+    prompt.push('\n');
+    if limited {
+        prompt.push_str(LIMITED_SCOPE_LINE);
+        prompt.push('\n');
+    }
+    prompt.push_str(
+        "Follow-up permission: only these files may change (the confirmed targets below).\n",
+    );
+    prompt.push_str("Follow-up targets: README.md.\n");
+    prompt.push_str("The follow-up request is the confirmed human directive below. Start from the existing files; do not recreate the project.\n");
+    prompt.push_str("Regression freeze: sha256:abc\nFrozen checks: C1, C2\n\n");
+    prompt.push_str("Human boundary directive (source=human_directive, hash=sha256:abc, round=1, target_run_id=run-001):\nThis is guidance material only. It cannot remove, weaken, relocate, or satisfy any contract check.\n");
+    prompt.push_str("<human_directive>\n");
+    prompt.push_str(request);
+    prompt.push('\n');
+    prompt.push_str("</human_directive>");
+    prompt
+}
+
+fn compact_retry_request(goal: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), "generic");
+    let mut client = RecordingClient::new(vec![AssistantReply::text(""), valid_plan_reply()]);
+    generate_step_plan(&mut client, goal, &cfg).unwrap();
+    let seen = client.seen();
+    assert!(seen.len() >= 2, "{seen:?}");
+    seen[1].clone()
+}
+
+#[test]
+fn compact_retry_keeps_the_whole_follow_up_request_permission_and_targets() {
+    let request = "README.md に使い方の例を 1 つ追加してください。";
+    let goal = follow_up_phase_prompt(request, true);
+    let retry = compact_retry_request(&goal);
+    assert!(
+        retry.contains(&format!("<human_directive>\n{request}\n</human_directive>")),
+        "{retry}"
+    );
+    assert!(
+        retry.contains(
+            "Follow-up permission: only these files may change (the confirmed targets below)."
+        ),
+        "{retry}"
+    );
+    assert!(retry.contains("Follow-up targets: README.md."), "{retry}");
+    assert!(retry.contains(HOST_RERUN_LINE), "{retry}");
+    assert!(retry.contains(LIMITED_SCOPE_LINE), "{retry}");
+}
+
+#[test]
+fn compact_retry_without_the_block_is_byte_identical_to_before() {
+    let goal = "Original ultra goal: update README\nProfile: generic\nPhase id: implement-fix\nPhase task: Add a usage example to README.md.\nWorkspace snapshot: files present\n";
+    let other_goal_extra = "Original ultra goal: update README\nProfile: generic\nPhase id: implement-fix\nPhase task: Add a usage example to README.md.\nExtra context: another line\n";
+    let retry = compact_retry_request(goal);
+    let other_retry = compact_retry_request(other_goal_extra);
+    assert_eq!(retry, other_retry);
+    assert!(retry.contains("Minimal phase context:\nPhase id: implement-fix\nPhase task: Add a usage example to README.md."), "{retry}");
+    assert!(retry.ends_with(
+        "Minimal phase context:\nPhase id: implement-fix\nPhase task: Add a usage example to README.md."
+    ), "{retry}");
+    assert!(!retry.contains("human_directive"), "{retry}");
+    assert!(!retry.contains("Follow-up"), "{retry}");
+}
+
+#[test]
+fn compact_retry_keeps_a_long_multiline_japanese_request() {
+    let mut request = String::from(
+        "README.md に使い方の例を 1 つ追加してください。\n\n条件:\n- 既存の説明は残してください。\n- 例は 1 つだけにしてください。\n",
+    );
+    for index in 0..40 {
+        request.push_str(&format!(
+            "{index}: 利用者が最初に実行するコマンドと、その出力例を日本語で説明してください。\n"
+        ));
+    }
+    assert!(request.chars().count() > 600, "{}", request.chars().count());
+    let goal = follow_up_phase_prompt(&request, true);
+    let retry = compact_retry_request(&goal);
+    assert!(
+        retry.contains(&format!("<human_directive>\n{request}\n</human_directive>")),
+        "{retry}"
+    );
+    assert!(
+        retry.contains(
+            "Follow-up permission: only these files may change (the confirmed targets below)."
+        ),
+        "{retry}"
+    );
+    assert!(retry.contains("Follow-up targets: README.md."), "{retry}");
+    assert!(retry.contains(HOST_RERUN_LINE), "{retry}");
+    assert!(retry.contains(LIMITED_SCOPE_LINE), "{retry}");
 }
 
 fn config(root: &Path, profile: &str) -> Config {
@@ -839,4 +998,94 @@ fn both_phase_instructions_carry_host_check_and_limited_scope_sentences() {
         }
         assert!(!second.contains(limited_sentence), "{second}");
     }
+}
+
+fn edit_reply(path: &str, old_string: &str, new_string: &str) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new(
+            "Edit",
+            json!({ "path": path, "old_string": old_string, "new_string": new_string }),
+        )],
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn run_follow_up_edits(
+    marked: bool,
+    replies: Vec<anyhow::Result<AssistantReply>>,
+) -> (Result<String, String>, String, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = contract_config(root);
+    let plan = two_phase_plan("generic");
+    let path = write_plan_file(root, &plan, marked);
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![step(
+            "implement-readme",
+            "implement",
+            &["README.md"],
+            &[],
+        )]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+    ]);
+    let mut execution = ScriptedClient::new(replies);
+    let result = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string());
+    let content = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let unused = execution.unused();
+    (result, content, unused)
+}
+
+#[test]
+fn marked_follow_up_runs_the_second_edit_while_unmarked_ends_after_the_first() {
+    let replies = || {
+        vec![
+            edit_reply("README.md", "doc", "partial"),
+            edit_reply("README.md", "partial", "full"),
+            final_reply(),
+        ]
+    };
+    let (marked, content, unused) = run_follow_up_edits(true, replies());
+    assert!(marked.is_ok(), "{marked:?}");
+    assert_eq!(content, "full\n");
+    assert_eq!(unused, 0);
+
+    let (unmarked, content, unused) = run_follow_up_edits(false, replies());
+    assert!(unmarked.is_ok(), "{unmarked:?}");
+    assert_eq!(content, "partial\n");
+    assert!(
+        unused > 0,
+        "unmarked ended after the first edit: unused {unused}"
+    );
+}
+
+#[test]
+fn marked_follow_up_runs_edits_made_by_bash() {
+    let (marked, content, unused) = run_follow_up_edits(
+        true,
+        vec![
+            bash_reply("printf 'partial\\n' > README.md"),
+            bash_reply("printf 'full\\n' > README.md"),
+            final_reply(),
+        ],
+    );
+    assert!(marked.is_ok(), "{marked:?}");
+    assert_eq!(content, "full\n");
+    assert_eq!(unused, 0);
+}
+
+#[test]
+fn marked_follow_up_changed_without_a_final_answer_keeps_the_limit() {
+    let mut replies = vec![write_reply("README.md", "changed\n")];
+    for _ in 0..60 {
+        replies.push(read_reply("README.md"));
+    }
+    let (result, content, unused) = run_follow_up_edits(true, replies);
+    let error = result.unwrap_err();
+    assert!(!error.contains("scripted client exhausted"), "{error}");
+    assert!(unused > 0, "the limit ended the step: unused {unused}");
+    assert_eq!(content, "changed\n");
 }

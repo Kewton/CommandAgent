@@ -1179,13 +1179,12 @@ pub(super) fn run_step(
     let step_options = recovery_fix.configure(plan, step, step_options, synthesized_precheck)?;
     let data_pre_satisfied =
         runtime.pre_satisfied_verify_first(&config.workspace_root, &runtime_step);
-    let follow_up_needs_edit = follow_up_continuation::follow_up_step_needs_edit(
+    let follow_up_defers_early_ends = follow_up_continuation::implement_step_defers_early_ends(
         &config.workspace_root,
         phase_scope,
-        run_session_step_kind(step),
-        &runtime_step.expected_paths,
+        Some(run_session_step_kind(step)),
     );
-    let verify_first_applicable = !follow_up_needs_edit
+    let verify_first_applicable = !follow_up_defers_early_ends
         && (host_owned_recovery_verify
             || data_pre_satisfied
                 .unwrap_or_else(|| runtime.step_short_circuit_precheck_applicable(&runtime_step)));

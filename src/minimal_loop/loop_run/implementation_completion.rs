@@ -26,11 +26,15 @@ impl RunSessionOptions {
 /// are merged. A backend artifact cannot discharge a UI step's placeholder.
 /// The targets a host bound to a final repair (Issue #956) are read only
 /// through the bounded reader of `repair_artifact_completion`, here too.
-#[derive(Default)]
 pub(super) struct ImplementationCompletion {
     initial_hashes: BTreeMap<String, Option<String>>,
     repair: RepairArtifactCompletion,
     stage_hold: StageHold,
+    #[allow(
+        dead_code,
+        reason = "RAII guard clears the early-end deferral when the session drops"
+    )]
+    early_end_deferral: crate::planner::ultra_plan::follow_up_continuation::FollowUpEarlyEndGuard,
 }
 
 impl ImplementationCompletion {
@@ -56,10 +60,20 @@ impl ImplementationCompletion {
         // it reads nothing unless the session is eligible.
         let repair = RepairArtifactCompletion::capture(root, options);
         let stage_hold = StageHold::capture(options);
+        let early_end_deferral =
+            crate::planner::ultra_plan::follow_up_continuation::FollowUpEarlyEndGuard::enter(
+                crate::planner::ultra_plan::follow_up_continuation::implement_step_defers_early_ends(
+                    root,
+                    options.phase_scope.as_deref(),
+                    options.step_kind,
+                ),
+            );
         if options.step_kind != Some(RunSessionStepKind::Implement) {
             return Self {
+                initial_hashes: BTreeMap::new(),
+                repair,
                 stage_hold,
-                ..Self::default()
+                early_end_deferral,
             };
         }
         let initial_hashes = paths
@@ -76,6 +90,7 @@ impl ImplementationCompletion {
             initial_hashes,
             repair,
             stage_hold,
+            early_end_deferral,
         }
     }
 

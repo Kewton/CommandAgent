@@ -64,6 +64,9 @@ pub(super) fn after_tool_stop_allowed(
     options: &RunSessionOptions,
     edit_or_change_seen: bool,
 ) -> bool {
+    if crate::planner::ultra_plan::follow_up_continuation::session_step_defers_early_ends() {
+        return false;
+    }
     if is_direct_prompt(options) {
         return false;
     }

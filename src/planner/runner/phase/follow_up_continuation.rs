@@ -11,8 +11,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use crate::minimal_loop::loop_run::RunSessionStepKind;
 use crate::tui::boundary_shell::directive::follow_up_scope::snapshot::{
     SnapshotEntry, SnapshotLimits, snapshot_workspace_for_follow_up_run,
@@ -26,6 +24,9 @@ pub(crate) const FOLLOW_UP_INCOMPLETE_PREFIX: &str = "Follow-up is incomplete:";
 
 thread_local! {
     static FOLLOW_UP_RUN: RefCell<Option<FollowUpRun>> = const { RefCell::new(None) };
+    /// Issue #1561: whether the current session's Implement step of the first
+    /// follow-up phase must end only at the model's final answer (no early ends).
+    static FOLLOW_UP_EARLY_ENDS: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 struct FollowUpRun {
@@ -74,6 +75,53 @@ impl Drop for FollowUpContinuationGuard {
         let previous = self.previous.take();
         FOLLOW_UP_RUN.with(|cell| *cell.borrow_mut() = previous);
     }
+}
+
+/// Issue #1561: holds the current session's early-end deferral and restores the
+/// previous value on drop, so a nested session cannot leak the deferral outward.
+pub(crate) struct FollowUpEarlyEndGuard {
+    previous: Option<bool>,
+}
+
+impl FollowUpEarlyEndGuard {
+    pub(crate) fn enter(defer: bool) -> Self {
+        let previous = FOLLOW_UP_EARLY_ENDS.with(|cell| cell.replace(Some(defer)));
+        Self { previous }
+    }
+}
+
+impl Drop for FollowUpEarlyEndGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        FOLLOW_UP_EARLY_ENDS.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// Whether the session captured for this step is a marked follow-up Implement
+/// step of the first phase, which ends only at the model's final answer.
+pub(crate) fn session_step_defers_early_ends() -> bool {
+    FOLLOW_UP_EARLY_ENDS.with(|cell| cell.borrow().unwrap_or(false))
+}
+
+pub(crate) fn deferred_final_answer_feedback() -> &'static str {
+    "The host checks the completion contract when you return your final answer. Continue the requested change, use tools as needed, and return your final answer when the change is complete."
+}
+
+/// Issue #1561: in a marked follow-up, an Implement step of the first phase does
+/// not use the early ends (iteration short circuit, end after a tool, runner
+/// pre-satisfaction); it ends only at the model's final answer.
+pub(crate) fn implement_step_defers_early_ends(
+    root: &Path,
+    phase_scope: Option<&str>,
+    step_kind: Option<RunSessionStepKind>,
+) -> bool {
+    run_active(root)
+        && phase_scope == Some(FOLLOW_UP_FIRST_PHASE_ID)
+        && step_kind == Some(RunSessionStepKind::Implement)
+}
+
+fn run_active(root: &Path) -> bool {
+    FOLLOW_UP_RUN.with(|cell| cell.borrow().as_ref().is_some_and(|run| run.root == root))
 }
 
 fn run_matches(root: &Path) -> bool {
@@ -174,18 +222,6 @@ fn start_hash(entries: &BTreeMap<String, SnapshotEntry>, key: &str) -> Option<St
     entry.sha256.clone()
 }
 
-/// The current hash of an expected path spelling, normalized through the root.
-pub(crate) fn current_path_hash(root: &Path, raw: &str) -> Option<String> {
-    let key = relative_key(root, raw)?;
-    let resolved = crate::tools::path_guard::resolve_existing(root, &key).ok()?;
-    let metadata = std::fs::symlink_metadata(&resolved).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let bytes = std::fs::read(&resolved).ok()?;
-    Some(format!("{:x}", Sha256::digest(bytes)))
-}
-
 /// The one decision shared by every exit of a marked follow-up Implement step and
 /// by the runner's pre-satisfaction check: true only when the guard is active, the
 /// step is an Implement step of the first phase, it names at least one expected
@@ -248,22 +284,6 @@ pub(crate) fn implement_step_requires_change(
     !changed
 }
 
-/// The same check for callers that hash with the workspace reader themselves.
-pub(crate) fn follow_up_step_needs_edit(
-    root: &Path,
-    phase_scope: Option<&str>,
-    step_kind: RunSessionStepKind,
-    expected_paths: &[String],
-) -> bool {
-    implement_step_requires_change(
-        root,
-        phase_scope,
-        Some(step_kind),
-        expected_paths,
-        &mut |path| current_path_hash(root, path),
-    )
-}
-
 /// Feedback returned to the model while a marked follow-up Implement step has not
 /// changed any expected path. The existing turn and time limits end the step.
 pub(crate) fn incomplete_step_feedback(expected_paths: &[String]) -> String {
@@ -294,4 +314,78 @@ pub(crate) fn phase_boundary(phase_id: &str, root: &Path) -> anyhow::Result<()> 
         anyhow::bail!("{FOLLOW_UP_NO_CHANGE_REASON}: {FOLLOW_UP_NO_CHANGE_MESSAGE}");
     }
     Ok(())
+}
+
+const HUMAN_DIRECTIVE_OPEN: &str = "<human_directive>";
+const HUMAN_DIRECTIVE_CLOSE: &str = "</human_directive>";
+const HOST_RERUN_PREFIX: &str = "The host re-runs the registered checks";
+const LIMITED_SCOPE_SENTENCE: &str =
+    "Do not plan steps that create or change files other than the files you may change.";
+const COMPACT_CONTEXT_FALLBACK_CHARS: usize = 600;
+
+/// The minimal phase context of the compact retry. Without a
+/// `<human_directive> ... </human_directive>` block it is byte-identical to the
+/// previous phase id/task lines (or the bounded single-line fallback). With the
+/// block the retry keeps the whole request, the permission and target lines, the
+/// host-rerun sentence and the limited-scope sentence, decided only by the block.
+pub(crate) fn compact_retry_minimal_context(goal: &str) -> String {
+    let minimal_context = phase_id_and_task_text(goal).unwrap_or_else(|| {
+        compact_single_line(goal)
+            .chars()
+            .take(COMPACT_CONTEXT_FALLBACK_CHARS)
+            .collect::<String>()
+    });
+    match follow_up_retry_context(goal) {
+        Some(context) => format!("{minimal_context}\n\n{context}"),
+        None => minimal_context,
+    }
+}
+
+fn phase_id_and_task_text(goal: &str) -> Option<String> {
+    let mut out = Vec::new();
+    for line in goal.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Phase id:") || trimmed.starts_with("Phase task:") {
+            out.push(trimmed.to_string());
+        }
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+fn compact_single_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn follow_up_retry_context(goal: &str) -> Option<String> {
+    let lines = goal.lines().collect::<Vec<_>>();
+    let start = lines
+        .iter()
+        .position(|line| line.trim() == HUMAN_DIRECTIVE_OPEN)?;
+    let close = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find_map(|(index, line)| (line.trim() == HUMAN_DIRECTIVE_CLOSE).then_some(index))?;
+    let mut out = vec!["Follow-up context from the phase instruction:".to_string()];
+    out.extend(lines[start..=close].iter().map(|line| (*line).to_string()));
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Follow-up permission:") || trimmed.starts_with("Follow-up targets:")
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    if let Some(line) = lines
+        .iter()
+        .find(|line| line.trim().starts_with(HOST_RERUN_PREFIX))
+    {
+        out.push(line.trim().to_string());
+    }
+    if let Some(line) = lines
+        .iter()
+        .find(|line| line.trim() == LIMITED_SCOPE_SENTENCE)
+    {
+        out.push(line.trim().to_string());
+    }
+    Some(out.join("\n"))
 }
