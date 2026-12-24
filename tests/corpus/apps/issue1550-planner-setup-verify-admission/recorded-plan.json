@@ -1,0 +1,36 @@
+{
+  "goal": "Implement the Next.js ToDo app: shared types, JSON store, route handlers, and a UI that adds and completes todos through the API.",
+  "steps": [
+    {
+      "id": "inspect-workspace",
+      "kind": "inspect",
+      "expected_result": "pass",
+      "instruction": "List the workspace root and any existing src/ directory. Record whether package.json, tsconfig.json, src/app/layout.tsx, src/app/page.tsx, or scaffold pages already exist and which package manager lockfile is present, so the implementation step replaces scaffold content instead of adding duplicate files.",
+      "expected_paths": [],
+      "verify": []
+    },
+    {
+      "id": "implement-todo",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Create index.html and app.js for a simple ToDo app: an input, a button, a visible list, and handlers that add and complete todos.",
+      "expected_paths": [
+        "index.html",
+        "app.js"
+      ],
+      "verify": [
+        "grep -q \"button\" index.html"
+      ]
+    },
+    {
+      "id": "verify-build-and-contract",
+      "kind": "verify",
+      "expected_result": "pass",
+      "instruction": "Verify the build and ToDo app contract.",
+      "expected_paths": [],
+      "verify": [
+        "npm install"
+      ]
+    }
+  ]
+}

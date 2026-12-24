@@ -1,0 +1,28 @@
+case_id = "issue1550-planner-setup-verify-admission"
+source = "Issue #1550 recorded attempt-2 planner plan fields from .commandmate/evidence/01a2a499-8155-7853-afe3-afd9bf942bd3/events.jsonl (events 65/67/68/69), sanitized; corrected-plan.json is the synthetic allowed-alternative correction; replay is driven by tests/issue1550_planner_step_plan_setup_verify_admission.rs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+recorded-plan.json = [
+  "\"inspect-workspace\"",
+  "\"verify-build-and-contract\"",
+  "\"npm install\"",
+  "\"Implement the Next.js ToDo app: shared types, JSON store, route handlers, and a UI that adds and completes todos through the API.\""
+]
+corrected-plan.json = [
+  "\"create-app\"",
+  "\"create-smoke-check\"",
+  "\"node smoke-check.js\"",
+  "\"grep -q \\\"button\\\" index.html\""
+]

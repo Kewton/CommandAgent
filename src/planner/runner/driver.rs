@@ -529,10 +529,8 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     attempt,
                     &sanitizer_report,
                 );
-                let mut lint_report = crate::planner::lint::lint_template_contract(
-                    &plan,
-                    Some(&config.workspace_root),
-                );
+                let mut lint_report =
+                    crate::planner::verify_phase_admission::lint_template_contract(&plan, config);
                 sanitizer_report.append_policy_errors(&mut lint_report);
                 crate::planner::python_cli_plan_synthesis::append_entrypoint_placement_lint(
                     &mut lint_report,
