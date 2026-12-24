@@ -73,7 +73,7 @@ UltraPlan で大きなゴールをフェーズに分割して途中の失敗を�
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   `/confirm` の前に何も実行されません。カードは依頼、書き込み範囲、モデル、
+   `/confirm` の前に Run は始まりません。カードは依頼、書き込み範囲、モデル、
    必須チェックを固定します。同じ流れは
    [CLI 入門](docs/user/getting-started-cli.md)で順に説明しています。
 2. **OS サンドボックスと準備状態。** ファイルを変更する Run の前に
@@ -105,7 +105,7 @@ CommandAgent は 4 つの標準的な概念で整理されています。**Run**
 
 | 概念 | 1 行の意味 |
 | --- | --- |
-| **承認（Approval）** | REPL と GUI では、実行前承認（Pre-flight Approval、Gate 1 確認カード）が依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。`--prompt` などの直接コマンドはこのカードなしで実行されます。 |
+| **承認（Approval）** | REPL と GUI では、実行前承認（Pre-flight Approval、Gate 1 確認カード）が依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで Run は始まりません。`--prompt` などの直接コマンドはこのカードなしで実行されます。 |
 | **スタックテンプレート（Stack Template）** | スタックプリセット（Stack Preset、`profile`）がタスク種別（`generic`、`nextjs`、`python-cli`、`data`）のガイダンスと最低限のチェックを供給し、任意の固定ルールパック（Pinned Rule Pack、`pack`）が版とハッシュで固定された検証知識を追加します。 |
 | **検証ステータス（Verification Status）** | Run が実際に獲得した、証拠に裏付けられた水準（`assurance`。例: `static`、`partial`、`full`）。最終判定とは別に報告されます。 |
 | **管理ポリシー（Admin Policy）** | Run に対する任意の運用者所有の境界: 管理ポリシーディレクトリ（Admin Policy Directory、`operator root`）、費用上限（Spend Cap、`run budget`）、固定カスタムツール（Pinned Custom Tools、`profile tools`）。 |

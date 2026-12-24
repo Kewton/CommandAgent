@@ -68,8 +68,8 @@ implements it:
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   Nothing runs before `/confirm`; the card fixes the request, write boundary,
-   models, and required checks. The
+   The Run does not start before `/confirm`; the card fixes the request, write
+   boundary, models, and required checks. The
    [CLI getting started guide](docs/user/getting-started-cli.md) walks through
    the same loop.
 2. **OS sandbox and readiness.** `commandagent --doctor` shows the sandbox
@@ -101,7 +101,7 @@ CommandAgent is organized around four standard concepts. A **Run** is one
 
 | Concept | One-line meaning |
 | --- | --- |
-| **Approval** | In the REPL and the GUI, Pre-flight Approval (the Gate 1 confirmation card) fixes the request, write boundary, models, and required checks; nothing runs until you confirm it. Direct commands such as `--prompt` run without this card. |
+| **Approval** | In the REPL and the GUI, Pre-flight Approval (the Gate 1 confirmation card) fixes the request, write boundary, models, and required checks; the Run does not start until you confirm it. Direct commands such as `--prompt` run without this card. |
 | **Stack Template** | A Stack Preset (`profile`) supplies task guidance and the minimum checks for the task family (`generic`, `nextjs`, `python-cli`, or `data`), and an optional Pinned Rule Pack (`pack`) adds verification knowledge pinned by exact version and hash. |
 | **Verification Status** | The evidence-backed level (`assurance`) a Run actually earned, such as `static`, `partial`, or `full`; it is reported separately from the final verdict. |
 | **Admin Policy** | Optional operator-owned boundaries for a Run: the Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
