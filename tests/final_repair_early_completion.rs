@@ -589,12 +589,18 @@ fn assert_case(id: &str, run: &Run) {
     let completes = events_named(&run.events, "final_acceptance_repair_complete");
     assert!(completes.len() as u64 <= REPAIR_MAX_ATTEMPTS, "{id}");
     // Every repair request is one counted provider turn of the same
-    // executor: no other client, critic, or budget is used.
-    let repair_turns = run
+    // executor: no other client, critic, or budget is used. A repair turn
+    // without pending feedback is logged with `executor` scope, so count
+    // execution-provider turns after the first repair start.
+    let repair_start = run
         .events
         .iter()
+        .position(|event| event["event"] == "final_acceptance_repair_start")
+        .expect("a final acceptance repair start");
+    let repair_turns = run.events[repair_start..]
+        .iter()
         .filter(|event| {
-            event["event"] == "provider_turn_duration" && event["caller_scope"] == "repair"
+            event["event"] == "provider_turn_duration" && event["provider"] == "execution"
         })
         .count();
     assert_eq!(repair_turns + 2, run.executor_calls, "{id}: repair turns");
@@ -752,9 +758,11 @@ fn reading_only_ends_as_a_non_success_inside_the_existing_limits() {
 }
 
 /// Control: without a host binding (the receipt stopped before naming its
-/// artifacts) the session ends after the `cat` exactly as before.
+/// artifacts), the read-only `cat` no longer ends the final repair by itself
+/// (Issue #1551); the next Write runs, and the flow still reports no source
+/// change because the source snapshot does not track contract/terms.json.
 #[test]
-fn without_a_binding_the_session_ends_as_before() {
+fn without_a_binding_read_only_cat_continues_to_the_write() {
     let run = run(Case {
         id: "unbound-cat-then-write-1",
         profile: UNBOUND_PROFILE,

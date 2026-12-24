@@ -12,6 +12,8 @@ change there (a same-bytes rewrite, a Write and a Write back, a write it does
 not watch) ends the attempt as `no_source_change`; a change there reruns the
 full host final acceptance, where an invalid bound artifact that is still
 invalid keeps its receipt failed.
+Since #1551 a final repair no longer ends after a read-only command alone: the unbound control case now reaches the Write,
+which the repair loop's snapshot does not watch, and still ends as `no_source_change`.
 
 The bound-set limits are exercised at this public entry too: 127, 128, and
 129 bound names (four requests included), a target of 1,048,575, 1,048,576,
