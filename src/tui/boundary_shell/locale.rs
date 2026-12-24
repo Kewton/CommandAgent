@@ -735,7 +735,7 @@ impl GateOneLocale {
                 "- Suppressed profile inference: {profile} (that profile's checks are not run)"
             ),
             Self::Ja => format!(
-                "- 抑制されたプロファイル推論: {profile}（that profile's checks are not run）"
+                "- 抑制されたプロファイル推論: {profile}（このプロファイルのチェックは実行されません）"
             ),
         }
     }
@@ -743,9 +743,7 @@ impl GateOneLocale {
     pub fn declared_full_meaning(self) -> &'static str {
         match self {
             Self::En => "the declared command passed on the final tree",
-            Self::Ja => {
-                "宣言したコマンドが最終ツリーで合格していること（the declared command passed on the final tree）"
-            }
+            Self::Ja => "宣言したコマンドが最終ツリーで合格していること",
         }
     }
 

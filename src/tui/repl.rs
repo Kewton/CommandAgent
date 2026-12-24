@@ -680,12 +680,14 @@ pub(crate) fn run_with_pack_context(
                     &config.workspace_root,
                     pins,
                     pack.selection.clone(),
-                    crate::tui::boundary_shell::GateOneOptions {
-                        locator: Some(pack_context.locator()),
-                        recovery_plan_auto_runs: config.recovery_plan_auto_runs,
-                    },
-                    config.field_sources.declared_verify.commands.clone(),
-                    suppressed_profile.unwrap_or_default(),
+                    crate::tui::boundary_shell::GateOneDeclarationOptions::new(
+                        crate::tui::boundary_shell::GateOneOptions {
+                            locator: Some(pack_context.locator()),
+                            recovery_plan_auto_runs: config.recovery_plan_auto_runs,
+                        },
+                        config.field_sources.declared_verify.commands.clone(),
+                        suppressed_profile.unwrap_or_default(),
+                    ),
                 ) {
                 Ok(identity) => identity,
                 Err(error) => {
@@ -3254,8 +3256,8 @@ mod tests {
                 "{layout}: the classifier must not be called"
             );
             assert_eq!(suppressed.as_deref(), Some(expected_profile), "{layout}");
-            let selected = proposal.selected.expect("generic declared route");
-            assert_eq!(selected.profile, ProfileId::Generic, "{layout}");
+            let selected = proposal.selected.as_ref().expect("generic declared route");
+            assert_eq!(selected.profile.as_str(), "generic", "{layout}");
             assert_eq!(pack.selection, PackSelection::None, "{layout}");
 
             let mut shell = boundary_shell_for(&config);
@@ -3266,12 +3268,14 @@ mod tests {
                     &config.workspace_root,
                     pins(),
                     pack.selection.clone(),
-                    crate::tui::boundary_shell::GateOneOptions {
-                        locator: Some(context.locator()),
-                        recovery_plan_auto_runs: 0,
-                    },
-                    config.field_sources.declared_verify.commands.clone(),
-                    suppressed.clone().unwrap_or_default(),
+                    crate::tui::boundary_shell::GateOneDeclarationOptions::new(
+                        crate::tui::boundary_shell::GateOneOptions {
+                            locator: Some(context.locator()),
+                            recovery_plan_auto_runs: 0,
+                        },
+                        config.field_sources.declared_verify.commands.clone(),
+                        suppressed.clone().unwrap_or_default(),
+                    ),
                 )
                 .unwrap()
                 .clone();
@@ -3288,15 +3292,25 @@ mod tests {
                         locale,
                     )
                     .unwrap();
+                let (profile_check_text, full_meaning_text) = match locale {
+                    GateOneLocale::En => (
+                        "that profile's checks are not run",
+                        "the declared command passed on the final tree",
+                    ),
+                    GateOneLocale::Ja => (
+                        "このプロファイルのチェックは実行されません",
+                        "宣言したコマンドが最終ツリーで合格していること",
+                    ),
+                };
                 assert!(card.contains("cargo test"), "{layout} {card}");
-                assert!(
-                    card.contains("that profile's checks are not run"),
-                    "{layout} {card}"
-                );
-                assert!(
-                    card.contains("the declared command passed on the final tree"),
-                    "{layout} {card}"
-                );
+                assert!(card.contains(profile_check_text), "{layout} {card}");
+                assert!(card.contains(full_meaning_text), "{layout} {card}");
+                if locale == GateOneLocale::Ja {
+                    assert!(
+                        !card.contains("that profile's checks are not run"),
+                        "{layout} {card}"
+                    );
+                }
                 let compact = crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
                     &identity,
                     context.locator(),
@@ -3306,10 +3320,7 @@ mod tests {
                 .unwrap();
                 assert!(compact.contains("cargo test"), "{layout} {compact}");
                 assert!(compact.contains(expected_profile), "{layout} {compact}");
-                assert!(
-                    compact.contains("that profile's checks are not run"),
-                    "{layout} {compact}"
-                );
+                assert!(compact.contains(profile_check_text), "{layout} {compact}");
             }
             let fix_request =
                 crate::tui::slash::parse_inline_request("Fix the failing tool").unwrap();

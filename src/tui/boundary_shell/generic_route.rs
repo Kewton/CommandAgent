@@ -323,10 +323,8 @@ pub fn declared_full_authorized_commands(
             && event_mark(result) == Some(mark)
             && declared_commands_match(declared, &result_commands);
     }
-    // Never inherit a mark from an earlier request in the same events file.
-    !events[..boundary]
-        .iter()
-        .any(|event| event_mark(event).is_some())
+    // Without a current-request result, a mark never authorizes a generic full.
+    false
 }
 
 pub fn event_unmeasured_complete(

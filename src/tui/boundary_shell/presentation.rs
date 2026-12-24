@@ -460,8 +460,13 @@ fn render_gate_three_with(
     } else {
         full_meaning(identity, GateOneLocale::Ja)
     };
+    let continued_modification = if super::generic_route::is_generic_profile(&identity.profile) {
+        "- human_directive: not applicable — generic profile does not support directive continuation"
+    } else {
+        "- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch"
+    };
     Ok(format!(
-        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch",
+        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n{continued_modification}",
         confirmed_meaning, terminal.acceptance_sheet
     ))
 }

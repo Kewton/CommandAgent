@@ -158,6 +158,10 @@ fn all_configured_results_passed(results: &[DeclaredVerifyResult], configured: &
         })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one evaluation carries the declaration, baseline and projection inputs"
+)]
 fn evaluate_with(
     state: &RecordedDeclaration,
     configured_commands: &[String],

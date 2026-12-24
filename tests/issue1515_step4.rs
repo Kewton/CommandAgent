@@ -227,15 +227,17 @@ fn declared_identity(
             root,
             pins(),
             PackSelection::None,
-            GateOneOptions {
-                locator: Some(&locator),
-                recovery_plan_auto_runs: 0,
-            },
-            declared
-                .iter()
-                .map(|command| (*command).to_string())
-                .collect(),
-            suppressed.to_string(),
+            commandagent::tui::boundary_shell::GateOneDeclarationOptions::new(
+                GateOneOptions {
+                    locator: Some(&locator),
+                    recovery_plan_auto_runs: 0,
+                },
+                declared
+                    .iter()
+                    .map(|command| (*command).to_string())
+                    .collect(),
+                suppressed.to_string(),
+            ),
         )
         .unwrap()
         .clone();
@@ -453,6 +455,14 @@ fn declared_generic_full_requires_matching_current_mark_and_declaration() {
         rendered.contains("the declared command passed on the final tree"),
         "{rendered}"
     );
+    assert!(
+        rendered.contains("human_directive: not applicable"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("human_directive: available"),
+        "{rendered}"
+    );
 
     // Without a verified mark, the generic full stays static and cannot pass the shell guard.
     let mut unmarked = full_generic_events("", &["cargo test"]);
@@ -524,6 +534,29 @@ fn declared_generic_full_requires_matching_current_mark_and_declaration() {
         stale_sheet.markdown.contains("- Assurance: static"),
         "{}",
         stale_sheet.markdown
+    );
+
+    // Even with no earlier mark, a current request needs its own result event.
+    let no_result = vec![
+        json!({"event": "tui_command_start", "command": "/ultra-plan-run"}),
+        json!({
+            "event": "tui_command_stop",
+            "effective_profile": "generic",
+            "status": "completed",
+            "ok": true,
+            "assurance_level": "full",
+            "final_acceptance_status": "full",
+            "declared_verify_commands": ["cargo test"],
+            "verified_mark": "sha256:mark",
+        }),
+    ];
+    write_events(&events_path, &no_result);
+    let (no_result_sheet, _) = generate_with_outcome(&identity, Some(&events_path), true).unwrap();
+    assert!(!no_result_sheet.full, "{}", no_result_sheet.markdown);
+    assert!(
+        no_result_sheet.markdown.contains("- Assurance: static"),
+        "{}",
+        no_result_sheet.markdown
     );
 
     let mismatched = full_generic_events("sha256:mark", &["pytest"]);

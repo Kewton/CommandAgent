@@ -37,6 +37,29 @@ pub struct GateOneOptions<'a> {
     pub recovery_plan_auto_runs: u8,
 }
 
+/// Declaration fields carried alongside `GateOneOptions`; kept separate so
+/// existing out-of-scope GUI `GateOneOptions` literals stay unchanged.
+#[derive(Debug, Clone)]
+pub struct GateOneDeclarationOptions<'a> {
+    pub options: GateOneOptions<'a>,
+    pub declared_verify: Vec<String>,
+    pub profile_inference_suppressed: String,
+}
+
+impl<'a> GateOneDeclarationOptions<'a> {
+    pub fn new(
+        options: GateOneOptions<'a>,
+        declared_verify: Vec<String>,
+        profile_inference_suppressed: String,
+    ) -> Self {
+        Self {
+            options,
+            declared_verify,
+            profile_inference_suppressed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundaryState {
     Collecting,
@@ -197,12 +220,14 @@ impl BoundaryShell {
             workspace,
             pins,
             pack,
-            GateOneOptions {
-                locator: None,
-                recovery_plan_auto_runs: 0,
-            },
-            Vec::new(),
-            String::new(),
+            GateOneDeclarationOptions::new(
+                GateOneOptions {
+                    locator: None,
+                    recovery_plan_auto_runs: 0,
+                },
+                Vec::new(),
+                String::new(),
+            ),
         )
     }
 
@@ -221,12 +246,14 @@ impl BoundaryShell {
             workspace,
             pins,
             pack,
-            GateOneOptions {
-                locator: Some(locator),
-                recovery_plan_auto_runs: 0,
-            },
-            Vec::new(),
-            String::new(),
+            GateOneDeclarationOptions::new(
+                GateOneOptions {
+                    locator: Some(locator),
+                    recovery_plan_auto_runs: 0,
+                },
+                Vec::new(),
+                String::new(),
+            ),
         )
     }
 
@@ -245,12 +272,14 @@ impl BoundaryShell {
             workspace,
             pins,
             pack,
-            GateOneOptions {
-                locator: None,
-                recovery_plan_auto_runs,
-            },
-            Vec::new(),
-            String::new(),
+            GateOneDeclarationOptions::new(
+                GateOneOptions {
+                    locator: None,
+                    recovery_plan_auto_runs,
+                },
+                Vec::new(),
+                String::new(),
+            ),
         )
     }
 
@@ -269,9 +298,7 @@ impl BoundaryShell {
             workspace,
             pins,
             pack,
-            options,
-            Vec::new(),
-            String::new(),
+            GateOneDeclarationOptions::new(options, Vec::new(), String::new()),
         )
     }
 
@@ -282,20 +309,9 @@ impl BoundaryShell {
         workspace: &Path,
         pins: ExecutionPins,
         pack: PackSelection,
-        options: GateOneOptions<'_>,
-        declared_verify: Vec<String>,
-        profile_inference_suppressed: String,
+        options: GateOneDeclarationOptions<'_>,
     ) -> anyhow::Result<&ConfirmationIdentity> {
-        self.begin_gate_one_inner(
-            proposal,
-            request.into(),
-            workspace,
-            pins,
-            pack,
-            options,
-            declared_verify,
-            profile_inference_suppressed,
-        )
+        self.begin_gate_one_inner(proposal, request.into(), workspace, pins, pack, options)
     }
 
     fn begin_gate_one_inner(
@@ -305,10 +321,13 @@ impl BoundaryShell {
         workspace: &Path,
         pins: ExecutionPins,
         pack: PackSelection,
-        options: GateOneOptions<'_>,
-        declared_verify: Vec<String>,
-        profile_inference_suppressed: String,
+        declaration_options: GateOneDeclarationOptions<'_>,
     ) -> anyhow::Result<&ConfirmationIdentity> {
+        let GateOneDeclarationOptions {
+            options,
+            declared_verify,
+            profile_inference_suppressed,
+        } = declaration_options;
         if !matches!(
             self.state,
             BoundaryState::Collecting
