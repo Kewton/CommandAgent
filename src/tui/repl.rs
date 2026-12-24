@@ -737,6 +737,7 @@ pub(crate) fn run_with_pack_context(
 
 /// Gate 1 up to its card: the routed proposal and the pack it freezes, or the refusal the
 /// REPL shows.
+#[cfg(test)]
 fn route_gate_one(
     config: &Config,
     pack_context: &pack_selection::ReplPackContext,
