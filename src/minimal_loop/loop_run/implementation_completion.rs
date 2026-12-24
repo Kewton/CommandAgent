@@ -75,6 +75,15 @@ impl ImplementationCompletion {
         }
     }
 
+    /// Issue #1551: whether a host-bound target's raw bytes changed during
+    /// this repair, using the existing Issue #956 comparison (read-only).
+    pub(super) fn bound_target_changed(&self, root: &Path) -> bool {
+        if self.repair.legacy_read(root, "").is_none() {
+            return false;
+        }
+        self.repair.held(root, false).is_none()
+    }
+
     /// F5 of Issue #975: a step that could end at a tool result goes back to its model while a
     /// stage it called is unmet or an answer has not been read.
     pub(super) fn stage_holds_tool_only_completion(&self) -> bool {

@@ -1,0 +1,42 @@
+case_id = "final-acceptance-repair-no-edit"
+source = "Issue #1551: final acceptance repair requires an edit or real change in the current repair rather than existing required files alone; compile-only and edit-then-second-repair-no-edit shapes from recorded runs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[json_fields]
+fixtures/events.json:kind = "synthetic"
+
+[fixture_contains]
+fixtures/events.json = [
+  "\"id\": \"compile-only\"",
+  "\"id\": \"edit-then-second-repair-no-edit\"",
+  "\"loop_stop:required_artifacts_satisfied_after_tool\"",
+  "\"no_source_change:2\"",
+  "\"acceptance:pass\""
+]
+
+[fixture_ordered]
+fixtures/events.json = [
+  "\"repair_start\"",
+  "\"tool:Bash:compileall\"",
+  "\"tool:Write:src/app/main.py\"",
+  "\"acceptance:pass\""
+]

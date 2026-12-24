@@ -2582,7 +2582,7 @@ fn run_session_planned(
                 config.eval_events_path.as_deref(),
                 &options,
                 &required_paths,
-                &initially_missing_paths,
+                after_tool_completion::changed(&changed_paths, config, &implementation_completion),
             ) {
                 return Ok(stop.into_outcome(
                     changed_paths,

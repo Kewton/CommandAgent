@@ -29,6 +29,7 @@ mod csv_value_binding;
 mod csv_value_binding_tests;
 mod entry_cardinality;
 pub mod entry_identity;
+pub(crate) mod failure_detail;
 pub mod help_binding;
 pub mod manifest;
 pub mod program_location;
@@ -299,8 +300,8 @@ impl DomainProfile for PythonCliProfile {
             "second_exit_code": second.exit_code,
             "first_stdout": eval_events::body_snippet(&first.stdout),
             "second_stdout": eval_events::body_snippet(&second.stdout),
-            "first_stderr": eval_events::body_snippet(&first.stderr),
-            "second_stderr": eval_events::body_snippet(&second.stderr),
+            "first_stderr": eval_events::body_tail_snippet(&first.stderr),
+            "second_stderr": eval_events::body_tail_snippet(&second.stderr),
             "changed_by_input": first.stdout != second.stdout,
         });
         if reasons.is_empty() {
@@ -408,8 +409,8 @@ fn run_csv_file_behavior_probe(
         "second_exit_code": second.exit_code,
         "first_stdout": eval_events::body_snippet(&first.stdout),
         "second_stdout": eval_events::body_snippet(&second.stdout),
-        "first_stderr": eval_events::body_snippet(&first.stderr),
-        "second_stderr": eval_events::body_snippet(&second.stderr),
+        "first_stderr": eval_events::body_tail_snippet(&first.stderr),
+        "second_stderr": eval_events::body_tail_snippet(&second.stderr),
         "changed_by_input": first.stdout != second.stdout,
         "argv_invocation": true,
     });
@@ -1120,6 +1121,41 @@ SyntaxError: invalid syntax
         let result = run_step_plan(&mut client, &plan, &test_config(root)).unwrap();
 
         assert_eq!(result, "plan-run complete: 1 steps");
+    }
+
+    #[test]
+    fn behavior_probe_stderr_snippet_keeps_last_traceback_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["pyproject.toml".to_string(), "src/app/main.py".to_string()];
+        complete_scaffold(dir.path(), &paths).unwrap();
+        std::fs::write(
+            dir.path().join("src/app/main.py"),
+            "def fail(n):\n    if n == 0:\n        raise TypeError('unsupported operand type(s) for |: ' + 'x' * 400)\n    fail(n - 1)\n\nfail(20)\n",
+        )
+        .unwrap();
+
+        let report = PythonCliProfile
+            .behavior_probe(dir.path(), "Build a small CLI", &[], false)
+            .unwrap();
+
+        assert_eq!(report.status, "failed", "{report:?}");
+        let evidence = std::fs::read_to_string(
+            dir.path()
+                .join(".commandagent/evidence/python-cli-behavior.json"),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+        let stderr = value["details"]["first_stderr"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            stderr.contains("TypeError: unsupported operand type(s)"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.chars().count() <= eval_events::SNIPPET_LIMIT,
+            "{stderr}"
+        );
     }
 
     #[test]
