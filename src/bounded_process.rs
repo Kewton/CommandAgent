@@ -10,6 +10,7 @@ use serde_json::json;
 
 mod capture;
 use capture::Capture;
+mod group_cleanup;
 
 #[cfg(test)]
 #[path = "../tests/support/hanging_fake.rs"]
@@ -486,6 +487,12 @@ where
         }
         match child_exited_without_reaping(&mut child) {
             Ok(true) if capture.all_finished() => {
+                let _ = group_cleanup::stop_leftover_group(
+                    &mut child,
+                    options.timeout_kill_grace,
+                    &is_force_cancelled,
+                    grace_clock,
+                );
                 let status = match reap_child(&mut child) {
                     Ok(status) => {
                         reaped = true;
@@ -567,6 +574,7 @@ where
     G: Fn() -> bool,
     C: GraceClock,
 {
+    let stop_started = grace_clock.mark();
     let finished = {
         let capture_ref = &*capture;
         terminate_process_group_with_grace(
@@ -581,12 +589,24 @@ where
                 Ok(exited && capture_ref.all_finished())
             },
             grace_clock,
+            false,
         )
     };
     let finished = match finished {
         Ok(finished) => finished,
         Err(error) => return finish_abnormal(child, capture, reaped, error),
     };
+    if finished {
+        let remaining_grace = request
+            .grace
+            .saturating_sub(grace_clock.elapsed(stop_started));
+        let _ = group_cleanup::stop_leftover_group(
+            child,
+            remaining_grace,
+            is_force_cancelled,
+            grace_clock,
+        );
+    }
     if !finished {
         capture.wait_until_finished(request.drain_timeout);
     }
@@ -614,6 +634,8 @@ fn finish_abnormal(
         *reaped = true;
     } else if !*reaped {
         kill_process_group_and_child(child);
+        #[cfg(unix)]
+        group_cleanup::wait_for_group_gone(child.id());
         match reap_child(child) {
             Ok(_) => *reaped = true,
             Err(reap_error) if is_echild(&reap_error) => *reaped = true,
@@ -685,6 +707,7 @@ pub fn terminate_process_group(child: &mut Child) {
         || false,
         |child: &mut Child| Ok(child.try_wait().ok().flatten().is_some()),
         &SystemGraceClock,
+        false,
     );
 }
 
@@ -775,6 +798,7 @@ fn terminate_process_group_with_grace<F, C, P>(
     is_force_cancelled: F,
     mut is_finished: P,
     clock: &C,
+    skip_grace_on_missing_group: bool,
 ) -> io::Result<bool>
 where
     F: Fn() -> bool,
@@ -794,8 +818,15 @@ where
             // SAFETY: `pgid` is greater than 1 and was created with
             // `configure_child_session()` for this child, so `-pgid` targets
             // only the child's process group, never pid 0/1 or the caller's.
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
+            let result = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            // Only cleanup treats a missing group as finished. Timeout and
+            // cancel callers keep the original flow: check is_finished, use
+            // the grace, and end at kill_process_group_and_child.
+            if skip_grace_on_missing_group && result == -1 {
+                let error = io::Error::last_os_error().raw_os_error();
+                if error == Some(libc::ESRCH) || error == Some(libc::EPERM) {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -811,6 +842,8 @@ where
         clock.wait(DEFAULT_POLL_INTERVAL.min(remaining));
     }
     kill_process_group_and_child(child);
+    #[cfg(unix)]
+    group_cleanup::wait_for_group_gone(child.id());
     Ok(false)
 }
 
@@ -2001,5 +2034,534 @@ mod tests {
 
         assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
         assert_eq!(clock.0.get(), Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    fn assert_no_live_group_member(pid: u32) {
+        let pgid = i32::try_from(pid).unwrap();
+        assert_eq!(
+            super::group_cleanup::group_has_live_member(pgid),
+            Some(false),
+            "a live process remains in group {pid}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_signal_before_reap(events: &[String], label: &str) {
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|event| event == name)
+                .unwrap_or_else(|| panic!("{label}: missing {name} in {events:?}"))
+        };
+        let kill = position("kill");
+        let reap = position("reap");
+        assert!(kill < reap, "{label}: signal must precede reap: {events:?}");
+        assert!(
+            events.iter().take(kill).any(|event| event == "term"),
+            "{label}: term must precede kill: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn silent_term_ignoring_descendant_script(ready: &std::path::Path) -> String {
+        let ready_path = quote_test_path(ready);
+        format!(
+            "sh -c \"trap '' TERM; touch {ready_path}; exec sleep 30\" >/dev/null 2>&1 & while [ ! -e {ready_path} ]; do sleep 0.02; done; exec sleep 30"
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_descendant_is_signalled_before_reap() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"trap '' TERM; touch {ready_path}; exec sleep 30\" >/dev/null 2>&1 & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_secs(30),
+            || false,
+            || false,
+            BoundedProcessOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert!(output.success(), "{output:?}");
+        assert_no_live_group_member(pid);
+        let events = event_log::snapshot();
+        assert_signal_before_reap(&events, "leftover descendant");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_command_does_not_consume_cleanup_grace() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf ok; exit 7")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_secs(30),
+            || false,
+            || false,
+            Duration::from_secs(5),
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(output.status.unwrap().code(), Some(7));
+        assert_eq!(output.stdout, b"ok");
+        assert_eq!(
+            clock.0.get(),
+            Duration::ZERO,
+            "ordinary command must not wait for cleanup grace"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zombie_only_group_returns_at_once_on_macos() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_child_exit_without_reaping(&mut child, "leader exit before reap");
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        super::group_cleanup::stop_leftover_group(
+            &mut child,
+            Duration::from_secs(5),
+            || false,
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(
+            clock.0.get(),
+            Duration::ZERO,
+            "zombie-only group must not wait for the grace"
+        );
+        assert!(matches!(child_exited_without_reaping(&mut child), Ok(true)));
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_stop_cleans_silent_term_ignoring_descendant_before_reap() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = silent_term_ignoring_descendant_script(&ready);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+        wait_for_signal_file(&mut child, &ready, "timeout descendant ready signal");
+        let started = Instant::now();
+
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_millis(150),
+            || false,
+            || false,
+            BoundedProcessOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_no_live_group_member(pid);
+        assert_signal_before_reap(&event_log::snapshot(), "timeout stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_cancel_stop_cleans_silent_term_ignoring_descendant_before_reap() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = silent_term_ignoring_descendant_script(&ready);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+        wait_for_signal_file(&mut child, &ready, "cancel descendant ready signal");
+        let started = Instant::now();
+
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_secs(30),
+            || true,
+            || false,
+            BoundedProcessOptions {
+                user_interrupt_grace: Duration::from_millis(200),
+                ..BoundedProcessOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_no_live_group_member(pid);
+        assert_signal_before_reap(&event_log::snapshot(), "user cancel stop");
+    }
+
+    #[cfg(unix)]
+    struct ForceAfterWaitsClock {
+        waits: std::cell::Cell<u32>,
+        force: std::rc::Rc<std::cell::Cell<bool>>,
+        threshold: u32,
+    }
+
+    #[cfg(unix)]
+    impl GraceClock for ForceAfterWaitsClock {
+        type Mark = Instant;
+
+        fn mark(&self) -> Self::Mark {
+            Instant::now()
+        }
+
+        fn elapsed(&self, mark: Self::Mark) -> Duration {
+            mark.elapsed()
+        }
+
+        fn wait(&self, duration: Duration) {
+            let next = self.waits.get() + 1;
+            self.waits.set(next);
+            if next >= self.threshold {
+                self.force.set(true);
+            }
+            thread::sleep(duration);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_cancel_during_cleanup_grace_goes_to_sigkill_at_once() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = silent_term_ignoring_descendant_script(&ready);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+        wait_for_signal_file(&mut child, &ready, "forced cancel descendant ready signal");
+        let force = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clock = ForceAfterWaitsClock {
+            waits: std::cell::Cell::new(0),
+            force: std::rc::Rc::clone(&force),
+            threshold: 3,
+        };
+        let force_for_wait = std::rc::Rc::clone(&force);
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_secs(30),
+            || true,
+            || force_for_wait.get(),
+            Duration::from_millis(500),
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+        assert!(
+            clock.waits.get() <= 6,
+            "forced cancel must SIGKILL without waiting the full grace: waits={}",
+            clock.waits.get()
+        );
+        assert_no_live_group_member(pid);
+        assert_signal_before_reap(&event_log::snapshot(), "forced cancel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_without_own_group_times_out_without_waiting_for_exit() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exec sleep 4")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        let started = Instant::now();
+
+        let output = wait_with_timeout(child, Duration::from_millis(200)).unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout waited for the child to exit: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn left_group_descendant_output_is_read_before_stop_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = dir.path().join("late.py");
+        std::fs::write(
+            &script,
+            "import os, sys, time\nos.setsid()\nopen(sys.argv[1], \"w\").close()\ntime.sleep(0.2)\nsys.stdout.write(\"late\")\nsys.stdout.flush()\n",
+        )
+        .unwrap();
+        let script_path = quote_test_path(&script);
+        let ready_path = quote_test_path(&ready);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "python3 {script_path} {ready_path} & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "left-group descendant ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "leader exit before cancel");
+
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_secs(30),
+            || true,
+            || false,
+            BoundedProcessOptions {
+                user_interrupt_grace: Duration::from_secs(2),
+                ..BoundedProcessOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+        assert_eq!(output.stdout, b"late");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_of_child_without_own_group_does_no_signal_or_wait() {
+        event_log::clear();
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        wait_for_child_exit_without_reaping(&mut child, "child without own group exit");
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        super::group_cleanup::stop_leftover_group(
+            &mut child,
+            Duration::from_secs(5),
+            || false,
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(clock.0.get(), Duration::ZERO);
+        assert!(
+            event_log::snapshot().is_empty(),
+            "cleanup must not signal a group that does not exist"
+        );
+        assert!(matches!(child_exited_without_reaping(&mut child), Ok(true)));
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    fn unreadable_liveness(_pgid: i32) -> Option<bool> {
+        None
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_member_list_keeps_normal_command_result() {
+        let output =
+            super::group_cleanup::with_liveness_reader_for_test(unreadable_liveness, || {
+                let mut command = Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg("printf ok; exit 7")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                run_with_timeout(&mut command, Duration::from_secs(30)).unwrap()
+            });
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(output.status.unwrap().code(), Some(7));
+        assert_eq!(output.stdout, b"ok");
+        assert!(output.stderr.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zombie_only_group_before_reap_has_no_live_member() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_child_exit_without_reaping(&mut child, "zombie leader before reap");
+        let pgid = i32::try_from(child.id()).unwrap();
+
+        assert_eq!(
+            super::group_cleanup::group_has_live_member(pgid),
+            Some(false)
+        );
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_command_leaves_no_term_event() {
+        event_log::clear();
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf ok; exit 7")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = run_with_timeout(&mut command, Duration::from_secs(30)).unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(output.status.unwrap().code(), Some(7));
+        assert_eq!(output.stdout, b"ok");
+        let events = event_log::snapshot();
+        assert!(
+            !events.iter().any(|event| event == "term"),
+            "ordinary command must not signal the group: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_descendant_exiting_on_term_is_not_sigkilled() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"touch {ready_path}; exec sleep 30\" >/dev/null 2>&1 & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_secs(30),
+            || false,
+            || false,
+            BoundedProcessOptions {
+                timeout_kill_grace: Duration::from_secs(5),
+                ..BoundedProcessOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert!(output.success(), "{output:?}");
+        let events = event_log::snapshot();
+        assert!(
+            !events.iter().any(|event| event == "kill"),
+            "descendant exited on TERM; SIGKILL must not be sent: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event == "term"),
+            "cleanup should have signalled the descendant: {events:?}"
+        );
+        assert_no_live_group_member(pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_group_gone_returns_after_sigkill_without_using_limit() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exec sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+        kill_process_group_and_child(&mut child);
+        let started = Instant::now();
+
+        super::group_cleanup::wait_for_group_gone(pid);
+
+        let elapsed = started.elapsed();
+        assert_no_live_group_member(pid);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "wait_for_group_gone used its 500 ms limit: {elapsed:?}"
+        );
+        let _ = child.wait();
     }
 }
