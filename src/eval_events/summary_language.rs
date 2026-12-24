@@ -253,7 +253,7 @@ impl SummaryLanguage {
         translations
             .iter()
             .find_map(|(source, translated)| (*source == value).then_some(*translated))
-            .map_or_else(|| Cow::Borrowed(value), Cow::Borrowed)
+            .map_or(Cow::Borrowed(value), Cow::Borrowed)
     }
 }
 
