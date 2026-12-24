@@ -148,6 +148,7 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "classifier_provider",
     "context_budget",
     "chat_timeout_secs",
+    "cold_start_timeout_secs",
     "step_wall_clock_cap_secs",
     "num_predict",
     "profile",

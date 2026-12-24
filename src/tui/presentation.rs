@@ -662,6 +662,43 @@ pub fn render_activity_line(event: &Value) -> Option<String> {
         "provider_turn_timeout_recovered" => {
             Some("✓ provider timeout recovered; retrying".to_string())
         }
+        "provider_cold_start_wait" => {
+            let attempt = event.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+            let waited = event
+                .get("waited_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ceiling = event
+                .get("ceiling_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let status = event.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let detail = if status == 0 {
+                "connection refused".to_string()
+            } else {
+                format!("HTTP {status}")
+            };
+            Some(format!(
+                "↻ waiting for provider cold start (attempt {attempt}, {waited}/{ceiling}s, {detail})"
+            ))
+        }
+        "provider_cold_start_exhausted" => {
+            let waited = event
+                .get("waited_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ceiling = event
+                .get("ceiling_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Some(format!(
+                "✗ provider cold start timed out after {waited}/{ceiling}s"
+            ))
+        }
+        "provider_cold_start_permanent_failure" => {
+            let status = event.get("status").and_then(Value::as_u64).unwrap_or(0);
+            Some(format!("✗ provider request failed: HTTP {status}"))
+        }
         "provider_turn_aborted_by_user" => Some("✗ provider aborted by user".to_string()),
         "dependency_build_lifecycle" => {
             let status = text(event, "status")
@@ -1663,6 +1700,7 @@ mod tests {
             footer: "preset:local".to_string(),
             stream: "default:repl".to_string(),
             stream_timeouts: crate::config::stream_timeouts::Resolved::default(),
+            cold_start: crate::config::cold_start::Resolved::default(),
             compatible_reasoning_replay: crate::config::compatible_reasoning_replay::Resolved {
                 enabled: true,
                 source: "preset:local".to_string(),

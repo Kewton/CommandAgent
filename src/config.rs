@@ -12,6 +12,7 @@ pub use crate::planner::adjudication::contract::IntentId;
 use crate::planner::intent::detect_intent;
 use crate::planner::profile::{ProfileInference, resolve_profile_runtime};
 
+pub mod cold_start;
 pub mod commandinfer;
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
@@ -477,6 +478,7 @@ pub struct ConfigFieldSources {
     /// with their sources. `Default` (nothing set) keeps every streamed and
     /// non-streamed turn byte-identical to before.
     pub stream_timeouts: stream_timeouts::Resolved,
+    pub cold_start: cold_start::Resolved,
     pub compatible_reasoning_replay: compatible_reasoning_replay::Resolved,
     pub declared_verify: declared_verify::Resolved,
     pub(crate) run_budget: crate::structured_budget::transport::RunBudgetSlot,
@@ -504,6 +506,7 @@ impl Default for ConfigFieldSources {
             footer: "default".to_string(),
             stream: "default".to_string(),
             stream_timeouts: stream_timeouts::Resolved::default(),
+            cold_start: cold_start::Resolved::default(),
             compatible_reasoning_replay: compatible_reasoning_replay::Resolved::default(),
             declared_verify: declared_verify::Resolved::default(),
             run_budget: None,
@@ -683,6 +686,11 @@ impl Config {
         validation::validate_config_files(&workspace_root)?;
         lang::resolve(&workspace_root, cli.lang)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
+        let selected_preset = default_preset::resolve_effective_preset_name(
+            &workspace_root,
+            cli.preset.as_deref(),
+            cli.no_preset,
+        )?;
         let preset = default_preset::load(&workspace_root, cli.preset.as_deref(), cli.no_preset)?;
         let default_preset_active = cli.preset.is_none() && !cli.no_preset && preset.is_some();
         let extension_root =
@@ -909,6 +917,7 @@ impl Config {
             footer: footer.source.clone(),
             stream: stream.source.clone(),
             stream_timeouts,
+            cold_start: cold_start::Resolved::default(),
             compatible_reasoning_replay: replay,
             declared_verify: declared,
             run_budget: None,
@@ -923,7 +932,7 @@ impl Config {
         // Issue #1236: the loop reads one process/thread value, so the accepted
         // run's limit is installed here rather than carried in every `Config`.
         install_recoverable_tool_error_repeat_limit(cli.recoverable_tool_error_repeat_limit);
-        Ok(Self {
+        let mut config = Self {
             workspace_root,
             state_dir,
             eval_events_path,
@@ -964,7 +973,10 @@ impl Config {
             profile_inference,
             style: cli.style,
             action,
-        })
+        };
+        let cold_start = cold_start::resolve(&workspace_root, selected_preset.as_deref(), &config)?;
+        config.field_sources.cold_start = cold_start;
+        Ok(config)
     }
 }
 

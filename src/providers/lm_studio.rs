@@ -1,13 +1,14 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
 use crate::config::{
-    Config, OpenAiApi, Provider, ProviderRole, normalize_lm_studio_host,
+    Config, OpenAiApi, Provider, ProviderRole, cold_start, normalize_lm_studio_host,
     normalize_openai_compatible_base_url,
 };
 use crate::eval_events;
@@ -104,6 +105,28 @@ pub struct LmStudioClient {
     /// `supports_streaming` true and a send carried as SSE; every other client,
     /// and every default, stays non-streaming and byte-for-byte as before.
     transport_streaming: bool,
+    /// Issue #1508: the resolved cold-start wait ceiling; disabled by default.
+    cold_start: cold_start::Resolved,
+    /// Issue #1508: a default CommandInfer model re-reads `/v1/models` once.
+    renegotiate_default_model: bool,
+    negotiation: Arc<Mutex<NegotiationState>>,
+    cold_start_progress: RefCell<ColdStartProgress>,
+    step_wall_clock_cap_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ColdStartProgress {
+    started: Option<Instant>,
+    waited: Duration,
+    attempts: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum NegotiationState {
+    #[default]
+    Pending,
+    Negotiated(String),
+    Unchanged,
 }
 
 impl fmt::Debug for LmStudioClient {
@@ -228,7 +251,11 @@ impl LmStudioClient {
             config.eval_events_path.clone(),
         )?
         .with_stream_read_deadline(stream_read_deadline_secs(config))?;
-        Ok(client.with_reasoning_effort(reasoning_effort, role))
+        let mut client = client.with_reasoning_effort(reasoning_effort, role);
+        client.cold_start = config.field_sources.cold_start.clone();
+        client.step_wall_clock_cap_secs =
+            Some(config.field_sources.step_wall_clock_cap.cap.as_secs());
+        Ok(client)
     }
 
     pub(crate) fn from_openai_compatible_env(
@@ -274,6 +301,10 @@ impl LmStudioClient {
                 && config.openai_api == OpenAiApi::ChatCompletions
                 && config.field_sources.run_budget.is_none()
                 && explicit_stream_opt_in(config);
+            client.cold_start = config.field_sources.cold_start.clone();
+            client.renegotiate_default_model = cold_start::renegotiate_default_model(config, role);
+            client.step_wall_clock_cap_secs =
+                Some(config.field_sources.step_wall_clock_cap.cap.as_secs());
             match &config.field_sources.run_budget {
                 Some(handle) => client.under_run_budget(handle, config.chat_timeout_secs),
                 None => Ok(client),
@@ -447,6 +478,11 @@ impl LmStudioClient {
             run_budget: None,
             reasoning_carry: None,
             transport_streaming: false,
+            cold_start: cold_start::Resolved::default(),
+            renegotiate_default_model: false,
+            negotiation: Arc::new(Mutex::new(NegotiationState::Pending)),
+            cold_start_progress: RefCell::new(ColdStartProgress::default()),
+            step_wall_clock_cap_secs: None,
         })
     }
 
@@ -841,6 +877,190 @@ impl LmStudioClient {
         eval_events::emit(self.eval_path(), event);
     }
 
+    fn reset_cold_start_call(&self) {
+        *self.cold_start_progress.borrow_mut() = ColdStartProgress {
+            started: Some(Instant::now()),
+            ..ColdStartProgress::default()
+        };
+    }
+
+    fn cold_start_ceiling_secs(&self) -> u64 {
+        let mut ceiling = self.cold_start.timeout_secs();
+        if self.timeout_secs > 0 {
+            ceiling = ceiling.min(self.timeout_secs);
+        }
+        if let Some(step) = self.step_wall_clock_cap_secs.filter(|secs| *secs > 0) {
+            ceiling = ceiling.min(step);
+        }
+        ceiling
+    }
+
+    fn emit_cold_start_event(
+        &self,
+        event: &str,
+        status: u16,
+        waited_secs: u64,
+        attempt: usize,
+        ceiling_secs: u64,
+    ) {
+        eval_events::emit(
+            self.eval_path(),
+            json!({
+                "event": event,
+                "status": status,
+                "waited_secs": waited_secs,
+                "attempt": attempt,
+                "ceiling_secs": ceiling_secs,
+            }),
+        );
+    }
+
+    fn cold_start_exhausted_error(&self, model: &str, status: Option<u16>) -> anyhow::Error {
+        let detail = match status {
+            Some(code) => format!("last response was HTTP {code} for model `{model}`"),
+            None => format!("the endpoint refused the connection for model `{model}`"),
+        };
+        anyhow::anyhow!(
+            "{} cold start did not complete within the cold_start_timeout_secs window: {detail}\nHint: Wait for the backend to finish warming, raise cold_start_timeout_secs in the preset, then run `commandagent --doctor`.",
+            self.kind.display_name()
+        )
+    }
+
+    fn wait_cold_start_retry(
+        &self,
+        call: &HttpCall,
+        status: Option<u16>,
+        retry_after: Option<u64>,
+        model: &str,
+    ) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(super::streaming::aborted_by_user());
+        }
+        let configured_ceiling = self.cold_start.timeout_secs();
+        let effective_ceiling = self.cold_start_ceiling_secs();
+        let mut progress = self.cold_start_progress.borrow_mut();
+        let started = *progress.started.get_or_insert_with(Instant::now);
+        let elapsed_call_secs = started.elapsed().as_secs();
+        let call_remaining = self.timeout_secs.saturating_sub(elapsed_call_secs);
+        let cap_secs = effective_ceiling.min(call_remaining);
+        let waited_secs = progress.waited.as_secs();
+        progress.attempts = progress.attempts.saturating_add(1);
+        let attempt = progress.attempts;
+        let remaining_secs = cap_secs.saturating_sub(waited_secs);
+        if remaining_secs == 0 {
+            self.emit_cold_start_event(
+                "provider_cold_start_exhausted",
+                status.unwrap_or(0),
+                waited_secs,
+                attempt,
+                configured_ceiling,
+            );
+            return Err(self.cold_start_exhausted_error(model, status));
+        }
+        let requested = retry_after
+            .unwrap_or_else(|| cold_start::backoff_secs(attempt))
+            .max(1);
+        let wait_secs = requested.min(remaining_secs);
+        self.emit_cold_start_event(
+            "provider_cold_start_wait",
+            status.unwrap_or(0),
+            waited_secs.saturating_add(wait_secs),
+            attempt,
+            configured_ceiling,
+        );
+        drop(progress);
+        call.run(async { tokio::time::sleep(Duration::from_secs(wait_secs)).await })?;
+        let mut progress = self.cold_start_progress.borrow_mut();
+        progress.waited = progress
+            .waited
+            .saturating_add(Duration::from_secs(wait_secs));
+        Ok(())
+    }
+
+    fn current_negotiation(&self) -> NegotiationState {
+        self.negotiation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn finish_negotiation(&self, default_model: &str, selected: Option<String>) -> String {
+        let mut state = self
+            .negotiation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match selected {
+            Some(model) => {
+                *state = NegotiationState::Negotiated(model.clone());
+                model
+            }
+            None => {
+                *state = NegotiationState::Unchanged;
+                default_model.to_string()
+            }
+        }
+    }
+
+    /// Issue #1508: for cold-start-enabled CommandInfer with a default model,
+    /// re-read `/v1/models` before the first chat request, within the same
+    /// cold-start ceiling and cancel path. An explicit model is never changed.
+    fn resolve_chat_model(&mut self, default_model: &str) -> anyhow::Result<String> {
+        if !self.renegotiate_default_model || self.retries == 0 || !self.cold_start.enabled() {
+            return Ok(default_model.to_string());
+        }
+        match self.current_negotiation() {
+            NegotiationState::Negotiated(model) => return Ok(model),
+            NegotiationState::Unchanged => return Ok(default_model.to_string()),
+            NegotiationState::Pending => {}
+        }
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(super::streaming::aborted_by_user());
+            }
+            let request = self.authorize(self.http.get(format!("{}/v1/models", self.base_url)));
+            let call = HttpCall::new(&self.cancel)?;
+            match call.run(async { request.send().await }) {
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        let body = call.run(response.text())??;
+                        let selected = parse_models_metadata(&body).ok().and_then(|entries| {
+                            entries
+                                .into_iter()
+                                .take(50)
+                                .find(|entry| {
+                                    crate::onboarding::detect::model_id_writable(&entry.id)
+                                })
+                                .map(|entry| entry.id)
+                        });
+                        return Ok(self.finish_negotiation(default_model, selected));
+                    }
+                    let code = status.as_u16();
+                    if cold_start::is_cold_start_status(code) {
+                        let retry_after = cold_start::retry_after_secs(
+                            response
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|value| value.to_str().ok()),
+                        );
+                        drop(response);
+                        self.wait_cold_start_retry(&call, Some(code), retry_after, default_model)?;
+                        continue;
+                    }
+                    return Ok(self.finish_negotiation(default_model, None));
+                }
+                Ok(Err(error)) => {
+                    if is_connection_refused(&error) {
+                        self.wait_cold_start_retry(&call, None, None, default_model)?;
+                        continue;
+                    }
+                    return Ok(self.finish_negotiation(default_model, None));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// The one POST site. The body is either a plain `Value` to serialize or the
     /// exact bytes to send as they are (Issue #1103: a replayed block's text must
     /// leave as received). A plain body is the request before this change.
@@ -875,7 +1095,10 @@ impl LmStudioClient {
                     .of_session(crate::provider_call::current_final_repair()),
             );
         }
-        for attempt in 0..=self.retries {
+        let cold_start_enabled = self.cold_start.enabled() && self.retries > 0;
+        let mut attempt = 0usize;
+        let mut normal_retries_used = 0usize;
+        loop {
             // Issue #1142: only an SSE send uses the client that follows no
             // redirect, so a 307/308 is terminal there. Every other send — a
             // batch JSON reply, the model list, a wallet's, the Classifier's —
@@ -960,7 +1183,7 @@ impl LmStudioClient {
                         // `retries` like a 503. Once a chunk was delivered, the
                         // failure is terminal and the leaf has already marked it.
                         if !received
-                            && attempt < self.retries
+                            && normal_retries_used < self.retries
                             && let Err(error) = &parsed
                         {
                             eval_events::emit(
@@ -975,6 +1198,8 @@ impl LmStudioClient {
                                     "message": self.redacted_snippet(&error.to_string()),
                                 }),
                             );
+                            normal_retries_used += 1;
+                            attempt += 1;
                             continue;
                         }
                         return parsed
@@ -1003,10 +1228,53 @@ impl LmStudioClient {
                     return Ok((PostOutcome::Text(text), attempt + 1));
                 }
                 Ok(response)
-                    if attempt == self.retries || !retryable_status(response.status().as_u16()) =>
+                    if cold_start_enabled
+                        && cold_start::is_cold_start_status(response.status().as_u16()) =>
+                {
+                    let status = response.status();
+                    let code = status.as_u16();
+                    let retry_after = cold_start::retry_after_secs(
+                        response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|value| value.to_str().ok()),
+                    );
+                    drop(response);
+                    eval_events::emit(
+                        self.eval_path(),
+                        json!({
+                            "event": "provider_retry",
+                            "provider": self.kind.label(),
+                            "model": model,
+                            "api": api,
+                            "status": code,
+                            "error_kind": "http_status",
+                            "attempt": attempt + 1,
+                            "retryable": true,
+                        }),
+                    );
+                    self.wait_cold_start_retry(&call, Some(code), retry_after, model)?;
+                    attempt += 1;
+                    continue;
+                }
+                Ok(response)
+                    if normal_retries_used >= self.retries
+                        || !retryable_status(response.status().as_u16()) =>
                 {
                     let status = response.status();
                     let response_body = call.run(response.text())?.unwrap_or_default();
+                    if cold_start_enabled
+                        && cold_start::is_permanent_failure_status(status.as_u16())
+                    {
+                        let waited_secs = self.cold_start_progress.borrow().waited.as_secs();
+                        self.emit_cold_start_event(
+                            "provider_cold_start_permanent_failure",
+                            status.as_u16(),
+                            waited_secs,
+                            attempt + 1,
+                            self.cold_start.timeout_secs(),
+                        );
+                    }
                     eval_events::emit(
                         self.eval_path(),
                         json!({
@@ -1017,7 +1285,7 @@ impl LmStudioClient {
                             "status": status.as_u16(),
                             "error_kind": "http_status",
                             "attempt": attempt + 1,
-                            "retry_exhausted": attempt == self.retries,
+                            "retry_exhausted": normal_retries_used >= self.retries,
                             "retryable": retryable_status(status.as_u16()),
                             "body_snippet": self.redacted_snippet(&response_body),
                         }),
@@ -1062,8 +1330,14 @@ impl LmStudioClient {
                             tokio::time::sleep(TRANSIENT_PROXY_RETRY_BACKOFF).await
                         })?;
                     }
+                    normal_retries_used += 1;
+                    attempt += 1;
                 }
-                Err(error) if attempt == self.retries => {
+                Err(error) if cold_start_enabled && is_connection_refused(&error) => {
+                    self.wait_cold_start_retry(&call, None, None, model)?;
+                    attempt += 1;
+                }
+                Err(error) if normal_retries_used >= self.retries => {
                     eval_events::emit(
                         self.eval_path(),
                         json!({
@@ -1092,10 +1366,11 @@ impl LmStudioClient {
                             "message": self.redacted_snippet(&error.to_string()),
                         }),
                     );
+                    normal_retries_used += 1;
+                    attempt += 1;
                 }
             }
         }
-        unreachable!("retry loop always returns or bails")
     }
 
     fn parse_error<T>(&self, model: &str, api: &str, error: anyhow::Error) -> anyhow::Result<T> {
@@ -1276,6 +1551,7 @@ impl ChatClient for LmStudioClient {
         // keeps the review from reading or advancing the parent's turn.
         self.http = super::streaming::single_shot_http_client(self.timeout_secs)?;
         self.retries = 0;
+        self.renegotiate_default_model = false;
         self.evals_suppressed = true;
         self.responses_state = Arc::new(Mutex::new(openai_responses::ConversationState::default()));
         Ok(())
@@ -1337,6 +1613,9 @@ impl ChatClient for LmStudioClient {
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
         self.reasoning_carry = None;
+        self.reset_cold_start_call();
+        let resolved = self.resolve_chat_model(model)?;
+        let model = resolved.as_str();
         // The same builder the non-streaming turn uses, effort included, so a
         // run with a declared `reasoning_effort` sends it here too; only the
         // two SSE members are added.
@@ -1417,6 +1696,9 @@ impl ChatClient for LmStudioClient {
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.reset_cold_start_call();
+        let resolved = self.resolve_chat_model(model)?;
+        let model = resolved.as_str();
         match self.api {
             OpenAiApi::ChatCompletions => {
                 self.chat_completions(model, messages, tools, native_tools_enabled)
@@ -1436,6 +1718,14 @@ const fn send_purpose(role: ProviderRole) -> SendPurpose {
 
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_connection_refused(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        || error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("connection refused")
 }
 
 /// Issue #1251: the Cloudflare / RunPod reverse-proxy transient statuses the
