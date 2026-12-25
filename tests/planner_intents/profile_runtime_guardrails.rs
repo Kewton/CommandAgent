@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const AUDIT_PATH: &str = "workspace/management/runs/e5b-dispatch-audit.md";
+const AUDIT_PATH: &str = "tests/fixtures/management/runs/e5b-dispatch-audit.md";
 const RUNNER_PATH: &str = "src/planner/runner.rs";
 const RUNNER_MODULE_ROOT: &str = "src/planner/runner";
 

@@ -312,7 +312,7 @@ fn issue459_installed_nextjs_create_recovery() {
     if expected["edits"] == true {
         let matrix = read_json(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("dev-reports/issue-459/fixture-results.json"),
+                .join("tests/fixtures/management/issue-459/fixture-results.json"),
         );
         let variant = if promoted {
             "aligned-observable"

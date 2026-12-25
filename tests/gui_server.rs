@@ -5023,7 +5023,9 @@ esac\n"
         .env("COMMANDAGENT_EVAL_EVENTS", &direct_events);
     assert!(direct_command.status().unwrap().success());
     let direct_bytes = std::fs::read(&direct_events).unwrap();
-    let mut server = Server::start_with_delegate_env(
+    let runs_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/band-catalog");
+    let mut server = Server::start_with_delegate_env_and_runs_root(
         &workspace,
         &cli,
         &[
@@ -5037,6 +5039,7 @@ esac\n"
                 "must-not-cross",
             ),
         ],
+        &runs_root,
     );
     let execution_root = workspace.canonicalize().unwrap();
     let execution_root_text = execution_root.to_string_lossy();
@@ -9439,6 +9442,27 @@ impl Server {
             StaticExport::new(&static_root, "/"),
             None,
             environment,
+        )
+    }
+
+    fn start_with_delegate_env_and_runs_root(
+        workspace: &std::path::Path,
+        cli: &std::path::Path,
+        environment: &[(&str, &str)],
+        runs_root: &std::path::Path,
+    ) -> Self {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
+        let extra_arguments = [std::ffi::OsStr::new("--runs-root"), runs_root.as_os_str()];
+        Self::start_with_repository_root_and_env_and_sigint(
+            Some(workspace),
+            cli,
+            true,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            StaticExport::new(&static_root, "/"),
+            None,
+            environment,
+            false,
+            &extra_arguments,
         )
     }
 

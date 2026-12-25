@@ -764,12 +764,45 @@ fn cargo_package_include_covers_production_assets_outside_src() {
         "intents/fix.yaml",
         "intents/create.yaml",
         "gui/public/commandagent-gui-contract.json",
-        "workspace/management/bench/community/synthetic-community/schema/app-spec.schema.yaml",
-        "workspace/management/bench/community/appspec-schema/positive/computed-chain/app.spec.yaml",
     ] {
         assert!(
             Path::new(env!("CARGO_MANIFEST_DIR")).join(path).is_file(),
             "missing packaged asset: {path}"
+        );
+    }
+    // This branch and the two old Cargo.toml lines are removed together in Phase 3.
+    let workspace_management = Path::new(env!("CARGO_MANIFEST_DIR")).join("workspace/management");
+    if workspace_management.is_dir() {
+        for path in [
+            "workspace/management/bench/community/synthetic-community/schema/app-spec.schema.yaml",
+            "workspace/management/bench/community/appspec-schema/positive/computed-chain/app.spec.yaml",
+        ] {
+            assert!(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(path).is_file(),
+                "missing packaged legacy asset: {path}"
+            );
+        }
+    }
+    for path in [
+        "src/planner/profiles/community_mini_app/assets/app-spec.schema.yaml",
+        "src/planner/profiles/community_mini_app/assets/computed-chain-app.spec.yaml",
+    ] {
+        assert!(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(path).is_file(),
+            "missing packaged asset: {path}"
+        );
+    }
+    let production = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/planner/profiles/community_mini_app.rs"),
+    )
+    .unwrap();
+    for include in [
+        "include_str!(\"community_mini_app/assets/app-spec.schema.yaml\")",
+        "include_str!(\"community_mini_app/assets/computed-chain-app.spec.yaml\")",
+    ] {
+        assert!(
+            production.contains(include),
+            "production community_mini_app.rs does not include {include}"
         );
     }
 }

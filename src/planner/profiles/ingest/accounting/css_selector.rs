@@ -313,7 +313,7 @@ mod tests {
         "../../../../../tests/fixtures/ingest-candidate-accounting/elev-006-compound-selectors.json"
     );
     const TABLE_SNAPSHOT: &str = include_str!(
-        "../../../../../workspace/management/bench/assets/ingest/table/data/snapshots/events-table.html"
+        "../../../../../scripts/management/bench/assets/ingest/table/data/snapshots/events-table.html"
     );
 
     #[derive(Deserialize)]
