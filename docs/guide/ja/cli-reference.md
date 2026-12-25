@@ -120,6 +120,11 @@ plan/resume action、REPL の `/profile` は拒否されます。直接 action �
 実行されます。テスト数を読めない既知の test runner は cannot be checked として記録し、
 full にはなりません。
 
+この版では、宣言したコマンドが合格しても `full` にはなりません。既存のテストの削除や
+弱体化を見つける確認がまだ無いため、assurance は `reduced`（契約の無い直接の実行では
+`static`）のままで、`next_action` は `run_acceptance_or_review_changes` です。終了コード 0
+は、宣言したコマンドがすべて 0 で終わったことを示し、変更の受入を意味しません。
+
 ### Workspace and State
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |

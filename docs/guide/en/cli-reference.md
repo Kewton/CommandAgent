@@ -124,6 +124,12 @@ approval screen, so their baseline runs at startup; the REPL baseline runs
 only after Gate 1 approval. Known test-runner counts that cannot be read are
 recorded as cannot be checked and never become full.
 
+In this release a passing declaration never yields `full`: assurance stays
+`reduced` (or `static` for a direct run without a contract) and `next_action`
+is `run_acceptance_or_review_changes`, because the check that detects weakened
+or deleted existing tests is not available yet. Exit code 0 means every
+declared command exited 0, not that the change is accepted.
+
 ### Workspace and State
 
 | Flag | Argument | Default when omitted | Description | Related |

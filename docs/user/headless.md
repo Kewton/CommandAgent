@@ -108,6 +108,16 @@ the final tree mark at run end; a changed tree is rerun once, and a
 still-changed tree, an unreadable baseline, a missing result for any configured
 command, or a failing command never becomes `full`.
 
+In this release no declared run becomes `full`, because the check that detects
+weakened or deleted existing tests is not available yet. A passing declaration
+leaves `assurance` at `reduced` (or `static`), `next_action` at
+`run_acceptance_or_review_changes`, and the exit code at `0`. `summary.md` shows
+`Declared verification: declared_verify_not_trusted` (or
+`declared_verify_static_assurance`), which means that check has not run. The
+"Full meaning" line on the Gate 1 card describes what `full` will mean once the
+check is available. A failing, timed-out, not-run, or zero-test command exits
+`1`.
+
 Builder Plane and similar callers should gate on both `verdict` and `assurance`,
 then use `artifacts_dir`, `acceptance_sheet_path`, and `events_path` as the
 machine-readable handoff. On failure they should retain those paths and route
