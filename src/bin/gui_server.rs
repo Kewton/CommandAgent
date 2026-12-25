@@ -61,9 +61,16 @@ mod trial_process;
 #[path = "gui_server/workspace_policy.rs"]
 mod workspace_policy;
 
+const DEFAULT_RUNS_ROOT: &str = "workspace/management/runs";
+const DEFAULT_BENCH_ROOT: &str = "workspace/management/bench";
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub repository_root: PathBuf,
+    pub runs_root: PathBuf,
+    pub runs_root_alias: PathBuf,
+    pub bench_root: PathBuf,
+    pub bench_root_alias: PathBuf,
     pub static_root: PathBuf,
     pub base_path: String,
     pub commandagent_bin: PathBuf,
@@ -91,6 +98,16 @@ struct Arguments {
     execution_root: Option<PathBuf>,
     #[arg(long)]
     extension_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Set the repository runs/bands root (default: the managed runs path below --repository-root)."
+    )]
+    runs_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Set the repository bench suites root (default: the managed bench path below --repository-root)."
+    )]
+    bench_root: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "off")]
     trial_token_auth: TrialTokenAuthArg,
     #[arg(long)]
@@ -187,10 +204,38 @@ async fn serve() -> anyhow::Result<()> {
             arguments.repository_root.display()
         )
     })?;
+    let (runs_root, runs_root_alias) = resolve_archive_root(
+        &repository_root,
+        arguments.runs_root.as_deref(),
+        DEFAULT_RUNS_ROOT,
+        "runs",
+    )?;
+    let (bench_root, bench_root_alias) = resolve_archive_root(
+        &repository_root,
+        arguments.bench_root.as_deref(),
+        DEFAULT_BENCH_ROOT,
+        "bench",
+    )?;
     let trial_workspace = workspace_policy::TrialWorkspace::configure(
         &repository_root,
         arguments.execution_root.as_deref(),
     )?;
+    if let Some(execution_root) = trial_workspace.configured_path() {
+        workspace_policy::ensure_disjoint(&runs_root, execution_root).with_context(|| {
+            format!(
+                "runs root must be disjoint from the trial execution root: runs_root={}, execution_root={}",
+                runs_root.display(),
+                execution_root.display()
+            )
+        })?;
+        workspace_policy::ensure_disjoint(&bench_root, execution_root).with_context(|| {
+            format!(
+                "bench root must be disjoint from the trial execution root: bench_root={}, execution_root={}",
+                bench_root.display(),
+                execution_root.display()
+            )
+        })?;
+    }
     let extension_root = arguments
         .extension_root
         .as_deref()
@@ -238,6 +283,10 @@ async fn serve() -> anyhow::Result<()> {
     );
     let state = AppState {
         repository_root,
+        runs_root,
+        runs_root_alias,
+        bench_root,
+        bench_root_alias,
         static_root: arguments.static_dir,
         base_path: base_path.clone(),
         commandagent_bin,
@@ -347,6 +396,117 @@ fn set_private_permissions(root: &Path) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 fn set_private_permissions(_: &Path) -> anyhow::Result<()> {
     Ok(())
+}
+
+fn resolve_archive_root(
+    repository_root: &Path,
+    configured: Option<&Path>,
+    default_relative: &str,
+    label: &str,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let path = match configured {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => std::env::current_dir()
+            .unwrap_or_else(|_| repository_root.to_path_buf())
+            .join(path),
+        None => repository_root.join(default_relative),
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::metadata(&path) {
+            Ok(followed) if followed.is_dir() => {}
+            Ok(_) => bail!("{label} root must be a directory: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bail!(
+                    "{label} root must not be a dangling symlink: {}",
+                    path.display()
+                );
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect {label} root {}", path.display()));
+            }
+        },
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => bail!("{label} root must be a directory: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let resolved = resolve_missing_archive_root(&path, label)?;
+            eprintln!(
+                "gui_server: {label} root {} does not exist; serving the empty archive state",
+                path.display()
+            );
+            return Ok((resolved, path));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {label} root {}", path.display()));
+        }
+    }
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize {label} root {}", path.display()))?;
+    Ok((resolved, path))
+}
+
+fn resolve_missing_archive_root(path: &Path, label: &str) -> anyhow::Result<PathBuf> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!(
+            "{label} root path must not contain '..': {}",
+            path.display()
+        );
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(metadata) => {
+                match std::fs::metadata(current) {
+                    Ok(followed) if followed.is_dir() => {}
+                    Ok(_) => bail!(
+                        "{label} root ancestor must be a directory: {}",
+                        current.display()
+                    ),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && metadata.file_type().is_symlink() =>
+                    {
+                        bail!(
+                            "{label} root must not contain a dangling symlink: {}",
+                            current.display()
+                        );
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("inspect {label} root ancestor {}", current.display())
+                        });
+                    }
+                }
+                let mut resolved = current.canonicalize().with_context(|| {
+                    format!("canonicalize {label} root ancestor {}", current.display())
+                })?;
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    bail!("{label} root has no existing ancestor: {}", path.display());
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = current.parent() else {
+                    bail!("{label} root has no existing ancestor: {}", path.display());
+                };
+                current = parent;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect {label} root ancestor {}", current.display())
+                });
+            }
+        }
+    }
 }
 
 fn discover_commandagent(repository_root: &Path) -> Option<PathBuf> {

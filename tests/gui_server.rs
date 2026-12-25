@@ -2061,6 +2061,416 @@ fn band_means_expose_catalog_keys_and_only_matching_measurements() {
 
 #[cfg(unix)]
 #[test]
+fn absent_archive_roots_serve_clean_empty_state_with_named_score_map_404() {
+    let repository = tempfile::tempdir().unwrap();
+    let mut server = Server::start_dashboard_only_at_repository_root(repository.path());
+
+    let runs = server.request_without_access("GET", "/api/runs", None);
+    assert_eq!(runs.status, 200, "{}", runs.body);
+    assert_eq!(
+        runs.json(),
+        serde_json::json!({"runs": [], "total": 0}),
+        "{}",
+        runs.body
+    );
+    for path in ["/api/bands", "/api/maps", "/api/reports", "/api/suites"] {
+        let response = server.request_without_access("GET", path, None);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        assert_eq!(
+            response.json(),
+            serde_json::json!([]),
+            "{path}: {}",
+            response.body
+        );
+    }
+    let map = server.request_without_access("GET", "/api/maps/score-time.svg", None);
+    assert_eq!(map.status, 404, "{}", map.body);
+    assert_eq!(map.json()["code"], "resource_not_found");
+
+    let band_means = server.request_without_access("GET", "/api/band-means", None);
+    assert_eq!(band_means.status, 200, "{}", band_means.body);
+    let rows = band_means.json();
+    let rows = rows.as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter()
+            .all(|row| row["duration_n"] == 0 && row["average_duration_seconds"].is_null()),
+        "{}",
+        band_means.body
+    );
+
+    let missing_run = server.request_without_access("GET", "/api/runs/run-100", None);
+    assert_eq!(missing_run.status, 404, "{}", missing_run.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_archive_roots_use_root_relative_paths_and_redact_configured_roots() {
+    let repository = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let runs_root = outside.path().join("runs");
+    let bench_root = outside.path().join("bench");
+    let repo_root = repository.path().canonicalize().unwrap();
+    std::fs::create_dir_all(runs_root.join("run-100")).unwrap();
+    std::fs::create_dir_all(bench_root.join("suites")).unwrap();
+    let canonical_runs = runs_root.canonicalize().unwrap();
+    let canonical_bench = bench_root.canonicalize().unwrap();
+    std::fs::write(
+        canonical_runs.join("run-100/uat-report.md"),
+        format!(
+            "# Acceptance\n\nStatus: **FULL 1/1 (2026-10-01)**\n\nRun: {}\nRepo: {}\n",
+            canonical_runs.display(),
+            repo_root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(canonical_runs.join("run-100/evidence.txt"), "inside\n").unwrap();
+    std::fs::write(
+        canonical_runs.join("band_summary_cli.md"),
+        "| Family | Band status | Seconds |\n| --- | --- | --- |\n| stats | formal Window B | 60 |\n",
+    )
+    .unwrap();
+    std::fs::write(
+        canonical_runs.join("score_time_map.svg"),
+        format!("<svg><text>{}</text></svg>", canonical_runs.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        canonical_bench.join("example-suite.toml"),
+        format!("root = \"{}\"\n", canonical_bench.display()),
+    )
+    .unwrap();
+
+    let mut server =
+        Server::start_with_repository_root_and_roots(repository.path(), &runs_root, &bench_root);
+    let runs_text = canonical_runs.to_string_lossy().into_owned();
+    let repo_text = repo_root.to_string_lossy().into_owned();
+    let bench_text = canonical_bench.to_string_lossy().into_owned();
+
+    let index = server.request_without_access("GET", "/api/runs", None);
+    assert_eq!(index.status, 200, "{}", index.body);
+    let index_json = index.json();
+    assert_eq!(index_json["total"], 1);
+    assert_eq!(index_json["runs"][0]["id"], "run-100");
+    assert_eq!(
+        index_json["runs"][0]["report_path"],
+        "run-100/uat-report.md"
+    );
+    assert!(!index.body.contains(&runs_text), "{}", index.body);
+    assert!(!index.body.contains(&repo_text), "{}", index.body);
+
+    let detail = server.request_without_access("GET", "/api/runs/run-100", None);
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    let detail_json = detail.json();
+    assert_eq!(detail_json["acceptance_path"], "uat-report.md");
+    let acceptance = detail_json["acceptance"].as_str().unwrap();
+    assert!(
+        acceptance.contains("Status: **FULL 1/1 (2026-10-01)**"),
+        "{acceptance}"
+    );
+    assert!(acceptance.contains("<execution-root>"), "{acceptance}");
+    assert!(!detail.body.contains(&runs_text), "{}", detail.body);
+    assert!(!detail.body.contains(&repo_text), "{}", detail.body);
+
+    let evidence =
+        server.request_without_access("GET", "/api/runs/run-100/evidence?path=uat-report.md", None);
+    assert_eq!(evidence.status, 200, "{}", evidence.body);
+    assert_eq!(evidence.json()["path"], "uat-report.md");
+    assert!(!evidence.body.contains(&runs_text), "{}", evidence.body);
+
+    let means = server.request_without_access("GET", "/api/band-means", None);
+    assert_eq!(means.status, 200, "{}", means.body);
+    let rows = means.json();
+    let generic = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["profile"] == "python-cli" && row["family"] == "generic")
+        .unwrap();
+    assert_eq!(generic["duration_n"], 1);
+    assert_eq!(generic["average_duration_seconds"], 60.0);
+
+    let suites = server.request_without_access("GET", "/api/suites", None);
+    assert_eq!(suites.status, 200, "{}", suites.body);
+    let suite_docs = suites.json();
+    let suite_docs = suite_docs.as_array().unwrap();
+    assert_eq!(suite_docs.len(), 1);
+    assert_eq!(suite_docs[0]["path"], "example-suite.toml");
+    let suite_content = suite_docs[0]["content"].as_str().unwrap();
+    assert!(
+        suite_content.contains("<execution-root>"),
+        "{suite_content}"
+    );
+    assert!(!suites.body.contains(&bench_text), "{}", suites.body);
+
+    let map_svg = server.request_without_access("GET", "/api/maps/score-time.svg", None);
+    assert_eq!(map_svg.status, 200, "{}", map_svg.body);
+    assert!(
+        map_svg.body.contains("<execution-root>"),
+        "{}",
+        map_svg.body
+    );
+    assert!(!map_svg.body.contains(&runs_text), "{}", map_svg.body);
+
+    let maps = server.request_without_access("GET", "/api/maps", None);
+    assert_eq!(maps.status, 200, "{}", maps.body);
+    assert_eq!(maps.json()[0]["path"], "score_time_map.svg");
+    let bands = server.request_without_access("GET", "/api/bands", None);
+    assert_eq!(bands.status, 200, "{}", bands.body);
+    assert_eq!(bands.json().as_array().unwrap().len(), 1);
+    let reports = server.request_without_access("GET", "/api/reports", None);
+    assert_eq!(reports.status, 200, "{}", reports.body);
+    assert!(
+        reports
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|report| report["path"] == "run-100/uat-report.md")
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_archive_root_alias_is_redacted_in_responses() {
+    use std::os::unix::fs::symlink;
+
+    let base = tempfile::tempdir().unwrap();
+    let repository = base.path().join("repository");
+    let real = base.path().join("real-runs");
+    let alias = base.path().join("alias-runs");
+    let bench = base.path().join("missing-bench");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::create_dir_all(real.join("run-9")).unwrap();
+    symlink(&real, &alias).unwrap();
+    let alias_text = alias.to_string_lossy().into_owned();
+    let real_text = real.canonicalize().unwrap().to_string_lossy().into_owned();
+    std::fs::write(
+        real.join("run-9/uat-report.md"),
+        format!(
+            "# Acceptance\n\nStatus: **FULL 1/1 (2026-10-01)**\n\nAlias: {alias_text}/run-9\nReal: {real_text}/run-9\n"
+        ),
+    )
+    .unwrap();
+
+    let mut server = Server::start_with_repository_root_and_roots(&repository, &alias, &bench);
+    for (path, check_content) in [
+        ("/api/runs", false),
+        ("/api/runs/run-9", true),
+        ("/api/runs/run-9/evidence?path=uat-report.md", true),
+    ] {
+        let response = server.request_without_access("GET", path, None);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        assert!(
+            !response.body.contains(&alias_text),
+            "{path}: {}",
+            response.body
+        );
+        assert!(
+            !response.body.contains(&real_text),
+            "{path}: {}",
+            response.body
+        );
+        if check_content {
+            assert!(
+                response.body.contains("<execution-root>"),
+                "{path}: {}",
+                response.body
+            );
+        }
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_server_startup_refuses_missing_runs_root_through_symlinked_execution_root_and_dotdot_paths()
+{
+    use std::os::unix::fs::symlink;
+
+    let base = tempfile::tempdir().unwrap();
+    let repository = base.path().join("repository");
+    let real_execution = base.path().join("real-execution");
+    let execution_alias = base.path().join("execution-alias");
+    let ex3 = base.path().join("ex3");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::create_dir_all(&real_execution).unwrap();
+    std::fs::create_dir_all(&ex3).unwrap();
+    symlink(&real_execution, &execution_alias).unwrap();
+
+    let missing_runs = execution_alias.join(".commandagent/runs");
+    let dotdot_runs = repository.join("../ex3/.commandagent/runs");
+    for (execution_root, runs_root, expected) in [
+        (
+            execution_alias.as_path(),
+            missing_runs.as_path(),
+            "must be disjoint from the trial execution root",
+        ),
+        (
+            ex3.as_path(),
+            dotdot_runs.as_path(),
+            "must not contain '..'",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
+            .args(["--port", "0", "--repository-root"])
+            .arg(&repository)
+            .arg("--static-dir")
+            .arg(&repository)
+            .arg("--execution-root")
+            .arg(execution_root)
+            .arg("--runs-root")
+            .arg(runs_root)
+            .env_remove("GUI_TRIAL_TOKEN")
+            .env_remove("GUI_TRIAL_ALLOWED_ORIGINS")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "runs root {} unexpectedly started: {}",
+            runs_root.display(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "runs root {}: {stderr}",
+            runs_root.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_server_startup_refuses_archive_roots_overlapping_the_execution_root() {
+    let repository = tempfile::tempdir().unwrap();
+    let execution = tempfile::tempdir().unwrap();
+    let execution_root = execution.path().canonicalize().unwrap();
+    let overlapping_runs = execution_root.join(".commandagent/runs");
+    for (flag, root) in [
+        ("--runs-root", overlapping_runs.as_path()),
+        ("--bench-root", execution_root.as_path()),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
+            .args(["--port", "0", "--repository-root"])
+            .arg(repository.path())
+            .arg("--static-dir")
+            .arg(repository.path())
+            .arg("--execution-root")
+            .arg(&execution_root)
+            .arg(flag)
+            .arg(root)
+            .env_remove("GUI_TRIAL_TOKEN")
+            .env_remove("GUI_TRIAL_ALLOWED_ORIGINS")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "{flag} {} unexpectedly started: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("must be disjoint from the trial execution root"),
+            "{flag}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_server_startup_refuses_an_existing_non_directory_archive_root() {
+    let repository = tempfile::tempdir().unwrap();
+    let file = repository.path().join("runs-file");
+    std::fs::write(&file, "not a directory\n").unwrap();
+    for (flag, path) in [
+        ("--runs-root", file.as_path()),
+        ("--bench-root", file.as_path()),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
+            .args(["--port", "0", "--repository-root"])
+            .arg(repository.path())
+            .arg("--static-dir")
+            .arg(repository.path())
+            .arg(flag)
+            .arg(path)
+            .env_remove("GUI_TRIAL_TOKEN")
+            .env_remove("GUI_TRIAL_ALLOWED_ORIGINS")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "{flag} accepted a non-directory root: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("root must be a directory"),
+            "{flag}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_proposal_and_session_status_continue_without_band_mean_when_price_file_is_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("absent-price-commandagent");
+    exec_fixture::stage(
+        &cli,
+        Some(
+            "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"python-cli\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
+    let missing_runs = temp.path().join("missing-runs");
+    let missing_bench = temp.path().join("missing-bench");
+    let mut server = Server::start_with_workspace_and_roots(
+        &workspace,
+        &cli,
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &missing_runs,
+        &missing_bench,
+    );
+    let spec = session_spec();
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let proposal_json = proposal.json();
+    assert_eq!(proposal_json["price"]["duration_n"], 0);
+    assert!(proposal_json["price"]["average_duration_seconds"].is_null());
+    assert_eq!(proposal_json["price"]["cost_n"], 0);
+    assert!(proposal_json["price"]["average_cost_usd"].is_null());
+    assert!(
+        proposal_json["price"]["source"]
+            .as_str()
+            .is_some_and(|source| source.ends_with("band_summary_cli.md")),
+        "{}",
+        proposal.body
+    );
+
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal_json["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert!(
+        status.json()["average_duration_seconds"].is_null(),
+        "{}",
+        status.body
+    );
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn gui_lists_and_proposes_an_external_draft_profile_with_a_local_pack() {
     let extension = tempfile::tempdir().unwrap();
     exec_fixture::stage(extension.path(), None, "700");
@@ -9216,6 +9626,59 @@ impl Server {
             extension_root,
             environment,
             false,
+            &[],
+        )
+    }
+
+    fn start_with_repository_root_and_roots(
+        repository_root: &std::path::Path,
+        runs_root: &std::path::Path,
+        bench_root: &std::path::Path,
+    ) -> Self {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
+        let extra_arguments = [
+            std::ffi::OsStr::new("--runs-root"),
+            runs_root.as_os_str(),
+            std::ffi::OsStr::new("--bench-root"),
+            bench_root.as_os_str(),
+        ];
+        Self::start_with_repository_root_and_env_and_sigint(
+            None,
+            std::path::Path::new(env!("CARGO_BIN_EXE_commandagent")),
+            false,
+            repository_root,
+            StaticExport::new(&static_root, "/"),
+            None,
+            &[],
+            false,
+            &extra_arguments,
+        )
+    }
+
+    fn start_with_workspace_and_roots(
+        workspace: &std::path::Path,
+        cli: &std::path::Path,
+        repository_root: &std::path::Path,
+        runs_root: &std::path::Path,
+        bench_root: &std::path::Path,
+    ) -> Self {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
+        let extra_arguments = [
+            std::ffi::OsStr::new("--runs-root"),
+            runs_root.as_os_str(),
+            std::ffi::OsStr::new("--bench-root"),
+            bench_root.as_os_str(),
+        ];
+        Self::start_with_repository_root_and_env_and_sigint(
+            Some(workspace),
+            cli,
+            true,
+            repository_root,
+            StaticExport::new(&static_root, "/"),
+            None,
+            &[],
+            false,
+            &extra_arguments,
         )
     }
 
@@ -9233,6 +9696,7 @@ impl Server {
             None,
             &[],
             true,
+            &[],
         )
     }
 
@@ -9246,6 +9710,7 @@ impl Server {
         extension_root: Option<&std::path::Path>,
         environment: &[(&str, &str)],
         ignore_sigint: bool,
+        extra_arguments: &[&std::ffi::OsStr],
     ) -> Self {
         let StaticExport {
             root,
@@ -9284,6 +9749,9 @@ impl Server {
         }
         if let Some(extension_root) = extension_root {
             command.arg("--extension-root").arg(extension_root);
+        }
+        for argument in extra_arguments {
+            command.arg(argument);
         }
         if authenticated {
             command

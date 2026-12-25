@@ -27,6 +27,14 @@ const fixtureRoot = resolve(
   valueArgument(arguments_, "--fixture") ??
     join(repositoryRoot, "tests/corpus/apps/test0725_cli_elev_003/fixtures"),
 );
+const runsRoot = resolve(
+  valueArgument(arguments_, "--runs-root") ??
+    join(repositoryRoot, "workspace", "management", "runs"),
+);
+const benchRoot = resolve(
+  valueArgument(arguments_, "--bench-root") ??
+    join(repositoryRoot, "workspace", "management", "bench"),
+);
 const model = valueArgument(arguments_, "--model") ?? "qwen3:8b";
 const openaiCompatibleBaseUrl = "http://127.0.0.1:9/v1";
 const openaiCompatibleBaseUrlNormalized = "http://127.0.0.1:9";
@@ -167,7 +175,7 @@ const helpMapEntries = [
 
 if (outputDirectory === null) {
   console.error(
-    "usage: npm run smoke -- --output <evidence-directory> [--read-only | --overview-only | --wizard-only | --gate-one-only | --feedback-only | --polling-only | --provider-only] [--commandagent-bin <path>] [--model <name>]",
+    "usage: npm run smoke -- --output <evidence-directory> [--read-only | --overview-only | --wizard-only | --gate-one-only | --feedback-only | --polling-only | --provider-only] [--commandagent-bin <path>] [--model <name>] [--runs-root <path>] [--bench-root <path>]",
   );
   process.exit(2);
 }
@@ -635,11 +643,15 @@ async function runCase(smokeCase) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
   const consoleErrors = [];
   const apiCalls = [];
+  let missingScoreMap404 = 0;
   page.on("console", (entry) => {
     if (entry.type() === "error") consoleErrors.push(entry.text());
   });
   page.on("response", (response) => {
     const url = new URL(response.url());
+    if (url.pathname.endsWith("/api/maps/score-time.svg") && response.status() === 404) {
+      missingScoreMap404 += 1;
+    }
     if (url.pathname.includes("/api/session")) {
       apiCalls.push({
         method: response.request().method(),
@@ -934,6 +946,24 @@ async function runCase(smokeCase) {
     );
     const measurements = readOnlyUi.pages.measurements;
     const runDetail = readOnlyUi.pages.run_detail;
+    const archiveRunsAbsent =
+      runIndex.runs.length === 0 &&
+      runIndex.total === 0 &&
+      readOnlyUi.archive_absent !== undefined;
+    const filterAllowedMissingMapErrors = (entries) => {
+      let allowedMissingMap404Errors = archiveRunsAbsent ? missingScoreMap404 : 0;
+      return entries.filter((entry) => {
+        if (
+          allowedMissingMap404Errors > 0 &&
+          entry.includes("Failed to load resource: the server responded with a status of 404")
+        ) {
+          allowedMissingMap404Errors -= 1;
+          return false;
+        }
+        return true;
+      });
+    };
+    const readOnlyConsoleErrors = filterAllowedMissingMapErrors(consoleErrors);
     const readOnlyOk =
       dashboardOk &&
       dashboardAccessible &&
@@ -945,7 +975,7 @@ async function runCase(smokeCase) {
       assets.titleMatches &&
       extensionCatalog.ok &&
       readOnlyUi.ok &&
-      consoleErrors.length === 0;
+      readOnlyConsoleErrors.length === 0;
 
     if (readOnly) {
       const mobile = await probeMobile(browser, server.origin, smokeCase.serverBasePath);
@@ -962,7 +992,7 @@ async function runCase(smokeCase) {
         issue_75: readOnlyUi,
         mobile,
         elapsed_seconds: (Date.now() - startedAt) / 1000,
-        unexpected_console_errors: consoleErrors,
+        unexpected_console_errors: readOnlyConsoleErrors,
         ok: readOnlyOk && mobile.ok,
       };
     }
@@ -1441,8 +1471,10 @@ async function runCase(smokeCase) {
         entry === "Failed to load resource: the server responded with a status of 428 (Precondition Required)" ||
         entry === "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
     );
-    const unexpectedConsoleErrors = consoleErrors.filter(
-      (entry) => !expectedNegativeConsoleErrors.includes(entry),
+    const unexpectedConsoleErrors = filterAllowedMissingMapErrors(
+      consoleErrors.filter(
+        (entry) => !expectedNegativeConsoleErrors.includes(entry),
+      ),
     );
     const layoutChecks = [requestLayout, gateOneLayout, gateTwoLayout, terminalLayout];
 
@@ -1699,6 +1731,61 @@ async function probeReadOnlyUi(page, origin, basePath, runIndex, caseId) {
     "計測",
     "計測 | CommandAgent",
   );
+  let repositoryRunEntries = [];
+  try {
+    repositoryRunEntries = await readdir(runsRoot, { withFileTypes: true });
+  } catch (reason) {
+    if (reason?.code !== "ENOENT") throw reason;
+  }
+  const runDirectoryNames = repositoryRunEntries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  if (runSummaries.length === 0) {
+    if (runIndex.total !== 0 || runDirectoryNames.length > 0) {
+      throw new Error(
+        `Run index returned no runs while total=${runIndex.total} and run directories exist: ${runDirectoryNames.join(", ")}`,
+      );
+    }
+    const measurementsEmpty = await page
+      .locator(".report-index")
+      .innerText()
+      .then((text) => text.includes("レポートが見つかりません。"));
+    const runDetail = await probePage(
+      page,
+      origin,
+      basePath,
+      "runs/",
+      "リポジトリ実行記録",
+      "リポジトリ実行記録 | CommandAgent",
+    );
+    const emptyRunPicker = await page.locator(".run-picker").innerText();
+    const emptyRunCount = await page.locator("[data-testid='run-index-count']").innerText();
+    const emptyStateOk =
+      emptyRunPicker.includes("リポジトリ実行記録なし") &&
+      emptyRunPicker.includes("にリポジトリ実行記録がありません。") &&
+      emptyRunCount.includes("表示件数 0 / 総数 0");
+    return {
+      pages: { measurements, run_detail: runDetail },
+      archive_absent: {
+        measurements_empty: measurementsEmpty,
+        run_detail_empty: emptyStateOk,
+        run_directories: runDirectoryNames.length,
+      },
+      ok:
+        measurements.status === 200 &&
+        measurements.headingMatches &&
+        measurements.titleMatches &&
+        runDetail.status === 200 &&
+        runDetail.headingMatches &&
+        runDetail.titleMatches &&
+        measurementsEmpty &&
+        emptyStateOk,
+    };
+  }
+  if (runIndex.total < runSummaries.length) {
+    throw new Error("Run index total is smaller than its returned runs");
+  }
   const reportButtons = page.locator(".report-list button");
   await page.waitForFunction(
     () => document.querySelectorAll(".report-list button").length > 1,
@@ -1846,14 +1933,8 @@ async function probeReadOnlyUi(page, origin, basePath, runIndex, caseId) {
   const indexCountText = await page.locator("[data-testid='run-index-count']").innerText();
   const expectedIndexCountText = `表示件数 ${runSummaries.length} / 総数 ${runIndex.total}`;
   const indexedRunIds = new Set(runSummaries.map((run) => run.id));
-  const repositoryRunEntries = await readdir(
-    join(repositoryRoot, "workspace", "management", "runs"),
-    { withFileTypes: true },
-  );
-  const omittedRunId = repositoryRunEntries
-    .filter((entry) => entry.isDirectory() && !indexedRunIds.has(entry.name))
-    .map((entry) => entry.name)
-    .sort()
+  const omittedRunId = runDirectoryNames
+    .filter((name) => !indexedRunIds.has(name))
     .at(0);
   if (runIndex.total > runSummaries.length && omittedRunId === undefined) {
     throw new Error("Run index reports omitted runs but no omitted run directory was found");
@@ -4955,6 +5036,10 @@ async function startServer(
       join(guiRoot, "out"),
       "--repository-root",
       repositoryRoot,
+      "--runs-root",
+      runsRoot,
+      "--bench-root",
+      benchRoot,
       "--execution-root",
       executionRoot,
       "--extension-root",
