@@ -19,5 +19,5 @@ jobs:
           set -e
           git diff --name-only HEAD^ HEAD | while read -r path; do
             [ -f "$path" ] || continue
-            python workspace/management/scripts/bench.py scrub --path "$path"
+            python scripts/management/bench.py scrub --path "$path"
           done
