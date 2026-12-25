@@ -201,6 +201,15 @@ def bon_predeclaration_document(
 
 
 class SuiteAndCommandTests(unittest.TestCase):
+    def test_bare_suite_name_resolves_under_scripts_management(self) -> None:
+        root = bench.repository_root()
+        for name in ("cli-create-luna", "dfix-synthesis"):
+            with self.subTest(name=name):
+                expected = (
+                    root / "scripts/management/bench/suites" / f"{name}.toml"
+                ).resolve()
+                self.assertEqual(bench.resolve_suite_path(root, name), expected)
+
     def test_parse_bundled_suites(self) -> None:
         dfix = bench.load_suite(SUITES_DIR / "dfix-synthesis.toml")
         investigation = bench.load_suite(SUITES_DIR / "investigation-data.toml")

@@ -2420,7 +2420,7 @@ def resolve_suite_path(repo_root: Path, value: str) -> Path:
     else:
         path = (
             repo_root
-            / "workspace"
+            / "scripts"
             / "management"
             / "bench"
             / "suites"

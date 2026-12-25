@@ -1243,6 +1243,15 @@ def append_score_axis(
     )
 
 
+def scripted_directive_manifest_sha256(source: Path) -> str:
+    """Hash the copied suite with its paths mapped back to the registered spelling."""
+    manifest = source.read_bytes().replace(
+        b"scripts/management/bench/",
+        b"workspace/management/bench/",
+    )
+    return hashlib.sha256(manifest).hexdigest()
+
+
 def load_scripted_directive_suite(path: Path | None = None) -> dict[str, Any]:
     source = path or CLI_SCRIPTED_DIRECTIVE_SUITE
     with source.open("rb") as handle:
@@ -1306,7 +1315,7 @@ def load_scripted_directive_suite(path: Path | None = None) -> dict[str, Any]:
     return {
         **declaration,
         "rounds": rounds,
-        "manifest_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "manifest_sha256": scripted_directive_manifest_sha256(source),
     }
 
 

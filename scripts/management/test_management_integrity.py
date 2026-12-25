@@ -76,13 +76,22 @@ class ManagementIntegrityTests(unittest.TestCase):
         for suite in suite_files:
             for line in suite.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
-                if not stripped.startswith(("path = ", "script = ", "base_suite = ")):
+                if not stripped.startswith(
+                    (
+                        "path = ",
+                        "script = ",
+                        "base_suite = ",
+                        "contract = ",
+                        "recording = ",
+                        "workspace_fixture = ",
+                    )
+                ):
                     continue
                 value = stripped.split("=", 1)[1].strip().strip('"')
-                if value.startswith("scripts/management/"):
+                if value.startswith(("scripts/management/", "tests/fixtures/")):
                     self.assertTrue(
                         (ROOT / value).exists(),
-                        f"{suite.name}: missing copied path {value}",
+                        f"{suite.name}: missing referenced path {value}",
                     )
                 elif (
                     suite.name in {"dfix-synthesis.toml", "investigation-data.toml"}

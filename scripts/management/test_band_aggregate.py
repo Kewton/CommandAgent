@@ -160,6 +160,20 @@ class ScoreAxisTests(unittest.TestCase):
         self.assertEqual([item["round"] for item in suite["rounds"]], [1, 2, 3])
         self.assertRegex(suite["manifest_sha256"], r"^[0-9a-f]{64}$")
 
+    def test_scripted_cli_suite_manifest_matches_registered_old_spelling(self) -> None:
+        registered = (
+            "e11892cf229dd12486339e853ed412fb8443ef7707131d183b83c768beff3b8b"
+        )
+        copied = band.CLI_SCRIPTED_DIRECTIVE_SUITE.read_bytes()
+        old_spelling = copied.replace(
+            b"scripts/management/bench/",
+            b"workspace/management/bench/",
+        )
+        self.assertEqual(hashlib.sha256(old_spelling).hexdigest(), registered)
+        self.assertEqual(
+            band.load_scripted_directive_suite()["manifest_sha256"], registered
+        )
+
     def test_directive_suite_pin_mismatch_aborts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "directive-suite.toml"
