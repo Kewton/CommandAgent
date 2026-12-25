@@ -1197,6 +1197,165 @@ class ScrubTests(unittest.TestCase):
             self.assertTrue(result.ok)
             self.assertEqual(result.allows[0]["reason"], "fixture")
 
+    def test_word_internal_sk_prefix_is_not_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "words.txt").write_text(
+                "task-abcdefghijklmnopq\ndisk-abcdefghijklmnopq\n",
+                encoding="utf-8",
+            )
+            result = bench.scrub_path(root)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.findings, ())
+
+    def test_sk_prefix_reported_in_boundary_contexts(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        lines = [
+            token,
+            f" {token}",
+            f'"{token}"',
+            f"={token}",
+            f":{token}",
+            f"1{token}",
+            f"\\n{token}",
+            f"\\t{token}",
+            f"\\r{token}",
+            f"\\u004a{token}",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "contexts.txt").write_text(
+                "\n".join(lines) + "\n", encoding="utf-8"
+            )
+            result = bench.scrub_path(root)
+            found_lines = sorted(
+                item["line"]
+                for item in result.findings
+                if item["kind"] == "secret_value"
+            )
+            self.assertEqual(found_lines, list(range(1, len(lines) + 1)))
+
+    def test_every_match_of_every_kind_on_a_line_is_reported(self) -> None:
+        first_token = "sk-" + "abcdefghijklmnop"
+        second_token = "sk-" + "qrstuvwxyzabcdef"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "many.txt").write_text(
+                "api_key: Ab1234567890abcdef "
+                "token: Cd1234567890abcdef "
+                f"{first_token} {second_token}\n",
+                encoding="utf-8",
+            )
+            result = bench.scrub_path(root)
+            kinds = [item["kind"] for item in result.findings]
+            self.assertEqual(kinds.count("named_value"), 2)
+            self.assertEqual(kinds.count("secret_value"), 2)
+            self.assertEqual(kinds.count("named_adjacent_value"), 0)
+
+    def test_code_expression_exclusion_only_in_source_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for suffix in (".rs", ".ts", ".tsx", ".js", ".mjs", ".py"):
+                (root / f"sample{suffix}").write_text(
+                    "token: ConfigurationOptions,\n", encoding="utf-8"
+                )
+            (root / "notes.md").write_text(
+                "token: ConfigurationOptions,\n", encoding="utf-8"
+            )
+            result = bench.scrub_path(root)
+            named = [
+                item for item in result.findings if item["kind"] == "named_value"
+            ]
+            self.assertEqual([item["path"] for item in named], ["notes.md"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sample.py").write_text(
+                "\n".join(
+                    [
+                        "token: ConfigurationOptions,",
+                        'token: "ConfigurationOptions",',
+                        "token: ConfigurationOptions2,",
+                        "token: ConfigurationOptions",
+                        "token: ConfigurationOptions extra",
+                        "token: ConfigurationOptions.callback()",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            result = bench.scrub_path(root)
+            found_lines = sorted(
+                item["line"]
+                for item in result.findings
+                if item["kind"] == "named_value"
+            )
+            self.assertEqual(found_lines, [2, 3, 4, 5])
+
+    def test_multiline_named_value_reported_once_as_adjacent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "multiline.txt").write_text(
+                "token:\nAb1234567890abcdef\n", encoding="utf-8"
+            )
+            result = bench.scrub_path(root)
+            adjacent = [
+                item
+                for item in result.findings
+                if item["kind"] == "named_adjacent_value"
+            ]
+            self.assertEqual(len(adjacent), 1)
+            self.assertEqual(adjacent[0]["line"], 1)
+            self.assertFalse(
+                any(item["kind"] == "named_value" for item in result.findings)
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "nextline.txt").write_text(
+                "plain text\napi_key: Ab1234567890abcdef\n", encoding="utf-8"
+            )
+            result = bench.scrub_path(root)
+            self.assertEqual(
+                [
+                    item["line"]
+                    for item in result.findings
+                    if item["kind"] == "named_value"
+                ],
+                [2],
+            )
+            self.assertFalse(
+                any(
+                    item["kind"] == "named_adjacent_value"
+                    for item in result.findings
+                )
+            )
+
+    def test_changed_patterns_detect_synthetic_secrets(self) -> None:
+        synthetic = [
+            ("secret_value", "sk-" + "abcdefghijklmnop"),
+            ("secret_value", "AIza" + "A" * 35),
+            ("secret_value", "ghp_" + "a" * 36),
+            ("secret_value", "xoxb-" + "a" * 12),
+            ("secret_value", "AKIA" + "A" * 16),
+            ("secret_value", "eyJ" + "a" * 20 + "." + "b" * 10),
+            ("secret_value", "BEGIN " + "RSA " + "PRIVATE KEY"),
+            ("named_value", "api_key: " + "Ab1234567890abcdef"),
+            ("named_adjacent_value", "token:\n" + "Ab1234567890abcdef"),
+        ]
+        for kind, content in synthetic:
+            with self.subTest(kind=kind, prefix=content[:4]):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "secret.txt").write_text(
+                        content + "\n", encoding="utf-8"
+                    )
+                    result = bench.scrub_path(root)
+                    self.assertFalse(result.ok)
+                    self.assertTrue(
+                        any(item["kind"] == kind for item in result.findings)
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

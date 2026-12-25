@@ -49,8 +49,12 @@ EVENT_SEARCH_PATTERNS = {
     "*_plan_synthesized": re.compile(r"^[a-z0-9_]+_plan_synthesized$"),
     "*_adjudicated": re.compile(r"^[a-z0-9_]+_adjudicated$"),
 }
+SK_SECRET_PATTERN = re.compile(
+    r"(?:^|(?<=[^a-z])|(?<=\\[ntr])|(?<=\\u[0-9A-Fa-f]{4}))"
+    r"sk-[A-Za-z0-9_-]{16,}"
+)
 SECRET_VALUE_PATTERNS = (
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    SK_SECRET_PATTERN,
     re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"ghp_[A-Za-z0-9]{36,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
@@ -62,6 +66,7 @@ NAME_VALUE_PATTERN = re.compile(
     r"(?i)(api[_-]?key|secret|token|authorization)\s*[:=]\s*[\"']?"
     r"([A-Za-z0-9+/_\-.]{16,})[\"']?"
 )
+SOURCE_CODE_SUFFIXES = frozenset({".rs", ".ts", ".tsx", ".js", ".mjs", ".py"})
 ENV_DUMP_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*=.+$")
 ENV_DUMP_ALLOW = {"NODE_ENV", "PATH", "HOME", "PWD", "OLDPWD", "SHELL", "USER"}
 
@@ -184,6 +189,32 @@ def _masked(value: str) -> str:
     return f"{value[:2]}…({len(value)} chars)"
 
 
+def _is_source_code_expression(
+    suffix: str, line: str, match: re.Match[str]
+) -> bool:
+    if suffix not in SOURCE_CODE_SUFFIXES:
+        return False
+    value = match.group(2)
+    if not value or any(character.isdigit() for character in value):
+        return False
+    start, end = match.span(2)
+    if start > 0 and line[start - 1] in "\"'":
+        return False
+    if end < len(line) and line[end] in "\"'":
+        return False
+    if (
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", value)
+        is None
+    ):
+        return False
+    trailing = line[end:].lstrip()
+    if not trailing:
+        return False
+    if trailing[0] in "(,;:?)]}":
+        return True
+    return re.match(r"\.[A-Za-z_]", trailing) is not None
+
+
 def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubResult:
     """Detect secrets, dangerous files, dumps, and bulky derivatives.
 
@@ -235,35 +266,44 @@ def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubR
             add("unreadable", file_path, str(error))
             continue
         text_lines = text.splitlines()
+        suffix = file_path.suffix.lower()
         dump_streak = 0
         for number, line in enumerate(text_lines, start=1):
-            real_match = next(
-                (
-                    pattern.search(line)
-                    for pattern in SECRET_VALUE_PATTERNS
-                    if pattern.search(line)
-                ),
-                None,
-            )
-            if real_match and not any(
-                pattern.search(real_match.group(0)) for pattern, _ in allow_patterns
-            ):
-                add("secret_value", file_path, _masked(real_match.group(0)), number)
-            name_match = NAME_VALUE_PATTERN.search(line)
-            if name_match:
-                if not any(
-                    pattern.search(name_match.group(2)) for pattern, _ in allow_patterns
+            for pattern in SECRET_VALUE_PATTERNS:
+                for real_match in pattern.finditer(line):
+                    value = real_match.group(0)
+                    if any(
+                        allow_pattern.search(value)
+                        for allow_pattern, _ in allow_patterns
+                    ):
+                        continue
+                    add("secret_value", file_path, _masked(value), number)
+            for name_match in NAME_VALUE_PATTERN.finditer(line):
+                value = name_match.group(2)
+                if _is_source_code_expression(suffix, line, name_match):
+                    continue
+                if any(
+                    allow_pattern.search(value)
+                    for allow_pattern, _ in allow_patterns
                 ):
-                    add("named_value", file_path, _masked(name_match.group(2)), number)
-            elif number < len(text_lines):
-                next_match = NAME_VALUE_PATTERN.search(line + "\n" + text_lines[number])
-                if next_match and next_match.group(2):
-                    add(
-                        "named_adjacent_value",
-                        file_path,
-                        _masked(next_match.group(2)),
-                        number,
-                    )
+                    continue
+                add("named_value", file_path, _masked(value), number)
+            if number < len(text_lines):
+                joined = line + "\n" + text_lines[number]
+                for next_match in NAME_VALUE_PATTERN.finditer(joined):
+                    if next_match.start() >= len(line) or next_match.end() <= len(
+                        line
+                    ):
+                        continue
+                    value = next_match.group(2)
+                    if _is_source_code_expression(suffix, joined, next_match):
+                        continue
+                    if any(
+                        allow_pattern.search(value)
+                        for allow_pattern, _ in allow_patterns
+                    ):
+                        continue
+                    add("named_adjacent_value", file_path, _masked(value), number)
             if (
                 ENV_DUMP_PATTERN.match(line)
                 and line.split("=", 1)[0] not in ENV_DUMP_ALLOW
