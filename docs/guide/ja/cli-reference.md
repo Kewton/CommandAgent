@@ -121,9 +121,12 @@ plan/resume action、REPL の `/profile` は拒否されます。直接 action �
 full にはなりません。
 
 この版では、宣言したコマンドが合格しても `full` にはなりません。既存のテストの削除や
-弱体化を見つける確認がまだ無いため、assurance は `reduced`（契約の無い直接の実行では
-`static`）のままで、`next_action` は `run_acceptance_or_review_changes` です。終了コード 0
-は、宣言したコマンドがすべて 0 で終わったことを示し、変更の受入を意味しません。
+弱体化を見つける確認がまだ無いためです。assurance は `reduced` のままです（対話型アプリを
+作る UltraPlan の実行で、静的な確認だけのときは `static`）。終了コード 0 は、宣言した
+コマンドがすべて 0 で終わったことを示し、変更の受入を意味しません。自動処理では
+`next_action` ではなく `assurance` で判断してください。`--ultra-plan-run` の後は
+`next_action` が `none` になることがあります。[Headless runs](../../user/headless.md)
+を参照してください。
 
 ### Workspace and State
 

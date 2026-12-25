@@ -110,13 +110,22 @@ command, or a failing command never becomes `full`.
 
 In this release no declared run becomes `full`, because the check that detects
 weakened or deleted existing tests is not available yet. A passing declaration
-leaves `assurance` at `reduced` (or `static`), `next_action` at
-`run_acceptance_or_review_changes`, and the exit code at `0`. `summary.md` shows
-`Declared verification: declared_verify_not_trusted` (or
-`declared_verify_static_assurance`), which means that check has not run. The
-"Full meaning" line on the Gate 1 card describes what `full` will mean once the
-check is available. A failing, timed-out, not-run, or zero-test command exits
-`1`.
+leaves `assurance` at `reduced` (or `static`, when an UltraPlan run builds an
+interactive app that is only checked statically) and the exit code at `0`.
+Gate on `assurance`, not on `next_action`:
+
+- For `--prompt`, `next_action` is `run_acceptance_or_review_changes`.
+- For `--ultra-plan-run`, `next_action` can be `none` and `summary.md` can say
+  `release_ready`, because the plan's own final acceptance passed. That does not
+  mean the declared verification is trusted. `summary.md` can say
+  `release_ready` even when a declared command failed; the exit code is then `1`.
+- `summary.md` shows `Declared verification: declared_verify_not_trusted` (or
+  `declared_verify_static_assurance`), which means the existing-test check has
+  not run.
+- The "Passing condition" line on the Gate 1 card, and "Full meaning" on the
+  acceptance sheet, describe what `full` will mean once the check is available.
+
+A failing, timed-out, not-run, or zero-test command exits `1`.
 
 Builder Plane and similar callers should gate on both `verdict` and `assurance`,
 then use `artifacts_dir`, `acceptance_sheet_path`, and `events_path` as the
