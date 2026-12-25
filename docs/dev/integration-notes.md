@@ -247,7 +247,7 @@ Restore the 12 pre-migration Next.js measurement sets as auditable inputs by
 analyzing their archive format and adapting it to the current profile-aware
 scanner. Until that separate task is complete, keep the tracked Next.js band
 frozen and treat regeneration from the current repository as unsupported; see
-[`analysis.md`](../../workspace/management/runs/band-f821-diff/analysis.md).
+[`analysis.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/band-f821-diff/analysis.md).
 
 ## E-4 stage-1 post-close business queue (2026-07-29)
 
@@ -287,7 +287,7 @@ is read through this index when duplicated here.
 
 | item | current state | next decision / evidence |
 |---|---|---|
-| Third-party one-cell profile addition | **MEASURED (G/BP1, 2026-08-20)** | An independent Issue worker added the external draft `landing-page` cell with one v1 manifest, existing `scaffold_files_present`, no catalog addition, and no overlay. The 13-file campaign took agent wall-clock time only, made zero provider calls, and cost USD 0.00; the scaffold itself produced four legacy admission files in 0.19 seconds but not an E-18-loadable manifest. See [`20260820-bp1-one-cell/report.md`](../../workspace/management/runs/20260820-bp1-one-cell/report.md). |
+| Third-party one-cell profile addition | **MEASURED (G/BP1, 2026-08-20)** | An independent Issue worker added the external draft `landing-page` cell with one v1 manifest, existing `scaffold_files_present`, no catalog addition, and no overlay. The 13-file campaign took agent wall-clock time only, made zero provider calls, and cost USD 0.00; the scaffold itself produced four legacy admission files in 0.19 seconds but not an E-18-loadable manifest. See [`20260820-bp1-one-cell/report.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/20260820-bp1-one-cell/report.md). |
 | Fourth declarative intent | **QUEUED** | Add and measure one intent beyond create/fix/investigate with the E-2 byte/snapshot/conformance discipline. |
 | D-3c PM router + boundary dialogue shell | **COMPLETE; shakedown full** | Eight commits delivered the typed router, persisted Gate 1 confirmation, unattended Gate 2, full Gate 3 sheet, and Gate 4 choices. `d3c-shakedown-001` reached N1-N5 full with confirmation hash `564ec8f`. |
 | D-3c interaction follow-ups | **IN PROGRESS; CLI and REPL pack selection complete** | The recorded Phase E disposition remains **PACK SUPPLY CONTRACT v0.1 FIXED; IMPLEMENTATION QUEUED**. Pack selection retains the fixed `PackSource` values `admitted | repository | local`; inline `--pack`, `/packs`, and Gate 4 `/pack <id@version>` now freeze exact-byte identity in a fresh Gate 1 and install it only after confirmation. Pinned repository/local packs keep unapproved/band-unmeasured disclosure, and extension-root wins same-identity resolution. GUI and remaining supply paths, presentation polish, and multiple requests per REPL session remain separate. Signed/remote supply, publisher trust, and revocation remain Phase G. |
@@ -300,7 +300,7 @@ is read through this index when duplicated here.
 | F-0b OpenAI Responses native tools | **COMPLETE (2026-08-02)** | Explicit `api=responses` uses native function tools through `provider_call`, replays reasoning output items within the run, and records response/usage/reasoning metadata. The Luna 006 window observed 112/112 native-enabled turns and 115 function calls with no endpoint rejection; `chat_completions` remains the default and no model sniffing was added. |
 | E-5f phase state machine | **QUEUED; design complete** | Review the 16-state/five-batch design in [`e5f-phase-state-machine.md`](e5f-phase-state-machine.md) on the post-E-5d terrain before authorizing control-flow changes. |
 | Ingest business expansion | **5 items QUEUED** | Stage-2 fetch probe, Excel, JSON/JSONL, PDF/attachment, and multi-source reconciliation remain separate contracts and denominators; the detailed five-item scope is in “E-4 stage-1 post-close business queue” above. |
-| Comparator leaf panic conversion | **8 sites QUEUED** | Convert the locally proved capture/container accesses listed in [`e5e-debt-audit.md`](../../workspace/management/runs/e5e-debt-audit.md) to typed violations when touched. Static regex/manifests remain in the permitted repository-owned panic layer. |
+| Comparator leaf panic conversion | **8 sites QUEUED** | Convert the locally proved capture/container accesses listed in [`e5e-debt-audit.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/e5e-debt-audit.md) to typed violations when touched. Static regex/manifests remain in the permitted repository-owned panic layer. |
 
 The older T26 `catch_unwind` proposal remains a separate runtime-containment
 queue: E-5e removed the only audited upper adjudication `unwrap` and defined

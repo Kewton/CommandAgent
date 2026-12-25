@@ -55,7 +55,7 @@ what they can ignore. Every directory below exists in the current tree.
 | [`guide/`](guide/README.md) | Bilingual user guide (EN/JA). | User docs |
 | [`user/`](user/) | End-user task documents. | User docs |
 | [`dev/`](dev/) | Contributor contracts, guardrails, and harness documents. | Contributor docs |
-| [`dev-reports/`](../dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
+| [`dev-reports/`](https://github.com/Kewton/CommandAgent/tree/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
 | [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`). `workspace/tmp/` is untracked local scratch. | Internal records |
 
 External contributors need the product code, `tests/`, `docs/guide/`,
