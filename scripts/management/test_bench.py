@@ -1494,6 +1494,19 @@ class ScrubTests(unittest.TestCase):
                 0,
             )
 
+    def test_allow_fingerprint_errors_do_not_echo_line_content(self) -> None:
+        secret_like = "sk-" + "abcdefghijklmnop"
+        with tempfile.TemporaryDirectory() as directory:
+            allow = Path(directory) / "allow.sha256"
+            allow.write_text(
+                f"{secret_like} {'a' * 64} reason\n", encoding="utf-8"
+            )
+            with self.assertRaises(bench.BenchError) as caught:
+                bench.load_allow_fingerprints(allow)
+            message = str(caught.exception)
+            self.assertIn(":1:", message)
+            self.assertNotIn(secret_like, message)
+
     def test_scrub_ci_output_prints_path_line_and_kind_only(self) -> None:
         token = "sk-" + "abcdefghijklmnop"
         with tempfile.TemporaryDirectory() as directory:

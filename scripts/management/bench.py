@@ -210,10 +210,10 @@ def _is_source_code_expression(
         is None
     ):
         return False
-    trailing = line[end:].lstrip()
+    trailing = line[end:]
     if not trailing:
         return False
-    if trailing[0] in "(,;:?)]}":
+    if trailing[0] in "(,;:?)":
         return True
     return re.match(r"\.[A-Za-z_]", trailing) is not None
 
@@ -348,7 +348,7 @@ def load_allow_fingerprints(path: Path) -> dict[tuple[str, str], str]:
             )
         kind, digest, reason = parts
         if kind not in FINGERPRINT_KINDS:
-            raise BenchError(f"{path}:{number}: unknown fingerprint kind {kind!r}")
+            raise BenchError(f"{path}:{number}: unknown fingerprint kind")
         if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise BenchError(f"{path}:{number}: invalid sha256 fingerprint")
         if not reason.strip():
@@ -2630,7 +2630,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="directory for the release binary (default: campaign workspace bin/)",
     )
     scrub_parser = subparsers.add_parser("scrub", help="scan a report or artifact tree")
-    scrub_parser.add_argument("--path", type=Path)
+    scrub_parser.add_argument("--path")
     scrub_parser.add_argument("--allow-fingerprints", type=Path)
     scrub_parser.add_argument("--ci", action="store_true")
     scrub_parser.add_argument("--check-allow-list", action="store_true")
@@ -2644,11 +2644,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _ci_display_path(target_arg: Path, finding_path: str) -> str:
+def _ci_display_path(target_arg: str, finding_path: str) -> str:
     target = Path(target_arg)
     if target.is_file():
-        return target.as_posix()
-    return (target / finding_path).as_posix()
+        display = target.as_posix()
+    else:
+        display = (target / finding_path).as_posix()
+    if display.startswith("::") or not display.isprintable():
+        return json.dumps(display)
+    return display
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2686,13 +2690,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.path is None:
             print("bench: scrub requires --path", file=sys.stderr)
             return 2
-        result = scrub_path(
-            args.path.expanduser().resolve(), allow_fingerprints=fingerprints
-        )
+        raw_path = args.path
+        target = Path(raw_path)
+        if raw_path.startswith("~"):
+            target = target.expanduser()
+        resolved_target = target.resolve()
+        if not resolved_target.exists():
+            print("bench: scrub path does not exist", file=sys.stderr)
+            return 2
+        result = scrub_path(resolved_target, allow_fingerprints=fingerprints)
         if args.ci:
             for finding in result.findings:
                 print(
-                    f"{_ci_display_path(args.path, finding['path'])}"
+                    f"{_ci_display_path(raw_path, finding['path'])}"
                     f"\t{finding.get('line', '-')}\t{finding['kind']}"
                 )
         else:
