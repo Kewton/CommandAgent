@@ -92,7 +92,7 @@ public set.
 | `--num-predict` | `<NUM_PREDICT>` integer | `8192` | Set the maximum provider output-token request. | [Resolved defaults](#important-resolved-defaults) |
 | `--max-iterations` | `<MAX_ITERATIONS>` integer | `12` | Set the minimal-loop iteration budget. | [Resolved defaults](#important-resolved-defaults) |
 | `--chat-timeout-secs` | `<CHAT_TIMEOUT_SECS>` integer | `600` if either role uses Ollama or LM Studio; otherwise `180` | Set connect and whole-request timeouts for provider calls. | [Resolved defaults](#important-resolved-defaults) |
-| `--chat-retries` | `<CHAT_RETRIES>` integer | `1` | Set retries after the initial provider attempt. | [Provider failures](troubleshooting.md#model-id-does-not-exist) |
+| `--chat-retries` | `<CHAT_RETRIES>` integer | `1` | Set retries after the initial provider attempt. | [Cold-start wait](providers.md#cold-start-wait-for-on-demand-backends) |
 | `--base-url` | `<URL>` | none | Set the base URL for the generic OpenAI-compatible provider; an optional trailing `/v1` is normalized. | [OpenAI-compatible servers](providers.md#generic-openai-compatible-servers) |
 | `--api-key-env` | `<NAME>` | none | Read an optional OpenAI-compatible bearer token from this process-environment variable. | [OpenAI-compatible servers](providers.md#generic-openai-compatible-servers) |
 
@@ -298,6 +298,15 @@ in the existing `timeout_source` field as `stream_idle` or `stream_total`. These
 deadlines bound streamed turns only; a non-streamed turn keeps the single
 `chat_timeout_secs` cap. `--doctor` reports the effective idle deadline and total
 cap with their sources.
+
+### Cold-start wait
+
+`cold_start_timeout_secs` is a preset-only setting (there is no CLI flag): a
+positive integer ceiling in seconds for bounded cold-start waiting on
+`openai-compatible` / CommandInfer endpoints. It is off by default and
+auto-enabled at 120 seconds for declared CommandInfer; `--chat-retries 0`
+disables both provider retries and cold-start waiting. See
+[Providers](providers.md#cold-start-wait-for-on-demand-backends).
 
 ### Missing built-in default model
 

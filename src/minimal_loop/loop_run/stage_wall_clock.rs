@@ -25,7 +25,7 @@ use super::{
     reanchored_verify_feedback_if_needed, render_minimal_recovery_stop_reason,
     save_minimal_recovery_handoff, terminal_verify_stop_reason,
 };
-use crate::config::{Config, StepWallClockCap};
+use crate::config::{Config, StepWallClockCap, cold_start};
 use crate::eval_events;
 use crate::minimal_loop::build_verifier;
 use crate::minimal_loop::completion::{CompletionContract, format_verify_feedback_with_contract};
@@ -89,6 +89,7 @@ pub(crate) struct StageWallClock {
     exhausted_stage: usize,
     exhausted_elapsed: Option<Duration>,
     stage_sinks: BTreeMap<String, Vec<TimeSink>>,
+    cold_start_deadline: Option<cold_start::StageDeadlineGuard>,
 }
 
 impl StageWallClock {
@@ -96,6 +97,10 @@ impl StageWallClock {
         let (cap, source) = effective_cap(config, options);
         let (stages, sampler) = declared_stages(config);
         let current_stage = stages.as_ref().map_or(0, |stages| first_open(stages));
+        let cold_start_deadline = config
+            .field_sources
+            .cold_start
+            .enter_stage_deadline(now, cap);
         Self {
             cap,
             source,
@@ -108,6 +113,7 @@ impl StageWallClock {
             exhausted_stage: 0,
             exhausted_elapsed: None,
             stage_sinks: BTreeMap::new(),
+            cold_start_deadline,
         }
     }
 
@@ -130,6 +136,7 @@ impl StageWallClock {
             exhausted_stage: 0,
             exhausted_elapsed: None,
             stage_sinks: BTreeMap::new(),
+            cold_start_deadline: None,
         }
     }
 
@@ -173,6 +180,11 @@ impl StageWallClock {
         options: &RunSessionOptions,
         time_sinks: &[TimeSink],
     ) -> anyhow::Result<()> {
+        if let Some(guard) = &self.cold_start_deadline
+            && let Some(deadline) = now.checked_add(self.remaining(now))
+        {
+            guard.update(deadline);
+        }
         let Some(bound) = self.verdict(now) else {
             return Ok(());
         };

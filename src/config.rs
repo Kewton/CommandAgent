@@ -12,6 +12,7 @@ pub use crate::planner::adjudication::contract::IntentId;
 use crate::planner::intent::detect_intent;
 use crate::planner::profile::{ProfileInference, resolve_profile_runtime};
 
+pub mod cold_start;
 pub mod commandinfer;
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
@@ -477,6 +478,7 @@ pub struct ConfigFieldSources {
     /// with their sources. `Default` (nothing set) keeps every streamed and
     /// non-streamed turn byte-identical to before.
     pub stream_timeouts: stream_timeouts::Resolved,
+    pub cold_start: cold_start::Resolved,
     pub compatible_reasoning_replay: compatible_reasoning_replay::Resolved,
     pub declared_verify: declared_verify::Resolved,
     pub(crate) run_budget: crate::structured_budget::transport::RunBudgetSlot,
@@ -504,6 +506,7 @@ impl Default for ConfigFieldSources {
             footer: "default".to_string(),
             stream: "default".to_string(),
             stream_timeouts: stream_timeouts::Resolved::default(),
+            cold_start: cold_start::Resolved::default(),
             compatible_reasoning_replay: compatible_reasoning_replay::Resolved::default(),
             declared_verify: declared_verify::Resolved::default(),
             run_budget: None,
@@ -909,6 +912,7 @@ impl Config {
             footer: footer.source.clone(),
             stream: stream.source.clone(),
             stream_timeouts,
+            cold_start: cold_start::Resolved::default(),
             compatible_reasoning_replay: replay,
             declared_verify: declared,
             run_budget: None,
@@ -923,7 +927,7 @@ impl Config {
         // Issue #1236: the loop reads one process/thread value, so the accepted
         // run's limit is installed here rather than carried in every `Config`.
         install_recoverable_tool_error_repeat_limit(cli.recoverable_tool_error_repeat_limit);
-        Ok(Self {
+        Self {
             workspace_root,
             state_dir,
             eval_events_path,
@@ -964,7 +968,8 @@ impl Config {
             profile_inference,
             style: cli.style,
             action,
-        })
+        }
+        .with_resolved_cold_start(cli.preset.as_deref(), cli.no_preset)
     }
 }
 
@@ -1674,17 +1679,7 @@ fn parse_usize_value(path: &Path, line_no: usize, key: &str, value: &str) -> any
         .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
 }
 
-fn parse_u64_value(path: &Path, line_no: usize, key: &str, value: &str) -> anyhow::Result<u64> {
-    let value = if value.starts_with('"') {
-        parse_string_value(path, line_no, key, value)?
-    } else {
-        expand_env_references(value)
-            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?
-    };
-    value
-        .parse::<u64>()
-        .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
-}
+pub(crate) use cold_start::parse_u64_value;
 
 fn resolve_chat_timeout(
     override_secs: Option<u64>,

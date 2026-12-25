@@ -24,6 +24,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
 | `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
+| `cold_start_timeout_secs` | preset 専用。既定は無効、宣言された CommandInfer は `120` で自動有効、`--chat-retries 0` で無効 |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` 秒 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`。`ollama` の役割でのみ使用 |
@@ -112,6 +113,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
+| `cold_start_timeout_secs` | 正の 64 bit 整数。オンデマンドの `openai-compatible` / CommandInfer endpoint で cold start を待つ上限秒数。CLI flag は無し。`--chat-retries 0` で cold-start 待機も無効 | 未設定：無効（宣言された CommandInfer は `120`） |
 | `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
 | `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |

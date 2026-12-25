@@ -517,6 +517,46 @@ reference, not a stored URL: a later start still needs `COMMANDINFER_BASE_URL`
 in the environment, and without it config resolution stops because
 `COMMANDINFER_BASE_URL` is not set.
 
+#### Cold-start wait for on-demand backends
+
+On-demand backends such as CommandInfer may return `503 Service Unavailable`
+(or `502`/`504`, or refuse the connection while starting) until the vLLM worker
+and model finish loading. Set `cold_start_timeout_secs` in the preset to opt in
+(a positive integer in seconds; there is no CLI flag):
+
+```toml
+[preset.commandinfer]
+provider = "commandinfer"
+base_url = "${COMMANDINFER_BASE_URL}"
+cold_start_timeout_secs = 120
+```
+
+- Cold-start waiting is off by default for ordinary `openai-compatible`
+  presets and auto-enabled with a 120-second ceiling for a declared
+  CommandInfer configuration. The default `--chat-retries` value is unchanged;
+  `--chat-retries 0` disables cold-start waiting as well (there is no separate
+  cold-start budget).
+- While waiting, HTTP `503`/`502`/`504` responses and, only in cold-start mode,
+  connection-refused errors are retried with bounded backoff, honoring a
+  numeric `Retry-After` header on `503`/`502`/`504`. Every wait is bounded by
+  the ceiling, the remaining provider-call/step time, and cancellation.
+- HTTP `429` keeps today's `--chat-retries` handling, and other retryable
+  statuses keep their existing behavior. Ollama, OpenAI, Gemini, Anthropic, and
+  LM Studio without the preset key keep today's retry behavior exactly.
+- Permanent client errors such as `400`, `401`, and `404` fail immediately, are
+  never retried, and record a typed event with an actionable error message.
+- `SIGINT` and REPL Escape/cancellation interrupt a cold-start wait promptly.
+- Waiting is visible in the TUI footer/activity text and in `events.jsonl` via
+  `provider_cold_start_wait`, `provider_cold_start_exhausted`, and
+  `provider_cold_start_permanent_failure`. These events carry only `status`,
+  `waited_secs`, `attempt`, and `ceiling_secs`, never URLs or credentials.
+- When the startup `/v1/models` probe failed while the server was warming and
+  the model stayed at the built-in default, the first chat call re-reads
+  `/v1/models` once before sending, within the same cold-start ceiling, and
+  uses the first writable reported model. An explicit preset or CLI model is
+  never changed. The re-read corrects only the model ID; its `max_model_len`
+  is not used to change `context_budget` in this Issue.
+
 ## Ollama host and models
 
 Ollama requires a running HTTP server and a locally available model. Local API

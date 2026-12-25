@@ -24,6 +24,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
 | `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict`, `stream_idle_timeout_secs`, `stream_total_timeout_secs` | CLI > preset > built-in/provider-dependent default |
+| `cold_start_timeout_secs` | preset only; off by default, auto-enabled at `120` for declared CommandInfer; disabled by `--chat-retries 0` |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`; used only by `ollama` roles |
@@ -121,6 +122,7 @@ integers.
 | `classifier_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, `"gemini"`, or `"anthropic"` | planner provider |
 | `context_budget` | non-negative platform-sized integer | `65536` |
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
+| `cold_start_timeout_secs` | positive 64-bit integer; bounded cold-start wait ceiling in seconds for on-demand `openai-compatible` / CommandInfer endpoints; no CLI flag; `--chat-retries 0` disables cold-start waiting | unset: off, except declared CommandInfer which uses `120` |
 | `step_wall_clock_cap_secs` | non-negative 64-bit integer, applied per structured stage | `900` (15 minutes); a run without structured stages keeps one cap for the whole step |
 | `num_predict` | positive integer (`${ENV}` expansion allowed); zero, a negative, or a non-integer is a configuration error | `8192` |
 | `profile` | profile string | inferred, then `"generic"` |
