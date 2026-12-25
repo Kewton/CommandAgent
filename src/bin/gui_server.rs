@@ -411,15 +411,30 @@ fn resolve_archive_root(
             .join(path),
         None => repository_root.join(default_relative),
     };
-    match std::fs::metadata(&path) {
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::metadata(&path) {
+            Ok(followed) if followed.is_dir() => {}
+            Ok(_) => bail!("{label} root must be a directory: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bail!(
+                    "{label} root must not be a dangling symlink: {}",
+                    path.display()
+                );
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect {label} root {}", path.display()));
+            }
+        },
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => bail!("{label} root must be a directory: {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let resolved = resolve_missing_archive_root(&path, label)?;
             eprintln!(
                 "gui_server: {label} root {} does not exist; serving the empty archive state",
                 path.display()
             );
-            return Ok((path.clone(), path));
+            return Ok((resolved, path));
         }
         Err(error) => {
             return Err(error).with_context(|| format!("inspect {label} root {}", path.display()));
@@ -429,6 +444,69 @@ fn resolve_archive_root(
         .canonicalize()
         .with_context(|| format!("canonicalize {label} root {}", path.display()))?;
     Ok((resolved, path))
+}
+
+fn resolve_missing_archive_root(path: &Path, label: &str) -> anyhow::Result<PathBuf> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!(
+            "{label} root path must not contain '..': {}",
+            path.display()
+        );
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(metadata) => {
+                match std::fs::metadata(current) {
+                    Ok(followed) if followed.is_dir() => {}
+                    Ok(_) => bail!(
+                        "{label} root ancestor must be a directory: {}",
+                        current.display()
+                    ),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && metadata.file_type().is_symlink() =>
+                    {
+                        bail!(
+                            "{label} root must not contain a dangling symlink: {}",
+                            current.display()
+                        );
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("inspect {label} root ancestor {}", current.display())
+                        });
+                    }
+                }
+                let mut resolved = current.canonicalize().with_context(|| {
+                    format!("canonicalize {label} root ancestor {}", current.display())
+                })?;
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    bail!("{label} root has no existing ancestor: {}", path.display());
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = current.parent() else {
+                    bail!("{label} root has no existing ancestor: {}", path.display());
+                };
+                current = parent;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect {label} root ancestor {}", current.display())
+                });
+            }
+        }
+    }
 }
 
 fn discover_commandagent(repository_root: &Path) -> Option<PathBuf> {

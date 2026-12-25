@@ -2286,6 +2286,64 @@ fn symlinked_archive_root_alias_is_redacted_in_responses() {
 
 #[cfg(unix)]
 #[test]
+fn gui_server_startup_refuses_missing_runs_root_through_symlinked_execution_root_and_dotdot_paths()
+{
+    use std::os::unix::fs::symlink;
+
+    let base = tempfile::tempdir().unwrap();
+    let repository = base.path().join("repository");
+    let real_execution = base.path().join("real-execution");
+    let execution_alias = base.path().join("execution-alias");
+    let ex3 = base.path().join("ex3");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::create_dir_all(&real_execution).unwrap();
+    std::fs::create_dir_all(&ex3).unwrap();
+    symlink(&real_execution, &execution_alias).unwrap();
+
+    let missing_runs = execution_alias.join(".commandagent/runs");
+    let dotdot_runs = repository.join("../ex3/.commandagent/runs");
+    for (execution_root, runs_root, expected) in [
+        (
+            execution_alias.as_path(),
+            missing_runs.as_path(),
+            "must be disjoint from the trial execution root",
+        ),
+        (
+            ex3.as_path(),
+            dotdot_runs.as_path(),
+            "must not contain '..'",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
+            .args(["--port", "0", "--repository-root"])
+            .arg(&repository)
+            .arg("--static-dir")
+            .arg(&repository)
+            .arg("--execution-root")
+            .arg(execution_root)
+            .arg("--runs-root")
+            .arg(runs_root)
+            .env_remove("GUI_TRIAL_TOKEN")
+            .env_remove("GUI_TRIAL_ALLOWED_ORIGINS")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "runs root {} unexpectedly started: {}",
+            runs_root.display(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "runs root {}: {stderr}",
+            runs_root.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn gui_server_startup_refuses_archive_roots_overlapping_the_execution_root() {
     let repository = tempfile::tempdir().unwrap();
     let execution = tempfile::tempdir().unwrap();

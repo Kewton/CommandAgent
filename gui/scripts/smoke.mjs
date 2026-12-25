@@ -950,17 +950,20 @@ async function runCase(smokeCase) {
       runIndex.runs.length === 0 &&
       runIndex.total === 0 &&
       readOnlyUi.archive_absent !== undefined;
-    let allowedMissingMap404Errors = archiveRunsAbsent ? missingScoreMap404 : 0;
-    const readOnlyConsoleErrors = consoleErrors.filter((entry) => {
-      if (
-        allowedMissingMap404Errors > 0 &&
-        entry.includes("Failed to load resource: the server responded with a status of 404")
-      ) {
-        allowedMissingMap404Errors -= 1;
-        return false;
-      }
-      return true;
-    });
+    const filterAllowedMissingMapErrors = (entries) => {
+      let allowedMissingMap404Errors = archiveRunsAbsent ? missingScoreMap404 : 0;
+      return entries.filter((entry) => {
+        if (
+          allowedMissingMap404Errors > 0 &&
+          entry.includes("Failed to load resource: the server responded with a status of 404")
+        ) {
+          allowedMissingMap404Errors -= 1;
+          return false;
+        }
+        return true;
+      });
+    };
+    const readOnlyConsoleErrors = filterAllowedMissingMapErrors(consoleErrors);
     const readOnlyOk =
       dashboardOk &&
       dashboardAccessible &&
@@ -989,7 +992,7 @@ async function runCase(smokeCase) {
         issue_75: readOnlyUi,
         mobile,
         elapsed_seconds: (Date.now() - startedAt) / 1000,
-        unexpected_console_errors: consoleErrors,
+        unexpected_console_errors: readOnlyConsoleErrors,
         ok: readOnlyOk && mobile.ok,
       };
     }
@@ -1468,8 +1471,10 @@ async function runCase(smokeCase) {
         entry === "Failed to load resource: the server responded with a status of 428 (Precondition Required)" ||
         entry === "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
     );
-    const unexpectedConsoleErrors = consoleErrors.filter(
-      (entry) => !expectedNegativeConsoleErrors.includes(entry),
+    const unexpectedConsoleErrors = filterAllowedMissingMapErrors(
+      consoleErrors.filter(
+        (entry) => !expectedNegativeConsoleErrors.includes(entry),
+      ),
     );
     const layoutChecks = [requestLayout, gateOneLayout, gateTwoLayout, terminalLayout];
 
