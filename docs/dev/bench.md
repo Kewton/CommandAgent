@@ -124,7 +124,7 @@ python3 scripts/management/acceptance_sheet.py --run <workflow-circle workspace>
 ```
 # ローカル受理前の必須検査
 
-CIのPython checksと同一内容を、コミット前にリポジトリルートで実行する。
+CIのPython checksは旧配置（`workspace/management/scripts`）と新配置（`scripts/management`）の両方を実行する。コミット前はリポジトリルートで新配置の同一内容を実行する。
 
 ```bash
 python -m pip install --disable-pip-version-check ruff==0.16.0

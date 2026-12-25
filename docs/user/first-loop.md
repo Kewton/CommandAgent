@@ -12,7 +12,7 @@
 ここで行う自己実演は操作確認です。第三者P-3計測や正式bandへの登録には
 数えません。
 
-<!-- Phase 2 moved runnable paths; legacy paths stay until Phase 3:
+<!-- Phase 2 copied runnable paths; legacy paths stay until Phase 3:
 `workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html`,
 `workspace/management/bench/suites/cli-create-elevated-cli-assist-v1-1.toml`,
 `workspace/management/scripts/bench.py`,
