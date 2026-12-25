@@ -1229,6 +1229,29 @@ mod tests {
     }
 
     #[test]
+    fn force_stopped_run_without_final_event_keeps_null_next_action() {
+        let (_dir, path) = write_events(&[
+            serde_json::json!({
+                "event": "plan_final_contract",
+                "next_action": "repair_release_gate_failure",
+            }),
+            serde_json::json!({
+                "event": "ultra_final_acceptance",
+                "verdict": "full",
+                "assurance_level": "reduced",
+                "next_action": "none",
+            }),
+        ]);
+
+        let value: Value = serde_json::from_str(&render(&Source::from_events_path(path))).unwrap();
+
+        assert!(value.as_object().unwrap().contains_key("next_action"));
+        assert!(value["next_action"].is_null(), "{value}");
+        assert_ne!(value["next_action"], "none", "{value}");
+        assert!(value["status"].is_null(), "{value}");
+    }
+
+    #[test]
     fn configured_declaration_without_result_reports_not_run() {
         let (_dir, path) = write_events(&[
             serde_json::json!({"event": "run_start"}),

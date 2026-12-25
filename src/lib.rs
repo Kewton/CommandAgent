@@ -952,6 +952,14 @@ fn emit_run_stop(config: &Config, result: &anyhow::Result<()>) {
         eval_events::apply_tui_command_stop_projection(&mut completion, event);
     }
     completion_metadata::apply_config_completion_projection(config, &mut completion);
+    if !ok {
+        crate::planner::adjudication::lower_release_completion(
+            ok,
+            &completion.assurance_level,
+            &mut completion.release_quality_completion,
+            &mut completion.next_action,
+        );
+    }
     let mut stop_event = json!({
         "event": "run_stop",
         "ok": ok,
@@ -1428,6 +1436,123 @@ mod tests {
     }
 
     #[test]
+    fn run_stop_process_failure_lowers_a_previous_command_success_by_assurance() {
+        for (assurance, expected_release) in [
+            ("full", "failed"),
+            ("reduced", "not_checked"),
+            ("static", "not_checked"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
+            let mut cfg = config(dir.path().to_path_buf());
+            cfg.eval_events_path = Some(events.clone());
+            eval_events::emit(
+                cfg.eval_events_path.as_deref(),
+                json!({
+                    "event": "tui_command_stop",
+                    "ok": true,
+                    "status": "completed",
+                    "command_completion_state": "completed",
+                    "completion_status": "complete",
+                    "task_status": "complete",
+                    "profile": "generic",
+                    "effective_profile": "generic",
+                    "assurance_level": assurance,
+                    "assurance_reason": "previous_command_succeeded",
+                    "runtime_acceptance_status": "pass",
+                    "final_acceptance_status": "full_success",
+                    "release_gate_status": "pass",
+                    "next_action": "none",
+                }),
+            );
+
+            let result: anyhow::Result<()> = Err(anyhow::anyhow!("process failed"));
+            emit_run_stop(&cfg, &result);
+
+            let event_text = std::fs::read_to_string(&events).unwrap();
+            let run_stop = event_text
+                .lines()
+                .rfind(|line| line.contains(r#""event":"run_stop""#))
+                .unwrap();
+            let run_stop: serde_json::Value = serde_json::from_str(run_stop).unwrap();
+            assert_eq!(
+                run_stop["assurance_level"], assurance,
+                "assurance={assurance}: {run_stop}"
+            );
+            assert_eq!(
+                run_stop["release_quality_completion"], expected_release,
+                "assurance={assurance}: {run_stop}"
+            );
+            assert_eq!(
+                run_stop["next_action"], "fix_command_failure",
+                "assurance={assurance}: {run_stop}"
+            );
+
+            let mut release_quality = run_stop["release_quality_completion"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let mut next_action = run_stop["next_action"].as_str().unwrap().to_string();
+            crate::planner::adjudication::lower_release_completion(
+                false,
+                assurance,
+                &mut release_quality,
+                &mut next_action,
+            );
+            assert_eq!(
+                (release_quality, next_action),
+                (
+                    expected_release.to_string(),
+                    "fix_command_failure".to_string()
+                ),
+                "applying the failure rule twice must give the same values"
+            );
+        }
+    }
+
+    #[test]
+    fn run_stop_process_failure_keeps_a_specific_next_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.eval_events_path = Some(events.clone());
+        eval_events::emit(
+            cfg.eval_events_path.as_deref(),
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "command_completion_state": "completed",
+                "completion_status": "complete",
+                "task_status": "complete",
+                "profile": "generic",
+                "effective_profile": "generic",
+                "assurance_level": "full",
+                "assurance_reason": "previous_command_succeeded",
+                "runtime_acceptance_status": "pass",
+                "final_acceptance_status": "full_success",
+                "release_gate_status": "pass",
+                "next_action": "repair_final_acceptance_failure",
+            }),
+        );
+
+        let result: anyhow::Result<()> = Err(anyhow::anyhow!("process failed"));
+        emit_run_stop(&cfg, &result);
+
+        let event_text = std::fs::read_to_string(&events).unwrap();
+        let run_stop = event_text
+            .lines()
+            .rfind(|line| line.contains(r#""event":"run_stop""#))
+            .unwrap();
+        let run_stop: serde_json::Value = serde_json::from_str(run_stop).unwrap();
+        assert_eq!(run_stop["release_quality_completion"], "failed");
+        assert_eq!(
+            run_stop["next_action"], "repair_final_acceptance_failure",
+            "{run_stop}"
+        );
+    }
+
+    #[test]
     fn data_full_evidence_projects_to_both_terminal_events() {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
             "tests/corpus/apps/test0715_data_b2j_terminal_projection/fixtures/data7_gemma31_profile_001",
@@ -1529,6 +1654,125 @@ mod tests {
             projection.assurance_reason,
             planner::profile_admission::PROFILE_NOT_ADMITTED_REASON
         );
+    }
+
+    #[test]
+    fn repl_run_stop_with_static_assurance_lowers_release_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        assert!(matches!(cfg.action, Action::Repl));
+        cfg.eval_events_path = Some(events.clone());
+        eval_events::emit(
+            cfg.eval_events_path.as_deref(),
+            json!({
+                "event": "ultra_final_acceptance",
+                "profile": "generic",
+                "effective_profile": "generic",
+                "assurance_level": "static",
+                "runtime_acceptance_status": "pass",
+                "final_acceptance_status": "full_success",
+                "release_gate_status": "pass",
+            }),
+        );
+
+        let result: anyhow::Result<()> = Ok(());
+        emit_run_stop(&cfg, &result);
+
+        let event_text = std::fs::read_to_string(&events).unwrap();
+        let run_stop = event_text
+            .lines()
+            .rfind(|line| line.contains(r#""event":"run_stop""#))
+            .unwrap();
+        let run_stop: serde_json::Value = serde_json::from_str(run_stop).unwrap();
+        assert_eq!(run_stop["assurance_level"], "static");
+        assert_eq!(run_stop["release_quality_completion"], "not_checked");
+        assert_eq!(
+            run_stop["next_action"], "run_acceptance_or_review_changes",
+            "{run_stop}"
+        );
+    }
+
+    #[test]
+    fn run_stop_command_completion_partial_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.eval_events_path = Some(events.clone());
+        eval_events::emit(
+            cfg.eval_events_path.as_deref(),
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "partial",
+                "command_completion_state": "partial",
+                "completion_status": "complete_with_partial_release_gate",
+                "task_status": "partial",
+                "profile": "generic",
+                "effective_profile": "generic",
+                "assurance_level": "reduced",
+                "assurance_reason": "previous_command_succeeded",
+                "runtime_acceptance_status": "pass",
+                "final_acceptance_status": "full_success",
+                "release_gate_status": "pass",
+                "next_action": "none",
+            }),
+        );
+
+        let result: anyhow::Result<()> = Ok(());
+        emit_run_stop(&cfg, &result);
+
+        let event_text = std::fs::read_to_string(&events).unwrap();
+        let run_stop = event_text
+            .lines()
+            .rfind(|line| line.contains(r#""event":"run_stop""#))
+            .unwrap();
+        let run_stop: serde_json::Value = serde_json::from_str(run_stop).unwrap();
+        assert_eq!(run_stop["release_quality_completion"], "not_checked");
+        assert_eq!(
+            run_stop["next_action"], "run_acceptance_or_review_changes",
+            "a partial command completion (exit 0 side) must not be treated as failure: {run_stop}"
+        );
+    }
+
+    #[test]
+    fn draft_profile_after_cap_assurance_lowers_release_ready() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/corpus/apps/test0715_data_b2j_terminal_projection/fixtures/data7_qwen35_none_001",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let mut cfg = config(fixture);
+        cfg.eval_events_path = Some(events.clone());
+        cfg.profile = "external-draft".to_string();
+        eval_events::emit(
+            cfg.eval_events_path.as_deref(),
+            json!({
+                "event": "ultra_final_acceptance",
+                "profile": "external-draft",
+                "effective_profile": "external-draft",
+                "runtime_acceptance_status": "pass",
+                "final_acceptance_status": "full_success",
+                "release_gate_status": "pass",
+                "assurance_level": "full",
+            }),
+        );
+        let result: anyhow::Result<()> = Ok(());
+
+        let projection = emit_direct_command_stop_with_status(
+            &cfg,
+            "--ultra-plan-run",
+            &result,
+            DirectCommandStatus::Completed,
+        );
+
+        assert_eq!(projection.assurance_level, "static");
+        assert_eq!(
+            projection.assurance_reason,
+            planner::profile_admission::PROFILE_NOT_ADMITTED_REASON
+        );
+        assert_eq!(projection.release_quality_completion, "not_checked");
+        assert_eq!(projection.next_action, "run_acceptance_or_review_changes");
     }
 
     #[test]

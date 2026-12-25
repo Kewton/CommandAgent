@@ -1,0 +1,2 @@
+{"event":"plan_final_contract","next_action":"repair_release_gate_failure"}
+{"event":"ultra_final_acceptance","next_action":"none","release_quality_completion":"release_ready"}

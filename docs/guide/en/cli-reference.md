@@ -128,8 +128,12 @@ In this release a passing declaration never yields `full`, because the check
 that detects weakened or deleted existing tests is not available yet. Assurance
 stays `reduced`, or `static` when an UltraPlan run builds an interactive app
 that is only checked statically. Exit code 0 means every declared command
-exited 0, not that the change is accepted. Gate on `assurance`, not on
-`next_action`: after `--ultra-plan-run`, `next_action` can be `none`. See
+exited 0, not that the change is accepted. `release_ready` is shown only when
+`assurance` is `full`: after `--ultra-plan-run`, a successful `reduced` or
+`static` run reports `Release quality completion: not_checked` and
+`next_action: "run_acceptance_or_review_changes"` instead of `release_ready`
+and `none`. A failed declared command exits `1`, reports `failed` when it had
+`release_ready`, and keeps `next_action: "fix_command_failure"`. See
 [Headless runs](../../user/headless.md).
 
 ### Workspace and State
