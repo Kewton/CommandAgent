@@ -305,12 +305,31 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         }
 
         fn wall_clock_stop(&self) -> Value {
-            self.events()
-                .into_iter()
+            let events = self.events();
+            events
+                .iter()
                 .find(|event| {
                     event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
                 })
-                .unwrap_or_else(|| panic!("no step_wall_clock_exhausted record"))
+                .cloned()
+                .unwrap_or_else(|| panic!("no step_wall_clock_exhausted record; events={events:?}"))
+        }
+
+        fn ledger_path(&self) -> PathBuf {
+            let root = self.evidence.join("state/structured-stages");
+            let mut directories = std::fs::read_dir(&root)
+                .unwrap_or_else(|err| panic!("read ledger root {}: {err}", root.display()))
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_dir())
+                .collect::<Vec<_>>();
+            directories.sort();
+            assert_eq!(
+                directories.len(),
+                1,
+                "expected one structured-stage ledger under {}: {directories:?}",
+                root.display()
+            );
+            directories[0].join("ledger.json")
         }
     }
 
@@ -674,7 +693,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         fixture.write_three_tools();
         let responder: Responder = Arc::new(|index, body| match index {
             1 => {
-                std::thread::sleep(Duration::from_millis(800));
+                std::thread::sleep(Duration::from_millis(4800));
                 tool_reply(UPPER_TOOL, "good", "initial")
             }
             2 => tool_reply(LOWER_TOOL, "good", &downstream_revision(body)),
@@ -682,24 +701,41 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             _ => text_reply("done"),
         });
         let http = FakeHttp::start(responder);
-        let output = run_binary(&fixture, &http.url, PROFILE, Some("300"), &[], true);
+        let output = run_binary(&fixture, &http.url, PROFILE, Some("1800"), &[], true);
         http.finish();
-        assert!(!output.status.success(), "the cap must stop the run");
         let error = stderr(&output);
-        assert!(error.contains("step_wall_clock_exhausted"), "{error}");
-        assert!(error.contains("provider"), "{error}");
-        let stop = fixture.wall_clock_stop();
-        assert_eq!(stop["cap_source"], "env", "{stop}");
-        assert_eq!(stop["bound"], "per_stage", "{stop}");
-        assert_eq!(stop["stage"], "upper", "{stop}");
-        assert_eq!(stop["stage_count"], 3, "{stop}");
-        assert_eq!(stop["run_cap_ms"], 900, "{stop}");
+        let events = fixture.events();
+        let stop = events
+            .iter()
+            .find(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .cloned();
+        assert!(
+            !output.status.success(),
+            "the cap must stop the run; stop={stop:?}; events={events:?}"
+        );
+        assert!(
+            error.contains("step_wall_clock_exhausted"),
+            "error={error}; stop={stop:?}; events={events:?}"
+        );
+        assert!(
+            error.contains("provider"),
+            "error={error}; stop={stop:?}; events={events:?}"
+        );
+        let stop = stop
+            .unwrap_or_else(|| panic!("no step_wall_clock_exhausted record; events={events:?}"));
+        assert_eq!(stop["cap_source"], "env", "{stop}; events={events:?}");
+        assert_eq!(stop["bound"], "per_stage", "{stop}; events={events:?}");
+        assert_eq!(stop["stage"], "upper", "{stop}; events={events:?}");
+        assert_eq!(stop["stage_count"], 3, "{stop}; events={events:?}");
+        assert_eq!(stop["run_cap_ms"], 5400, "{stop}; events={events:?}");
         assert!(
             stop["dominant_time_sink"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("provider"),
-            "{stop}"
+            "{stop}; events={events:?}"
         );
     }
 
@@ -1142,8 +1178,29 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             _ => text_reply("stopping"),
         });
         let first_http = FakeHttp::start(first);
-        let _ = run_binary(&fixture, &first_http.url, PROFILE, Some("500"), &[], true);
+        let first_output = run_binary(&fixture, &first_http.url, PROFILE, Some("30000"), &[], true);
         first_http.finish();
+        let first_events = fixture.events();
+        let ledger_path = fixture.ledger_path();
+        let ledger_text = std::fs::read_to_string(&ledger_path)
+            .unwrap_or_else(|err| panic!("read ledger {}: {err}", ledger_path.display()));
+        let ledger: Value = serde_json::from_str(&ledger_text)
+            .unwrap_or_else(|err| panic!("parse ledger {}: {err}", ledger_path.display()));
+        let body = &ledger["body"];
+        let upper_sealed = body["targets"].as_array().is_some_and(|targets| {
+            targets.iter().any(|target| {
+                target["key"]["stage"] == "upper"
+                    && target["key"]["target"] == "main"
+                    && target["phase"] == "sealed"
+            })
+        });
+        assert!(
+            upper_sealed,
+            "setup: first process (cap 30000 ms, profile {PROFILE}) must seal upper in the ledger body before the second process; ledger_path={}; first_status={}; first_stderr={}; ledger={ledger}; events={first_events:?}",
+            ledger_path.display(),
+            first_output.status,
+            stderr(&first_output)
+        );
         let mut session = SessionSnapshot::new();
         session.id = "resume-test".to_string();
         SessionStore::new(fixture.evidence.join("state"))
@@ -1151,7 +1208,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             .unwrap();
         let second: Responder = Arc::new(|index, _| match index {
             1 => {
-                std::thread::sleep(Duration::from_millis(1200));
+                std::thread::sleep(Duration::from_millis(3600));
                 tool_reply(LOWER_TOOL, "good", "initial")
             }
             _ => text_reply("done"),
@@ -1161,22 +1218,36 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             &fixture,
             &second_http.url,
             PROFILE,
-            Some("800"),
+            Some("2400"),
             &["--resume", "resume-test"],
             true,
         );
         second_http.finish();
-        assert!(!output.status.success(), "the cap must stop the second run");
-        let stop = fixture
-            .events()
-            .into_iter()
+        let events = fixture.events();
+        assert!(
+            !output.status.success(),
+            "the cap must stop the second run; events={events:?}"
+        );
+        let stop = events
+            .iter()
             .rev()
             .find(|event| {
                 event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
             })
-            .unwrap_or_else(|| panic!("no wall-clock stop"));
-        assert_eq!(stop["stage"], "middle", "{stop}");
-        assert_eq!(stop["stage_index"], 2, "{stop}");
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("no wall-clock stop for stage middle (stage_index 2); events={events:?}")
+            });
+        assert_eq!(
+            stop["stage"], "middle",
+            "stage={}; reason={}; events={events:?}; stop={stop}",
+            stop["stage"], stop["reason"]
+        );
+        assert_eq!(
+            stop["stage_index"], 2,
+            "stage={}; reason={}; events={events:?}; stop={stop}",
+            stop["stage"], stop["reason"]
+        );
     }
 
     /// P1: a resumed process rechecks the saved artifacts before choosing the
