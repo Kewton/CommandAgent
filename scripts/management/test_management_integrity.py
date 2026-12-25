@@ -57,6 +57,15 @@ class ManagementIntegrityTests(unittest.TestCase):
                 return ROOT / "workspace/management/bench/community/appspec-schema/positive/computed-chain/app.spec.yaml"
         return None
 
+    def archive_root_for(self, source: Path) -> Path:
+        parts = source.relative_to(ROOT).parts
+        if parts[:2] == ("workspace", "management"):
+            return ROOT / "workspace" / "management"
+        if parts[:1] == ("dev-reports",):
+            return ROOT / "dev-reports"
+        self.fail(f"canonical copy source is outside archive roots: {source}")
+        raise AssertionError("unreachable")
+
     def test_manifest_copies_and_frozen_originals_match(self) -> None:
         entries = self.entries()
         self.assertTrue(entries)
@@ -75,7 +84,8 @@ class ManagementIntegrityTests(unittest.TestCase):
             self.assertEqual(sha256(path), digest, f"canonical copy changed: {relative}")
             source = self.source_for(relative)
             self.assertIsNotNone(source, f"canonical copy has no source mapping: {relative}")
-            if source.parent.exists() and not source.is_file():
+            archive_root = self.archive_root_for(source)
+            if archive_root.exists() and not source.is_file():
                 self.fail(f"canonical copy original is missing: {relative} -> {source}")
             if not source.is_file():
                 continue
