@@ -12,6 +12,15 @@
 ここで行う自己実演は操作確認です。第三者P-3計測や正式bandへの登録には
 数えません。
 
+<!-- Phase 2 copied runnable paths; legacy paths stay until Phase 3:
+`workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html`,
+`workspace/management/bench/suites/cli-create-elevated-cli-assist-v1-1.toml`,
+`workspace/management/scripts/bench.py`,
+`workspace/management/scripts/classify_runs.py`,
+`workspace/management/scripts/pack_conformance.py`,
+`workspace/management/scripts/scaffold.py`,
+`workspace/management/runs/band_summary_cli.md`. -->
+
 ## 1. ingest依頼を4ゲートで回す
 
 入門と画面チュートリアルで使う共通サンプル目標は
@@ -28,7 +37,7 @@ workspaceや履歴を混ぜないよう、作業領域とstate領域を分けま
 export D3C_LOOP_ROOT=/tmp/commandagent-first-loop
 export D3C_LOOP_STATE=/tmp/commandagent-first-loop-state
 mkdir -p "$D3C_LOOP_ROOT/data/snapshots"
-cp workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html "$D3C_LOOP_ROOT/data/snapshots/events-list.html"
+cp scripts/management/bench/assets/ingest/list/data/snapshots/events-list.html "$D3C_LOOP_ROOT/data/snapshots/events-list.html"
 ollama ps
 cargo build --release --bin commandagent
 ```
@@ -191,7 +200,7 @@ Gate 1には`cli-assist@1.1.0`、`sha256:`付きhash、検証箇所、供給元�
 ### scaffoldと1パラメータ変更
 
 ```bash
-python3 workspace/management/scripts/scaffold.py pack cli-assist --from-version 1.1.0 --version 1.1.1
+python3 scripts/management/scaffold.py pack cli-assist --from-version 1.1.0 --version 1.1.1
 ```
 
 生成された`packs/cli-assist/1.1.1/assist.yaml`で、次の1行だけを変更します。
@@ -212,7 +221,7 @@ commandagent --pack-pin packs/cli-assist/1.1.1
 管理用Python wrapperを使う代替経路は次です。
 
 ```bash
-python3 workspace/management/scripts/pack_conformance.py --pack packs/cli-assist/1.1.1 --write-pin
+python3 scripts/management/pack_conformance.py --pack packs/cli-assist/1.1.1 --write-pin
 ```
 
 新しいCLI直接アクションを通常は使い、管理用Python wrapperとの互換性確認が必要な場合だけ
@@ -228,7 +237,7 @@ commandagent --pack-verify packs/cli-assist/1.1.1
 同じreportは管理用wrapperからも確認できます。
 
 ```bash
-python3 workspace/management/scripts/pack_conformance.py --pack packs/cli-assist/1.1.1
+python3 scripts/management/pack_conformance.py --pack packs/cli-assist/1.1.1
 ```
 
 ### suiteをpinして再実行
@@ -236,7 +245,7 @@ python3 workspace/management/scripts/pack_conformance.py --pack packs/cli-assist
 既存A/B suiteを一時ファイルへ複製します。
 
 ```bash
-cp workspace/management/bench/suites/cli-create-elevated-cli-assist-v1-1.toml /tmp/cli-assist-local-1.1.1.toml
+cp scripts/management/bench/suites/cli-create-elevated-cli-assist-v1-1.toml /tmp/cli-assist-local-1.1.1.toml
 ```
 
 一時suiteでは、次の3値だけを変更します。`<exact-byte-hash>`はconformanceが
@@ -252,8 +261,8 @@ pack_hash = "<exact-byte-hash>"
 
 ```bash
 export D3C_PACK_RUN_ROOT=/tmp/commandagent-cli-pack-loop
-python3 workspace/management/scripts/bench.py run --suite /tmp/cli-assist-local-1.1.1.toml --workspace-root "$D3C_PACK_RUN_ROOT" --dry-run
-python3 workspace/management/scripts/bench.py run --suite /tmp/cli-assist-local-1.1.1.toml --workspace-root "$D3C_PACK_RUN_ROOT"
+python3 scripts/management/bench.py run --suite /tmp/cli-assist-local-1.1.1.toml --workspace-root "$D3C_PACK_RUN_ROOT" --dry-run
+python3 scripts/management/bench.py run --suite /tmp/cli-assist-local-1.1.1.toml --workspace-root "$D3C_PACK_RUN_ROOT"
 find "$D3C_PACK_RUN_ROOT" -maxdepth 2 -name uat-meta.json -print
 ```
 
@@ -262,7 +271,7 @@ find "$D3C_PACK_RUN_ROOT" -maxdepth 2 -name uat-meta.json -print
 
 ```bash
 export D3C_CAMPAIGN=/tmp/commandagent-cli-pack-loop/cli-assist-local-1-1-1-20260731-000000
-python3 workspace/management/scripts/classify_runs.py "$D3C_CAMPAIGN" --out "$D3C_CAMPAIGN/classification.json"
+python3 scripts/management/classify_runs.py "$D3C_CAMPAIGN" --out "$D3C_CAMPAIGN/classification.json"
 ```
 
 ### band差分の読み方
@@ -270,7 +279,7 @@ python3 workspace/management/scripts/classify_runs.py "$D3C_CAMPAIGN" --out "$D3
 正式な比較基準は次の行で確認できます。
 
 ```bash
-rg -n "Pack v1.1.0 pin|Pack arm full|Pack runs reaching|Pack renderer exposure|Reach-rate comparison" workspace/management/runs/band_summary_cli.md
+rg -n "Pack v1.1.0 pin|Pack arm full|Pack runs reaching|Pack renderer exposure|Reach-rate comparison" tests/fixtures/band-catalog/band_summary_cli.md
 ```
 
 新campaignについても、同じ順序で次を比べます。

@@ -231,9 +231,11 @@ ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
   tests/test_providerless_doctor.py \
   tests/test_providerless_docs_install.py \
   examples/operator-root/rehearse/fake_model.py \
-  workspace/management/scripts
+  workspace/management/scripts \
+  scripts/management
 python3 -m pytest tests/test_codex_orchestrate.py -q
 python3 -m unittest discover -s workspace/management/scripts -p 'test_*.py'
+python3 -m unittest discover -s scripts/management -p 'test_*.py'
 ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
   scripts/agy-parallel.py \
   tests/test_agy_parallel.py

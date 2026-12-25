@@ -440,10 +440,8 @@ mod tests {
             families: Vec<String>,
         }
 
-        let registry: Registry = toml::from_str(include_str!(
-            "../workspace/management/evidence-families.toml"
-        ))
-        .unwrap();
+        let registry: Registry =
+            toml::from_str(include_str!("../scripts/management/evidence-families.toml")).unwrap();
         let rust = [
             EvidenceFamily::E,
             EvidenceFamily::F,

@@ -34,7 +34,7 @@ to accept the supplied schema.
 
 ### Measurement fixture supply
 
-During local golden measurement, `workspace/management/bench/community/appspec-schema/`
+During local golden measurement, `scripts/management/bench/community/appspec-schema/`
 acts as the platform-owned v0.1 fixture. The suite copies both schema bytes and
 their pin into the canonical workspace `schema/` path before generation, after
 the empty-workspace integrity check. Missing schema remains

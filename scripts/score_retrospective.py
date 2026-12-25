@@ -42,7 +42,7 @@ FIXED_DATE = "2026-08-02"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RUNS_ROOT = REPOSITORY_ROOT / "workspace" / "management" / "runs"
 DEFAULT_OUTPUT_DIR = DEFAULT_RUNS_ROOT / STUDY_ID
-BAND_SCRIPT_DIR = REPOSITORY_ROOT / "workspace" / "management" / "scripts"
+BAND_SCRIPT_DIR = REPOSITORY_ROOT / "scripts" / "management"
 
 STATE_COEFFICIENT_TWICE = {
     "pass": 2,
