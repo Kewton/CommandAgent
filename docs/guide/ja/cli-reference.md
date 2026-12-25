@@ -123,10 +123,14 @@ full にはなりません。
 この版では、宣言したコマンドが合格しても `full` にはなりません。既存のテストの削除や
 弱体化を見つける確認がまだ無いためです。assurance は `reduced` のままです（対話型アプリを
 作る UltraPlan の実行で、静的な確認だけのときは `static`）。終了コード 0 は、宣言した
-コマンドがすべて 0 で終わったことを示し、変更の受入を意味しません。自動処理では
-`next_action` ではなく `assurance` で判断してください。`--ultra-plan-run` の後は
-`next_action` が `none` になることがあります。[Headless runs](../../user/headless.md)
-を参照してください。
+コマンドがすべて 0 で終わったことを示し、変更の受入を意味しません。`release_ready` は
+`assurance` が `full` のときだけ表示します。`--ultra-plan-run` の成功した `reduced`／
+`static` の実行は `Release quality completion: not_checked` と
+`next_action: "run_acceptance_or_review_changes"` を報告し、`release_ready` と `none`
+にはなりません。宣言したコマンドが失敗した場合は終了コード 1 で、`release_ready` だった
+場合は `failed` を報告します（成功した先行コマンドで既に下げられた `not_checked` などの
+値はそのままです）。`next_action` は `fix_command_failure` のままです。
+[Headless runs](../../user/headless.md) を参照してください。
 
 ### Workspace and State
 

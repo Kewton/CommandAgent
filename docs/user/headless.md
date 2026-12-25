@@ -68,7 +68,7 @@ for direct-command runs only; a REPL session shows neither the fields nor the
 | `status` | Terminal process status: `completed`, `failed`, or `interrupted`; `null` when no terminal status can be projected. This does not replace `verdict` or `assurance`. |
 | `gate` | Existing terminal release-gate status; `null` when no gate was recorded. |
 | `stop_reason` | Existing terminal stop, primary, or failure reason; `null` when unavailable. |
-| `next_action` | Existing terminal recovery/next-action value; `run_acceptance_or_review_changes` when final acceptance was not checked; `null` when unavailable. |
+| `next_action` | Existing terminal recovery/next-action value; `run_acceptance_or_review_changes` when final acceptance was not checked, or after a successful run whose assurance is not `full`; `null` when unavailable, including when the only non-final fallback value is `none`. |
 | `changed_files` | Sorted, deduplicated Git working-tree paths observed at summary projection time; empty when the workspace cannot provide them. |
 | `verify_commands` | Verification command strings projected from run evidence, including the normalized `--verify-cmd`/preset `verify_commands` declaration. Each executed plan verify step records an execution observation with its declared and effective command; a command that was only declared and never executed stays not-recorded and is never reported as passed. |
 | `verify_command_results` | Per-command results for the current run's declared verification, only when a declaration exists: `command`, `exit_code`, `status` (`passed`, `failed`, `timed_out`, `not_run`, `not_recorded`), and `source` (`declared`). Omitted otherwise. |
@@ -112,13 +112,27 @@ In this release no declared run becomes `full`, because the check that detects
 weakened or deleted existing tests is not available yet. A passing declaration
 leaves `assurance` at `reduced` (or `static`, when an UltraPlan run builds an
 interactive app that is only checked statically) and the exit code at `0`.
-Gate on `assurance`, not on `next_action`:
 
-- For `--prompt`, `next_action` is `run_acceptance_or_review_changes`.
-- For `--ultra-plan-run`, `next_action` can be `none` and `summary.md` can say
-  `release_ready`, because the plan's own final acceptance passed. That does not
-  mean the declared verification is trusted. `summary.md` can say
-  `release_ready` even when a declared command failed; the exit code is then `1`.
+`release_ready` is shown only when `assurance` is `full`. Intermediate events
+carry the plan's own acceptance value, not the final value; the final projection
+applies one lowering rule that never raises a value:
+
+- Successful run with `full` assurance: unchanged.
+- Successful run with `partial` assurance: `release_ready` becomes `partial`;
+  `next_action: "none"` becomes `run_acceptance_or_review_changes`.
+- Successful run with `reduced`, `static`, or other assurance: `release_ready`
+  becomes `not_checked`; `next_action: "none"` becomes
+  `run_acceptance_or_review_changes`.
+- Failed or interrupted process (any assurance): a current `release_ready`
+  becomes `failed`; a value already lowered by a successful earlier command
+  (for example `not_checked`) is kept. `next_action: "none"` or
+  `"run_acceptance_or_review_changes"` becomes `fix_command_failure`. A more
+  specific existing `next_action` is kept.
+
+A `release_quality_completion` value other than `release_ready`, and a more
+specific `next_action`, stay as recorded. A fallback `next_action` of `none`
+from an intermediate event is treated as no value (`null` for a missing value).
+
 - `summary.md` shows `Declared verification: declared_verify_not_trusted` (or
   `declared_verify_static_assurance`), which means the existing-test check has
   not run.
@@ -149,9 +163,16 @@ still reports `status: "completed"` and exit `0`. It does not report success:
   `acceptance unverified (process completed)` (Japanese:
   `受入未検証（処理は終了）`) instead of `completed`.
 
-A run with `full_success` final acceptance and no applicable release gate still
-reports `release_ready` and `next_action: "none"`. The `task_status` wording in
-`summary.md` (for example `completed (reduced assurance)`) is unchanged.
+A run with `full` assurance, `full_success` final acceptance and no applicable
+release gate still reports `release_ready` and `next_action: "none"`. A
+successful `reduced` or `static` run reports `not_checked` and
+`run_acceptance_or_review_changes`, and its `summary.md` header shows the
+acceptance-unverified result (Japanese: `受入未検証（処理は終了）`). A failed
+process that had `release_ready` reports `failed`; a value already lowered by a
+successful earlier command (for example `not_checked`) is kept. Its
+`next_action` becomes `fix_command_failure` unless a more specific next action
+is present. The `task_status` wording in `summary.md` (for example
+`completed (reduced assurance)`) is unchanged.
 
 For a direct, contract-free `--prompt` run, CommandAgent also bounds a model's
 post-write confirmation loop. Consecutive successful reads of files written in

@@ -122,8 +122,11 @@ pub(crate) fn project(
         .and_then(|event| {
             text(event, "next_action").or_else(|| text(event, "recovery_next_action"))
         })
-        .or_else(|| latest_event_text(events, "ultra_final_acceptance", "next_action"))
-        .or_else(|| latest_event_text(events, "plan_final_contract", "next_action"));
+        .or_else(|| {
+            latest_event_text(events, "ultra_final_acceptance", "next_action")
+                .or_else(|| latest_event_text(events, "plan_final_contract", "next_action"))
+                .filter(|value| value != "none")
+        });
     let exit_code = exit_code_override.or_else(|| status.map(TerminalStatus::default_exit_code));
 
     // Every projected string is masked here, before it reaches the renderer:
@@ -1598,6 +1601,64 @@ mod tests {
         assert_eq!(report.status, Some(TerminalStatus::Failed));
         assert_eq!(report.exit_code, Some(1));
     }
+    #[test]
+    fn force_stopped_intermediate_none_is_not_projected_as_a_successful_next_action() {
+        let force_stopped = vec![json!({
+            "event": "ultra_final_acceptance",
+            "next_action": "none",
+        })];
+
+        let report = project(&force_stopped, None, None, None, None);
+
+        assert_eq!(report.next_action, None);
+    }
+
+    #[test]
+    fn intermediate_none_drops_the_whole_fallback_without_reaching_the_older_event() {
+        let events = vec![
+            json!({
+                "event": "plan_final_contract",
+                "next_action": "repair_release_gate_failure",
+            }),
+            json!({
+                "event": "ultra_final_acceptance",
+                "next_action": "none",
+            }),
+        ];
+
+        let report = project(&events, None, None, None, None);
+
+        assert_eq!(report.next_action, None);
+    }
+
+    #[test]
+    fn final_event_none_and_other_intermediate_fallbacks_are_kept() {
+        let final_none = vec![
+            json!({
+                "event": "ultra_final_acceptance",
+                "next_action": "none",
+            }),
+            json!({"event": "run_stop", "next_action": "none"}),
+        ];
+        assert_eq!(
+            project(&final_none, None, None, None, None)
+                .next_action
+                .as_deref(),
+            Some("none")
+        );
+
+        let other_fallback = vec![json!({
+            "event": "ultra_final_acceptance",
+            "next_action": "repair_final_acceptance_failure",
+        })];
+        assert_eq!(
+            project(&other_fallback, None, None, None, None)
+                .next_action
+                .as_deref(),
+            Some("repair_final_acceptance_failure")
+        );
+    }
+
     #[test]
     fn declared_verification_events_feed_verification_observations() {
         let events = vec![

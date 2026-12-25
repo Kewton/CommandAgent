@@ -654,6 +654,8 @@ function nextActionSummary(session: PolledSession): string {
     case "fix_command_failure": return "コマンドの失敗を修正してから再実行します。";
     case "repair_release_gate_failure": return "リリースゲートの不合格を修正して再検証します。";
     case "resume_or_rerun_command": return "コマンドを再開または再実行します。";
+    case "run_acceptance_or_review_changes":
+      return "受入検査を実行するか、変更内容とテスト結果を確認します。";
     case "inspect_summary_and_resume_or_rerun":
       return "summary.md を確認してから再開または再実行します。";
     case "run_setup_interaction_probe_to_enable_interaction_release_checks":

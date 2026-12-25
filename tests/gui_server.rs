@@ -10042,6 +10042,46 @@ fn recovery_scenario_script(events: &[&str], plan_lines: &[&str]) -> String {
 }
 
 #[cfg(unix)]
+#[test]
+fn force_stopped_session_without_final_next_action_reports_null_not_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("no-final-next-action-cli");
+    exec_fixture::stage(
+        &cli,
+        Some(
+            r#"#!/bin/sh
+printf '%s\n' '{"event":"ultra_final_acceptance","profile":"python-cli","effective_profile":"python-cli","next_action":"none"}' '{"event":"tui_command_stop","ok":true,"status":"completed","profile":"python-cli","effective_profile":"python-cli","assurance_level":"reduced"}' > "$COMMANDAGENT_EVAL_EVENTS"
+"#,
+        ),
+        "755",
+    );
+    let mut server = Server::start(&workspace, &cli);
+    let spec = session_spec();
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    let events_path = runs_dir(&workspace).join(&id).join("events.jsonl");
+    wait_for_event(&events_path, "tui_command_stop", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    assert!(
+        status_json.as_object().unwrap().contains_key("next_action"),
+        "{}",
+        status.body
+    );
+    assert!(status_json["next_action"].is_null(), "{}", status.body);
+    server.stop();
+}
+
+#[cfg(unix)]
 fn launch_fixture_session(server: &Server) -> serde_json::Value {
     let spec = session_spec();
     let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
