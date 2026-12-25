@@ -68,7 +68,9 @@ const DEFAULT_BENCH_ROOT: &str = "workspace/management/bench";
 pub struct AppState {
     pub repository_root: PathBuf,
     pub runs_root: PathBuf,
+    pub runs_root_alias: PathBuf,
     pub bench_root: PathBuf,
+    pub bench_root_alias: PathBuf,
     pub static_root: PathBuf,
     pub base_path: String,
     pub commandagent_bin: PathBuf,
@@ -202,20 +204,38 @@ async fn serve() -> anyhow::Result<()> {
             arguments.repository_root.display()
         )
     })?;
-    let runs_root = resolve_archive_root(
+    let (runs_root, runs_root_alias) = resolve_archive_root(
         &repository_root,
         arguments.runs_root.as_deref(),
         DEFAULT_RUNS_ROOT,
-    );
-    let bench_root = resolve_archive_root(
+        "runs",
+    )?;
+    let (bench_root, bench_root_alias) = resolve_archive_root(
         &repository_root,
         arguments.bench_root.as_deref(),
         DEFAULT_BENCH_ROOT,
-    );
+        "bench",
+    )?;
     let trial_workspace = workspace_policy::TrialWorkspace::configure(
         &repository_root,
         arguments.execution_root.as_deref(),
     )?;
+    if let Some(execution_root) = trial_workspace.configured_path() {
+        workspace_policy::ensure_disjoint(&runs_root, execution_root).with_context(|| {
+            format!(
+                "runs root must be disjoint from the trial execution root: runs_root={}, execution_root={}",
+                runs_root.display(),
+                execution_root.display()
+            )
+        })?;
+        workspace_policy::ensure_disjoint(&bench_root, execution_root).with_context(|| {
+            format!(
+                "bench root must be disjoint from the trial execution root: bench_root={}, execution_root={}",
+                bench_root.display(),
+                execution_root.display()
+            )
+        })?;
+    }
     let extension_root = arguments
         .extension_root
         .as_deref()
@@ -264,7 +284,9 @@ async fn serve() -> anyhow::Result<()> {
     let state = AppState {
         repository_root,
         runs_root,
+        runs_root_alias,
         bench_root,
+        bench_root_alias,
         static_root: arguments.static_dir,
         base_path: base_path.clone(),
         commandagent_bin,
@@ -380,7 +402,8 @@ fn resolve_archive_root(
     repository_root: &Path,
     configured: Option<&Path>,
     default_relative: &str,
-) -> PathBuf {
+    label: &str,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
     let path = match configured {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(path) => std::env::current_dir()
@@ -388,7 +411,24 @@ fn resolve_archive_root(
             .join(path),
         None => repository_root.join(default_relative),
     };
-    path.canonicalize().unwrap_or(path)
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => bail!("{label} root must be a directory: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "gui_server: {label} root {} does not exist; serving the empty archive state",
+                path.display()
+            );
+            return Ok((path.clone(), path));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {label} root {}", path.display()));
+        }
+    }
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize {label} root {}", path.display()))?;
+    Ok((resolved, path))
 }
 
 fn discover_commandagent(repository_root: &Path) -> Option<PathBuf> {

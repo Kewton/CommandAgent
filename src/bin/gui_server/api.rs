@@ -94,12 +94,21 @@ impl Document {
     }
 }
 
-fn redaction_roots(state: &AppState) -> [&FilePath; 3] {
-    [
+fn redaction_roots(state: &AppState) -> Vec<&FilePath> {
+    let candidates = [
         state.repository_root.as_path(),
         state.runs_root.as_path(),
+        state.runs_root_alias.as_path(),
         state.bench_root.as_path(),
-    ]
+        state.bench_root_alias.as_path(),
+    ];
+    let mut roots = Vec::new();
+    for root in candidates {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 fn redact_text_roots(value: impl Into<String>, roots: &[&FilePath]) -> String {
@@ -343,9 +352,13 @@ pub async fn maps(State(state): State<AppState>) -> Result<Json<Vec<DocumentSumm
 
 pub async fn score_time_map(State(state): State<AppState>) -> Result<Response, ApiError> {
     let path = state.runs_root.join("score_time_map.svg");
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| not_found(DOCUMENT_NOT_FOUND))?;
+    let bytes = tokio::fs::read(&path).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            not_found(DOCUMENT_NOT_FOUND)
+        } else {
+            internal("document read failed")
+        }
+    })?;
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let roots = redaction_roots(&state);
     let body = redact_document_roots(&body, &roots).map_err(projection_refused)?;

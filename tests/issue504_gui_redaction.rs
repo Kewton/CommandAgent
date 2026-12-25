@@ -93,7 +93,9 @@ mod gui {
             AppState {
                 repository_root: fixture.repository.clone(),
                 runs_root: fixture.repository.join("workspace/management/runs"),
+                runs_root_alias: fixture.repository.join("workspace/management/runs"),
                 bench_root: fixture.repository.join("workspace/management/bench"),
+                bench_root_alias: fixture.repository.join("workspace/management/bench"),
                 static_root: fixture.repository.join("static"),
                 base_path: "/".to_string(),
                 commandagent_bin: fixture.repository.join("commandagent"),

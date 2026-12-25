@@ -97,7 +97,13 @@ Evidence routes are same-origin GET requests below the configured base path:
 | `api/runtime-status` | Trial readiness, extension-root state, authentication mode, and lease state |
 
 Paths are canonicalized below inventory roots, listing does not follow
-symlinks, and individual text views are capped at 1 MiB.
+symlinks, and individual text views are capped at 1 MiB. `--runs-root`
+overrides the repository run/band root (default
+`<repository-root>/workspace/management/runs`) and `--bench-root` overrides the
+suite root (default `<repository-root>/workspace/management/bench`). Relative
+paths resolve from the current working directory. Both roots must be disjoint
+from `--execution-root`; a missing root serves the empty archive state, and an
+existing non-directory root refuses startup.
 
 `GET api/trial-options` and `GET api/pack-options` are unauthenticated read-only
 metadata; they do not inspect the execution workspace or contact providers.
