@@ -127,7 +127,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `openrouter_provider` | `only`・`order`（provider slug の配列）と `allow_fallbacks`（boolean）だけを持つ 1 行の inline table。`openai-compatible` の役割が `provider` object として送る。例：`api = "chat_completions"` と `{ only = ["open-inference/fp4"], allow_fallbacks = false }`。`{}` は継承した table を解除（[プロバイダ](providers.md) を参照） | routing なし |
 | `classifier_disable_thinking` | `true` または `false`。`true` のとき、generic `openai-compatible` の Classifier 役割が Chat Completions の本文に `"chat_template_kwargs": {"enable_thinking": false}` を付け、`reasoning_effort` を送らない。思考ありモデルが 64 トークンの classifier 上限内で答えられる。少なくとも 1 つの `openai-compatible` 役割を要求し、`Executor`／`Planner`、LM Studio、OpenAI、Ollama、Gemini、Responses API には送らない | `false` |
 | `compatible_reasoning_replay` | `true` または `false`。`true` のとき、generic `openai-compatible` の役割が provider 自身の reasoning ブロックを後のリクエストで再送する（非ストリーミングと `stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求する。空でない `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` はこの値より優先される | `false` |
-| `verify_commands` | 引用符付きの 1 コマンド、または引用符付きコマンドの配列。合格は指定コマンドが最終ツリーで通ったことだけを示し、そのコマンドの強さを保証しない | 宣言なし |
+| `verify_commands` | 引用符付きの 1 コマンド、または引用符付きコマンドの配列。合格は指定コマンドが最終ツリーで通ったことだけを示し、そのコマンドの強さを保証しない。この版では合格しても `reduced`（または `static`）で、`full` にはならない | 宣言なし |
 
 `extends` は単一継承です。子が定義したフィールドを優先し、不足フィールドを親から継承します。
 親も 1 個の親を継承できますが、親が見つからない場合や `a -> b -> a` のような循環はエラーです。

@@ -124,6 +124,14 @@ approval screen, so their baseline runs at startup; the REPL baseline runs
 only after Gate 1 approval. Known test-runner counts that cannot be read are
 recorded as cannot be checked and never become full.
 
+In this release a passing declaration never yields `full`, because the check
+that detects weakened or deleted existing tests is not available yet. Assurance
+stays `reduced`, or `static` when an UltraPlan run builds an interactive app
+that is only checked statically. Exit code 0 means every declared command
+exited 0, not that the change is accepted. Gate on `assurance`, not on
+`next_action`: after `--ultra-plan-run`, `next_action` can be `none`. See
+[Headless runs](../../user/headless.md).
+
 ### Workspace and State
 
 | Flag | Argument | Default when omitted | Description | Related |
