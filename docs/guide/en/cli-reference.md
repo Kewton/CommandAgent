@@ -133,7 +133,8 @@ exited 0, not that the change is accepted. `release_ready` is shown only when
 `static` run reports `Release quality completion: not_checked` and
 `next_action: "run_acceptance_or_review_changes"` instead of `release_ready`
 and `none`. A failed declared command exits `1`, reports `failed` when it had
-`release_ready`, and keeps `next_action: "fix_command_failure"`. See
+`release_ready` (a value already lowered by a successful earlier command, such
+as `not_checked`, is kept), and keeps `next_action: "fix_command_failure"`. See
 [Headless runs](../../user/headless.md).
 
 ### Workspace and State

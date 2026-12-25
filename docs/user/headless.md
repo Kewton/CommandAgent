@@ -123,9 +123,11 @@ applies one lowering rule that never raises a value:
 - Successful run with `reduced`, `static`, or other assurance: `release_ready`
   becomes `not_checked`; `next_action: "none"` becomes
   `run_acceptance_or_review_changes`.
-- Failed or interrupted process (any assurance): `release_ready` becomes
-  `failed`; `next_action: "none"` or `"run_acceptance_or_review_changes"` becomes
-  `fix_command_failure`. A more specific existing `next_action` is kept.
+- Failed or interrupted process (any assurance): a current `release_ready`
+  becomes `failed`; a value already lowered by a successful earlier command
+  (for example `not_checked`) is kept. `next_action: "none"` or
+  `"run_acceptance_or_review_changes"` becomes `fix_command_failure`. A more
+  specific existing `next_action` is kept.
 
 A `release_quality_completion` value other than `release_ready`, and a more
 specific `next_action`, stay as recorded. A fallback `next_action` of `none`
@@ -166,9 +168,10 @@ release gate still reports `release_ready` and `next_action: "none"`. A
 successful `reduced` or `static` run reports `not_checked` and
 `run_acceptance_or_review_changes`, and its `summary.md` header shows the
 acceptance-unverified result (Japanese: `受入未検証（処理は終了）`). A failed
-process that had `release_ready` reports `failed` and
-`next_action: "fix_command_failure"` unless a more specific next action is
-present. The `task_status` wording in `summary.md` (for example
+process that had `release_ready` reports `failed`; a value already lowered by a
+successful earlier command (for example `not_checked`) is kept. Its
+`next_action` becomes `fix_command_failure` unless a more specific next action
+is present. The `task_status` wording in `summary.md` (for example
 `completed (reduced assurance)`) is unchanged.
 
 For a direct, contract-free `--prompt` run, CommandAgent also bounds a model's

@@ -128,7 +128,8 @@ full にはなりません。
 `static` の実行は `Release quality completion: not_checked` と
 `next_action: "run_acceptance_or_review_changes"` を報告し、`release_ready` と `none`
 にはなりません。宣言したコマンドが失敗した場合は終了コード 1 で、`release_ready` だった
-場合は `failed` を報告し、`next_action` は `fix_command_failure` のままです。
+場合は `failed` を報告します（成功した先行コマンドで既に下げられた `not_checked` などの
+値はそのままです）。`next_action` は `fix_command_failure` のままです。
 [Headless runs](../../user/headless.md) を参照してください。
 
 ### Workspace and State
