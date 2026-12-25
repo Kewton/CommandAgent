@@ -295,6 +295,10 @@ setTimeout(() => {
     new URL(`/try/status/?session=${invalidSessionId}`, server.origin).href,
     { waitUntil: "domcontentloaded" },
   );
+  await invalidPage
+    .locator("[data-testid='trial-route-session']")
+    .filter({ hasText: invalidSessionId })
+    .waitFor();
   await invalidPage.locator("[data-testid='trial-token']").fill(trialToken);
   const invalidMonitor = invalidPage.locator("[data-testid='monitor-state']");
   await invalidMonitor.waitFor();
