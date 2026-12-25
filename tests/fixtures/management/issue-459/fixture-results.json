@@ -1,0 +1,137 @@
+{
+  "results": [
+    {
+      "case": "original",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "18e17dfaa16cc0acb606fba452424cea80e1a00ec6914ec7f7e2363b37e10aac",
+        "src/app/api/projects/route.ts": "c6eca6b8e0b2630a056ec2010dde290117bf3f3443796f207d842d3fe2b6af4e",
+        "src/app/api/tasks/[id]/route.ts": "b96c1bd695d21c0e1afba499e21cae942e8efec3920ef726d5406ebc7788dae6",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "f909766b0f653478fbce16bea81a536e31f70ae555645d4f3e2955dda5517741",
+        "src/lib/store.ts": "233c415f801f1c316ebc55afea83c599e4046c06950077a9c2242f8469c8bef7",
+        "src/lib/types.ts": "5fedd3189b74175affe53cb7d346f5fb5ee0a65be087d1a130ed5a7280d4f4b1",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    },
+    {
+      "case": "role-only",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "8d59c3afe69d0459f2c6de818cfc01b9612b82be696fb1be82cf2864fdc6cd60",
+        "src/app/api/projects/route.ts": "c6eca6b8e0b2630a056ec2010dde290117bf3f3443796f207d842d3fe2b6af4e",
+        "src/app/api/tasks/[id]/route.ts": "b96c1bd695d21c0e1afba499e21cae942e8efec3920ef726d5406ebc7788dae6",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "f909766b0f653478fbce16bea81a536e31f70ae555645d4f3e2955dda5517741",
+        "src/lib/store.ts": "233c415f801f1c316ebc55afea83c599e4046c06950077a9c2242f8469c8bef7",
+        "src/lib/types.ts": "5fedd3189b74175affe53cb7d346f5fb5ee0a65be087d1a130ed5a7280d4f4b1",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    },
+    {
+      "case": "ui-only",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "18e17dfaa16cc0acb606fba452424cea80e1a00ec6914ec7f7e2363b37e10aac",
+        "src/app/api/projects/route.ts": "c6eca6b8e0b2630a056ec2010dde290117bf3f3443796f207d842d3fe2b6af4e",
+        "src/app/api/tasks/[id]/route.ts": "b96c1bd695d21c0e1afba499e21cae942e8efec3920ef726d5406ebc7788dae6",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "4b959c09224919f41ff0aaf40ca02343a87c9be3fb9ba3d367118f3a304732dc",
+        "src/lib/store.ts": "233c415f801f1c316ebc55afea83c599e4046c06950077a9c2242f8469c8bef7",
+        "src/lib/types.ts": "5fedd3189b74175affe53cb7d346f5fb5ee0a65be087d1a130ed5a7280d4f4b1",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    },
+    {
+      "case": "missing-list",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "8b1064130e2e31978e996a7cad5882457592f18de8d5059e0463d46b158f152e",
+        "src/app/api/projects/route.ts": "1f430ccd01721d8fdcc1ad1db4d09e0818b0304babaf29d44300fb5567f4c1db",
+        "src/app/api/tasks/[id]/route.ts": "bc4ba582f8750b7b735b7242510e576501a2f2aa4779975dbcaff114e0650301",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "f909766b0f653478fbce16bea81a536e31f70ae555645d4f3e2955dda5517741",
+        "src/lib/store.ts": "16eded61b86ccc7b437e63250de06aa360a7ae7dc842caa700391dd99bfcf609",
+        "src/lib/types.ts": "6551d218a8b41d229dbc47452d4a6995ea5b4407ce68e35ccc16c6de4188d3f9",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    },
+    {
+      "case": "wrong-field",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "8b1064130e2e31978e996a7cad5882457592f18de8d5059e0463d46b158f152e",
+        "src/app/api/projects/route.ts": "9375e0176c1cb2ae7fee92854f5de949682c019417bdaf31e4709064dd0b7408",
+        "src/app/api/tasks/[id]/route.ts": "bc9958d3b6047d58e827c604d56345ebbd5954a3cf493264a8922c071a1f11d7",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "f909766b0f653478fbce16bea81a536e31f70ae555645d4f3e2955dda5517741",
+        "src/lib/store.ts": "5b3859e88e473cd3c61b9a7c29f49c992c391b2ae14ab6f0fa7d717e62aecb3a",
+        "src/lib/types.ts": "6551d218a8b41d229dbc47452d4a6995ea5b4407ce68e35ccc16c6de4188d3f9",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    },
+    {
+      "case": "aligned",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "8b1064130e2e31978e996a7cad5882457592f18de8d5059e0463d46b158f152e",
+        "src/app/api/projects/route.ts": "9375e0176c1cb2ae7fee92854f5de949682c019417bdaf31e4709064dd0b7408",
+        "src/app/api/tasks/[id]/route.ts": "bc4ba582f8750b7b735b7242510e576501a2f2aa4779975dbcaff114e0650301",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "f909766b0f653478fbce16bea81a536e31f70ae555645d4f3e2955dda5517741",
+        "src/lib/store.ts": "5b3859e88e473cd3c61b9a7c29f49c992c391b2ae14ab6f0fa7d717e62aecb3a",
+        "src/lib/types.ts": "6551d218a8b41d229dbc47452d4a6995ea5b4407ce68e35ccc16c6de4188d3f9",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    },
+    {
+      "case": "aligned-observable",
+      "source_sha256": {
+        "next-env.d.ts": "9dd9d642cdb87d4d5b3173217e0c45429b3e47a6f5cf5fb0ead6c644ec5fed01",
+        "package.json": "9b897bb8402d38f57ca730a2b1265757a4fc8181528daa63d49729253d4b61c7",
+        "postcss.config.js": "fe0d5cf3cb8c1922f71cca2da3796f3e63366623ad6164336655766efe330e6a",
+        "src/app/api/projects/[id]/tasks/route.ts": "8b1064130e2e31978e996a7cad5882457592f18de8d5059e0463d46b158f152e",
+        "src/app/api/projects/route.ts": "9375e0176c1cb2ae7fee92854f5de949682c019417bdaf31e4709064dd0b7408",
+        "src/app/api/tasks/[id]/route.ts": "bc4ba582f8750b7b735b7242510e576501a2f2aa4779975dbcaff114e0650301",
+        "src/app/global.d.ts": "35d26ea66c86da9701e4f4b467913481ffeae910761cea34c775c5dacb7f8eaa",
+        "src/app/globals.css": "cc1a7ad0d019ddb1d32d0ecb588ba0ac26ce41d8625dd6c366348b25f83a28ec",
+        "src/app/layout.tsx": "a3ada911a0ab2256f40fa697b29a4b9f35b58ff68be6176c7469954ada6f60dc",
+        "src/app/page.tsx": "f909766b0f653478fbce16bea81a536e31f70ae555645d4f3e2955dda5517741",
+        "src/lib/store.ts": "1b9b5f66bb7b648ed7a8be5631e01fdc59f6c3564a800ab9b452b84e5266184f",
+        "src/lib/types.ts": "6551d218a8b41d229dbc47452d4a6995ea5b4407ce68e35ccc16c6de4188d3f9",
+        "tailwind.config.ts": "5be8a942217220a967b2abc238d0b1390c210a2451aa9a334a4f173aca92eda8",
+        "tsconfig.json": "a73c7e5699d9d60d5c118f2d6a120d9b38cdf031d32254288c4baa95b782a62c"
+      }
+    }
+  ]
+}
