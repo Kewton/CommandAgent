@@ -9,11 +9,11 @@ use serde::Deserialize;
 
 const FIXTURE_ROOT: &str = "tests/corpus/apps/test0713_data_profile_contract_v0/fixtures";
 const E2_FIXTURE_ROOT: &str = "tests/corpus/apps/test0715_data_b2g_e2_calibration/fixtures";
-const E2_ARTIFACT_ROOT: &str = "workspace/management/runs/uat-test0715-ff1-002/artifacts";
+const E2_ARTIFACT_ROOT: &str = "tests/fixtures/management/runs/uat-test0715-ff1-002/artifacts";
 const DATA11_FIXTURE_ROOT: &str =
     "tests/corpus/apps/test0715_data11_final_scope/fixtures/data5_qwen35_none_001";
 const DATA11_ARTIFACT_ROOT: &str =
-    "workspace/management/runs/uat-test0715-data-005/artifacts/data5_qwen35_none_001";
+    "tests/fixtures/management/runs/uat-test0715-data-005/artifacts/data5_qwen35_none_001";
 
 #[derive(Debug, Deserialize)]
 struct DataFixture {

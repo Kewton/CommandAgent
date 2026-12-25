@@ -719,7 +719,7 @@ mod tests {
         "../../../../tests/fixtures/ingest-source-binding/elev-007-candidate-id-resolution.json"
     );
     const ELEV_006_LIST_SNAPSHOT: &str = include_str!(
-        "../../../../workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html"
+        "../../../../scripts/management/bench/assets/ingest/list/data/snapshots/events-list.html"
     );
 
     #[derive(Deserialize)]

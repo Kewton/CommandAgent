@@ -27,6 +27,31 @@ fn issue459_corpus_inputs_are_hash_bound() {
 }
 
 #[test]
+fn issue459_fixture_results_copy_has_required_cases() {
+    let matrix = read_json(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/management/issue-459/fixture-results.json"),
+    );
+    let cases = matrix["results"]
+        .as_array()
+        .expect("fixture results array")
+        .iter()
+        .filter_map(|row| row["case"].as_str())
+        .collect::<Vec<_>>();
+    for required in [
+        "aligned",
+        "aligned-observable",
+        "missing-list",
+        "wrong-field",
+    ] {
+        assert!(
+            cases.contains(&required),
+            "missing fixture case {required}: {cases:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires frozen Node dependencies, real Chromium and a fresh ISSUE459_WORK_ROOT"]
 fn issue459_installed_nextjs_create_recovery() {
     let root =
@@ -312,7 +337,7 @@ fn issue459_installed_nextjs_create_recovery() {
     if expected["edits"] == true {
         let matrix = read_json(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("dev-reports/issue-459/fixture-results.json"),
+                .join("tests/fixtures/management/issue-459/fixture-results.json"),
         );
         let variant = if promoted {
             "aligned-observable"

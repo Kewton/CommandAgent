@@ -326,10 +326,10 @@ mod tests {
     use super::*;
 
     const LIST_HTML: &str = include_str!(
-        "../../../../workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html"
+        "../../../../scripts/management/bench/assets/ingest/list/data/snapshots/events-list.html"
     );
     const TABLE_HTML: &str = include_str!(
-        "../../../../workspace/management/bench/assets/ingest/table/data/snapshots/events-table.html"
+        "../../../../scripts/management/bench/assets/ingest/table/data/snapshots/events-table.html"
     );
 
     #[test]
