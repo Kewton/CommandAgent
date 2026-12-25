@@ -133,6 +133,7 @@ async function probeLifecycle(browser, origin, basePath) {
       },
     });
   });
+  await installOpenedDocumentRecorder(page);
   let indexSessions = [];
   let indexCalls = 0;
   let runtimeCalls = 0;
@@ -569,7 +570,7 @@ async function probeLifecycle(browser, origin, basePath) {
       document.querySelector("[data-testid='trial-file-viewer']")?.textContent?.includes(
         "Repair the exact final verification failure",
       ));
-    await page.waitForFunction(() => {
+    await waitForOpenedDocument(page, "repair_prompt_open", () => {
       const viewer = document.querySelector("[data-testid='trial-file-viewer']");
       const announcement = document.querySelector(
         "[data-testid='trial-document-open-announcement']",
@@ -595,7 +596,7 @@ async function probeLifecycle(browser, origin, basePath) {
       document.querySelector("[data-testid='trial-file-viewer']")?.textContent?.includes(
         "Recovery Plan",
       ));
-    await page.waitForFunction(() => {
+    await waitForOpenedDocument(page, "recovery_plan_open", () => {
       const viewer = document.querySelector("[data-testid='trial-file-viewer']");
       const announcement = document.querySelector(
         "[data-testid='trial-document-open-announcement']",
@@ -3028,6 +3029,275 @@ async function runChecked(command, arguments_, cwd, env) {
     });
   });
 }
+
+// --- opened-document timeout recorder:start ---
+const OPENED_DOCUMENT_WAIT_TIMEOUT_MS = 30_000;
+const RECORDER_EVALUATE_TIMEOUT_MS = 3_000;
+
+async function installOpenedDocumentRecorder(page) {
+  await page.addInitScript(recordFocusScrollEvents);
+}
+
+function recordFocusScrollEvents() {
+  if (window.__commandagentSessionIndexSmokeRecorder !== undefined) return;
+  const state = { entries: [], dropped: 0, sequence: 0, maxEntries: 400 };
+  window.__commandagentSessionIndexSmokeRecorder = state;
+  const describeTarget = (target) => {
+    if (target && target.nodeType === 1) {
+      return {
+        tag: typeof target.tagName === "string" ? target.tagName.toLowerCase() : null,
+        testid: typeof target.getAttribute === "function"
+          ? target.getAttribute("data-testid")
+          : null,
+      };
+    }
+    if (target === document) return { tag: "#document", testid: null };
+    if (target === window) return { tag: "#window", testid: null };
+    return { tag: null, testid: null };
+  };
+  const pushEntry = (entry) => {
+    state.sequence += 1;
+    entry.sequence = state.sequence;
+    if (state.entries.length >= state.maxEntries) {
+      state.entries.shift();
+      state.dropped += 1;
+    }
+    state.entries.push(entry);
+    return entry;
+  };
+  const recordFocus = (type) => (event) => {
+    const target = describeTarget(event.target);
+    pushEntry({ type, at: Date.now(), tag: target.tag, testid: target.testid });
+  };
+  document.addEventListener("focusin", recordFocus("focusin"), true);
+  document.addEventListener("focusout", recordFocus("focusout"), true);
+  window.addEventListener("scroll", (event) => {
+    const now = Date.now();
+    const target = describeTarget(event.target);
+    const last = state.entries[state.entries.length - 1];
+    if (
+      last !== undefined && last.type === "scroll" && last.tag === target.tag &&
+      last.testid === target.testid
+    ) {
+      last.count += 1;
+      last.last_at = now;
+      last.scroll_y = window.scrollY;
+      return;
+    }
+    pushEntry({
+      type: "scroll",
+      at: now,
+      first_at: now,
+      last_at: now,
+      tag: target.tag,
+      testid: target.testid,
+      scroll_y: window.scrollY,
+      count: 1,
+    });
+  }, { capture: true, passive: true });
+}
+
+async function markOpenedDocumentWaitStart(page, label) {
+  try {
+    await withRecorderTimeout(
+      page.evaluate((waitLabel) => {
+        const state = window.__commandagentSessionIndexSmokeRecorder;
+        if (state === undefined) return false;
+        state.sequence += 1;
+        const entry = {
+          type: "wait_marker",
+          label: waitLabel,
+          at: Date.now(),
+          sequence: state.sequence,
+        };
+        if (state.entries.length >= state.maxEntries) {
+          state.entries.shift();
+          state.dropped += 1;
+        }
+        state.entries.push(entry);
+        return true;
+      }, label),
+      RECORDER_EVALUATE_TIMEOUT_MS,
+      "wait-start marker",
+    );
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: "opened_document_wait_marker_failed",
+      label,
+      error_name: error?.name ?? "Error",
+    }));
+  }
+}
+
+async function waitForOpenedDocument(page, label, predicate) {
+  await markOpenedDocumentWaitStart(page, label);
+  try {
+    await page.waitForFunction(predicate, undefined, {
+      timeout: OPENED_DOCUMENT_WAIT_TIMEOUT_MS,
+    });
+  } catch (error) {
+    const timedOut =
+      error?.name === "TimeoutError" || /Timeout/i.test(String(error?.message ?? ""));
+    if (timedOut) {
+      try {
+        await recordOpenedDocumentTimeout(page, label);
+      } catch (recorderError) {
+        console.error(JSON.stringify({
+          event: "opened_document_wait_recording_failed",
+          label,
+          error_name: recorderError?.name ?? "Error",
+        }));
+      }
+    }
+    throw error;
+  }
+}
+
+async function recordOpenedDocumentTimeout(page, label) {
+  let record;
+  try {
+    const diagnostics = await withRecorderTimeout(
+      page.evaluate(readOpenedDocumentDiagnostics),
+      RECORDER_EVALUATE_TIMEOUT_MS,
+      "timeout diagnostics",
+    );
+    record = buildOpenedDocumentTimeoutRecord(label, diagnostics, null);
+  } catch (error) {
+    record = buildOpenedDocumentTimeoutRecord(label, null, error);
+  }
+  console.error(JSON.stringify(record));
+}
+
+function readOpenedDocumentDiagnostics() {
+  const viewer = document.querySelector("[data-testid='trial-file-viewer']");
+  const announcement = document.querySelector(
+    "[data-testid='trial-document-open-announcement']",
+  );
+  const bounds = viewer?.getBoundingClientRect();
+  const viewerFocused = viewer !== null && document.activeElement === viewer;
+  const announcementContainsOpened =
+    announcement?.textContent?.includes("文書を開きました") === true;
+  const viewerAtLeastPartlyInWindow =
+    bounds !== undefined && bounds.bottom > 0 && bounds.top < window.innerHeight;
+  const active = document.activeElement;
+  const focusedElement =
+    active !== null && active !== undefined && active.nodeType === 1
+      ? {
+          tag: typeof active.tagName === "string" ? active.tagName.toLowerCase() : null,
+          testid: typeof active.getAttribute === "function"
+            ? active.getAttribute("data-testid")
+            : null,
+        }
+      : null;
+  const viewerRect =
+    bounds !== undefined
+      ? {
+          top: bounds.top,
+          right: bounds.right,
+          bottom: bounds.bottom,
+          left: bounds.left,
+          width: bounds.width,
+          height: bounds.height,
+        }
+      : null;
+  const recorder = window.__commandagentSessionIndexSmokeRecorder;
+  const eventsAvailable = recorder !== undefined && Array.isArray(recorder.entries);
+  return {
+    conditions: {
+      viewer_focused: viewerFocused,
+      announcement_contains_opened: announcementContainsOpened,
+      viewer_at_least_partly_in_window: viewerAtLeastPartlyInWindow,
+      all_three_held_at_record_time:
+        viewerFocused && announcementContainsOpened && viewerAtLeastPartlyInWindow,
+    },
+    viewer_present: viewer !== null,
+    focused_element: focusedElement,
+    viewer_rect: viewerRect,
+    window_inner_height: window.innerHeight,
+    scroll_y: window.scrollY,
+    recorded_at: Date.now(),
+    events: eventsAvailable ? recorder.entries : [],
+    events_dropped: eventsAvailable ? recorder.dropped : null,
+    events_available: eventsAvailable,
+  };
+}
+
+function buildOpenedDocumentTimeoutRecord(label, diagnostics, recorderError) {
+  const record = {
+    event: "opened_document_wait_timeout",
+    label,
+    recorded_at: Date.now(),
+  };
+  const hasConditions =
+    diagnostics !== null && typeof diagnostics === "object" &&
+    diagnostics.conditions !== null && typeof diagnostics.conditions === "object";
+  if (!hasConditions) {
+    return {
+      ...record,
+      conditions: null,
+      missing_conditions: null,
+      viewer_present: null,
+      focused_element: null,
+      viewer_rect: null,
+      window_inner_height: null,
+      scroll_y: null,
+      events: [],
+      events_dropped: null,
+      events_available: false,
+      recorder_error: recorderError === null
+        ? null
+        : {
+            name: recorderError?.name ?? "Error",
+            message: String(recorderError?.message ?? recorderError).slice(0, 300),
+          },
+    };
+  }
+  const conditions = {
+    viewer_focused: diagnostics.conditions.viewer_focused === true,
+    announcement_contains_opened:
+      diagnostics.conditions.announcement_contains_opened === true,
+    viewer_at_least_partly_in_window:
+      diagnostics.conditions.viewer_at_least_partly_in_window === true,
+    all_three_held_at_record_time:
+      diagnostics.conditions.all_three_held_at_record_time === true,
+  };
+  const missingConditions = [];
+  if (!conditions.viewer_focused) missingConditions.push("viewer_focused");
+  if (!conditions.announcement_contains_opened) {
+    missingConditions.push("announcement_contains_opened");
+  }
+  if (!conditions.viewer_at_least_partly_in_window) {
+    missingConditions.push("viewer_at_least_partly_in_window");
+  }
+  return {
+    ...record,
+    recorded_at: typeof diagnostics.recorded_at === "number"
+      ? diagnostics.recorded_at
+      : record.recorded_at,
+    conditions,
+    missing_conditions: missingConditions,
+    viewer_present: diagnostics.viewer_present === true,
+    focused_element: diagnostics.focused_element ?? null,
+    viewer_rect: diagnostics.viewer_rect ?? null,
+    window_inner_height: diagnostics.window_inner_height ?? null,
+    scroll_y: diagnostics.scroll_y ?? null,
+    events: Array.isArray(diagnostics.events) ? diagnostics.events : [],
+    events_dropped: diagnostics.events_dropped ?? null,
+    events_available: diagnostics.events_available === true,
+  };
+}
+
+function withRecorderTimeout(promise, milliseconds, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${milliseconds} ms`)),
+      milliseconds,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+// --- opened-document timeout recorder:end ---
 
 async function waitFor(predicate, label) {
   const deadline = Date.now() + 10_000;
