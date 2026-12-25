@@ -124,6 +124,7 @@ pub(super) fn resolve_config(
         classifier: roles.2,
         openrouter_provider: routing,
         classifier_disable_thinking,
+        commandinfer: Default::default(),
     }))
 }
 

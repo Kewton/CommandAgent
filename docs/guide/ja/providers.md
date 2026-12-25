@@ -29,6 +29,7 @@ universal quality tier ではありません。いずれかが変わった場合
 | Ollama | `ollama` | ローカルサーバーでは不要 | [Ollama quickstart](https://docs.ollama.com/quickstart) | `--ollama-host`、既定値 `http://localhost:11434`。`/api/chat` を付加 | `--provider ollama --model <model-id>` |
 | LM Studio | `lm-studio` | 既定では不要。サーバー認証時は `LM_STUDIO_API_TOKEN` | [LM Studio local server](https://lmstudio.ai/docs/developer/core/server) | `--lm-studio-host`、既定値 `http://localhost:1234`。OpenAI 互換の `/v1` ルートを付加 | `--provider lm-studio --model <model-id>` |
 | 汎用 OpenAI 互換 | `openai-compatible` | 既定では不要。認証時は `--api-key-env` で指定したプロセス環境変数 | server または gateway のドキュメント | 明示した `--base-url`。末尾の任意の `/v1` は正規化 | `--provider openai-compatible --base-url <url> --model <model-id>` |
+| CommandInfer | `commandinfer`（preset provider。OpenAI 互換 transport） | 既定では不要。認証時は `api_key_env` で指定したプロセス環境変数 | [CommandInfer](https://github.com/Kewton/CommandInfer) | `COMMANDINFER_BASE_URL` または明示した `base_url`。`/v1/models` を交渉 | `provider = "commandinfer"` の preset に `base_url` と任意の `model` / `context_budget` |
 | OpenAI | `openai` | `OPENAI_API_KEY` | [OpenAI API キーの作成](https://platform.openai.com/api-keys) | 固定の `https://api.openai.com`。明示 `--api chat-completions`（既定）または `--api responses` | ユーザー credentials store またはプロセス環境 |
 | Gemini | `gemini` | `GEMINI_API_KEY` | [Google AI Studio で Gemini API キーを作成](https://aistudio.google.com/app/apikey) | 固定の Google Generative Language endpoint | ユーザー credentials store、プロセス環境、または非推奨のワークスペース `.env` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | [Messages API のドキュメント](https://docs.anthropic.com/en/api/messages) | 固定の `https://api.anthropic.com`。`anthropic-version: 2023-06-01` を付けた `/v1/messages` | ユーザー credentials store またはプロセス環境 |
@@ -396,6 +397,87 @@ key check の失敗を報告します。preset が保持するのは変数名だ
   使ってください。
 - 変更を伴う task の前に `commandagent --doctor` を実行してください。`/v1/models` を呼び、
   endpoint に到達できるか、設定した `model` が見えるかを報告します。
+
+#### CommandInfer の自動交渉
+
+CommandInfer は preset の `provider = "commandinfer"` で明示するか、
+`COMMANDINFER_BASE_URL` から `openai-compatible` の base URL を組み立てることで宣言します。
+URL の形や model 名からは判定しません。CommandInfer の宣言はプロセスごとに 1 回だけ
+短い timeout で `/v1/models` を probe します。
+
+- server が `max_model_len` を報告した場合、自動の `context_budget` は
+  `headroom = clamp(max_model_len / 4, 1024, 8192)` として
+  `min(65536, max_model_len - headroom)` です。`max_model_len` がない場合は従来の解決を
+  維持し、`--doctor` が未報告と表示します。budget は executor と planner の CommandInfer
+  model のうち最小の `max_model_len` を使い、classifier の model は除外します。
+- 明示した `context_budget`（flag または preset）が `max_model_len` を超える場合は error で
+  拒否します。`max_model_len - headroom` から `max_model_len` の間の値は変更せずに受け付け、
+  `--doctor` は output margin が推奨 headroom より小さいことを警告します。`context_budget`
+  は run 全体で 1 つの値であり、CommandInfer role で交渉した clamp は別 provider の role にも
+  適用されます。`--doctor` は `run-wide context_budget` として報告します。
+- loopback の CommandInfer provider は `chat_timeout_secs` の既定値を `600` にします。
+  明示値が優先です。remote host は remote の既定値のままです。
+- `--init-config`、`--init`、`--doctor` は `COMMANDINFER_BASE_URL` から CommandInfer を
+  検出し、URL や認証情報を表示せずに交渉した model と安全な `context_budget` を報告します。
+  `--init` と `--init-config` は `provider = "commandinfer"` の preset を
+  `base_url = "${COMMANDINFER_BASE_URL}"` で書き、URL の値は書き込まず、既存の config は
+  上書きしません。`--offline` は非 loopback host を probe せず、不正または認証情報を含む
+  URL は値を echo せずに拒否します。
+- probe の失敗（接続拒否、timeout、非 2xx、解釈できない JSON、起動中の server）は run を
+  失敗させません。host 種別だけの警告を 1 回出し、設定した model と context budget を
+  維持します。`--doctor` は URL ではなく host 種別（`loopback` または `remote`）を報告します。
+- `${VLLM_BASE_URL}` と `${VLLM_CONTEXT_BUDGET}` を使う既存の `openai-compatible` preset は
+  変更なく動きます。
+
+```toml
+[preset.commandinfer]
+provider = "commandinfer"
+base_url = "${COMMANDINFER_BASE_URL}"
+api_key_env = "VLLM_API_KEY"
+```
+
+`/v1/models` の probe は認証情報を送らないため、認証を要求する server（401）は交渉されません。
+`api_key_env` は後続の chat request にだけ適用されます。書き込まれた
+`base_url = "${COMMANDINFER_BASE_URL}"` は URL そのものではなく参照であり、次の起動でも
+環境に `COMMANDINFER_BASE_URL` が必要です。ない場合、`COMMANDINFER_BASE_URL` が設定されて
+いないため config の解決が停止します。
+
+#### オンデマンド backend の cold-start 待機
+
+CommandInfer のようなオンデマンド backend は、vLLM worker や model の読み込みが終わるまで
+`503 Service Unavailable`（または `502`/`504`、起動中の接続拒否）を返すことがあります。
+preset に `cold_start_timeout_secs`（正の整数、秒）を設定すると有効になります（CLI flag は
+ありません）。
+
+```toml
+[preset.commandinfer]
+provider = "commandinfer"
+base_url = "${COMMANDINFER_BASE_URL}"
+cold_start_timeout_secs = 120
+```
+
+- 通常の `openai-compatible` preset では cold-start 待機は既定で無効で、宣言された
+  CommandInfer 設定では 120 秒の上限で自動有効になります。`--chat-retries` の既定値は
+  変わりません。`--chat-retries 0` は cold-start 待機も無効にします（cold-start 専用の
+  budget はありません）。
+- 待機中は HTTP `503`/`502`/`504` と、cold-start mode のときだけ接続拒否を、上限付きの
+  backoff で再試行します。`503`/`502`/`504` の数値 `Retry-After` header を尊重します。
+  待機は上限、残りの provider call / step 時間、キャンセルで制限されます。
+- HTTP `429` は従来の `--chat-retries` の扱いのままで、その他の再試行可能 status も既存の
+  振る舞いのままです。Ollama、OpenAI、Gemini、Anthropic、および preset key を設定しない
+  LM Studio は従来の再試行の振る舞いを変えません。
+- `400`、`401`、`404` などの恒久的な client error は即座に失敗し、再試行されず、行動可能な
+  エラーメッセージと typed event を記録します。
+- `SIGINT` や REPL の Escape / キャンセルは cold-start 待機を速やかに中断します。
+- 待機中は TUI の footer / activity 表示と `events.jsonl` の
+  `provider_cold_start_wait`、`provider_cold_start_exhausted`、
+  `provider_cold_start_permanent_failure` で確認できます。これらの event が持つのは
+  `status`、`waited_secs`、`attempt`、`ceiling_secs` だけで、URL や認証情報は含みません。
+- 起動時の `/v1/models` probe が server の warming 中に失敗し model が組み込み既定のまま
+  だった場合、最初の chat call は送信前に同じ cold-start 上限の中で `/v1/models` を 1 回
+  再読込みし、最初に書き込み可能な報告済み model を使います。preset や CLI で明示した
+  model は変更しません。この再読込みは model ID だけを補正し、その `max_model_len` は
+  この Issue では `context_budget` の変更に使いません。
 
 ## Ollama のホストとモデル
 

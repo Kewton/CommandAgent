@@ -119,6 +119,7 @@ const DECLARED: &[(&str, &str, usize)] = &[
     ("scripts/nextjs_domain_oracle.py", "shutil.rmtree(", 1),
     ("scripts/agy-parallel.py", "os.killpg(", 1),
     ("scripts/agy-parallel.py", "shutil.rmtree(", 1),
+    ("scripts/management/bench.py", "shutil.rmtree(", 2),
     ("tests/cli_cases/harness.py", "os.killpg(", 1),
     ("tests/eval/support/next_ready.py", "os.killpg(", 1),
     ("tests/eval/test_heavy_lock.py", "os.kill(", 1),

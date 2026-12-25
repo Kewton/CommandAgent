@@ -805,7 +805,7 @@ mod tests {
         let error = parse_selection_scope(
             &canonical,
             "only_these_files",
-            Some(&[redacted_target.clone()]),
+            Some(std::slice::from_ref(&redacted_target)),
             false,
         )
         .unwrap_err();

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, recoverable_tool_error_repeat_limit};
 use crate::eval_events;
 use crate::eval_events::provider_turn::ExecutionTelemetry;
 use crate::mode::ExecutionMode;
@@ -137,12 +137,6 @@ pub struct RunSessionOutcome {
 const ARTIFACT_NON_EDIT_STAGNATION_THRESHOLD: usize = 3;
 const ARTIFACT_RECOVERY_ATTEMPT_LIMIT: usize = 3;
 const VERIFY_REPAIR_NO_EDIT_LIMIT: usize = 1;
-/// Issue #1236: the same-streak stop, now overridable (default 3, which is the
-/// historical behaviour of stopping on the third occurrence).
-fn recoverable_tool_error_repeat_limit() -> usize {
-    crate::config::recoverable_tool_error_repeat_limit()
-}
-
 /// Issue #1236: a workspace-escape refusal the loop may return to the model. The
 /// call still failed and nothing was read or written; only the abort changes.
 fn recoverable_workspace_escape(err: &anyhow::Error) -> bool {
@@ -506,35 +500,28 @@ fn run_session_planned(
         client.supports_native_tools(&config.model),
         session.native_tools_disabled,
     );
-    let completion_contract =
-        if options.contract_runtime_enabled() || options.contract_path_merge_enabled() {
-            CompletionContract::load_for_config(config)?
-        } else {
-            None
-        };
+    let (completion_contract, combined_contract) =
+        super::declared_verify::load_contract_views(config, &options)?;
     let mut obligation_review = CompletionObligationReview::start(
         config,
         options.scope == RunSessionScope::MinimalLoop,
-        completion_contract.is_some(),
+        combined_contract.is_some(),
     )?;
-    let mut budget_closing = super::budget_closing::BudgetClosing::start(
-        config,
-        &options,
-        completion_contract.is_some(),
-    )?;
+    let mut budget_closing =
+        super::budget_closing::BudgetClosing::start(config, &options, combined_contract.is_some())?;
     // Issue #1265: default-on, guidance-only, and completely silent whenever
     // the #957 closing notice is active.
     let mut low_budget_wrap_up = low_budget_wrap_up::LowBudgetWrapUp::start(
         config,
         &options,
-        completion_contract.is_some(),
+        combined_contract.is_some(),
         budget_closing.is_enabled(),
         admission,
     )?;
     plan.start(
         config,
         &options,
-        completion_contract.is_some(),
+        combined_contract.is_some(),
         &session.messages,
         &*client,
     )?;
@@ -573,7 +560,7 @@ fn run_session_planned(
     let mut tool_call_count = 0usize;
     let contract_runtime_enabled = options.contract_runtime_enabled();
     let artifact_recovery_enabled =
-        explicit_required_paths || (contract_runtime_enabled && completion_contract.is_some());
+        explicit_required_paths || (contract_runtime_enabled && combined_contract.is_some());
     let mut artifact_non_edit_streak = 0usize;
     let mut artifact_recovery_state = ArtifactRecoveryState::default();
     let mut stage_boundary_tracker =
@@ -608,7 +595,7 @@ fn run_session_planned(
     let mut step_wall_clock =
         stage_wall_clock::StageWallClock::start(config, &options, Instant::now());
     let mut time_sinks: Vec<TimeSink> = Vec::new();
-    let iteration_limit = if contract_runtime_enabled && completion_contract.is_some() {
+    let iteration_limit = if contract_runtime_enabled && combined_contract.is_some() {
         config.max_iterations
             + ARTIFACT_RECOVERY_ATTEMPT_LIMIT.saturating_mul(required_paths.len().max(1))
             + 1
@@ -1318,7 +1305,7 @@ fn run_session_planned(
                 pending_feedback = Some(format_missing_import_feedback(&missing_imports));
                 continue;
             }
-            if let Some(contract) = completion_contract
+            if let Some(contract) = combined_contract
                 .as_ref()
                 .filter(|_| contract_runtime_enabled)
                 .filter(|contract| contract.has_verify())
@@ -1365,7 +1352,7 @@ fn run_session_planned(
                     &options,
                     &mut time_sinks,
                     |pre_terminal| {
-                        verify_completion_contract_with_enforcement(
+                        stage_wall_clock::verify_completion_contract_with_enforcement(
                             &config.workspace_root,
                             config.eval_events_path.as_deref(),
                             contract,
@@ -1380,6 +1367,7 @@ fn run_session_planned(
                             options.dependency_setup_authority,
                             config.offline,
                             &options,
+                            super::declared_verify::visible_commands(config, &options),
                             pre_terminal,
                         )
                     },
@@ -2257,7 +2245,7 @@ fn run_session_planned(
         let missing_after_batch = missing_paths(&config.workspace_root, &required_paths);
         if options.scope == RunSessionScope::MinimalLoop
             && required_paths.is_empty()
-            && completion_contract.is_none()
+            && combined_contract.is_none()
             && !implementation_completion.stage_has_unmet_obligation()
             && let Some(evidence) = post_write_completion_tracker.observe_batch(
                 batch_all_read_tools,
@@ -2594,6 +2582,12 @@ fn run_session_planned(
                 ));
             }
         }
+        // Clear stale verify-repair state after an edit that contract verify does not cover.
+        verify_repair_state.settle(
+            batch_had_edit,
+            contract_runtime_enabled,
+            &completion_contract,
+        );
         let mut missing = missing_after_batch;
         if !missing.is_empty()
             && remaining_iterations <= SETUP_SCAFFOLD_COMPLETION_REMAINING_THRESHOLD
@@ -3308,6 +3302,7 @@ fn verify_completion_contract_with_enforcement(
         setup_authority,
         offline,
         options,
+        None,
         pre_terminal,
     )
 }

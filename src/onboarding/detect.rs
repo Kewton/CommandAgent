@@ -88,6 +88,21 @@ pub(crate) fn url_from_base(raw: &str) -> Option<Url> {
     Url::parse(&normalized).ok()
 }
 
+/// Validate an environment-supplied base URL against the same safety guards as
+/// the onboarding probes. A set but unusable value is refused with a fixed
+/// message that never echoes the value.
+pub(crate) fn validated_env_url(env: &dyn EnvLookup, name: &str) -> Result<Option<Url>, String> {
+    let Some(raw) = env.get(name) else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    url_from_base(&raw).map(Some).ok_or_else(|| {
+        format!("{name} must be an http(s) base URL without credentials, query, or fragment")
+    })
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProbedModel {
     pub(crate) id: String,
@@ -108,6 +123,7 @@ pub(crate) struct Detection {
     pub(crate) lm_studio_base: Option<String>,
     pub(crate) commandinfer: Option<Vec<ProbedModel>>,
     pub(crate) commandinfer_base: Option<String>,
+    pub(crate) commandinfer_max_model_len: Option<usize>,
     pub(crate) vllm: Option<Vec<ProbedModel>>,
     pub(crate) vllm_base: Option<String>,
     pub(crate) kev_reachable: bool,
@@ -135,7 +151,10 @@ struct Task {
 }
 
 enum Answer {
-    Models(Vec<ProbedModel>),
+    Models {
+        models: Vec<ProbedModel>,
+        max_model_len: Option<usize>,
+    },
     Kev(bool),
 }
 
@@ -298,11 +317,11 @@ fn probe_one_with(
     }
     if let Ok((answered, base, answer)) = receiver.recv_timeout(remaining) {
         match (answered, answer) {
-            (TargetKind::Ollama, Answer::Models(models)) => {
+            (TargetKind::Ollama, Answer::Models { models, .. }) => {
                 detection.ollama = Some(models);
                 detection.ollama_base = Some(base);
             }
-            (TargetKind::LmStudio, Answer::Models(models)) => {
+            (TargetKind::LmStudio, Answer::Models { models, .. }) => {
                 detection.lm_studio = Some(models);
                 detection.lm_studio_base = Some(base);
             }
@@ -368,19 +387,26 @@ fn probe_with_connect_url(
             Ok((kind, base, answer)) => {
                 pending -= 1;
                 match (kind, answer) {
-                    (TargetKind::Ollama, Answer::Models(models)) => {
+                    (TargetKind::Ollama, Answer::Models { models, .. }) => {
                         detection.ollama = Some(models);
                         detection.ollama_base = Some(base);
                     }
-                    (TargetKind::LmStudio, Answer::Models(models)) => {
+                    (TargetKind::LmStudio, Answer::Models { models, .. }) => {
                         detection.lm_studio = Some(models);
                         detection.lm_studio_base = Some(base);
                     }
-                    (TargetKind::CommandInfer, Answer::Models(models)) => {
+                    (
+                        TargetKind::CommandInfer,
+                        Answer::Models {
+                            models,
+                            max_model_len,
+                        },
+                    ) => {
                         detection.commandinfer = Some(models);
                         detection.commandinfer_base = Some(base);
+                        detection.commandinfer_max_model_len = max_model_len;
                     }
-                    (TargetKind::Vllm, Answer::Models(models)) => {
+                    (TargetKind::Vllm, Answer::Models { models, .. }) => {
                         detection.vllm = Some(models);
                         detection.vllm_base = Some(base);
                     }
@@ -424,9 +450,25 @@ fn fetch(kind: TargetKind, url: &str, timeout: Duration) -> Option<Answer> {
         return Some(Answer::Kev(true));
     }
     let text = std::str::from_utf8(&body).ok()?;
-    let ids = match kind {
-        TargetKind::Ollama => crate::providers::ollama::parse_tags_response(text).ok()?,
-        _ => crate::providers::lm_studio::parse_models_response(text).ok()?,
+    let (ids, max_model_len) = match kind {
+        TargetKind::Ollama => (
+            crate::providers::ollama::parse_tags_response(text).ok()?,
+            None,
+        ),
+        _ => {
+            let metadata = crate::providers::lm_studio::parse_models_metadata(text).ok()?;
+            let max_model_len = metadata
+                .iter()
+                .find(|model| model_id_writable(&model.id))
+                .and_then(|model| model.max_model_len);
+            (
+                metadata
+                    .into_iter()
+                    .map(|model| model.id)
+                    .collect::<Vec<_>>(),
+                max_model_len,
+            )
+        }
     };
     let models = ids
         .into_iter()
@@ -436,7 +478,10 @@ fn fetch(kind: TargetKind, url: &str, timeout: Duration) -> Option<Answer> {
             ProbedModel { id, writable }
         })
         .collect();
-    Some(Answer::Models(models))
+    Some(Answer::Models {
+        models,
+        max_model_len,
+    })
 }
 
 #[cfg(test)]

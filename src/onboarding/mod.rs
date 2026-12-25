@@ -607,6 +607,34 @@ fn prompt_remote_model(
     }
 }
 
+fn commandinfer_summary(models: &[detect::ProbedModel], detection: &detect::Detection) -> String {
+    let model = models
+        .iter()
+        .find(|model| model.writable)
+        .map(detect::ProbedModel::display)
+        .unwrap_or_else(|| "<none>".to_string());
+    let host = detection
+        .commandinfer_base
+        .as_deref()
+        .and_then(detect::url_from_base)
+        .map(|url| {
+            if detect::is_loopback(&url) {
+                "loopback"
+            } else {
+                "remote"
+            }
+        })
+        .unwrap_or("remote");
+    let max_model_len = detection.commandinfer_max_model_len;
+    let (budget, _, _) = crate::config::commandinfer::safe_context_budget(max_model_len);
+    let max_detail = max_model_len
+        .map(|value| format!("max_model_len={value}"))
+        .unwrap_or_else(|| "max_model_len=not reported".to_string());
+    format!(
+        "CommandInfer detected ({host} host): model={model}; safe context_budget={budget} ({max_detail})"
+    )
+}
+
 fn local_draft(
     kind: LocalKind,
     models: &[detect::ProbedModel],
@@ -810,6 +838,9 @@ fn choose_config_base(ctx: &Context) -> anyhow::Result<PathBuf> {
 
 fn wizard_endpoints(ctx: &Context) -> anyhow::Result<ProbeEndpoints> {
     let mut endpoints = ProbeEndpoints::from_env(ctx.env, ctx.offline);
+    endpoints.commandinfer =
+        detect::validated_env_url(ctx.env, crate::config::commandinfer::BASE_URL_ENV)
+            .map_err(|message| crate::cli_argument_error(anyhow::anyhow!(message)))?;
     if let Some(host) = ctx.ollama_host {
         endpoints.ollama = detect::url_from_base(host).ok_or_else(|| {
             crate::cli_argument_error(anyhow::anyhow!(
@@ -830,6 +861,43 @@ fn wizard_endpoints(ctx: &Context) -> anyhow::Result<ProbeEndpoints> {
 enum ConfigResult {
     Written,
     Stopped,
+}
+
+fn apply_commandinfer_config(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    base: &Path,
+    model: &str,
+    context_budget: Option<usize>,
+) -> anyhow::Result<ConfigResult> {
+    let outcome =
+        write_config::write_commandinfer_config(base, model, context_budget, &ctx.create_ops)?;
+    match outcome {
+        write_config::ConfigOutcome::Written(path) => {
+            terminal.print_line(&format!("Created config at {}.", path.display()));
+            Ok(ConfigResult::Written)
+        }
+        write_config::ConfigOutcome::Existing { path, fragment } => {
+            terminal.print_line(&format!(
+                "{} already exists; add this fragment manually:",
+                path.display()
+            ));
+            terminal.print_line(&fragment);
+            Ok(ConfigResult::Stopped)
+        }
+        write_config::ConfigOutcome::Unsupported(path) => {
+            terminal.print_line(&format!(
+                "Could not write {} on this platform; add this fragment manually:",
+                path.display()
+            ));
+            if let Some(fragment) =
+                write_config::commandinfer_preset_toml("default", model, context_budget)
+            {
+                terminal.print_line(&fragment);
+            }
+            Ok(ConfigResult::Stopped)
+        }
+    }
 }
 
 fn apply_config(
@@ -916,11 +984,45 @@ fn run_wizard(
     let base = choose_config_base(ctx)?;
     match &choices[selected] {
         Choice::Local { kind, models } => {
+            let commandinfer_from_env = *kind == LocalKind::CommandInfer
+                && detect::validated_env_url(ctx.env, crate::config::commandinfer::BASE_URL_ENV)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if commandinfer_from_env {
+                let Some(model) = models
+                    .iter()
+                    .find(|model| model.writable)
+                    .map(detect::ProbedModel::display)
+                else {
+                    terminal.print_line("No usable model ID was detected for that provider.");
+                    print_shortest_guidance(terminal, ctx.offline);
+                    return Ok(WizardDisposition::Exit);
+                };
+                terminal.print_line(&commandinfer_summary(models, &detection));
+                let (budget, clamped, _) = crate::config::commandinfer::safe_context_budget(
+                    detection.commandinfer_max_model_len,
+                );
+                let config = apply_commandinfer_config(
+                    terminal,
+                    ctx,
+                    &base,
+                    &model,
+                    clamped.then_some(budget),
+                )?;
+                return Ok(match config {
+                    ConfigResult::Written => WizardDisposition::ContinueRepl,
+                    ConfigResult::Stopped => WizardDisposition::Exit,
+                });
+            }
             let Some((draft, ollama_host)) = local_draft(*kind, models, &detection) else {
                 terminal.print_line("No usable model ID was detected for that provider.");
                 print_shortest_guidance(terminal, ctx.offline);
                 return Ok(WizardDisposition::Exit);
             };
+            if *kind == LocalKind::CommandInfer {
+                terminal.print_line(&commandinfer_summary(models, &detection));
+            }
             let config = apply_config(terminal, ctx, &base, &draft, ollama_host.as_deref())?;
             Ok(match config {
                 ConfigResult::Written => WizardDisposition::ContinueRepl,
@@ -947,5 +1049,318 @@ fn run_wizard(
                 }
             })
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod issue1516_tests {
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::credentials_store::StoreState;
+
+    struct MapEnv(Vec<(String, String)>);
+
+    impl detect::EnvLookup for MapEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    struct TtyLines {
+        lines: VecDeque<String>,
+        out: String,
+    }
+
+    impl TtyLines {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                lines: lines.iter().map(|line| line.to_string()).collect(),
+                out: String::new(),
+            }
+        }
+    }
+
+    impl Terminal for TtyLines {
+        fn stdin_is_tty(&self) -> bool {
+            true
+        }
+
+        fn stdout_is_tty(&self) -> bool {
+            true
+        }
+
+        fn print_line(&mut self, text: &str) {
+            self.out.push_str(text);
+            self.out.push('\n');
+        }
+
+        fn print_err_line(&mut self, text: &str) {
+            self.out.push_str(text);
+            self.out.push('\n');
+        }
+
+        fn read_line(&mut self, prompt: &str) -> LineOutcome {
+            self.out.push_str(prompt);
+            match self.lines.pop_front() {
+                Some(line) => LineOutcome::Line(line.into_bytes()),
+                None => LineOutcome::Eof,
+            }
+        }
+
+        fn read_secret(&mut self, _prompt: &str) -> Result<SecretRead, WizardExit> {
+            Ok(SecretRead::Skipped)
+        }
+    }
+
+    fn read_mock_request(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_nonblocking(false)
+            .expect("mock stream blocking mode");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            match stream.read(&mut buffer) {
+                Ok(0) => panic!(
+                    "mock received EOF before request headers: {:?}",
+                    String::from_utf8_lossy(&bytes)
+                ),
+                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("mock request read failed: {error}"),
+            }
+        }
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    fn serve_models(body: String) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().expect("mock address").port();
+        listener.set_nonblocking(true).expect("nonblocking mock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("mock stream blocking mode");
+                        let request = read_mock_request(&mut stream);
+                        assert!(
+                            request.starts_with("GET /v1/models "),
+                            "unexpected mock request: {request:?}"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), stop, handle)
+    }
+
+    fn parse_cli() -> (Cli, ProviderCliOptions) {
+        let parsed = crate::provider_cli::parse_from(["commandagent"]).expect("parse CLI");
+        (parsed.cli, parsed.provider_options)
+    }
+
+    #[test]
+    fn explicit_init_from_environment_reports_negotiated_model_and_safe_budget() {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "ci-model", "max_model_len": 8192 }]
+        })
+        .to_string();
+        let (base, stop, handle) = serve_models(body);
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            base.clone(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: false,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_secs(3),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[""]);
+        let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
+            .expect("wizard runs");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("mock server thread");
+        assert!(!exit);
+        assert!(
+            terminal.out.contains(
+                "CommandInfer detected (loopback host): model=ci-model; safe context_budget=6144"
+            ),
+            "{}",
+            terminal.out
+        );
+        assert!(!terminal.out.contains("127.0.0.1"), "{}", terminal.out);
+        let text = std::fs::read_to_string(home.path().join(".commandagent/config.toml"))
+            .expect("config text");
+        assert!(text.contains("provider = \"commandinfer\""), "{text}");
+        assert!(
+            text.contains("base_url = \"${COMMANDINFER_BASE_URL}\""),
+            "{text}"
+        );
+        assert!(text.contains("model = \"ci-model\""), "{text}");
+        assert!(text.contains("context_budget = 6144"), "{text}");
+        assert!(!text.contains(&base), "config wrote the URL value: {text}");
+    }
+
+    #[test]
+    fn explicit_init_commandinfer_preset_never_overwrites_existing_config() {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "ci-model", "max_model_len": 8192 }]
+        })
+        .to_string();
+        let (base, stop, handle) = serve_models(body);
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(home.path().join(".commandagent")).unwrap();
+        let existing = "existing = true\n";
+        std::fs::write(home.path().join(".commandagent/config.toml"), existing).unwrap();
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            base.clone(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: false,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_secs(3),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[""]);
+        let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
+            .expect("wizard runs");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("mock server thread");
+        assert!(exit);
+        assert!(terminal.out.contains("already exists"), "{}", terminal.out);
+        assert!(
+            terminal.out.contains("provider = \"commandinfer\""),
+            "{}",
+            terminal.out
+        );
+        assert!(
+            terminal
+                .out
+                .contains("base_url = \"${COMMANDINFER_BASE_URL}\""),
+            "{}",
+            terminal.out
+        );
+        assert!(!terminal.out.contains(&base), "{}", terminal.out);
+        let text = std::fs::read_to_string(home.path().join(".commandagent/config.toml"))
+            .expect("existing config");
+        assert_eq!(text, existing);
+    }
+
+    #[test]
+    fn wizard_treats_empty_commandinfer_base_url_as_unset() {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            String::new(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: true,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_millis(50),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let endpoints = wizard_endpoints(&ctx).expect("empty env is unset");
+        assert!(endpoints.commandinfer.is_none());
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[]);
+        let exit = run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options)
+            .expect("empty env does not refuse init");
+        assert!(exit);
+    }
+
+    #[test]
+    fn wizard_refuses_credential_bearing_commandinfer_env_without_echo() {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = MapEnv(vec![(
+            crate::config::commandinfer::BASE_URL_ENV.to_string(),
+            "http://user:supersecret@127.0.0.1:9/v1".to_string(),
+        )]);
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: false,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &|_| false,
+            credentials_snapshot: &|| StoreState::Absent,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_millis(50),
+            ollama_host: Some("http://127.0.0.1:1"),
+            lm_studio_host: Some("http://127.0.0.1:1"),
+        };
+        let (cli, provider_options) = parse_cli();
+        let mut terminal = TtyLines::new(&[""]);
+        let error = format!(
+            "{:#}",
+            run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options).unwrap_err()
+        );
+        assert!(
+            error.contains("COMMANDINFER_BASE_URL must be an http(s) base URL without credentials"),
+            "{error}"
+        );
+        assert!(!error.contains("supersecret"), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
     }
 }

@@ -10,6 +10,7 @@ use crate::planner::adjudication::{
 
 pub(crate) mod append_writer;
 mod completion_render;
+mod completion_render_declared;
 pub(crate) mod event_reader;
 pub mod failure_explanation;
 mod human_summary;
@@ -326,6 +327,11 @@ pub struct CompletionSnapshot {
     pub display_substituted_count: usize,
     pub context_truncation_warning_count: usize,
     pub compile_rollback_summaries: Vec<String>,
+    pub profile_inference_suppressed: String,
+    pub declared_verify_commands: Vec<String>,
+    pub declared_verify_results: Vec<DeclaredVerifyResult>,
+    pub declared_verify_verified_mark: String,
+    pub declared_verify_note: String,
 }
 
 impl CompletionSnapshot {
@@ -394,6 +400,11 @@ impl CompletionSnapshot {
             display_substituted_count: 0,
             context_truncation_warning_count: 0,
             compile_rollback_summaries: Vec::new(),
+            profile_inference_suppressed: String::new(),
+            declared_verify_commands: Vec::new(),
+            declared_verify_results: Vec::new(),
+            declared_verify_verified_mark: String::new(),
+            declared_verify_note: String::new(),
         }
     }
 
@@ -404,6 +415,15 @@ impl CompletionSnapshot {
                 "" | "not_applicable" | "not_checked"
             )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredVerifyResult {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub status: String,
+    pub source: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,6 +496,11 @@ pub struct CompletionProjection {
     pub display_substituted_count: usize,
     pub context_truncation_warning_count: usize,
     pub compile_rollback_summaries: Vec<String>,
+    pub profile_inference_suppressed: String,
+    pub declared_verify_commands: Vec<String>,
+    pub declared_verify_results: Vec<DeclaredVerifyResult>,
+    pub declared_verify_verified_mark: String,
+    pub declared_verify_note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -957,6 +982,11 @@ pub fn project_completion(ok: bool, snapshot: &CompletionSnapshot) -> Completion
         display_substituted_count: snapshot.display_substituted_count,
         context_truncation_warning_count: snapshot.context_truncation_warning_count,
         compile_rollback_summaries: snapshot.compile_rollback_summaries.clone(),
+        profile_inference_suppressed: snapshot.profile_inference_suppressed.clone(),
+        declared_verify_commands: snapshot.declared_verify_commands.clone(),
+        declared_verify_results: snapshot.declared_verify_results.clone(),
+        declared_verify_verified_mark: snapshot.declared_verify_verified_mark.clone(),
+        declared_verify_note: snapshot.declared_verify_note.clone(),
     }
 }
 
@@ -1848,6 +1878,43 @@ fn normalize_unique_strings(values: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn declared_verify_results_from_value(value: &Value) -> Vec<DeclaredVerifyResult> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let command = item.get("command")?.as_str()?.trim();
+            if command.is_empty() {
+                return None;
+            }
+            Some(DeclaredVerifyResult {
+                command: command.to_string(),
+                exit_code: item
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|code| i32::try_from(code).ok()),
+                status: item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                source: item
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                note: item
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
 fn snapshot_from_completion_event(event: &Value) -> Option<CompletionSnapshot> {
     let name = event.get("event")?.as_str()?;
     if !matches!(
@@ -2112,6 +2179,26 @@ fn snapshot_from_completion_event(event: &Value) -> Option<CompletionSnapshot> {
         display_substituted_count: 0,
         context_truncation_warning_count: 0,
         compile_rollback_summaries: Vec::new(),
+        profile_inference_suppressed: event
+            .get("profile_inference_suppressed")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        declared_verify_commands: event_string_array(event, "declared_verify_commands"),
+        declared_verify_results: event
+            .get("verify_command_results")
+            .map(declared_verify_results_from_value)
+            .unwrap_or_default(),
+        declared_verify_verified_mark: event
+            .get("verified_mark")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        declared_verify_note: event
+            .get("declared_verify_note")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
 }
 

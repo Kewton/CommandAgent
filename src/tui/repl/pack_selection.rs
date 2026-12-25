@@ -105,7 +105,7 @@ impl ReplPackContext {
         .ok()
         .flatten();
         let locale = crate::config::lang::resolve(&config.workspace_root, cli.lang)
-            .unwrap_or(GateOneLocale::Ja);
+            .unwrap_or(GateOneLocale::En);
         Self::with_startup(config.workspace_root.clone(), extension_root, startup)
             .with_locale(locale)
             .with_save_env(cli.preset.clone(), cli.no_preset, process_home())
@@ -117,7 +117,9 @@ impl ReplPackContext {
         let extension_root = crate::config::configured_extension_root(&config.workspace_root)
             .ok()
             .flatten();
-        Self::new(config.workspace_root.clone(), extension_root)
+        let locale =
+            crate::config::lang::resolve(&config.workspace_root, None).unwrap_or(GateOneLocale::En);
+        Self::with_startup(config.workspace_root.clone(), extension_root, None).with_locale(locale)
     }
 
     pub(crate) fn locator(&self) -> &PackLocator {
@@ -796,6 +798,70 @@ pub(crate) mod tests {
         assert_eq!(
             default.with_locale(GateOneLocale::En).locale(),
             GateOneLocale::En
+        );
+    }
+
+    #[test]
+    fn from_config_resolves_the_language_from_the_process_locale_and_config() {
+        crate::cli_pack::tests::own_process::run_with_env(
+            "tui::repl::pack_selection::tests::from_config_resolves_the_language_from_the_process_locale_and_config",
+            || {
+                use clap::Parser;
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path();
+                let cli = Cli::parse_from([
+                    "commandagent",
+                    "--cwd",
+                    workspace.to_str().unwrap(),
+                    "--offline",
+                ]);
+                let config = Config::from_cli(cli).unwrap();
+                assert_eq!(
+                    ReplPackContext::from_config(&config).locale(),
+                    GateOneLocale::En
+                );
+
+                let config_dir = workspace.join(".commandagent");
+                std::fs::create_dir_all(&config_dir).unwrap();
+                std::fs::write(config_dir.join("config.toml"), "lang = \"ja\"\n").unwrap();
+                assert_eq!(
+                    ReplPackContext::from_config(&config).locale(),
+                    GateOneLocale::Ja
+                );
+
+                std::fs::write(config_dir.join("config.toml"), "lang = \"en\"\n").unwrap();
+                assert_eq!(
+                    ReplPackContext::from_config(&config).locale(),
+                    GateOneLocale::En
+                );
+            },
+            &[("LC_ALL", "C.UTF-8"), ("LANG", "ja_JP.UTF-8")],
+            &["LC_MESSAGES"],
+        );
+    }
+
+    #[test]
+    fn from_config_reads_lc_messages_before_lang() {
+        crate::cli_pack::tests::own_process::run_with_env(
+            "tui::repl::pack_selection::tests::from_config_reads_lc_messages_before_lang",
+            || {
+                use clap::Parser;
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path();
+                let cli = Cli::parse_from([
+                    "commandagent",
+                    "--cwd",
+                    workspace.to_str().unwrap(),
+                    "--offline",
+                ]);
+                let config = Config::from_cli(cli).unwrap();
+                assert_eq!(
+                    ReplPackContext::from_config(&config).locale(),
+                    GateOneLocale::Ja
+                );
+            },
+            &[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "ja_JP.UTF-8")],
+            &["LC_ALL"],
         );
     }
 }

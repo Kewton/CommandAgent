@@ -9,8 +9,8 @@ use super::generic_route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GateOneLocale {
-    En,
     #[default]
+    En,
     Ja,
 }
 
@@ -307,32 +307,34 @@ impl GateOneLocale {
 
     pub fn from_locale_tag(tag: &str) -> Self {
         let tag = tag.trim().to_ascii_lowercase().replace('-', "_");
-        if tag.starts_with("en") {
-            Self::En
-        } else {
+        if tag.starts_with("ja") {
             Self::Ja
+        } else {
+            Self::En
         }
     }
 
-    /// Precedence: CLI flag > top-level config key > `LC_ALL`/`LANG` > `ja`.
+    /// Precedence: CLI flag > top-level config key >
+    /// `LC_ALL`/`LC_MESSAGES`/`LANG` > `en`.
     /// Environment values are injected so tests can measure them without
     /// mutating the process environment.
     pub fn resolve(
         cli: Option<Self>,
         config: Option<Self>,
         lc_all: Option<&str>,
+        lc_messages: Option<&str>,
         lang: Option<&str>,
     ) -> Self {
         if let Some(locale) = cli.or(config) {
             return locale;
         }
-        [lc_all, lang]
+        [lc_all, lc_messages, lang]
             .into_iter()
             .flatten()
             .map(str::trim)
             .find(|value| !value.is_empty())
             .map(Self::from_locale_tag)
-            .unwrap_or(Self::Ja)
+            .unwrap_or(Self::En)
     }
 
     pub fn copy(self) -> &'static GateOneCopy {
@@ -720,6 +722,31 @@ impl GateOneLocale {
         }
     }
 
+    pub fn declared_verify_line(self, command: &str) -> String {
+        match self {
+            Self::En => format!("- User-declared verification command: {command}"),
+            Self::Ja => format!("- ユーザー宣言の検証コマンド: {command}"),
+        }
+    }
+
+    pub fn suppressed_profile_line(self, profile: &str) -> String {
+        match self {
+            Self::En => format!(
+                "- Suppressed profile inference: {profile} (that profile's checks are not run)"
+            ),
+            Self::Ja => format!(
+                "- 抑制されたプロファイル推論: {profile}（このプロファイルのチェックは実行されません）"
+            ),
+        }
+    }
+
+    pub fn declared_full_meaning(self) -> &'static str {
+        match self {
+            Self::En => "the declared command passed on the final tree",
+            Self::Ja => "宣言したコマンドが最終ツリーで合格していること",
+        }
+    }
+
     pub fn generic_gate_one_notice(self) -> &'static str {
         match self {
             Self::En => {
@@ -774,47 +801,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn precedence_is_cli_then_config_then_environment_then_japanese_default() {
+    fn precedence_is_cli_then_config_then_environment_then_english_default() {
+        let ja = Some("ja_JP.UTF-8");
         assert_eq!(
-            GateOneLocale::resolve(
-                Some(GateOneLocale::En),
-                Some(GateOneLocale::Ja),
-                Some("ja_JP.UTF-8"),
-                Some("ja_JP.UTF-8")
-            ),
+            GateOneLocale::resolve(Some(GateOneLocale::En), Some(GateOneLocale::Ja), ja, ja, ja),
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(
-                None,
-                Some(GateOneLocale::En),
-                Some("ja_JP.UTF-8"),
-                Some("ja_JP.UTF-8")
-            ),
+            GateOneLocale::resolve(None, Some(GateOneLocale::En), ja, ja, ja),
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some("en_US.UTF-8"), Some("ja_JP.UTF-8")),
+            GateOneLocale::resolve(None, None, Some("en_US.UTF-8"), ja, ja),
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, None, Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, None, None, Some("en_US.UTF-8")),
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, None, None),
+            GateOneLocale::resolve(None, None, None, None, None),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some("C"), Some("ja_JP.UTF-8"), ja),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some("POSIX"), None, None),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, ja, None, None),
+            GateOneLocale::Ja
+        );
+    }
+
+    #[test]
+    fn only_ja_locales_select_japanese() {
+        for tag in ["ja", "ja_JP.UTF-8", " JA-jp.UTF-8 ", "ja_JP.utf8"] {
+            assert_eq!(
+                GateOneLocale::from_locale_tag(tag),
+                GateOneLocale::Ja,
+                "{tag}"
+            );
+        }
+        for tag in ["", "C", "POSIX", "C.UTF-8", "en_US.UTF-8", "fr_FR.UTF-8"] {
+            assert_eq!(
+                GateOneLocale::from_locale_tag(tag),
+                GateOneLocale::En,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_utf8_and_lc_messages_follow_the_environment_order() {
+        let ja = Some("ja_JP.UTF-8");
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some("C.UTF-8"), None, None),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some("C.UTF-8"), ja, ja),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, None, ja, Some("en_US.UTF-8")),
             GateOneLocale::Ja
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some("C"), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, Some("  "), ja, Some("en_US.UTF-8")),
             GateOneLocale::Ja
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some("POSIX"), None),
+            GateOneLocale::resolve(None, None, None, Some("  "), ja),
             GateOneLocale::Ja
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some("ja_JP.UTF-8"), None),
+            GateOneLocale::resolve(None, None, Some("C"), ja, ja),
+            GateOneLocale::En
+        );
+    }
+
+    #[test]
+    fn explicit_english_overrides_a_japanese_locale_environment() {
+        let ja = Some("ja_JP.UTF-8");
+        assert_eq!(
+            GateOneLocale::resolve(Some(GateOneLocale::En), None, ja, ja, ja),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, Some(GateOneLocale::En), ja, ja, ja),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(Some(GateOneLocale::Ja), None, Some("C"), None, None),
             GateOneLocale::Ja
         );
     }
@@ -835,15 +917,25 @@ mod tests {
     #[test]
     fn empty_lc_all_falls_back_to_lang_for_english_detection() {
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some(""), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, Some(""), None, Some("en_US.UTF-8")),
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some("  "), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, Some("  "), None, Some("en_US.UTF-8")),
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some(""), Some("ja_JP.UTF-8")),
+            GateOneLocale::resolve(None, None, Some(""), None, Some("ja_JP.UTF-8")),
+            GateOneLocale::Ja
+        );
+        assert_eq!(
+            GateOneLocale::resolve(
+                None,
+                None,
+                Some(""),
+                Some("ja_JP.UTF-8"),
+                Some("en_US.UTF-8")
+            ),
             GateOneLocale::Ja
         );
     }

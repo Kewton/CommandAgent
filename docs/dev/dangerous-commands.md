@@ -147,6 +147,7 @@ The inventory also reads tracked `scripts/**/*.sh`, `scripts/**/*.py`, and
 | `scripts/nextjs_domain_oracle.py` | `shutil.rmtree(` | 1 | scratch cleanup |
 | `scripts/agy-parallel.py` | `os.killpg(` | 1 | end the group an `agy` run started (`start_new_session`, so the group is the run's own); refuses pgid <= 1 and the script's own group before the call, and treats an already-gone group as done |
 | `scripts/agy-parallel.py` | `shutil.rmtree(` | 1 | remove a run's own clone below the `mkdtemp` directory, only when the run left it unchanged |
+| `scripts/management/bench.py` | `shutil.rmtree(` | 2 | inside the run artifact dir, remove the replaced old copy and regenerable dirs; the replaced relative path comes from the suite's `source.copy` |
 | `tests/cli_cases/harness.py` | `os.killpg(` | 1 | reap the process group a providerless CLI case started (`start_new_session`, so the group is the case's own); the helper refuses pgid <= 1 and the harness's own group before the call, and treats an already-gone group as done |
 | `tests/eval/support/next_ready.py` | `os.killpg(` | 1 | stop the opt-in Next.js `npm start` group (SIGTERM, then SIGKILL) only while its leader is unreaped; `assert pgid > 1` directly before the call; a reaped leader gets no signal |
 | `tests/eval/test_heavy_lock.py` | `os.kill(` | 1 | liveness probe (`signal 0`) |

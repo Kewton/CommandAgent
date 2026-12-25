@@ -275,7 +275,7 @@ Both report directories below were present when this closure was recorded.
 | ID | 機構 | コミット | 動機 | 検証 | 状態 |
 |---|---|---|---|---|---|
 | T29 | プローブdispatch契約駆動化 | なし（試行→全revert） | 過適応監査: `interaction_probe` のゲーム操作直書き（ArrowLeft/ArrowRight/Space）の宣言化 | パリティ計測5/6×2回で退行（Space/qwen35、Breakout/qwen35 が偽陰性化）。ゲーム入力判定がdispatch直後のlistener/rAFタイミングと癒着しており、宣言化にはプローブのタイミングモデル再設計が必要と判明 | **withdrawn** |
-| T30 | assurance投影のprofile dispatch | 本コミット | data早期失敗が汎用full seedによりpartialへインフレした契約違反を、[investigation-01.md](../../workspace/management/runs/uat-test0713-data-001/investigation-01.md) に基づき厳格化方向へ修正 | data 4-run判定表、E1/E3未達negative conformance、Next.js早期失敗互換 | **fixed** |
+| T30 | assurance投影のprofile dispatch | 本コミット | data早期失敗が汎用full seedによりpartialへインフレした契約違反を、[investigation-01.md](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0713-data-001/investigation-01.md) に基づき厳格化方向へ修正 | data 4-run判定表、E1/E3未達negative conformance、Next.js早期失敗互換 | **fixed** |
 
 - 据え置きの根拠: 実害ゼロ（非ゲームは候補要素クリック経路が補完、バンド窓78runで本件起因の偽陰性/偽陽性ゼロ）に対し、修正には裁定層のタイミング再設計を要するため、コストが見合わない。
 - 再訪条件: (a) 第4のシナリオ族でdispatch不足起因の偽陰性が実測されたとき、(b) 近縁profile（Vue等）がプローブ拡張を要求したとき。再訪時はタイミングモデル再設計（listener登録待ち・rAF同期・リトライ付きdispatch）を含む適正スコープで行う。
@@ -295,13 +295,13 @@ Both report directories below were present when this closure was recorded.
 
 - Rename: anvilminimal → commandagent（crate/binary: `d05a410`、生きた参照: `835c04f`、本コミット）。以後のUATレポートのversion表記は commandagent。旧名は歴史的記録内で有効。機械出力はversion/CLI、banner、remediation/再現コマンド、truncation marker、probe User-Agent、およびevalの`engine_label`/`binary_kind`/`subject`/レポート見出しのみ新名へ更新し、イベント名・JSONキー・スキーマは不変。
 - M-4移行ゲート（`test0714_m4_001`、2026-07-14）: G1/G2 **PASS**（新buildから6/6を各1回実行・正直終端・収集完了、data失敗5/5がassurance契約準拠、partialインフレ0）につきRepository migration完了を正式宣言し、Phase Bを再開。Evidence: `/Users/<user>/share/work/localwork/commandagent_mvp/01/test0714_m4_001/uat-report.md` / `aggregate.json`。
-- B-2d（DATA-7/8/9、2026-07-14）: verify lint拒否原文テレメトリ（`82fff89`）、`.anvil`一貫私有化＋有界フィードバック（`bdca35c`）、Python traceback抽出・決定的修復注入・`traceback_mapped`ターゲット解決（本コミット）を、固定data契約を変更せず導入。一次資料: [`investigation-b2d.md`](../../workspace/management/runs/uat-test0714-m4-001/investigation-b2d.md)。
-- DATA-10 / DATA-7段2 / FF-1b（2026-07-15）: dataチェックと正準成果物のフェーズスコープ化（`10d0143`）、`data_inspection_schema`（`4d9a4da`）、verify書き換え拡張＋runtimeテレメトリ（`0ba612f`）、contract instrumentation欠落ガイダンス配線（本コミット）を導入。一次資料: [`investigation-data10.md`](../../workspace/management/runs/uat-test0714-m4-004/investigation-data10.md)。
-- B-2f（2026-07-15）: inspectionの5キー字義例と実測値拘束をmanifest・修復ガイダンスへ追補（`bc9ec91`）し、data契約をassertする実測 `python/python3 -c` verifyを対応カタログチェックへ正準化（本コミット）。既存13件の正準化とNext.jsバイト列は維持。一次資料: [`uat-report.md`](../../workspace/management/runs/uat-test0715-ff1-002/uat-report.md)。
-- B-2g E2較正（2026-07-15）: 偽陽性49件（日付分割36＋照合域13）を除去。モデル起因の違反は0件だった（[`investigation-e2.md`](../../workspace/management/runs/uat-test0715-ff1-002/investigation-e2.md)）。契約§6ネガティブ維持＋照合域の新設ネガティブで非緩和を担保。
-- B-2h DATA-11／inspection行数照合／nearest_miss修復注入（2026-07-15）: 動的・正準最終フェーズから他フェーズ明示束縛チェックを除外してE1〜E4のみをfullゲート化（`2d42ae4`）、inspection報告行数を実CSV/TSV論理行数と照合（`4ddffcf`）、claims-bindingの違反claim・最近傍キー／値・差分をstep／最終受け入れ修復へ注入（本コミット）。根拠: [`uat-report.md`](../../workspace/management/runs/uat-test0715-data-005/uat-report.md)。
-- B-2i DATA-12（2026-07-15）: data stepを全expected_paths実在＋実verify全pass時だけモデルターン前に短絡し、動的phaseで正準化後に空となったverify stepへphase別の既定checkを束縛する。根拠: [`uat-test0715-data-006`](../../workspace/management/runs/uat-test0715-data-006/uat-report.md)。
-- B-2k DATA-7b（2026-07-16）: verify lintのシェル制御構文判定をshクォート対応とし、引用payload内の`; | & || &&`の偽陽性を除去。E2較正と同属の検証器精度修正であり、Next.js方向の影響は偽陽性減少のみ。既存のクォート外制御構文・ファイル書き込みredirectネガティブ維持で非緩和を担保。根拠: [`uat-test0716-data-008`](../../workspace/management/runs/uat-test0716-data-008/uat-report.md) Run 6。
+- B-2d（DATA-7/8/9、2026-07-14）: verify lint拒否原文テレメトリ（`82fff89`）、`.anvil`一貫私有化＋有界フィードバック（`bdca35c`）、Python traceback抽出・決定的修復注入・`traceback_mapped`ターゲット解決（本コミット）を、固定data契約を変更せず導入。一次資料: [`investigation-b2d.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0714-m4-001/investigation-b2d.md)。
+- DATA-10 / DATA-7段2 / FF-1b（2026-07-15）: dataチェックと正準成果物のフェーズスコープ化（`10d0143`）、`data_inspection_schema`（`4d9a4da`）、verify書き換え拡張＋runtimeテレメトリ（`0ba612f`）、contract instrumentation欠落ガイダンス配線（本コミット）を導入。一次資料: [`investigation-data10.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0714-m4-004/investigation-data10.md)。
+- B-2f（2026-07-15）: inspectionの5キー字義例と実測値拘束をmanifest・修復ガイダンスへ追補（`bc9ec91`）し、data契約をassertする実測 `python/python3 -c` verifyを対応カタログチェックへ正準化（本コミット）。既存13件の正準化とNext.jsバイト列は維持。一次資料: [`uat-report.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0715-ff1-002/uat-report.md)。
+- B-2g E2較正（2026-07-15）: 偽陽性49件（日付分割36＋照合域13）を除去。モデル起因の違反は0件だった（[`investigation-e2.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0715-ff1-002/investigation-e2.md)）。契約§6ネガティブ維持＋照合域の新設ネガティブで非緩和を担保。
+- B-2h DATA-11／inspection行数照合／nearest_miss修復注入（2026-07-15）: 動的・正準最終フェーズから他フェーズ明示束縛チェックを除外してE1〜E4のみをfullゲート化（`2d42ae4`）、inspection報告行数を実CSV/TSV論理行数と照合（`4ddffcf`）、claims-bindingの違反claim・最近傍キー／値・差分をstep／最終受け入れ修復へ注入（本コミット）。根拠: [`uat-report.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0715-data-005/uat-report.md)。
+- B-2i DATA-12（2026-07-15）: data stepを全expected_paths実在＋実verify全pass時だけモデルターン前に短絡し、動的phaseで正準化後に空となったverify stepへphase別の既定checkを束縛する。根拠: [`uat-test0715-data-006`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0715-data-006/uat-report.md)。
+- B-2k DATA-7b（2026-07-16）: verify lintのシェル制御構文判定をshクォート対応とし、引用payload内の`; | & || &&`の偽陽性を除去。E2較正と同属の検証器精度修正であり、Next.js方向の影響は偽陽性減少のみ。既存のクォート外制御構文・ファイル書き込みredirectネガティブ維持で非緩和を担保。根拠: [`uat-test0716-data-008`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0716-data-008/uat-report.md) Run 6。
 
 ## Incident: semantic false-full (2026-07-14)
 
@@ -311,11 +311,11 @@ Both report directories below were present when this closure was recorded.
 
 - 発見経緯: 機械はfullと判定したが、人間の監査（成果物の目視）がgoal種別との不一致を検出した。UAT報告者がG1 FAILと判定し台帳更新を保留した対応は、本プロジェクトの検収規律の実演である。
 - 残存する境界（本修正の対象外）: 契約フックを正しく備えた「goal種別と異なる成果物」は依然fullを獲得しうる。goal種別と要求surfaceの契約束縛は未実装であり、検収可能性階層の実測された境界として記録する（対処は契約設計の将来課題。安易なgoal語彙マッチは偽陰性を量産するため急がない）。
-- 過去バンドへの影響監査: 実施済み（[audit-report.md](../../workspace/management/runs/ff1-band-audit/audit-report.md)参照）。ウィンドウ内full 31件はすべてcontract-mode（非空state dimensions）で、heuristic-only / unverifiableは0件。既存バンドは有効。
+- 過去バンドへの影響監査: 実施済み（[audit-report.md](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/ff1-band-audit/audit-report.md)参照）。ウィンドウ内full 31件はすべてcontract-mode（非空state dimensions）で、heuristic-only / unverifiableは0件。既存バンドは有効。
 
 ## Data profile first fulls (2026-07-15)
 
-[`uat-test0715-data-007`](../../workspace/management/runs/uat-test0715-data-007/uat-report.md) は、dataプロファイルで初めてのfullを同一固定コード上の2 runで記録した。
+[`uat-test0715-data-007`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0715-data-007/uat-report.md) は、dataプロファイルで初めてのfullを同一固定コード上の2 runで記録した。
 
 | run | preset / phase | 獲得evidence | 工程・短絡 |
 |---|---|---|---|
@@ -332,13 +332,13 @@ Both report directories below were present when this closure was recorded.
 
 ### Inspection書き込み非追従の再分類
 
-UAT #7ではqwen35 profileでinspection書き込み非追従が2件、gemma31 profileでは0件で完走となり、executor横断で発生率が異なるモデル分散クラスと確定した。機械側は字義JSON例、欠落キー列挙、`nearest_miss`まで導入済みであり、以後は[Spaceの4%分散](../../workspace/management/runs/band_summary.md)と同じバンド特性として受容・文書化する。DATA-10の機械的なフェーズ束縛欠陥は根治済みであり、この残存クラスとは区別する。
+UAT #7ではqwen35 profileでinspection書き込み非追従が2件、gemma31 profileでは0件で完走となり、executor横断で発生率が異なるモデル分散クラスと確定した。機械側は字義JSON例、欠落キー列挙、`nearest_miss`まで導入済みであり、以後は[Spaceの4%分散](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/band_summary.md)と同じバンド特性として受容・文書化する。DATA-10の機械的なフェーズ束縛欠陥は根治済みであり、この残存クラスとは区別する。
 
 ### 集計注記
 
 バンド集計は`final_acceptance_status`と`evidence/data-assurance.json`を正とする。B-2j以前の完走runでは、獲得済みfullがterminal projectionの`completion_contract_not_bound`によりpartialへデフレした値を含む。B-2j（`13b994f`）は`full_success`時にE1〜E4の実在evidenceからassuranceを再導出して投影し、evidence不在・不整合時の保守側投影と早期失敗のT30判定を維持する。歴史的イベントは改変しない。
 
-- data × create バンド宣言（2026-07-15）: 機構安定後窓は2/6 full、全期間窓は2/38 full（観測48 run中、操作誤り・preflight未達の10 runを理由付きで分母外）。再計測は集計スクリプトのみとし、原表は[`band_summary_data.md`](../../workspace/management/runs/band_summary_data.md)を参照する。
+- data × create バンド宣言（2026-07-15）: 機構安定後窓は2/6 full、全期間窓は2/38 full（観測48 run中、操作誤り・preflight未達の10 runを理由付きで分母外）。再計測は集計スクリプトのみとし、原表は[`band_summary_data.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/band_summary_data.md)を参照する。
 - B-3 admission gate（2026-07-16）: `draft` profileのassurance宣言を`static / profile_not_admitted`に上限制限し、dataを[バンド宣言](generality.md#measured-capability-bands-data--create)に基づく初の`admitted` profileへ昇格した。以後、新profileはdraft起点でfull宣言不可。
 
 ## Phase B settlement: data profile cost (2026-07-15)
@@ -357,11 +357,11 @@ B-2台帳行、調査/UAT記録、バンド生成物からfull SHAを集めて�
 | 集計項目 | 実測 | 集計規律 |
 |---|---:|---|
 | 台帳上のタスクID | 18 | B-0〜B-3の4 ID、B-2a〜B-2jの10 ID、下記4調査。B-2は配下a〜jのumbrellaなので、重複しない実行タスク数は17 |
-| 一次資料調査 | 4 | [`investigation-01.md`](../../workspace/management/runs/uat-test0713-data-001/investigation-01.md)、[`investigation-b2d.md`](../../workspace/management/runs/uat-test0714-m4-001/investigation-b2d.md)、[`investigation-data10.md`](../../workspace/management/runs/uat-test0714-m4-004/investigation-data10.md)、[`investigation-e2.md`](../../workspace/management/runs/uat-test0715-ff1-002/investigation-e2.md) を `rg --files workspace/management/runs` で列挙 |
+| 一次資料調査 | 4 | [`investigation-01.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0713-data-001/investigation-01.md)、[`investigation-b2d.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0714-m4-001/investigation-b2d.md)、[`investigation-data10.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0714-m4-004/investigation-data10.md)、[`investigation-e2.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0715-ff1-002/investigation-e2.md) を `rg --files workspace/management/runs` で列挙 |
 | fixed→初バンドのscoped commits | 38 | `4f57714`〜`68fdaf0`からdata/B系の契約・実装・調査・UAT・バンドcommitを対象パスと台帳で選び、full SHAで重複排除 |
 | B-0〜B-3の全ライフサイクルcommit | 42 | 上記38に、fixed直前のB-1 schema/doc 2件（`bb510b7`、`62a3320`）と、バンド後のB-3 gate/admission 2件（`2c2d154`、`8930784`）を加算。B-4清算commitは含めない |
 | 観測キャンペーン | 9 set | 正式data UAT #1〜#7の7 setに、無効計測 `uat-test0714-m4-002` / `m4-004` の2 setを加えた「7 set + α」 |
-| 観測run | 48 | [`band_summary_data.md`](../../workspace/management/runs/band_summary_data.md) の走査行数。正式分母38、操作上のmodel-ID誤り5とpreflight未達・未完了5の計10は理由付き分母外 |
+| 観測run | 48 | [`band_summary_data.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/band_summary_data.md) の走査行数。正式分母38、操作上のmodel-ID誤り5とpreflight未達・未完了5の計10は理由付き分母外 |
 | full | 2/38 | E1〜E4とdata-assuranceの実在を集計器が横断確認。evidence欠口を持つfalse-fullは0 |
 
 38 commitは、`git show -s --format='%H %s'` で各対象SHAの存在とsubjectを
@@ -421,9 +421,9 @@ settlement `fcb9ac8`の次から族別band生成`207dd33`までである。
 |---|---:|---|
 | B-2kタスク | 2 | DATA-13 goal参照入力優先（`271deeb`）とDATA-7bクォート考慮lint（`2028eb4`） |
 | 一次資料調査 | 0 | 独立したinvestigation task / reportは追加せず、UAT #8一次資料を直接fixture化 |
-| UAT | 2 set / 12 run | [`uat-test0716-data-008`](../../workspace/management/runs/uat-test0716-data-008/uat-report.md) と [`uat-test0716-data-009`](../../workspace/management/runs/uat-test0716-data-009/uat-report.md)、各6 run・再試行なし |
+| UAT | 2 set / 12 run | [`uat-test0716-data-008`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0716-data-008/uat-report.md) と [`uat-test0716-data-009`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/uat-test0716-data-009/uat-report.md)、各6 run・再試行なし |
 | 追加commit | 5 | `git rev-list --count fcb9ac8..207dd33`。UAT #8（`46d9e34`）、B-2k 2件、UAT #9（`c4d5727`）、族別band生成（`207dd33`）。本封緘docs commitは自己参照を避けて境界外 |
-| 族別分布 | aggregation 2/38、timeseries 0/12 | Window Bはaggregation 2/6、timeseries 0/6。機械生成原表は[`band_summary_data.md`](../../workspace/management/runs/band_summary_data.md) |
+| 族別分布 | aggregation 2/38、timeseries 0/12 | Window Bはaggregation 2/6、timeseries 0/6。機械生成原表は[`band_summary_data.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/band_summary_data.md) |
 
 ## Phase B seal (2026-07-16)
 
@@ -500,7 +500,7 @@ UAT #8で観測したDATA-13 / DATA-7bの機械偽陽性は、B-2k後のUAT #9�
 | FIX-2 / FIX-3 | `e24f542` / `e0f3f67` | 契約由来R誘導とF1診断のPhase 2配線 |
 | FIX-4a / FIX-4b | `63532c6` / `b99b624` | 診断注入を変更stepへ限定し、predicate failureをroute-bound修復targetへ接続 |
 | live計測 | `8754592` / `61ab3f5` / `0fedc86` / `2f45863` | `uat-test0717-fix-001`〜`004`、4 set・24 run・各run再試行なし。raw 24、FIX-1前の環境留保2本を除く宣言分母22 |
-| intent軸集計・band宣言 | `e4aee4a` / `c9d5ae1` | intent列、fix 2族、F1〜F3 false-full abortを機械化し、[`band_summary_fix.md`](../../workspace/management/runs/band_summary_fix.md)を生成。既存nextjs/data bandはbyte不変 |
+| intent軸集計・band宣言 | `e4aee4a` / `c9d5ae1` | intent列、fix 2族、F1〜F3 false-full abortを機械化し、[`band_summary_fix.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/band_summary_fix.md)を生成。既存nextjs/data bandはbyte不変 |
 
 初fullは2026-07-17の`uat-test0717-fix-001` / `fix1_compile_gemma31_001`。
 F1 `npm run build` failure@epoch 1から、同一lineageのF2 success@epoch 2、
@@ -1668,7 +1668,7 @@ campaign全体は13ファイルで、内訳はセル1、実測fixture/test 2、�
 cardinality、guidance、profile-bound check、evidence targetの追加専用範囲を広げない。
 先にscaffoldを外部draft v1へ追従させる。工数・読んだ資料・全コマンドと初回doctorの
 環境失敗は
-[`20260820-bp1-one-cell/report.md`](../../workspace/management/runs/20260820-bp1-one-cell/report.md)
+[`20260820-bp1-one-cell/report.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/20260820-bp1-one-cell/report.md)
 を正本とする。
 
 ## GUI-370 — Trial の4ページ分離（Issue #370、2026-08-25）

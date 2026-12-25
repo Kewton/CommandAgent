@@ -42,7 +42,7 @@ test-eval:
 # Validate the Codex harness with the commands and pinned tools used in CI.
 test-harness:
     python3 scripts/validate_codex_skills.py --tracked-only
-    ruff check --isolated --select E4,E7,E9,F,I --ignore E402 scripts/codex_orchestrate.py scripts/validate_codex_skills.py tests/test_codex_orchestrate.py workspace/management/scripts
+    ruff check --isolated --select E4,E7,E9,F,I --ignore E402 scripts/codex_orchestrate.py scripts/validate_codex_skills.py tests/test_codex_orchestrate.py scripts/management
     python3 -m pytest tests/test_codex_orchestrate.py -q
 
 # Run ShellCheck over repository shell scripts, matching CI.

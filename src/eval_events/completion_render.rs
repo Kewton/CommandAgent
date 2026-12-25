@@ -28,6 +28,7 @@ pub(super) fn render(
     }
     push_status_fields(&mut lines, projection, &stop_reason);
     push_profile_assurance(&mut lines, projection);
+    super::completion_render_declared::push_declared_verify(&mut lines, projection);
     push_unverified(&mut lines, projection);
     push_probe_notices(&mut lines, projection);
     push_plan_and_recovery(&mut lines, projection);

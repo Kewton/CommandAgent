@@ -7,28 +7,115 @@
 [![CI](https://github.com/Kewton/CommandAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/Kewton/CommandAgent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/license/mit)
 
-**最小ループまたは構造化されたプランで、ゴールを検証済みのコードへ変える
-ローカルファーストなコーディングエージェントです。**
+**ローカルまたはプライベートな推論と自動パイプラインのための、検証可能で
+サンドボックス化され、予算上限付きのコーディングエージェントランタイムです。**
 
 CommandAgent は信頼できるローカルワークスペース内で動作し、モデル
 プロバイダーとして Ollama、LM Studio、汎用の OpenAI 互換サーバー（OpenRouter の
-routing を含む）、Gemini、OpenAI、Anthropic を利用しながら、実装を検証に結び付けます。1つのプロンプトから始めることも、再利用できる YAML プランを
-生成することも、UltraPlan で大きなゴールをフェーズに分割して途中の失敗を
-修復することもできます。
+routing を含む）、CommandInfer、Gemini、OpenAI、Anthropic を利用しながら、
+最小ループまたは構造化されたプランでゴールをコードへ変えます。1 つの
+プロンプトから始めることも、再利用できる YAML プランを生成することも、
+UltraPlan で大きなゴールをフェーズに分割して途中の失敗を修復することも
+できます。保証は実装されている範囲でのみ適用されます。
+
+- **検証可能** — Run は実際に確かめた範囲を検証ステータス（Verification Status、
+  `assurance`）として判定とは別に報告します。Run は `reduced` や `static` で
+  終わることもあり、失敗することもあります。プロセスの終了コード `0` だけでは
+  判定も検証ステータスも上がりません。証拠が欠けている場合や失敗した場合は
+  失敗または未検証として報告され、検証済みの成功として扱われることはありません。
+- **サンドボックス化** — OS サンドボックスのバックエンドが利用でき、実際に
+  適用される場合に限ります: macOS は Seatbelt（`sandbox-exec`）、Linux は
+  Landlock（kernel 5.13 以降）。バックエンドは実行開始時に判定され、Landlock の
+  ABI1（kernel 5.13）未満、入れ子のサンドボックスで Seatbelt が使えない場合、
+  Windows では `unavailable` と報告します。`commandagent --doctor` で確認
+  できます。バックエンドごとの制約は [SECURITY.md](SECURITY.md) を参照して
+  ください。
+- **予算上限付き** — 運用者が費用上限（Spend Cap、`run budget`）を宣言した
+  場合です。基準はプロバイダーが請求した金額（v1）または宣言した tariff（v2）
+  です。既定では上限は適用されず、Run は運用者の宣言を選択するだけです。
+  [run budget ガイド](docs/guide/ja/profile-tools.md)を参照してください。
+
+## いつ使うか（When to use CommandAgent）
+
+- **向いている用途: 自動パイプラインと CI／ヘッドレス実行。** 直接コマンドに
+  `--summary-json` を付けると、機械可読な `verdict`、`assurance`、停止理由、
+  evidence のパスと定義済みの終了コードが得られます。
+  [ヘッドレス実行](docs/user/headless.md)を参照してください。
+- **向いている用途: ローカルまたはプライベートな GPU 推論。** Ollama、
+  LM Studio、CommandInfer（preset で `provider = "commandinfer"` と宣言）を
+  手元のハードウェアで動かせます。
+  [プロバイダガイド](docs/guide/ja/providers.md)を参照してください。
+- **向いている用途: 監査と統制のあるワークフロー。** 実行前承認（Pre-flight
+  Approval、Gate 1）、管理ポリシー（Admin Policy）の境界（管理ポリシー
+  ディレクトリ、費用上限、固定カスタムツール）、証拠に裏付けられた検証
+  ステータスにより、何が承認され何が実際に検証されたかを運用者側に記録
+  できます。[SECURITY.md](SECURITY.md) と
+  [用語の対応表](docs/README.md#terminology-crosswalk)を参照してください。
+- **置き換えを目指さないもの: 自由形式の対話的なチャットコーディング。**
+  開かれた会話型のコーディング支援が欲しい場合は、実行前承認と証拠を中心に
+  作られたランタイムより、対話型のコーディング CLI のほうが適しています。
+- **すべてのプラットフォームで使えるわけではありません。** Windows
+  ネイティブのビルドはありません。対応する OS サンドボックスのバックエンドを
+  適用できない環境では `unavailable` と報告します
+  （[サポート対象プラットフォーム](#サポート対象プラットフォーム)を参照）。
+
+## 60 秒でわかる流れ
+
+1. **実行前に固定される承認。** ローカルで REPL を起動し、平文で依頼を入力し、
+   Gate 1 カードを読んで、表示された正確なハッシュで確認します。
+
+   ```bash
+   commandagent --provider ollama --model "<your-model>"
+   ```
+
+   ```text
+   commandagent> Create a CLI --pattern filter command
+   commandagent> /confirm sha256:<card-hash>
+   ```
+
+   `/confirm` の前に Run は始まりません。カードは依頼、書き込み範囲、モデル、
+   必須チェックを固定します。同じ流れは
+   [CLI 入門](docs/user/getting-started-cli.md)で順に説明しています。
+2. **OS サンドボックスと準備状態。** ファイルを変更する Run の前に
+   `commandagent --doctor` でサンドボックスのバックエンドとプロバイダー
+   到達性を確認します。macOS は Seatbelt、Linux は Landlock（kernel 5.13 以降）、
+   バックエンドを適用できない環境では `unavailable` です。
+   [SECURITY.md](SECURITY.md)を参照してください。
+3. **運用者側の上限。** operator root の下に費用上限（`run budget`、v1 は
+   プロバイダー請求額、v2 は宣言した tariff）を宣言します。Run はその宣言を
+   選択するだけです。
+   [run budget ガイド](docs/guide/ja/profile-tools.md)を参照してください。
+4. **検証の判定と機械可読な出力。** ヘッドレス実行は終了コード `0` で終わっても、
+   実際に確かめた範囲と受入が確認されたかを結果に報告します。
+
+   ```bash
+   commandagent --yes --no-footer --summary-json \
+     --profile nextjs --ultra-plan-run "Create the app"
+   ```
+
+   最後の JSON 行と終了コードは[ヘッドレス実行](docs/user/headless.md)のとおりに
+   読みます。`verdict` と `assurance` は別に報告され、プロセスの成功だけで受入が
+   上がることはありません。最終的な受入が確認されていない Run は成功ではなく
+   未検証（unverified）として報告されます。
 
 ## 主要な用語
 
-| 用語 | 1 行の意味 |
-| --- | --- |
-| **Gate 1** | 実行前の確認カード。依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。 |
-| **Profile** | そのタスク種別のガイダンスと、最低限必要なチェックの集合（`generic`、`nextjs`、`python-cli`、`data`）。 |
-| **Pack** | 正確な版とハッシュで固定され、Gate 1 の確認内容に凍結される検証知識。 |
-| **Trial** | 管理 GUI が Gate 1 の正確な確認の後に委譲する `commandagent` の実行 1 本。 |
+CommandAgent は 4 つの標準的な概念で整理されています。**Run** は
+`commandagent` の実行 1 回で、結果は実際に確かめた範囲を報告します。
 
-CLI の Gate 1 確認カードは既定で日本語で表示され、`--lang en`、トップレベルの
-`lang = "en"`、または `LANG=en_US.UTF-8` で英語になります。`--lang ja`、
-`LC_ALL=C`、未設定のロケールでは従来どおり日本語のラベルです。管理 GUI の
-ラベルは現在も日本語で表示されます。カードの構成は毎回同じなので、
+| 概念 | 1 行の意味 |
+| --- | --- |
+| **承認（Approval）** | REPL と GUI では、実行前承認（Pre-flight Approval、Gate 1 確認カード）が依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで Run は始まりません。`--prompt` などの直接コマンドはこのカードなしで実行されます。 |
+| **スタックテンプレート（Stack Template）** | スタックプリセット（Stack Preset、`profile`）がタスク種別（`generic`、`nextjs`、`python-cli`、`data`）のガイダンスと最低限のチェックを供給し、任意の固定ルールパック（Pinned Rule Pack、`pack`）が版とハッシュで固定された検証知識を追加します。 |
+| **検証ステータス（Verification Status）** | Run が実際に獲得した、証拠に裏付けられた水準（`assurance`。例: `static`、`partial`、`full`）。最終判定とは別に報告されます。 |
+| **管理ポリシー（Admin Policy）** | Run に対する任意の運用者所有の境界: 管理ポリシーディレクトリ（Admin Policy Directory、`operator root`）、費用上限（Spend Cap、`run budget`）、固定カスタムツール（Pinned Custom Tools、`profile tools`）。 |
+
+CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードは既定で英語で表示され、
+`ja*` ロケール（`LANG=ja_JP.UTF-8`）、`--lang ja`、またはトップレベルの
+`lang = "ja"` で日本語になります。`--lang en` とトップレベルの `lang = "en"` は
+`ja*` ロケールを上書きします。管理 GUI は同じ Run を `/try/` から委譲し、ラベルは
+現在も日本語（委譲された Run は `トライアル`）で表示されます。カードの構成は毎回
+同じなので、
 [訳の表](docs/guide/ja/tutorial.md#依頼を入力して-gate-1-カードを読む)
 が日本語の各ラベルとその意味を対応付けます。
 
@@ -46,7 +133,7 @@ CLI の Gate 1 確認カードは既定で日本語で表示され、`--lang en`
   <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、Gate 1 確認カード、/confirm、phase 分割された実行" width="900">
 </p>
 
-**GUI — 管理 GUI から Trial を 1 本委譲する**
+**GUI — 管理 GUI から Run を 1 本委譲する**
 
 <p align="center">
   <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、結果" width="900">
@@ -54,7 +141,7 @@ CLI の Gate 1 確認カードは既定で日本語で表示され、`--lang en`
 
 GUI の **概要** は製品のランディングページです。**Goal → 実行前確認 →
 計画・実装 → 検証・修復 → 検証済み結果または正直な失敗**の流れを示し、
-local-first、Gate 1、限定された書き込み、evidence、
+local-first、実行前承認（Pre-flight Approval、Gate 1）、限定された書き込み、evidence、
 [4 つの拡張レイヤー](docs/guide/ja/extensions.md)を説明してから、実データの
 準備状態と active session を表示します。`/try/` で開始し、`/try/status/` で
 実行中を確認し、`/try/history/` で履歴を探し、`/try/history/detail/` で終端
@@ -144,16 +231,16 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 1. [CLI 入門](docs/user/getting-started-cli.md) — provider、config、doctor と
    プロバイダ到達性チェック、最初の Gate 1 確認
 2. [詳細チュートリアル](docs/guide/ja/tutorial.md) — 実際の画面で追う 20 分の
-   ウォークスルー: 最初の REPL 依頼から Gate 1〜4、GUI Trial 1 本
+   ウォークスルー: 最初の REPL 依頼から Gate 1〜4、GUI Run 1 本
 3. [CLI リファレンス](docs/guide/ja/cli-reference.md) — 全公開フラグ、既定値、
    排他関係
 
 ほかの入口:
 
 - [GUI 入門](docs/user/getting-started-gui.md) — セットアップ状態、サンプル
-  Trial、Gate 1、分離された実行状況・履歴・結果ページ、コピー可能な作業
-  ディレクトリ（既定ではセッションごとに分離され、`--execution-root` 配下で
-  既存の相対ディレクトリを選ぶことも可能）
+  Run、実行前承認（Pre-flight Approval、Gate 1）、分離された実行状況・履歴・
+  結果ページ、コピー可能な作業ディレクトリ（既定ではセッションごとに分離され、
+  `--execution-root` 配下で既存の相対ディレクトリを選ぶことも可能）
 - [拡張](docs/guide/ja/extensions.md) — 4 レイヤー、pack/profile の供給、
   境界付き draft profile 登録、assurance 境界、非公開拡張からレビューまで。
   [供給ライフサイクル詳細](docs/user/gui-extensions.md)
@@ -324,8 +411,9 @@ commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 
-REPL では、実行は必ず Gate 1 を通ります。依頼をスラッシュなしの平文で入力し、
-Gate 1 カードを確認して、表示された hash とともに `/confirm <hash>` を入力します。
+REPL では、Run は必ず実行前承認（Pre-flight Approval、Gate 1）を通ります。依頼を
+スラッシュなしの平文で入力し、Gate 1 カードを確認して、表示された hash とともに
+`/confirm <hash>` を入力します。
 次のコマンドは REPL でそのまま動作し、状態の確認や TUI の操作を行うものです。
 
 | コマンド | 用途 |

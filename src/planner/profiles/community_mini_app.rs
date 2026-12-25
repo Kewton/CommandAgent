@@ -365,12 +365,9 @@ const ROOT_FIELDS: &[&str] = &[
 ];
 const ENTITY_FIELD_TYPES: &[&str] = &["number", "string", "boolean", "list"];
 const ENTITY_ENTRY_FIELDS: &[&str] = &["name", "fields"];
-const PINNED_SCHEMA_FIXTURE: &str = include_str!(
-    "../../../workspace/management/bench/community/synthetic-community/schema/app-spec.schema.yaml"
-);
-const PINNED_CHAINED_SPEC_FIXTURE: &str = include_str!(
-    "../../../workspace/management/bench/community/appspec-schema/positive/computed-chain/app.spec.yaml"
-);
+const PINNED_SCHEMA_FIXTURE: &str = include_str!("community_mini_app/assets/app-spec.schema.yaml");
+const PINNED_CHAINED_SPEC_FIXTURE: &str =
+    include_str!("community_mini_app/assets/computed-chain-app.spec.yaml");
 const FORBIDDEN_API_MARKERS: &[&str] =
     &["process.env", "eval(", "child_process", "fetch(", "import("];
 
@@ -908,14 +905,14 @@ mod tests {
     #[test]
     fn minimal_spec_example_matches_pinned_schema_fixture() {
         let example: Value = serde_yaml::from_str(MINIMAL_SPEC_EXAMPLE).unwrap();
-        let schema: Value =
-            serde_yaml::from_str(
-                &std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-                    "workspace/management/bench/community/synthetic-community/schema/app-spec.schema.yaml",
-                ))
-                .unwrap(),
+        let schema: Value = serde_yaml::from_str(
+            &std::fs::read_to_string(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/planner/profiles/community_mini_app/assets/app-spec.schema.yaml"),
             )
-            .unwrap();
+            .unwrap(),
+        )
+        .unwrap();
         assert!(example.get("schema_version").is_none());
         assert!(example.get("fields").is_none());
         assert_eq!(
@@ -982,14 +979,14 @@ mod tests {
         assert!(guidance().contains(&chained_computed_guidance()));
 
         let self_cycle = include_str!(
-            "../../../workspace/management/bench/community/appspec-schema/negative/computed-self-cycle/app.spec.yaml"
+            "../../../scripts/management/bench/community/appspec-schema/negative/computed-self-cycle/app.spec.yaml"
         );
         assert_eq!(
             verify_fixture(self_cycle),
             Err("community_computed_cycle:expense.selfAmount".to_string())
         );
         let mutual_cycle = include_str!(
-            "../../../workspace/management/bench/community/appspec-schema/negative/computed-mutual-cycle/app.spec.yaml"
+            "../../../scripts/management/bench/community/appspec-schema/negative/computed-mutual-cycle/app.spec.yaml"
         );
         assert_eq!(
             verify_fixture(mutual_cycle),
@@ -1066,7 +1063,7 @@ mod tests {
 
     fn copy_l3_fixture(root: &Path) {
         let sealed_l3_base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("workspace/management/bench/community/synthetic-community");
+            .join("scripts/management/bench/community/synthetic-community");
         for relative in [
             "app.spec.yaml",
             "core.sha256sums",
@@ -1184,7 +1181,7 @@ mod tests {
     #[test]
     fn l3_app_zone_keeps_build_and_smoke_mandatory() {
         let sealed_l3_base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("workspace/management/bench/community/synthetic-community");
+            .join("scripts/management/bench/community/synthetic-community");
         assert_eq!(
             artifact_level(&sealed_l3_base),
             ArtifactLevel::L3OrL4AppZone,
@@ -1212,8 +1209,7 @@ mod tests {
         write_valid_promotion(root.path());
         let rust = CommunityMiniAppProfile.verify_s_z(root.path());
         assert!(rust.is_pass(), "Rust verifier failed: {rust:?}");
-        let scripts =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("workspace/management/scripts");
+        let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/management");
         let output = Command::new("python3")
             .env("PYTHONPATH", &scripts)
             .args([

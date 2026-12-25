@@ -5,9 +5,9 @@
 ```bash
 git clone https://github.com/Kewton/CommandAgent.git
 cd CommandAgent
-python3 workspace/management/scripts/acceptance_sheet.py --run workspace/management/runs/uat-test0715-ff1-002/artifacts/data4_gemma31_none_002 --out workspace/management/runs/c1-acceptance-sheets/full/acceptance-sheet.md
-python3 workspace/management/scripts/acceptance_sheet.py --run workspace/management/runs/uat-test0722-circle-elev-007/run1 --out workspace/management/runs/c1-acceptance-sheets/failed/acceptance-sheet.md
-python3 workspace/management/scripts/acceptance_sheet.py --run workspace/management/runs/uat-test0722-circle-elev-008/run1 --out workspace/management/runs/c1-acceptance-sheets/circle/acceptance-sheet.md
+python3 scripts/management/acceptance_sheet.py --run workspace/management/runs/uat-test0715-ff1-002/artifacts/data4_gemma31_none_002 --out workspace/management/runs/c1-acceptance-sheets/full/acceptance-sheet.md
+python3 scripts/management/acceptance_sheet.py --run workspace/management/runs/uat-test0722-circle-elev-007/run1 --out workspace/management/runs/c1-acceptance-sheets/failed/acceptance-sheet.md
+python3 scripts/management/acceptance_sheet.py --run workspace/management/runs/uat-test0722-circle-elev-008/run1 --out workspace/management/runs/c1-acceptance-sheets/circle/acceptance-sheet.md
 ```
 
 ## 開く順序

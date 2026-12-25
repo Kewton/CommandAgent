@@ -51,7 +51,7 @@
     "tests/corpus/apps/issue459-create-recovery-integration/overlays/ui-only/src/app/page.tsx": "4b959c09224919f41ff0aaf40ca02343a87c9be3fb9ba3d367118f3a304732dc",
     "tests/corpus/apps/issue459-create-recovery-integration/replay-cases.json": "3d5e38382ffecb551c2da00be167e26291da4c8ec4085c9e6fd40860699602b9",
     "tests/corpus/apps/issue459-create-recovery-integration/replies.json": "d7fce69de877628b26f721c1b0aced3bb0bf0a25d123b83e5429e4e5580c7d62",
-    "tests/issue459_recovery.rs": "971b4f0d9df514a041dabad761ede54856437a9597866314026261cd359a383f",
+    "tests/issue459_recovery.rs": "57b202a614738323ab1bde40e8ac23f885efe68a0186f2619baab926c04abefe",
     "tests/support/issue459_replay.rs": "bbe59fde550410a5deac01cc8d842be2f1c7d483ec87312089310b7983a62010"
   }
 }

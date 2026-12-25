@@ -1,8 +1,8 @@
 pub(crate) mod cli;
 pub(crate) mod data;
+mod declared;
 pub(crate) mod ingest;
 mod intent;
-
 use crate::config::Config;
 use crate::eval_events::{
     CompletionProjection, CompletionSnapshot, GENERIC_REDUCED_ASSURANCE_REASON,
@@ -24,7 +24,7 @@ pub(crate) fn apply_config_completion_metadata(config: &Config, snapshot: &mut C
     if snapshot.prompt_layout.trim().is_empty() {
         snapshot.prompt_layout = config.prompt_layout.as_str().to_string();
     }
-    intent::apply_snapshot(config, snapshot);
+    declared::apply_snapshot(config, snapshot);
 }
 
 pub(crate) fn apply_generic_snapshot(snapshot: &mut CompletionSnapshot) {
@@ -45,7 +45,7 @@ pub(crate) fn apply_config_completion_projection(
     config: &Config,
     projection: &mut CompletionProjection,
 ) {
-    intent::apply_terminal_projection(config, projection);
+    declared::apply_terminal_projection(config, projection);
     let (level, reason) = (
         &mut projection.assurance_level,
         &mut projection.assurance_reason,

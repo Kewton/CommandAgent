@@ -1703,7 +1703,11 @@ fn run_classifier_script(
     classified: mpsc::Receiver<()>,
 ) -> std::io::Result<std::process::Output> {
     let mut command = script_command(&queue_command_line(bin, cwd, state_dir, host));
-    command.env("COMMANDAGENT_NO_MARKDOWN", "1");
+    command
+        .env("COMMANDAGENT_NO_MARKDOWN", "1")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env("LANG", "ja_JP.UTF-8");
     let mut session = PtySession::spawn(command)?;
     session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
     let mark = session.mark();

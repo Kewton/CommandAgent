@@ -19,11 +19,12 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | フィールド | 実装されている順序 |
 | --- | --- |
 | `prompt_layout`、`plan_preset` | CLI > preset > トップレベルキー > 計算値／組み込み既定値 |
-| `lang` | CLI `--lang` > トップレベルキー > `LC_ALL`／`LANG`（`en*` -> `en`、`ja*` -> `ja`、それ以外は `ja`） |
+| `lang` | CLI `--lang` > トップレベルキー > `LC_ALL`／`LC_MESSAGES`／`LANG`（`ja*` -> `ja`、それ以外は `en`） |
 | `narration` | `--quiet` > preset > トップレベルキー > `normal` |
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
 | `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
+| `cold_start_timeout_secs` | preset 専用。既定は無効、宣言された CommandInfer は `120` で自動有効、`--chat-retries 0` で無効 |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` 秒 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`。`ollama` の役割でのみ使用 |
@@ -91,7 +92,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 ## Preset
 
 `--preset <name>` で preset を選択します。`--preset` を省略したときは、トップレベルの
-`default_preset` が preset を選びます。preset セクションでは、現在の 29 キーすべてを
+`default_preset` が preset を選びます。preset セクションでは、現在の 30 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -112,6 +113,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
+| `cold_start_timeout_secs` | 正の 64 bit 整数。オンデマンドの `openai-compatible` / CommandInfer endpoint で cold start を待つ上限秒数。CLI flag は無し。`--chat-retries 0` で cold-start 待機も無効 | 未設定：無効（宣言された CommandInfer は `120`） |
 | `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
 | `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |
@@ -125,6 +127,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `openrouter_provider` | `only`・`order`（provider slug の配列）と `allow_fallbacks`（boolean）だけを持つ 1 行の inline table。`openai-compatible` の役割が `provider` object として送る。例：`api = "chat_completions"` と `{ only = ["open-inference/fp4"], allow_fallbacks = false }`。`{}` は継承した table を解除（[プロバイダ](providers.md) を参照） | routing なし |
 | `classifier_disable_thinking` | `true` または `false`。`true` のとき、generic `openai-compatible` の Classifier 役割が Chat Completions の本文に `"chat_template_kwargs": {"enable_thinking": false}` を付け、`reasoning_effort` を送らない。思考ありモデルが 64 トークンの classifier 上限内で答えられる。少なくとも 1 つの `openai-compatible` 役割を要求し、`Executor`／`Planner`、LM Studio、OpenAI、Ollama、Gemini、Responses API には送らない | `false` |
 | `compatible_reasoning_replay` | `true` または `false`。`true` のとき、generic `openai-compatible` の役割が provider 自身の reasoning ブロックを後のリクエストで再送する（非ストリーミングと `stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求する。空でない `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` はこの値より優先される | `false` |
+| `verify_commands` | 引用符付きの 1 コマンド、または引用符付きコマンドの配列。合格は指定コマンドが最終ツリーで通ったことだけを示し、そのコマンドの強さを保証しない。この版では合格しても `reduced`（または `static`）で、`full` にはならない | 宣言なし |
 
 `extends` は単一継承です。子が定義したフィールドを優先し、不足フィールドを親から継承します。
 親も 1 個の親を継承できますが、親が見つからない場合や `a -> b -> a` のような循環はエラーです。
@@ -239,7 +242,7 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 29 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 30 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
 
 ### 分類器の思考を無効化する
 
@@ -293,7 +296,7 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 | `stream` | `"on"` または `"off"` | `--stream` |
 | `prompt_layout` | `"stable"` または `"legacy"` | `--prompt-layout` |
 | `plan_preset` | `"none"` または `"profile"` | `--plan-preset` |
-| `lang` | `"en"` または `"ja"`。CLI Gate 1 確認カードの言語を選びます（未設定・`C`・`POSIX` は既定 `ja`） | `--lang` |
+| `lang` | `"en"` または `"ja"`。CLI Gate 1 確認カードの言語を選びます（既定 `en`、`ja*` ロケールでは `ja`） | `--lang` |
 | `request_pattern` | `"off"` または `"jev"`。jev は direct の `--prompt` の依頼を判定して案内を足します | `--request-pattern` |
 | `request_pattern_threshold` | `0` から `1` の数（既定 `0.8`）。jev の確信度がこれ未満なら案内を足しません | なし |
 | `request_pattern_endpoint` | userinfo を含まない `http` または `https` の URL（既定 `https://api.typesafe.ai/v1/systemone`） | なし |

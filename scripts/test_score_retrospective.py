@@ -122,7 +122,8 @@ class ScoreRetrospectiveTests(unittest.TestCase):
         self.assertFalse(output["guards"]["historical_files_mutated"])
 
     def test_committed_luna_008_sample_matches_dry_run(self) -> None:
-        summary_path = REPOSITORY_ROOT / (
+        fixture_root = REPOSITORY_ROOT / "tests/fixtures/score-retrospective"
+        summary_path = fixture_root / (
             "workspace/management/runs/uat-test0801-cli-luna-008/"
             "evidence/campaign-summary.json"
         )
@@ -132,13 +133,21 @@ class ScoreRetrospectiveTests(unittest.TestCase):
 
         document = score_retrospective.load_campaign_summary(summary_path)
         plan = score_retrospective.build_plan(
-            summary_path, document, cwd=REPOSITORY_ROOT
+            summary_path, document, cwd=fixture_root
         )
         sample = json.loads(sample_path.read_text(encoding="utf-8"))
 
         self.assertEqual(plan, sample)
 
     def test_repository_scan_covers_all_run_level_band_rows(self) -> None:
+        runs_root = REPOSITORY_ROOT / "workspace" / "management" / "runs"
+        if not runs_root.is_dir():
+            reason = (
+                "archive records are absent; this test verifies the archive "
+                "and moves with it in Phase 3"
+            )
+            print(reason)
+            self.skipTest(reason)
         module = score_retrospective.load_band_module()
         finals, checkpoints = score_retrospective.scan_profiles(module)
 

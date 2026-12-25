@@ -35,7 +35,7 @@ The management wrapper exposes the same conformance report for repository
 automation:
 
 ```bash
-python3 workspace/management/scripts/pack_conformance.py \
+python3 scripts/management/pack_conformance.py \
   --pack packs/builtin/ingest-create/1.0.0
 ```
 

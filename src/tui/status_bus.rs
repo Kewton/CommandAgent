@@ -60,6 +60,13 @@ pub struct RepairStatus {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdStartStatus {
+    pub attempt: usize,
+    pub waited_secs: u64,
+    pub ceiling_secs: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeTimeTotals {
     pub provider_secs: u64,
@@ -80,6 +87,7 @@ pub struct RuntimeStatus {
     pub provider: Option<ProviderTurnStatus>,
     pub command: Option<CommandStatus>,
     pub repair: Option<RepairStatus>,
+    pub cold_start: Option<ColdStartStatus>,
     pub stage: Option<String>,
     pub last_event: Option<String>,
     pub interrupt_requested: bool,
@@ -127,6 +135,12 @@ pub enum StatusEvent {
     Stage {
         label: String,
     },
+    ProviderColdStart {
+        attempt: usize,
+        waited_secs: u64,
+        ceiling_secs: u64,
+    },
+    ProviderColdStartEnded,
     LastEvent {
         label: String,
     },
@@ -260,6 +274,8 @@ fn apply_event(status: &mut RuntimeStatus, event: StatusEvent) {
             started_at,
         } => {
             status.command = None;
+            status.cold_start = None;
+            clear_cold_start_stage(status);
             status.provider = Some(ProviderTurnStatus {
                 scope,
                 deadline_secs,
@@ -268,6 +284,8 @@ fn apply_event(status: &mut RuntimeStatus, event: StatusEvent) {
         }
         StatusEvent::ProviderFinished { duration_secs } => {
             status.provider = None;
+            status.cold_start = None;
+            clear_cold_start_stage(status);
             status.time_totals.provider_secs = status
                 .time_totals
                 .provider_secs
@@ -303,6 +321,24 @@ fn apply_event(status: &mut RuntimeStatus, event: StatusEvent) {
         }
         StatusEvent::Stage { label } => {
             status.stage = Some(label);
+        }
+        StatusEvent::ProviderColdStart {
+            attempt,
+            waited_secs,
+            ceiling_secs,
+        } => {
+            status.cold_start = Some(ColdStartStatus {
+                attempt,
+                waited_secs,
+                ceiling_secs,
+            });
+            status.stage = Some(format!(
+                "waiting for provider cold start (attempt {attempt}, {waited_secs}/{ceiling_secs}s)"
+            ));
+        }
+        StatusEvent::ProviderColdStartEnded => {
+            status.cold_start = None;
+            clear_cold_start_stage(status);
         }
         StatusEvent::LastEvent { label } => {
             status.last_event = Some(label);
@@ -466,6 +502,14 @@ pub fn publish_eval_projection(event: &Value) -> bool {
         | "planner_quality_retry_exhausted"
         | "ultra_plan_generation_retry" => publish_stage("planning quality retry"),
         "provider_turn_timeout_recovered" => publish_stage("provider timeout recovered"),
+        "provider_cold_start_wait" => publish_cold_start_event(event),
+        "provider_cold_start_exhausted"
+        | "provider_cold_start_permanent_failure"
+        | "provider_request"
+        | "provider_response"
+        | "provider_error"
+        | "provider_parse_error"
+        | "provider_turn_aborted_by_user" => publish_global(StatusEvent::ProviderColdStartEnded),
         "tool_args_path_normalized"
         | "tool_args_path_salvaged"
         | "verify_command_substituted"
@@ -516,6 +560,30 @@ fn publish_repair_event(event: &Value, default_kind: &str) -> bool {
 fn publish_stage(label: &str) -> bool {
     publish_global(StatusEvent::Stage {
         label: label.to_string(),
+    })
+}
+
+fn clear_cold_start_stage(status: &mut RuntimeStatus) {
+    if status
+        .stage
+        .as_deref()
+        .is_some_and(|stage| stage.starts_with("waiting for provider cold start"))
+    {
+        status.stage = None;
+    }
+}
+
+fn publish_cold_start_event(event: &Value) -> bool {
+    publish_global(StatusEvent::ProviderColdStart {
+        attempt: event.get("attempt").and_then(Value::as_u64).unwrap_or(1) as usize,
+        waited_secs: event
+            .get("waited_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        ceiling_secs: event
+            .get("ceiling_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
 }
 

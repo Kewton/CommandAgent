@@ -544,7 +544,9 @@ fn verify_step_with_setup_observed_with_options(
                         command.to_string(),
                         "expected command to fail but it passed",
                     );
-                } else if command.contains("npm") && output.contains("0 tests") {
+                } else if command.contains("npm")
+                    && crate::minimal_loop::declared_verify::contains_zero_tests(&output)
+                {
                     report.push_command_failure(command.to_string(), "Node 0 tests rejected");
                 }
             }

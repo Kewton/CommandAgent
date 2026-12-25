@@ -24,7 +24,7 @@ before parsing finishes or in the resolved configuration after parsing; see
 [Conflicts and combinations](#conflicts-and-combinations).
 
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
-72 application flags below. The hidden `--completion-contract-json <PATH>` is an
+73 application flags below. The hidden `--completion-contract-json <PATH>` is an
 internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
@@ -53,9 +53,9 @@ public set.
 | --- | --- | --- | --- | --- |
 | `--init` | none | off | Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files. | [Config template](#config-template) |
 | `--doctor` | none | off | Diagnose configuration files, provider readiness, interaction probes, and the local environment. Depending on the configured provider, reachability checks connect to that host (for example OpenAI /v1/models or Responses, Ollama, or LM Studio); a check is skipped when its API key is absent. | [Slash `/doctor`](slash-commands.md#command-reference) |
-| `--prompt` | `<PROMPT>` | none | Run one minimal-loop prompt instead of entering the TUI. | [Examples](#examples) |
+| `--prompt` | `<PROMPT>` | none | Execute one minimal-loop Run with this prompt instead of entering the TUI. | [Examples](#examples) |
 | `--extensions` | none | off | Inspect profiles, overlays, packs, usability reasons, and the latest journal record under the extension root. | [Conflicts](#conflicts-and-combinations) |
-| `--packs` | none | off | List compatible admitted packs and conformant packs found under `--extension-root`, including each source. Requires `--profile` and `--intent`. | [Conflicts](#conflicts-and-combinations) |
+| `--packs` | none | off | List compatible admitted Pinned Rule Packs and conformant packs found under `--extension-root`, including each source. Requires `--profile` and `--intent`. | [Conflicts](#conflicts-and-combinations) |
 | `--pack-verify` | `<DIR>` | none | Run strict conformance for one pack directory and print the same JSON report as `pack_conformance`. | [Conflicts](#conflicts-and-combinations) |
 | `--pack-pin` | `<DIR>` | none | Create `pack.sha256` after green conformance, keep an identical pin unchanged, and reject a stale pin. | [Conflicts](#conflicts-and-combinations) |
 | `--workflow` | `<PATH>` | none | Run a declarative workflow-circle definition. Mutually exclusive with `--intent`. | [Examples](#examples) |
@@ -67,10 +67,10 @@ public set.
 | `--run-ultra-plan` | `<RUN_ULTRA_PLAN>` path | none | Run an existing UltraPlan YAML file. | [Action exclusivity](#conflicts-and-combinations) |
 | `--validate-plan` | `<PATH>` | none | Validate a step-plan or UltraPlan YAML file without executing it; errors include line and column numbers. | [Plan YAML editing](plan-yaml.md) |
 | `--setup-interaction-probe` | none | off | Install or validate the managed Playwright interaction probe. | [Probe unavailable](troubleshooting.md#preflight-interaction-probe-unavailable) |
-| `--runs` | optional `<ID>` | off | List recent runs, or show one run by ID, without creating provider clients. | [Slash `/runs`](slash-commands.md#command-reference) |
+| `--runs` | optional `<ID>` | off | List recent Runs, or show one Run by ID, without creating provider clients. | [Slash `/runs`](slash-commands.md#command-reference) |
 | `--ux-demo` | none | off | Run the offline presentation UX demo. | [Action exclusivity](#conflicts-and-combinations) |
 | `--model-probe` | none | off | Run the bounded model behavior probe battery. | [Model probe](model-probe.md) |
-| `--operator-check` | none | off | Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt run's admission accepts the operator root's declarations (profile tools, structured stages, run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails. | [Check an operator root](profile-tools.md#check-an-operator-root-without-a-run) |
+| `--operator-check` | none | off | Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt Run's admission accepts the Admin Policy declarations (Admin Policy Directory = operator root, Pinned Custom Tools = profile tools, structured stages, Spend Cap = run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails. | [Check an operator root](profile-tools.md#check-an-operator-root-without-a-run) |
 | `--completions` | `<SHELL>`: `bash`, `elvish`, `fish`, `powershell`, `zsh` | none | Generate a completion script from the current Clap definition and write it to stdout. | [Shell completions and man page](#shell-completions-and-man-page) |
 | `--generate-man` | none | off | Generate the `commandagent(1)` man page from the current Clap definition and write it to stdout. | [Shell completions and man page](#shell-completions-and-man-page) |
 | `--init-config` | none | off | Create `.commandagent/config.toml` from a starter template without overwriting an existing file. | [Config template](#config-template) |
@@ -92,7 +92,7 @@ public set.
 | `--num-predict` | `<NUM_PREDICT>` integer | `8192` | Set the maximum provider output-token request. | [Resolved defaults](#important-resolved-defaults) |
 | `--max-iterations` | `<MAX_ITERATIONS>` integer | `12` | Set the minimal-loop iteration budget. | [Resolved defaults](#important-resolved-defaults) |
 | `--chat-timeout-secs` | `<CHAT_TIMEOUT_SECS>` integer | `600` if either role uses Ollama or LM Studio; otherwise `180` | Set connect and whole-request timeouts for provider calls. | [Resolved defaults](#important-resolved-defaults) |
-| `--chat-retries` | `<CHAT_RETRIES>` integer | `1` | Set retries after the initial provider attempt. | [Provider failures](troubleshooting.md#model-id-does-not-exist) |
+| `--chat-retries` | `<CHAT_RETRIES>` integer | `1` | Set retries after the initial provider attempt. | [Cold-start wait](providers.md#cold-start-wait-for-on-demand-backends) |
 | `--base-url` | `<URL>` | none | Set the base URL for the generic OpenAI-compatible provider; an optional trailing `/v1` is normalized. | [OpenAI-compatible servers](providers.md#generic-openai-compatible-servers) |
 | `--api-key-env` | `<NAME>` | none | Read an optional OpenAI-compatible bearer token from this process-environment variable. | [OpenAI-compatible servers](providers.md#generic-openai-compatible-servers) |
 
@@ -100,17 +100,37 @@ public set.
 
 | Flag | Argument | Default when omitted | Description | Related |
 | --- | --- | --- | --- | --- |
-| `--pack` | `<ID@VERSION>` | preset `pack`, then none | Activate an exact-version pack. A conflicting preset pack is rejected before the run. | [Pack selection](configuration.md#pack-selection) |
+| `--pack` | `<ID@VERSION>` | preset `pack`, then none | Activate an exact-version Pinned Rule Pack. A conflicting preset pack is rejected before the Run. | [Pack selection](configuration.md#pack-selection) |
 | `--pack-hash` | `<SHA256>` | verified `pack.sha256` | Require the selected pack's exact-byte hash. Requires `--pack`. | [Pack selection](configuration.md#pack-selection) |
-| `--extension-root` | `<DIR>` | top-level `extension_root`, then none | Load local packs and `profiles/<id>/manifest.toml` draft profiles. External profiles are forced to draft and pinned by exact-byte hash. | [Pack selection](configuration.md#pack-selection) |
+| `--extension-root` | `<DIR>` | top-level `extension_root`, then none | Load local Pinned Rule Packs and `profiles/<id>/manifest.toml` draft profiles (Stack Presets). External profiles are forced to draft and pinned by exact-byte hash. | [Pack selection](configuration.md#pack-selection) |
 | `--prompt-layout` | `<stable\|legacy>` | `legacy` | Choose prompt section order for A/B measurement. | [Precedence](configuration.md#resolution-precedence) |
 | `--plan-preset` | `<profile\|none>` | normally `none`; `profile` is selected for explicit `data` fix/investigate cases | Override planner-tier UltraPlan preset selection. `data/fix` can synthesize F1–F3 steps; `nextjs/fix` remains none-equivalent. | [Precedence](configuration.md#resolution-precedence) |
 | `--intent` | `<create\|fix\|investigate>` | inferred from the goal | Force intent instead of goal-based resolution. | [Examples](#examples) |
 | `--request-pattern` | `<off\|jev>` | off | Classify a direct `--prompt` request with TypeSafe jev (key from JEV_API_KEY) to add request guidance. Default off. | [Configuration](configuration.md#top-level-keys) |
 | `--origin` | `<PATH>` | none | Supply the existing failed origin run workspace for `--workflow`. | [Examples](#examples) |
-| `--profile` | `<PROFILE>` | inferred, then `generic` | Set a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`. | [Profile inference](slash-commands.md#profile-inference) |
+| `--profile` | `<PROFILE>` | inferred, then `generic` | Select a Stack Preset: a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`. | [Profile inference](slash-commands.md#profile-inference) |
 | `--style` | `<STYLE>` | `default` | Pass the plan presentation/generation style. | [Inline flags](slash-commands.md#inline-flags) |
 | `--recovery-plan-auto-runs` | `<0..20>` integer | `0` | Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value). | [Plan YAML](plan-yaml.md) |
+| `--verify-cmd` | `<COMMAND>` (repeatable) | none | Declare verification command(s) to run (repeatable); passing shows only that the given command(s) passed on the final tree and does not vouch for how strong the command is. | [Presets](configuration.md#presets) |
+
+`--verify-cmd` (repeatable) and the preset `verify_commands` key declare
+commands normalized at startup. Passing shows only that those commands passed
+on the final tree; arbitrary commands are trusted as approved. Each command has
+a 120 s limit and runs through the existing verifier environment and sandbox;
+with `--sandbox auto` and no OS backend available they run unconfined. Explicit
+non-generic profiles, fix/investigate, plan/resume actions, and REPL `/profile`
+are refused while a declaration is active. Direct actions have no Gate 1
+approval screen, so their baseline runs at startup; the REPL baseline runs
+only after Gate 1 approval. Known test-runner counts that cannot be read are
+recorded as cannot be checked and never become full.
+
+In this release a passing declaration never yields `full`, because the check
+that detects weakened or deleted existing tests is not available yet. Assurance
+stays `reduced`, or `static` when an UltraPlan run builds an interactive app
+that is only checked statically. Exit code 0 means every declared command
+exited 0, not that the change is accepted. Gate on `assurance`, not on
+`next_action`: after `--ultra-plan-run`, `next_action` can be `none`. See
+[Headless runs](../../user/headless.md).
 
 ### Workspace and State
 
@@ -130,7 +150,7 @@ public set.
 
 | Flag | Argument | Default when omitted | Description | Related |
 | --- | --- | --- | --- | --- |
-| `--lang` | `<en\|ja>` | `LC_ALL`/`LANG`, else `ja` | Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LANG > default ja. | [Top-level keys](configuration.md#top-level-keys) |
+| `--lang` | `<en\|ja>` | `LC_ALL`/`LC_MESSAGES`/`LANG`, else `en` | Select the language for CLI Pre-flight Approval (Gate 1) confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LC_MESSAGES/LANG > default en (ja for ja* locales). | [Top-level keys](configuration.md#top-level-keys) |
 | `--events` | none | off | Show the selected run's events in chronological order. Requires `--runs <ID>`. | [Troubleshooting](troubleshooting.md) |
 | `--filter` | `<phase\|tool\|provider>` | none | Filter a selected run's events by phase, tool, or provider. | [Troubleshooting](troubleshooting.md) |
 | `--json` | none | off | Render --doctor, --extensions, --runs, or --operator-check output as stable machine-readable JSON. | [Slash `/doctor`](slash-commands.md#command-reference) |
@@ -286,6 +306,15 @@ in the existing `timeout_source` field as `stream_idle` or `stream_total`. These
 deadlines bound streamed turns only; a non-streamed turn keeps the single
 `chat_timeout_secs` cap. `--doctor` reports the effective idle deadline and total
 cap with their sources.
+
+### Cold-start wait
+
+`cold_start_timeout_secs` is a preset-only setting (there is no CLI flag): a
+positive integer ceiling in seconds for bounded cold-start waiting on
+`openai-compatible` / CommandInfer endpoints. It is off by default and
+auto-enabled at 120 seconds for declared CommandInfer; `--chat-retries 0`
+disables both provider retries and cold-start waiting. See
+[Providers](providers.md#cold-start-wait-for-on-demand-backends).
 
 ### Missing built-in default model
 

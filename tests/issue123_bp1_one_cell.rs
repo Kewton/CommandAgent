@@ -8,7 +8,8 @@ const MANIFEST_HASH: &str =
     "sha256:ebe5c468d9ed2c030d53109a8891dd3351680cb6519758e7a7dff35c80c2ccb7";
 
 fn run_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("workspace/management/runs/20260820-bp1-one-cell")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/management/runs/20260820-bp1-one-cell")
 }
 
 #[test]

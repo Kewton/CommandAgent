@@ -248,8 +248,9 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(measured.len(), 3);
-        let report =
-            include_str!("../../workspace/management/runs/uat-test0801-cli-luna-004/uat-report.md");
+        let report = include_str!(
+            "../../tests/fixtures/management/runs/uat-test0801-cli-luna-004/uat-report.md"
+        );
         for item in &measured {
             let encoded = serde_json::to_string(&item.text).unwrap();
             assert!(

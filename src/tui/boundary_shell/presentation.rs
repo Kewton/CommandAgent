@@ -190,6 +190,9 @@ fn render_gate_one_for_surface(
             contract_check_description(&identity.profile, check, &identity.contract_ref, locale)
         )
     }));
+    if surface != GateOneSurface::Gui {
+        lines.extend(declaration_lines(identity, locale));
+    }
     lines.extend([
         String::new(),
         copy.section_similar_runs.to_string(),
@@ -384,7 +387,25 @@ pub(super) fn contract_check_description(
     format!("{check} — {}", locale.check_description(kind))
 }
 
+pub(super) fn declaration_lines(
+    identity: &ConfirmationIdentity,
+    locale: GateOneLocale,
+) -> Vec<String> {
+    let mut lines = identity
+        .declared_verify
+        .iter()
+        .map(|command| locale.declared_verify_line(command))
+        .collect::<Vec<_>>();
+    if !identity.profile_inference_suppressed.is_empty() {
+        lines.push(locale.suppressed_profile_line(&identity.profile_inference_suppressed));
+    }
+    lines
+}
+
 fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str {
+    if !identity.declared_verify.is_empty() {
+        return locale.declared_full_meaning();
+    }
     match (identity.profile.as_str(), identity.intent.as_str()) {
         ("python-cli", "create") => locale.full_meaning_text(FullMeaningKey::PythonCliCreate),
         ("data", "create") => locale.full_meaning_text(FullMeaningKey::DataCreate),
@@ -426,15 +447,27 @@ fn render_gate_three_with(
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
-    if super::generic_route::is_generic_profile(&identity.profile) {
+    if super::generic_route::is_generic_profile(&identity.profile)
+        && identity.declared_verify.is_empty()
+    {
         bail!("generic runs have no Gate 3 acceptance");
     }
     if !terminal.full {
         bail!("non-full terminals must use Gate 4");
     }
+    let confirmed_meaning = if identity.declared_verify.is_empty() {
+        identity.full_meaning.as_str()
+    } else {
+        full_meaning(identity, GateOneLocale::Ja)
+    };
+    let continued_modification = if super::generic_route::is_generic_profile(&identity.profile) {
+        "- human_directive: not applicable — generic profile does not support directive continuation"
+    } else {
+        "- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch"
+    };
     Ok(format!(
-        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch",
-        identity.full_meaning, terminal.acceptance_sheet
+        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n{continued_modification}",
+        confirmed_meaning, terminal.acceptance_sheet
     ))
 }
 
@@ -531,9 +564,14 @@ fn render_gate_four_with(
         .collect::<Vec<_>>()
         .join("\n");
     let summary = gate_four_summary(identity, terminal, actions).join("\n");
+    let confirmed_meaning = if identity.declared_verify.is_empty() {
+        identity.full_meaning.as_str()
+    } else {
+        full_meaning(identity, locale)
+    };
     Ok(format!(
         "# Gate 4 — Failure and next action\n\n{}\n\nConfirmed Full meaning: {}\n\n{}\n\n## Section 5\n\n{}\n\n## Typed next actions\n\n{}",
-        summary, identity.full_meaning, terminal.acceptance_sheet, section5, action_lines
+        summary, confirmed_meaning, terminal.acceptance_sheet, section5, action_lines
     ))
 }
 
@@ -1150,20 +1188,43 @@ mod tests {
     }
 
     #[test]
-    fn ja_c_and_unset_resolution_render_the_existing_japanese_card() {
+    fn ja_env_resolution_renders_the_japanese_card_and_c_unset_render_english() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let identity = identity(PackSelection::None);
         let locator = PackLocator::new(root);
-        let existing = render_gate_one(&identity, &locator).unwrap();
+        let japanese = render_gate_one(&identity, &locator).unwrap();
+        let english = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
         for locale in [
             GateOneLocale::Ja,
-            GateOneLocale::resolve(None, None, Some("C"), None),
-            GateOneLocale::resolve(None, None, Some("POSIX"), None),
-            GateOneLocale::resolve(None, None, None, None),
-            GateOneLocale::resolve(None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, Some("ja_JP.UTF-8"), None, Some("en_US.UTF-8")),
+            GateOneLocale::resolve(None, None, None, None, Some("ja_JP.UTF-8")),
+            GateOneLocale::resolve(None, None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
+            GateOneLocale::resolve(
+                Some(GateOneLocale::Ja),
+                None,
+                Some("C"),
+                None,
+                Some("en_US.UTF-8"),
+            ),
         ] {
             let rendered = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
-            assert_eq!(rendered, existing);
+            assert_eq!(rendered, japanese);
+        }
+        for locale in [
+            GateOneLocale::resolve(
+                None,
+                None,
+                Some("C"),
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8"),
+            ),
+            GateOneLocale::resolve(None, None, Some("POSIX"), None, None),
+            GateOneLocale::resolve(None, None, Some("C.UTF-8"), None, None),
+            GateOneLocale::resolve(None, None, None, None, None),
+            GateOneLocale::resolve(None, None, None, None, Some("en_US.UTF-8")),
+        ] {
+            let rendered = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
+            assert_eq!(rendered, english);
         }
     }
 

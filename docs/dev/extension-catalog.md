@@ -81,7 +81,7 @@ fail-closed result for unrecognized input, not an admitted family.
    `band_row`; do not use an alias or a fabricated denominator.
 4. Add the matching `BAND_VALUES` entry in
    `src/tui/boundary_shell/band_catalog.rs`. Synchronize
-   `workspace/management/scripts/task_family_vocabulary.py` and its owning
+   `scripts/management/task_family_vocabulary.py` and its owning
    aggregate/test code so producer tokens still resolve bidirectionally to the
    Rust identities. A historical producer spelling may remain as an alias, as
    `stats` does for the canonical `generic` identity.

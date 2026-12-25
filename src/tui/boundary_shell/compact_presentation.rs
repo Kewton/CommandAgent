@@ -3,7 +3,7 @@ use crate::planner::pack::catalog::PackLocator;
 use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::locale::GateOneLocale;
 use super::pack_catalog;
-use super::presentation::{contract_check_description, work_type};
+use super::presentation::{contract_check_description, declaration_lines, work_type};
 
 pub fn render_gate_one_compact(
     identity: &ConfirmationIdentity,
@@ -51,6 +51,7 @@ pub(super) fn compact_card_body(
             compact_openai_compatible_suffix(identity, copy)
         ),
     ];
+    lines.extend(declaration_lines(identity, locale));
     lines.extend(identity.contract_checks.iter().map(|check| {
         format!(
             "{}{}",
@@ -455,24 +456,41 @@ inject:
     }
 
     #[test]
-    fn compact_card_stays_japanese_for_ja_c_and_unset() {
+    fn compact_card_stays_japanese_for_ja_env_and_renders_english_by_default() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let identity = identity(PackSelection::None);
         let locator = PackLocator::new(root);
         let existing = render_gate_one_compact(&identity, &locator, None).unwrap();
+        let english =
+            render_gate_one_compact_with_locale(&identity, &locator, None, GateOneLocale::En)
+                .unwrap();
 
         for locale in [
             GateOneLocale::Ja,
-            GateOneLocale::resolve(None, None, Some("C"), None),
-            GateOneLocale::resolve(None, None, None, None),
+            GateOneLocale::resolve(None, None, None, None, Some("ja_JP.UTF-8")),
+            GateOneLocale::resolve(None, None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
         ] {
             let rendered =
                 render_gate_one_compact_with_locale(&identity, &locator, None, locale).unwrap();
             assert_eq!(rendered, existing);
         }
-        let en = render_gate_one_compact_with_locale(&identity, &locator, None, GateOneLocale::En)
-            .unwrap();
-        assert!(en.contains("- Request: create a CLI"), "{en}");
+        for locale in [
+            GateOneLocale::resolve(
+                None,
+                None,
+                Some("C"),
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8"),
+            ),
+            GateOneLocale::resolve(None, None, Some("POSIX"), None, None),
+            GateOneLocale::resolve(None, None, Some("C.UTF-8"), None, None),
+            GateOneLocale::resolve(None, None, None, None, None),
+        ] {
+            let rendered =
+                render_gate_one_compact_with_locale(&identity, &locator, None, locale).unwrap();
+            assert_eq!(rendered, english);
+        }
+        assert!(english.contains("- Request: create a CLI"), "{english}");
     }
 
     #[test]

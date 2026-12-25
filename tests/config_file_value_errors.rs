@@ -32,6 +32,49 @@ struct CliOutput {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    temp_paths: Vec<String>,
+}
+
+/// Exact textual forms of `root`: the path as given, its canonical form, and
+/// the macOS `/private`-prefixed or stripped counterpart of each.
+fn temporary_path_forms(root: &Path) -> Vec<String> {
+    let mut bases = vec![root.to_string_lossy().into_owned()];
+    if let Ok(canonical) = fs::canonicalize(root) {
+        let canonical = canonical.to_string_lossy().into_owned();
+        if !bases.contains(&canonical) {
+            bases.push(canonical);
+        }
+    }
+    let mut forms = Vec::new();
+    for base in bases {
+        if base.is_empty() {
+            continue;
+        }
+        let alternate = if let Some(stripped) = base.strip_prefix("/private/") {
+            format!("/{stripped}")
+        } else if base.starts_with('/') {
+            format!("/private{base}")
+        } else {
+            String::new()
+        };
+        for form in [base, alternate] {
+            if !form.is_empty() && !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    forms
+}
+
+/// Removes only the exact temporary directory path strings, leaving every
+/// other character on the line intact.
+fn strip_temporary_paths(text: &str, temp_paths: &[String]) -> String {
+    let mut stripped = text.to_string();
+    for path in temp_paths {
+        stripped = stripped.replace(path, "<TEMP_DIR>");
+    }
+    stripped
 }
 
 fn write_files(root: &Path, files: &[(&str, &str)]) {
@@ -51,6 +94,7 @@ fn run_commandagent_with_env(
     extra_args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> CliOutput {
+    let temp_paths = temporary_path_forms(root);
     let work = root.join("work");
     let state = root.join("state");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_commandagent"));
@@ -68,6 +112,7 @@ fn run_commandagent_with_env(
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        temp_paths,
     }
 }
 
@@ -265,8 +310,19 @@ fn run_against_probe_prepared(
     extra_env: &[(&str, &str)],
 ) -> (CliOutput, ProbeOutcome) {
     let dir = tempfile::tempdir().expect("tempdir");
-    write_files(dir.path(), files);
-    prepare(dir.path());
+    run_against_probe_in_root(dir.path(), prepare, files, extra_args, extra_env)
+}
+
+/// The same, using `root` as the temporary root created by the caller.
+fn run_against_probe_in_root(
+    root: &Path,
+    prepare: impl FnOnce(&Path),
+    files: &[(&str, &str)],
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (CliOutput, ProbeOutcome) {
+    write_files(root, files);
+    prepare(root);
     let probe = ProbeListener::start();
     let base_url = probe.base_url();
     let mut args = vec![
@@ -281,7 +337,7 @@ fn run_against_probe_prepared(
         "--yes",
     ];
     args.extend_from_slice(extra_args);
-    let out = run_commandagent_with_env(dir.path(), &args, extra_env);
+    let out = run_commandagent_with_env(root, &args, extra_env);
     let outcome = probe.finish();
     (out, outcome)
 }
@@ -312,13 +368,102 @@ fn assert_diagnostic(
         "diagnostic missing key `{expected_key}`:\n{}",
         out.stderr
     );
+    let stdout = strip_temporary_paths(&out.stdout, &out.temp_paths);
+    let stderr = strip_temporary_paths(&out.stderr, &out.temp_paths);
     for forbidden in forbidden_values {
         assert!(
-            !out.stderr.contains(forbidden) && !out.stdout.contains(forbidden),
+            !stderr.contains(forbidden) && !stdout.contains(forbidden),
             "diagnostic leaked offending value `{forbidden}`:\n{}",
             out.stderr
         );
     }
+}
+
+#[test]
+fn fixed_temp_dir_name_containing_forbidden_value_does_not_fail_diagnostic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join(".tmpSfUr99");
+    let (out, outcome) = run_against_probe_in_root(
+        &root,
+        |_| {},
+        &[("work/.commandagent/config.toml", "extension_root = 99\n")],
+        &[],
+        &[],
+    );
+    outcome.assert_zero_connections();
+    assert_diagnostic(
+        &out,
+        ".commandagent/config.toml",
+        1,
+        "extension_root",
+        &["99"],
+    );
+}
+
+#[test]
+fn temp_directory_paths_in_stdout_and_stderr_are_ignored() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join(".tmpSfUr99");
+    fs::create_dir_all(&root).unwrap();
+    let plain = root.join("work/.commandagent/config.toml");
+    let canonical = fs::canonicalize(&root)
+        .unwrap()
+        .join("work/.commandagent/config.toml");
+    let out = CliOutput {
+        code: Some(2),
+        stdout: format!("{}:1 extension_root diagnostic\n", canonical.display()),
+        stderr: format!("{}:1 extension_root diagnostic\n", plain.display()),
+        temp_paths: temporary_path_forms(&root),
+    };
+    assert_diagnostic(
+        &out,
+        ".commandagent/config.toml",
+        1,
+        "extension_root",
+        &["99"],
+    );
+}
+
+#[test]
+#[should_panic(expected = "diagnostic leaked offending value `99`")]
+fn forbidden_value_on_same_line_as_temp_path_in_stderr_is_still_detected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join(".tmpSfUr99");
+    let path = root.join("work/.commandagent/config.toml");
+    let out = CliOutput {
+        code: Some(2),
+        stdout: String::new(),
+        stderr: format!("{}:1 extension_root leaked 99\n", path.display()),
+        temp_paths: temporary_path_forms(&root),
+    };
+    assert_diagnostic(
+        &out,
+        ".commandagent/config.toml",
+        1,
+        "extension_root",
+        &["99"],
+    );
+}
+
+#[test]
+#[should_panic(expected = "diagnostic leaked offending value `99`")]
+fn forbidden_value_on_same_line_as_temp_path_in_stdout_is_still_detected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join(".tmpSfUr99");
+    let path = root.join("work/.commandagent/config.toml");
+    let out = CliOutput {
+        code: Some(2),
+        stdout: format!("{}:1 extension_root leaked 99\n", path.display()),
+        stderr: format!("{}:1 extension_root diagnostic\n", path.display()),
+        temp_paths: temporary_path_forms(&root),
+    };
+    assert_diagnostic(
+        &out,
+        ".commandagent/config.toml",
+        1,
+        "extension_root",
+        &["99"],
+    );
 }
 
 #[test]

@@ -10,11 +10,14 @@ use crate::cli::{
 };
 pub use crate::planner::adjudication::contract::IntentId;
 use crate::planner::intent::detect_intent;
-use crate::planner::profile::{ProfileInference, infer_profile, resolve_profile_runtime};
+use crate::planner::profile::{ProfileInference, resolve_profile_runtime};
 
+pub mod cold_start;
+pub mod commandinfer;
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
 pub mod credentials_store;
+pub mod declared_verify;
 pub(crate) mod default_preset;
 mod env_deferral;
 pub(crate) mod lang;
@@ -81,24 +84,26 @@ pub struct OpenAiCompatibleConfig {
     classifier: bool,
     openrouter_provider: Option<openrouter_routing::ResolvedOpenRouterRouting>,
     pub classifier_disable_thinking: bool,
+    pub commandinfer: commandinfer::Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderSelection {
     BuiltIn(Provider),
     OpenAiCompatible,
+    CommandInfer,
 }
 
 impl ProviderSelection {
     const fn provider(self) -> Provider {
         match self {
             Self::BuiltIn(provider) => provider,
-            Self::OpenAiCompatible => Provider::LmStudio,
+            Self::OpenAiCompatible | Self::CommandInfer => Provider::LmStudio,
         }
     }
 
     const fn is_openai_compatible(self) -> bool {
-        matches!(self, Self::OpenAiCompatible)
+        matches!(self, Self::OpenAiCompatible | Self::CommandInfer)
     }
 }
 
@@ -473,7 +478,9 @@ pub struct ConfigFieldSources {
     /// with their sources. `Default` (nothing set) keeps every streamed and
     /// non-streamed turn byte-identical to before.
     pub stream_timeouts: stream_timeouts::Resolved,
+    pub cold_start: cold_start::Resolved,
     pub compatible_reasoning_replay: compatible_reasoning_replay::Resolved,
+    pub declared_verify: declared_verify::Resolved,
     pub(crate) run_budget: crate::structured_budget::transport::RunBudgetSlot,
 }
 
@@ -499,7 +506,9 @@ impl Default for ConfigFieldSources {
             footer: "default".to_string(),
             stream: "default".to_string(),
             stream_timeouts: stream_timeouts::Resolved::default(),
+            cold_start: cold_start::Resolved::default(),
             compatible_reasoning_replay: compatible_reasoning_replay::Resolved::default(),
+            declared_verify: declared_verify::Resolved::default(),
             run_budget: None,
         }
     }
@@ -546,6 +555,7 @@ struct PresetConfig {
     stream: Option<Sourced<bool>>,
     stream_idle_timeout_secs: Option<Sourced<u64>>,
     stream_total_timeout_secs: Option<Sourced<u64>>,
+    declared_verify: Option<Vec<String>>,
     openrouter_provider: Option<Sourced<openrouter_routing::OpenRouterProviderRouting>>,
     classifier_disable_thinking: Option<Sourced<bool>>,
     compatible_reasoning_replay: Option<Sourced<bool>>,
@@ -689,17 +699,17 @@ impl Config {
             })?;
         }
         let ProviderResolution {
-            model,
+            mut model,
             provider,
             openai_api,
             tool_protocol,
             planner_provider,
-            planner_model,
+            mut planner_model,
             planner_think,
             ollama_think,
             classifier_provider,
-            classifier_model,
-            openai_compatible,
+            mut classifier_model,
+            mut openai_compatible,
         } = resolve_providers(&cli, &preset, &provider_options)
             .map_err(|error| default_preset::add_hint(error, default_preset_active))?;
         let secret_sources = build_secret_sources(&workspace_root, openai_compatible.as_ref());
@@ -714,7 +724,7 @@ impl Config {
                 return Err(anyhow::Error::new(failure));
             }
         }
-        let context_budget = cli
+        let mut context_budget = cli
             .context_budget
             .map(|value| sourced(value, "flag"))
             .or_else(|| {
@@ -731,7 +741,7 @@ impl Config {
                     .as_ref()
                     .and_then(|preset| preset.chat_timeout_secs.clone())
             });
-        let (chat_timeout_secs, chat_timeout_source) = match chat_timeout {
+        let (mut chat_timeout_secs, mut chat_timeout_source) = match chat_timeout {
             Some(value) => (value.value, value.source),
             None => resolve_chat_timeout(
                 None,
@@ -740,6 +750,26 @@ impl Config {
                 classifier_provider.value,
             ),
         };
+        let explicit_commandinfer = [
+            provider.value,
+            planner_provider.value,
+            classifier_provider.value,
+        ]
+        .into_iter()
+        .any(|selection| selection == ProviderSelection::CommandInfer);
+        commandinfer::apply(
+            &mut openai_compatible,
+            explicit_commandinfer,
+            &workspace_root,
+            preset.as_ref(),
+            cli.offline,
+            &mut context_budget,
+            &mut model,
+            &mut planner_model,
+            &mut classifier_model,
+            &mut chat_timeout_secs,
+            &mut chat_timeout_source,
+        )?;
         let num_predict = num_predict::resolve(&cli, &preset);
         let step_wall_clock_cap = preset_keys::resolve_step_wall_clock_cap(&cli, &preset);
         let prompt_layout = resolve_from_config_file(
@@ -783,6 +813,7 @@ impl Config {
         .unwrap_or_else(|| default_plan_preset_for_planner(&planner_model.value));
         let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
         let action = action_from_cli(&cli)?;
+        let mut declared = declared_verify::resolve(&cli, &workspace_root, &action)?;
         let eval_events_path = crate::eval_events::path_from_env_or_default(&workspace_root);
         let narration = resolve_from_config_file(
             if cli.quiet {
@@ -828,11 +859,8 @@ impl Config {
         });
         let profile_from_preset = preset.as_ref().and_then(|preset| preset.profile.clone());
         let profile_explicit = cli.profile.is_some() || profile_from_preset.is_some();
-        let profile_inference = if profile_explicit {
-            None
-        } else {
-            infer_profile(action_goal(&action), &workspace_root)
-        };
+        let profile_inference =
+            declared.profile_inference(profile_explicit, action_goal(&action), &workspace_root);
         let profile = cli
             .profile
             .clone()
@@ -856,6 +884,7 @@ impl Config {
                 profile.value
             );
         }
+        declared.refuse_if_active(&action, &profile.value, profile_explicit, cli.intent)?;
         let replay = compatible_reasoning_replay::resolve(&preset, openai_compatible.is_some())?;
         let stream_timeouts = stream_timeouts::resolve(&cli, preset.as_ref());
         let step_wall_clock_preset = preset_keys::preset_step_wall_clock_cap(&preset);
@@ -883,7 +912,9 @@ impl Config {
             footer: footer.source.clone(),
             stream: stream.source.clone(),
             stream_timeouts,
+            cold_start: cold_start::Resolved::default(),
             compatible_reasoning_replay: replay,
+            declared_verify: declared,
             run_budget: None,
         };
         // Install the accepted config's scope so every later persistence and
@@ -896,7 +927,7 @@ impl Config {
         // Issue #1236: the loop reads one process/thread value, so the accepted
         // run's limit is installed here rather than carried in every `Config`.
         install_recoverable_tool_error_repeat_limit(cli.recoverable_tool_error_repeat_limit);
-        Ok(Self {
+        Self {
             workspace_root,
             state_dir,
             eval_events_path,
@@ -937,7 +968,8 @@ impl Config {
             profile_inference,
             style: cli.style,
             action,
-        })
+        }
+        .with_resolved_cold_start(cli.preset.as_deref(), cli.no_preset)
     }
 }
 
@@ -1470,6 +1502,7 @@ fn parse_provider_value(
         "gemini" => Ok(ProviderSelection::BuiltIn(Provider::Gemini)),
         "anthropic" => Ok(ProviderSelection::BuiltIn(Provider::Anthropic)),
         "openai-compatible" => Ok(ProviderSelection::OpenAiCompatible),
+        "commandinfer" => Ok(ProviderSelection::CommandInfer),
         _ => bail!(
             "{}:{} {key} expects provider ollama|lm-studio|openai|openai-compatible|gemini|anthropic",
             path.display(),
@@ -1646,17 +1679,7 @@ fn parse_usize_value(path: &Path, line_no: usize, key: &str, value: &str) -> any
         .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
 }
 
-fn parse_u64_value(path: &Path, line_no: usize, key: &str, value: &str) -> anyhow::Result<u64> {
-    let value = if value.starts_with('"') {
-        parse_string_value(path, line_no, key, value)?
-    } else {
-        expand_env_references(value)
-            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?
-    };
-    value
-        .parse::<u64>()
-        .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
-}
+pub(crate) use cold_start::parse_u64_value;
 
 fn resolve_chat_timeout(
     override_secs: Option<u64>,

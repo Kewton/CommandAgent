@@ -70,11 +70,62 @@ for direct-command runs only; a REPL session shows neither the fields nor the
 | `stop_reason` | Existing terminal stop, primary, or failure reason; `null` when unavailable. |
 | `next_action` | Existing terminal recovery/next-action value; `run_acceptance_or_review_changes` when final acceptance was not checked; `null` when unavailable. |
 | `changed_files` | Sorted, deduplicated Git working-tree paths observed at summary projection time; empty when the workspace cannot provide them. |
-| `verify_commands` | Verification command strings projected from run evidence. Each executed plan verify step records an execution observation with its declared and effective command; a command that was only declared and never executed stays not-recorded and is never reported as passed. |
+| `verify_commands` | Verification command strings projected from run evidence, including the normalized `--verify-cmd`/preset `verify_commands` declaration. Each executed plan verify step records an execution observation with its declared and effective command; a command that was only declared and never executed stays not-recorded and is never reported as passed. |
+| `verify_command_results` | Per-command results for the current run's declared verification, only when a declaration exists: `command`, `exit_code`, `status` (`passed`, `failed`, `timed_out`, `not_run`, `not_recorded`), and `source` (`declared`). Omitted otherwise. |
+| `profile_inference_suppressed` | The profile that would have been inferred without a declared verification command, when the declaration suppressed direct inference; omitted when no profile inference was suppressed. |
 | `exit_code` | Projected process exit code (`0`, `1`, or `130`) for a known terminal status; `null` when unavailable. |
 | `pack` | Selected pack `id`, exact `version`, verified exact-byte `hash`, and winning `source` (`extension_root` or `repository`). Omitted when no pack is active. |
 | `run_budget` | The run budget (wallet) as the run recorded it at its end, in the `run_budget_summary` event. Omitted when no run budget was selected. `record` is `observed` or `unavailable`; `accounting_basis` is `provider_billed` (v1) or `usage_tariff` (v2); `stop` is `null` or the wallet's own refusal in this command (`kind` `limit` with the declaration's `limit` name, or `refused`, and the `refusal` words), kept in both records because the handle holds it outside the ledger. An observed record adds `budget_id`, `policy_sha256`, `workspace_sha256`, the decimal strings `limit_usd`, `spent_usd`, and `held_usd`, `sends` (counts of `settled`, `reserved`, `started`, `unknown`), `unknown` (each unknown send's `physical` number and `cause` in the ledger's words), and `latch` (`null` or its `cause` and `physical`). A v2 record adds `declared_tariff_charge_usd_total`: your declared tariff applied to the verified usage, summed; it is not a provider bill, and under v2 it equals `spent_usd`. An `unavailable` record has no amount at all, never `0`. It is given when the ledger lock was not free before the end-of-run deadline (1 s in all, shared with the stages; for example a send held it on `SIGINT`), the lock was poisoned, the ledger file was no longer what the run wrote, a sum overflowed, or the recorded event could not be read back (an `observed` record whose body does not decode is reported as `unavailable`). |
 | `structured_stages` | The declared stages as the run recorded them at its end, in the `structured_stages_summary` event. Omitted when no stages were declared. `record` is `observed` or `unavailable`. `unavailable` carries nothing else; it is given when the run never opened the stage record (it ended before its first stage call and any stage gate), no session bound the stages, a lock was not free before the shared deadline or was poisoned, or the recorded event could not be read back. An observed record has `complete` and `ledger_intact` from the one stage verdict, `contract_sha256`, `run_nonce`, and `stages`: per target its `stage`, `target`, `phase`, `sealed`, `attempts` (`used` and `limit`), `artifact` (`path` and the adopted `committed_sha256`, or `null`), and `failed_checks` when an attempt's checks failed in this run (`attempt`, `code`, the required `checks` with their `status`, `missing` required IDs, and the count of `unrequested` results). `assurance` is not raised by any of this. |
+
+## Declared verification
+
+`--verify-cmd` (repeatable) or the preset `verify_commands` key declares
+verification commands for an existing repository. The declaration is fixed at
+startup and is never read from a generated contract, a plan step, or a
+contract file re-read during the run. Passing shows only that the given
+command(s) passed on the final tree; it does not vouch for how strong the
+command is. Arbitrary commands are trusted as approved; commands that run
+nothing are refused. Known test runners (`cargo test`, `go test`, `pytest`,
+`python -m unittest`, and `node --test`) read their own test counts: zero tests
+does not count as passing, and all-skipped or all-ignored runs fail as zero
+executed tests for runners whose output reports pass/fail or ignored counts
+(`go test` reads only package results and cannot tell an all-skipped package
+apart). An unreadable count is recorded as `cannot be checked` (status
+`not_recorded` with its note) and never counts as passed or full; output cut at
+the 24,000-byte cap is recorded as `cannot be checked`, not as zero. Each command
+has a 120 s time limit and runs through the existing verifier environment and
+sandbox; with `--sandbox auto` and no OS backend available, commands run
+unconfined. A declaration suppresses direct profile inference (the summary and
+events report `profile_inference_suppressed`), and is refused with non-generic
+profiles, fix/investigate, plan/resume actions, and REPL `/profile`. The
+summary names the `user-declared command` and lists its per-command results.
+A direct action has no Gate 1 approval screen (for example `--prompt` and
+`--ultra-plan-run`), so its baseline runs at startup before the first provider
+call. The REPL never runs a declared command at startup; its baseline runs only
+after Gate 1 approval and before the first provider call. Declared runs compare
+the final tree mark at run end; a changed tree is rerun once, and a
+still-changed tree, an unreadable baseline, a missing result for any configured
+command, or a failing command never becomes `full`.
+
+In this release no declared run becomes `full`, because the check that detects
+weakened or deleted existing tests is not available yet. A passing declaration
+leaves `assurance` at `reduced` (or `static`, when an UltraPlan run builds an
+interactive app that is only checked statically) and the exit code at `0`.
+Gate on `assurance`, not on `next_action`:
+
+- For `--prompt`, `next_action` is `run_acceptance_or_review_changes`.
+- For `--ultra-plan-run`, `next_action` can be `none` and `summary.md` can say
+  `release_ready`, because the plan's own final acceptance passed. That does not
+  mean the declared verification is trusted. `summary.md` can say
+  `release_ready` even when a declared command failed; the exit code is then `1`.
+- `summary.md` shows `Declared verification: declared_verify_not_trusted` (or
+  `declared_verify_static_assurance`), which means the existing-test check has
+  not run.
+- The "Passing condition" line on the Gate 1 card, and "Full meaning" on the
+  acceptance sheet, describe what `full` will mean once the check is available.
+
+A failing, timed-out, not-run, or zero-test command exits `1`.
 
 Builder Plane and similar callers should gate on both `verdict` and `assurance`,
 then use `artifacts_dir`, `acceptance_sheet_path`, and `events_path` as the

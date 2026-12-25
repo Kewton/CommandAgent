@@ -238,19 +238,19 @@ mod tests {
     use super::*;
 
     const PYTHON_VOCABULARY: &str =
-        include_str!("../../../workspace/management/scripts/task_family_vocabulary.py");
+        include_str!("../../../scripts/management/task_family_vocabulary.py");
     const NEXTJS_BAND_SOURCE: &str =
-        include_str!("../../../workspace/management/runs/band_summary.md");
+        include_str!("../../../tests/fixtures/band-catalog/band_summary.md");
     const DATA_BAND_SOURCE: &str =
-        include_str!("../../../workspace/management/runs/band_summary_data.md");
+        include_str!("../../../tests/fixtures/band-catalog/band_summary_data.md");
     const CLI_BAND_SOURCE: &str =
-        include_str!("../../../workspace/management/runs/band_summary_cli.md");
+        include_str!("../../../tests/fixtures/band-catalog/band_summary_cli.md");
     const INGEST_BAND_SOURCE: &str =
-        include_str!("../../../workspace/management/runs/band_summary_ingest.md");
+        include_str!("../../../tests/fixtures/band-catalog/band_summary_ingest.md");
     const FIX_BAND_SOURCE: &str =
-        include_str!("../../../workspace/management/runs/band_summary_fix.md");
+        include_str!("../../../tests/fixtures/band-catalog/band_summary_fix.md");
     const INVESTIGATION_BAND_SOURCE: &str =
-        include_str!("../../../workspace/management/runs/band_summary_investigation.md");
+        include_str!("../../../tests/fixtures/band-catalog/band_summary_investigation.md");
 
     #[test]
     fn rust_and_python_family_vocabularies_resolve_to_the_same_typed_identities() {

@@ -207,9 +207,8 @@ mod tests {
     use regex::Regex;
     use serde::Deserialize;
 
-    const CLASSES_TOML: &str = include_str!("../../workspace/management/classes.toml");
-    const PYTHON_ID_VOCABULARY: &str =
-        include_str!("../../workspace/management/scripts/id_vocabulary.py");
+    const CLASSES_TOML: &str = include_str!("../../scripts/management/classes.toml");
+    const PYTHON_ID_VOCABULARY: &str = include_str!("../../scripts/management/id_vocabulary.py");
 
     #[derive(Debug, Deserialize)]
     struct Registry {

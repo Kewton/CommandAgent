@@ -383,8 +383,7 @@ pub async fn status(
     }
     let started_epoch_seconds = started_epoch_seconds(&id, paths.run_root(), &events_path).await;
     let average_duration_seconds =
-        super::gate_one::average_duration_seconds(&state.repository_root, confirmed.identity())
-            .await?;
+        super::gate_one::average_duration_seconds(&state.runs_root, confirmed.identity()).await?;
     let phases = phase_statuses(current_events);
     let wall_duration_ms = wall_duration_ms(current_events);
     let total_processing_duration_ms = total_processing_duration_ms(current_events, &phases);
@@ -1870,7 +1869,7 @@ mod tests {
     #[test]
     fn gui_smoke_events_project_one_failed_phase() {
         let events = parse_events(include_str!(
-            "../../../workspace/management/runs/g1-gui-smoke/root-events.jsonl"
+            "../../../tests/fixtures/gui-smoke/g1-gui-smoke/root-events.jsonl"
         ))
         .unwrap();
 

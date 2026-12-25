@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn origin_goal_is_derived_from_the_archived_real_layout() {
         let events = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "workspace/management/runs/uat-test0716-data-009/artifacts/\
+            "tests/fixtures/management/runs/uat-test0716-data-009/artifacts/\
              data9_ts_qwen35_profile_002/.anvil/runs/\
              019f6951-e16e-7fc0-84a9-86f7657258ba/events.jsonl",
         );

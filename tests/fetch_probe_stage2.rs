@@ -102,7 +102,7 @@ fn existing_stage1_manifest_and_runtime_ids_remain_n1_through_n5() {
 
 #[test]
 fn stage2_suite_is_fixture_only_and_pins_three_recorded_runs() {
-    let path = repository_path("workspace/management/bench/suites/ingest-fetch-stage2.toml");
+    let path = repository_path("scripts/management/bench/suites/ingest-fetch-stage2.toml");
     let suite: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(suite["suite"]["live_fetch"].as_bool(), Some(false));
     assert_eq!(

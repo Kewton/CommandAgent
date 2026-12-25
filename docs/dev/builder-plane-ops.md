@@ -42,8 +42,8 @@ release binary under the campaign's own `bin/`; it does not write
 
 ```sh
 CM_CAMPAIGN_ROOT=$(mktemp -d /private/tmp/community-builder.XXXXXX)
-python3 workspace/management/scripts/bench.py run \
-  --suite workspace/management/bench/suites/community-cm3-arm-a-baseline.toml \
+python3 scripts/management/bench.py run \
+  --suite scripts/management/bench/suites/community-cm3-arm-a-baseline.toml \
   --workspace-root "$CM_CAMPAIGN_ROOT"
 ```
 
@@ -73,7 +73,7 @@ foreign path references; it does not justify sharing mutable paths.
 After execution, scan each delivery candidate before archiving it:
 
 ```sh
-python3 workspace/management/scripts/bench.py scrub \
+python3 scripts/management/bench.py scrub \
   --path "$CM_CAMPAIGN_ROOT"
 ```
 
@@ -93,7 +93,7 @@ For a successful run, create the portable bundle with the source campaign
 metadata, the source verification event stream, and the exact campaign binary:
 
 ```sh
-workspace/management/scripts/community_bundle.py create \
+scripts/management/community_bundle.py create \
   --source-artifacts <campaign>/artifacts/<run> \
   --source-events <campaign>/artifacts/<run>/.anvil/runs/<verification-run>/events.jsonl \
   --source-run <run> \
@@ -114,10 +114,10 @@ absence fails closed.
 Use the same pinned product binary and the current reference verifier:
 
 ```sh
-workspace/management/scripts/community_bundle.py reverify \
+scripts/management/community_bundle.py reverify \
   --bundle <delivery-bundle> \
   --binary <pinned-commandagent> \
-  --reference-validator workspace/management/scripts/community_profile.py
+  --reference-validator scripts/management/community_profile.py
 ```
 
 The command validates manifest hashes and the instrument hash before running

@@ -34,6 +34,7 @@ adoption when any of those inputs changes.
 | Ollama | `ollama` | none for a local server | [Ollama quickstart](https://docs.ollama.com/quickstart) | `--ollama-host`, default `http://localhost:11434`; `/api/chat` is appended | `--provider ollama --model <model-id>` |
 | LM Studio | `lm-studio` | none by default; `LM_STUDIO_API_TOKEN` when server authentication is enabled | [LM Studio local server](https://lmstudio.ai/docs/developer/core/server) | `--lm-studio-host`, default `http://localhost:1234`; OpenAI-compatible `/v1` routes are appended | `--provider lm-studio --model <model-id>` |
 | Generic OpenAI-compatible | `openai-compatible` | none by default; the process variable named by `--api-key-env` when authentication is enabled | server or gateway documentation | explicit `--base-url`; an optional trailing `/v1` is normalized | `--provider openai-compatible --base-url <url> --model <model-id>` |
+| CommandInfer | `commandinfer` (preset provider; OpenAI-compatible transport) | none by default; the process variable named by `api_key_env` when authentication is enabled | [CommandInfer](https://github.com/Kewton/CommandInfer) | `COMMANDINFER_BASE_URL` or an explicit `base_url`; `/v1/models` negotiation | preset `provider = "commandinfer"` with `base_url` and optional `model` / `context_budget` |
 | OpenAI | `openai` | `OPENAI_API_KEY` | [Create an OpenAI API key](https://platform.openai.com/api-keys) | fixed `https://api.openai.com`; explicit `--api chat-completions` (default) or `--api responses` | user credentials store or process environment |
 | Gemini | `gemini` | `GEMINI_API_KEY` | [Create a Gemini API key in Google AI Studio](https://aistudio.google.com/app/apikey) | fixed Google Generative Language endpoints | user credentials store, process environment, or deprecated workspace `.env` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | [Messages API documentation](https://docs.anthropic.com/en/api/messages) | fixed `https://api.anthropic.com`; `/v1/messages` with `anthropic-version: 2023-06-01` | user credentials store or process environment |
@@ -465,6 +466,96 @@ stores the variable name, not the key.
 - Run `commandagent --doctor` before mutating tasks. It calls `/v1/models` and
   reports whether the endpoint is reachable and the configured `model` is
   visible.
+
+#### CommandInfer auto-negotiation
+
+CommandInfer is declared explicitly with `provider = "commandinfer"` in a
+preset, or by building an `openai-compatible` base URL from
+`COMMANDINFER_BASE_URL`. The URL shape and model name never decide it. A
+CommandInfer declaration probes `/v1/models` once per process with a short
+timeout:
+
+- When the server reports `max_model_len`, the automatic `context_budget` is
+  `min(65536, max_model_len - headroom)` with
+  `headroom = clamp(max_model_len / 4, 1024, 8192)`. Without `max_model_len`
+  the existing resolution is kept and `--doctor` says it was not reported.
+  The budget uses the smallest `max_model_len` among the executor and planner
+  CommandInfer models; the classifier model is excluded.
+- An explicit `context_budget` (flag or preset) above `max_model_len` is
+  refused with an error; a value between `max_model_len - headroom` and
+  `max_model_len` is kept unchanged and `--doctor` warns that the output margin
+  is below the recommended headroom. `context_budget` is one run-wide value: a
+  clamp negotiated for a CommandInfer role also applies to roles on other
+  providers, and `--doctor` reports it as `run-wide context_budget`.
+- A loopback CommandInfer provider defaults `chat_timeout_secs` to `600`;
+  an explicit value wins. Remote hosts keep the remote default.
+- `--init-config`, `--init`, and `--doctor` detect CommandInfer from
+  `COMMANDINFER_BASE_URL` and report the negotiated model and safe
+  `context_budget` without printing the URL or credentials. `--init` and
+  `--init-config` write a `provider = "commandinfer"` preset with
+  `base_url = "${COMMANDINFER_BASE_URL}"`, never the URL value, and never
+  overwrite an existing config. `--offline` never probes a non-loopback host,
+  and invalid or credential-bearing URLs are refused without echoing them.
+- A probe failure (connection refused, timeout, non-2xx, unparsable JSON, or a
+  warming-up server) never fails the run: it warns once with the host kind only
+  and keeps the configured model and context budget. `--doctor` reports the
+  host kind (`loopback` or `remote`), never the URL.
+- Existing `openai-compatible` presets using `${VLLM_BASE_URL}` and
+  `${VLLM_CONTEXT_BUDGET}` keep working unchanged.
+
+```toml
+[preset.commandinfer]
+provider = "commandinfer"
+base_url = "${COMMANDINFER_BASE_URL}"
+api_key_env = "VLLM_API_KEY"
+```
+
+The `/v1/models` probe sends no credentials, so a server that requires
+authentication (401) is never negotiated; `api_key_env` applies only to later
+chat requests. The written `base_url = "${COMMANDINFER_BASE_URL}"` is a
+reference, not a stored URL: a later start still needs `COMMANDINFER_BASE_URL`
+in the environment, and without it config resolution stops because
+`COMMANDINFER_BASE_URL` is not set.
+
+#### Cold-start wait for on-demand backends
+
+On-demand backends such as CommandInfer may return `503 Service Unavailable`
+(or `502`/`504`, or refuse the connection while starting) until the vLLM worker
+and model finish loading. Set `cold_start_timeout_secs` in the preset to opt in
+(a positive integer in seconds; there is no CLI flag):
+
+```toml
+[preset.commandinfer]
+provider = "commandinfer"
+base_url = "${COMMANDINFER_BASE_URL}"
+cold_start_timeout_secs = 120
+```
+
+- Cold-start waiting is off by default for ordinary `openai-compatible`
+  presets and auto-enabled with a 120-second ceiling for a declared
+  CommandInfer configuration. The default `--chat-retries` value is unchanged;
+  `--chat-retries 0` disables cold-start waiting as well (there is no separate
+  cold-start budget).
+- While waiting, HTTP `503`/`502`/`504` responses and, only in cold-start mode,
+  connection-refused errors are retried with bounded backoff, honoring a
+  numeric `Retry-After` header on `503`/`502`/`504`. Every wait is bounded by
+  the ceiling, the remaining provider-call/step time, and cancellation.
+- HTTP `429` keeps today's `--chat-retries` handling, and other retryable
+  statuses keep their existing behavior. Ollama, OpenAI, Gemini, Anthropic, and
+  LM Studio without the preset key keep today's retry behavior exactly.
+- Permanent client errors such as `400`, `401`, and `404` fail immediately, are
+  never retried, and record a typed event with an actionable error message.
+- `SIGINT` and REPL Escape/cancellation interrupt a cold-start wait promptly.
+- Waiting is visible in the TUI footer/activity text and in `events.jsonl` via
+  `provider_cold_start_wait`, `provider_cold_start_exhausted`, and
+  `provider_cold_start_permanent_failure`. These events carry only `status`,
+  `waited_secs`, `attempt`, and `ceiling_secs`, never URLs or credentials.
+- When the startup `/v1/models` probe failed while the server was warming and
+  the model stayed at the built-in default, the first chat call re-reads
+  `/v1/models` once before sending, within the same cold-start ceiling, and
+  uses the first writable reported model. An explicit preset or CLI model is
+  never changed. The re-read corrects only the model ID; its `max_model_len`
+  is not used to change `context_budget` in this Issue.
 
 ## Ollama host and models
 

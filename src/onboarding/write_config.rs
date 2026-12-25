@@ -123,6 +123,35 @@ pub(crate) fn preset_toml_with_ollama_host(
     Some(text)
 }
 
+/// Render the explicit CommandInfer preset used by `--init`. The base URL is
+/// an environment reference so the URL value and any credentials are never
+/// written into the config file.
+pub(crate) fn commandinfer_preset_toml(
+    name: &str,
+    model: &str,
+    context_budget: Option<usize>,
+) -> Option<String> {
+    if !valid_preset_name(name) || !detect::model_id_writable(model) {
+        return None;
+    }
+    if context_budget == Some(0) {
+        return None;
+    }
+    let mut text = String::new();
+    text.push_str(&format!("default_preset = \"{name}\"\n\n"));
+    text.push_str(&format!("[preset.{name}]\n"));
+    text.push_str("provider = \"commandinfer\"\n");
+    text.push_str(&format!(
+        "base_url = \"${{{}}}\"\n",
+        crate::config::commandinfer::BASE_URL_ENV
+    ));
+    text.push_str(&format!("model = \"{model}\"\n"));
+    if let Some(budget) = context_budget {
+        text.push_str(&format!("context_budget = {budget}\n"));
+    }
+    Some(text)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigTargetState {
     Absent,
@@ -217,11 +246,10 @@ fn choose_free_name(existing: &BTreeSet<String>) -> String {
 }
 
 #[cfg(unix)]
-fn existing_outcome(
+fn existing_outcome_with(
     existing_fd: &std::os::fd::OwnedFd,
     path: &Path,
-    draft: &PresetDraft,
-    ollama_host: Option<&str>,
+    render: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<ConfigOutcome> {
     let bytes = super::secure_fs::read_bounded(existing_fd, path)?;
     let name = if bytes.len() > MAX_DOTENV_BYTES {
@@ -232,12 +260,24 @@ fn existing_outcome(
             Err(_) => DEFAULT_PRESET_NAME.to_string(),
         }
     };
-    let fragment = preset_toml_with_ollama_host(&name, draft, ollama_host).ok_or_else(|| {
+    let fragment = render(&name).ok_or_else(|| {
         anyhow::anyhow!("{}: could not build the preset fragment", path.display())
     })?;
     Ok(ConfigOutcome::Existing {
         path: path.to_path_buf(),
         fragment,
+    })
+}
+
+#[cfg(unix)]
+fn existing_outcome(
+    existing_fd: &std::os::fd::OwnedFd,
+    path: &Path,
+    draft: &PresetDraft,
+    ollama_host: Option<&str>,
+) -> anyhow::Result<ConfigOutcome> {
+    existing_outcome_with(existing_fd, path, &|name| {
+        preset_toml_with_ollama_host(name, draft, ollama_host)
     })
 }
 
@@ -282,6 +322,55 @@ pub(crate) fn write_config_with_ollama_host(
         }
         super::secure_fs::CreateOutcome::Unsupported => Ok(ConfigOutcome::Unsupported(path)),
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn write_commandinfer_config(
+    base: &Path,
+    model: &str,
+    context_budget: Option<usize>,
+    ops: &super::secure_fs::CreateOps,
+) -> anyhow::Result<ConfigOutcome> {
+    use std::os::fd::AsRawFd;
+
+    let base_fd = super::secure_fs::open_base(base)?;
+    let (dir, _) = super::secure_fs::open_or_create_commandagent_dir(base, base_fd.as_raw_fd())?;
+    let path = config_path(base);
+    let name = c"config.toml";
+    let render = |preset_name: &str| commandinfer_preset_toml(preset_name, model, context_budget);
+    if let Some(existing) = super::secure_fs::open_existing(dir.as_raw_fd(), name, &path, false)? {
+        return existing_outcome_with(&existing, &path, &render);
+    }
+    let fragment = render(DEFAULT_PRESET_NAME).ok_or_else(|| {
+        anyhow::anyhow!("{}: could not build the preset fragment", path.display())
+    })?;
+    match super::secure_fs::create_new_file(dir.as_raw_fd(), name, &path, fragment.as_bytes(), ops)?
+    {
+        super::secure_fs::CreateOutcome::Created => Ok(ConfigOutcome::Written(path)),
+        super::secure_fs::CreateOutcome::AlreadyExists => {
+            let existing = super::secure_fs::open_existing(dir.as_raw_fd(), name, &path, false)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{}: could not create the file atomically", path.display())
+                })?;
+            existing_outcome_with(&existing, &path, &render)
+        }
+        super::secure_fs::CreateOutcome::Unsupported => Ok(ConfigOutcome::Unsupported(path)),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_commandinfer_config(
+    base: &Path,
+    model: &str,
+    context_budget: Option<usize>,
+    _ops: &(),
+) -> anyhow::Result<ConfigOutcome> {
+    let path = config_path(base);
+    let _fragment = commandinfer_preset_toml(DEFAULT_PRESET_NAME, model, context_budget)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{}: could not build the preset fragment", path.display())
+        })?;
+    Ok(ConfigOutcome::Unsupported(path))
 }
 
 #[cfg(not(unix))]

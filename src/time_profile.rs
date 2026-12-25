@@ -71,7 +71,7 @@ impl ProviderRoleTotals {
     fn prefill_ratio(&self) -> Option<f64> {
         let total = self.durations.provider_total_duration();
         (self.durations.prompt_eval_observed && total > 0)
-            .then(|| self.durations.prompt_eval_duration as f64 / total as f64)
+            .then_some(self.durations.prompt_eval_duration as f64 / total as f64)
     }
 
     fn to_json(&self) -> Value {

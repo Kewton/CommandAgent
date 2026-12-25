@@ -69,7 +69,7 @@ loop remains an effect-owned submachine represented by one
    terminal events.
 
 The full trigger-by-trigger inventory and source ownership are fixed in
-[`e5d-split-audit.md`](../../workspace/management/runs/e5d-split-audit.md#complete-transition-inventory).
+[`e5d-split-audit.md`](https://github.com/Kewton/CommandAgent/blob/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/workspace/management/runs/e5d-split-audit.md#complete-transition-inventory).
 
 ## Implementation record
 

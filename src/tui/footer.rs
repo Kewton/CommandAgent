@@ -427,13 +427,20 @@ pub(crate) fn build_live_footer_lines_for_locale(
             crate::tui::elapsed::format_elapsed(command.cap_secs)
         ));
     } else if let Some(provider) = &runtime.provider {
-        let elapsed = now.elapsed_secs_since(provider.started_at);
-        secondary.push(format!(
-            "{} {}/{}",
-            status_bus::provider_scope_label(&provider.scope),
-            crate::tui::elapsed::format_elapsed(elapsed),
-            crate::tui::elapsed::format_elapsed(provider.deadline_secs)
-        ));
+        if let Some(cold_start) = &runtime.cold_start {
+            secondary.push(format!(
+                "waiting for provider cold start (attempt {}, {}/{}s)",
+                cold_start.attempt, cold_start.waited_secs, cold_start.ceiling_secs
+            ));
+        } else {
+            let elapsed = now.elapsed_secs_since(provider.started_at);
+            secondary.push(format!(
+                "{} {}/{}",
+                status_bus::provider_scope_label(&provider.scope),
+                crate::tui::elapsed::format_elapsed(elapsed),
+                crate::tui::elapsed::format_elapsed(provider.deadline_secs)
+            ));
+        }
     } else if let Some(stage) = &runtime.stage {
         secondary.push(stage.clone());
     } else {

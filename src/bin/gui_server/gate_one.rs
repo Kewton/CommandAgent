@@ -90,7 +90,7 @@ pub async fn proposal(
         &gate_workspace,
         proposal_confirmation_root(&workspace),
     )?;
-    let price = band_price(&state.repository_root, &identity).await?;
+    let price = band_price(&state.runs_root, &identity).await?;
     let card_hash = identity.card_hash().map_err(internal)?;
     Ok(Json(SessionProposal {
         confirmation_required: true,
@@ -447,8 +447,18 @@ fn validate_spec(
     Ok(())
 }
 
+fn price_without_mean(identity: &ConfirmationIdentity) -> BandPrice {
+    BandPrice {
+        duration_n: 0,
+        average_duration_seconds: None,
+        cost_n: 0,
+        average_cost_usd: None,
+        source: identity.band_source.clone(),
+    }
+}
+
 async fn band_price(
-    repository_root: &Path,
+    runs_root: &Path,
     identity: &ConfirmationIdentity,
 ) -> Result<BandPrice, SessionError> {
     if identity.draft_manifest.is_some() || is_unmeasured_identity(identity) {
@@ -460,8 +470,26 @@ async fn band_price(
             source: "未計測".to_string(),
         });
     }
-    let path = repository_root.join(&identity.band_source);
-    let text = tokio::fs::read_to_string(&path).await.map_err(internal)?;
+    let Some(file_name) = Path::new(&identity.band_source).file_name() else {
+        return Ok(price_without_mean(identity));
+    };
+    let path = runs_root.join(file_name);
+    let text = match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(price_without_mean(identity));
+                }
+                Err(_) => return Err(internal("document read failed")),
+            }
+        }
+        Ok(_) => return Ok(price_without_mean(identity)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(price_without_mean(identity));
+        }
+        Err(_) => return Err(internal("document read failed")),
+    };
     let mut durations = Vec::new();
     let mut costs = Vec::new();
     let mut headers: Option<Vec<String>> = None;
@@ -519,10 +547,10 @@ async fn band_price(
 }
 
 pub(super) async fn average_duration_seconds(
-    repository_root: &Path,
+    runs_root: &Path,
     identity: &ConfirmationIdentity,
 ) -> Result<Option<f64>, SessionError> {
-    Ok(band_price(repository_root, identity)
+    Ok(band_price(runs_root, identity)
         .await?
         .average_duration_seconds)
 }

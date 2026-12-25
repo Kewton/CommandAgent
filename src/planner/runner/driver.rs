@@ -298,10 +298,12 @@ pub(super) fn planner_chat_with_request_retry(
         match result {
             Ok(reply) => return Ok(reply),
             Err(err) => {
+                let cold_start_exhausted = crate::config::cold_start::is_exhausted(&err);
                 last_error = Some(err.to_string());
-                if last_error
-                    .as_deref()
-                    .is_some_and(provider_call::is_aborted_by_user)
+                if cold_start_exhausted
+                    || last_error
+                        .as_deref()
+                        .is_some_and(provider_call::is_aborted_by_user)
                     || last_error
                         .as_deref()
                         .is_some_and(crate::providers::streaming::is_after_first_chunk_error)

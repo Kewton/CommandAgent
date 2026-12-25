@@ -1,9 +1,41 @@
 # Documentation Index
 
+CommandAgent is a verifiable, sandboxed, budget-capped coding agent runtime for
+local or private inference and automated pipelines. Each guarantee is
+conditional where the product is: a Run reports what was actually verified as
+its Verification Status, the OS sandbox applies where a backend is available and
+applied (Seatbelt on macOS, Landlock on Linux kernel 5.13 or newer, `unavailable`
+elsewhere), and a Spend Cap applies only when the operator declares one.
+
 CommandAgent separates end-user guidance in [`guide/`](guide/README.md) from
 contributor material in [`dev/`](dev/) and repository-level contracts kept at
 stable paths. Start with the root [English](../README.md) or
-[Japanese](../README.ja.md) README if you are new to the project.
+[Japanese](../README.ja.md) README if you are new to the project; both describe
+when to use CommandAgent and when another workflow fits better.
+
+## Terminology crosswalk
+
+User-facing documentation leads with standard concepts. Contract documents,
+JSON fields, routes, and historical records keep the internal names below.
+
+The four-concept model is **Approval** (Pre-flight Approval), **Stack
+Template**, **Verification Status**, and **Admin Policy**. **Stack Template**
+is the 4-concept name covering a **Stack Preset** (`profile`) and an optional
+**Pinned Rule Pack** (`pack`).
+
+| Internal contract term | User-facing term | Notes |
+| --- | --- | --- |
+| `Gate 1` | Pre-flight Approval | The confirmation card before a REPL or GUI Run; direct commands such as `--prompt` run without it. Card text and `ConfirmationIdentity` / `card_hash` keep the internal name. |
+| `Trial` (GUI) / `Run` (CLI) | Run | One `commandagent` execution; its result reports what was actually verified. GUI routes stay under `/try/` and the app labels keep `トライアル`. |
+| `assurance` | Verification Status / Level | Values the product prints include `static`, `partial`, `full`, and reduced or failed states such as `reduced` and `failed`; the JSON key stays `assurance`. |
+| `Profile` | Stack Preset | Part of the 4-concept Stack Template; compiled profiles include `generic`, `nextjs`, `python-cli`, and `data`. |
+| `Pack` | Pinned Rule Pack | Optional part of the 4-concept Stack Template; pinned by exact version and hash. |
+| `operator root` | Admin Policy Directory | Part of Admin Policy. |
+| `run budget` | Spend Cap | Part of Admin Policy; limits provider sends, tokens, cost, and wall time. The JSON key stays `run_budget`. |
+| `profile tools` | Pinned Custom Tools | Part of Admin Policy. |
+| `Gate 2` | Run monitoring | The delegated execution and file-backed monitoring period; it is not acceptance. |
+| `Gate 3` | Verification result | Terminal evidence satisfied the fixed acceptance contract; read the verdict and Verification Status separately. |
+| `Gate 4` | Failure and recovery | Required evidence is missing or failed; preserve evidence and choose an explicit recovery or close action. |
 
 ## Repository layout
 
@@ -23,14 +55,16 @@ what they can ignore. Every directory below exists in the current tree.
 | [`guide/`](guide/README.md) | Bilingual user guide (EN/JA). | User docs |
 | [`user/`](user/) | End-user task documents. | User docs |
 | [`dev/`](dev/) | Contributor contracts, guardrails, and harness documents. | Contributor docs |
-| [`dev-reports/`](../dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
-| [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`, `tmp/`). | Internal records |
+| [`dev-reports/`](https://github.com/Kewton/CommandAgent/tree/b7c18fc0ca7f9f66c2d2a778a9faf29d18c4081e/dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
+| [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`). `workspace/tmp/` is untracked local scratch. | Internal records |
 
 External contributors need the product code, `tests/`, `docs/guide/`,
 `docs/user/`, and `docs/dev/`. They can ignore `dev-reports/` and `workspace/`:
 both are internal maintainer records that remain in the tree as a read-only
-archive. Read them as historical evidence, not as current instructions, and do
-not treat them as a deliverable.
+archive. `workspace/tmp/` is untracked local scratch for temporary maintainer
+ledgers and briefs; it is ignored by Git and not part of the archive. Read
+tracked records as historical evidence, not as current instructions, and do not
+treat them as a deliverable.
 
 Maintainer policy (decision of 2026-11-30): `dev-reports/` and `workspace/`
 stay in-tree as internal records that end users and most contributors need not
@@ -62,7 +96,7 @@ paths.
 | --- | --- | --- | --- |
 | [`guide/README.md`](guide/README.md) | Bilingual entry point for the user guide. | Mixed | End users |
 | [`guide/model-probe.md`](guide/model-probe.md) | Bounded provider/model behavior measurement workflow. | EN | End users |
-| [`guide/en/tutorial.md`](guide/en/tutorial.md) | Real-screen walkthrough: doctor, first REPL request through Gate 1–4, one GUI Trial. | EN | New users |
+| [`guide/en/tutorial.md`](guide/en/tutorial.md) | Real-screen walkthrough: doctor, first REPL request through Gate 1–4, one GUI Run. | EN | New users |
 | [`guide/en/cli-reference.md`](guide/en/cli-reference.md) | CLI flags, defaults, and conflicts. | EN | End users |
 | [`guide/en/plan-yaml.md`](guide/en/plan-yaml.md) | Plan YAML editing, offline validation, next commands, and recovery diffs. | EN | End users |
 | [`guide/en/configuration.md`](guide/en/configuration.md) | Configuration files, presets, and precedence. | EN | End users |
@@ -73,7 +107,7 @@ paths.
 | [`guide/en/slash-commands.md`](guide/en/slash-commands.md) | Interactive slash-command reference. | EN | End users |
 | [`guide/en/troubleshooting.md`](guide/en/troubleshooting.md) | Startup, provider, and TUI troubleshooting. | EN | End users |
 | [`guide/en/model-probe.md`](guide/en/model-probe.md) | Bounded role-specific provider/model measurement workflow. | EN | End users |
-| [`guide/ja/tutorial.md`](guide/ja/tutorial.md) | 実際の画面で追うウォークスルー: doctor、最初の REPL 依頼から Gate 1〜4、GUI Trial 1 本。 | JA | New users |
+| [`guide/ja/tutorial.md`](guide/ja/tutorial.md) | 実際の画面で追うウォークスルー: doctor、最初の REPL 依頼から Gate 1〜4、GUI Run 1 本。 | JA | New users |
 | [`guide/ja/cli-reference.md`](guide/ja/cli-reference.md) | CLI フラグ、既定値、排他関係。 | JA | End users |
 | [`guide/ja/plan-yaml.md`](guide/ja/plan-yaml.md) | Plan YAML の編集、offline 検証、次コマンド、recovery 差分。 | JA | End users |
 | [`guide/ja/configuration.md`](guide/ja/configuration.md) | 設定ファイル、preset、優先順位。 | JA | End users |

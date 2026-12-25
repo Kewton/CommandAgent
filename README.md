@@ -7,29 +7,111 @@
 [![CI](https://github.com/Kewton/CommandAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/Kewton/CommandAgent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/license/mit)
 
-**A local-first coding agent that turns a goal into verified code through a
-minimal loop or structured plans.**
+**A verifiable, sandboxed, budget-capped coding agent runtime for local or
+private inference and automated pipelines.**
 
 CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio, a
-generic OpenAI-compatible server (including OpenRouter routing), Gemini, OpenAI,
-or Anthropic as its model provider, and keeps implementation tied to verification.
-Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
-break a larger goal into phases and repair failures along the way.
+generic OpenAI-compatible server (including OpenRouter routing), CommandInfer,
+Gemini, OpenAI, or Anthropic as its model provider, and turns a goal into code
+through a minimal loop or structured plans. Start with a single prompt, generate
+a reusable YAML plan, or let an UltraPlan break a larger goal into phases and
+repair failures along the way. Each guarantee applies only where the product
+implements it:
+
+- **Verifiable** — a Run reports what was actually verified as its Verification
+  Status (`assurance`), separately from the verdict. A Run can end `reduced` or
+  `static`, or fail, and a process exit `0` alone never upgrades the verdict or
+  Verification Status; missing or failed evidence is reported as failure or
+  unverified, never as verified success.
+- **Sandboxed** — where an OS sandbox backend is available and applied: Seatbelt
+  (`sandbox-exec`) on macOS and Landlock (kernel 5.13 or newer) on Linux. The
+  backend is probed at run start and reports `unavailable` below Landlock ABI1,
+  when a nested sandbox hides Seatbelt, or on Windows; `commandagent --doctor`
+  shows it. See [SECURITY.md](SECURITY.md) for the per-backend limits.
+- **Budget-capped** — when the operator declares a Spend Cap (`run budget`),
+  based on provider-billed amounts (v1) or a declared tariff (v2). No cap is
+  applied by default, and the Run only selects the operator's declaration. See
+  the [run budget guide](docs/guide/en/profile-tools.md).
+
+## When to use CommandAgent
+
+- **Best fit: automated pipelines and CI/headless runs.** A direct command with
+  `--summary-json` leaves a machine-readable `verdict`, `assurance`, stop reason,
+  and evidence paths with defined exit codes; see
+  [headless execution](docs/user/headless.md).
+- **Best fit: local or private GPU inference.** Run Ollama, LM Studio, or
+  CommandInfer (declared with `provider = "commandinfer"` in a preset) on your
+  own hardware; see the [provider guide](docs/guide/en/providers.md).
+- **Best fit: audited and governed workflows.** Pre-flight Approval (Gate 1),
+  Admin Policy boundaries (Admin Policy Directory, Spend Cap, Pinned Custom
+  Tools), and evidence-backed Verification Status give an operator-side record
+  of what was approved and what was actually verified; see [SECURITY.md](SECURITY.md)
+  and the [terminology crosswalk](docs/README.md#terminology-crosswalk).
+- **Not trying to replace: free-form interactive chat coding.** If you want an
+  open-ended conversational coding assistant, an interactive coding CLI fits
+  better than a runtime built around pre-execution approval and evidence.
+- **Not available on every platform.** There is no native Windows build, and the
+  OS sandbox backend reports `unavailable` where a supported backend cannot be
+  applied; see [Supported platforms](#supported-platforms).
+
+## Value in 60 seconds
+
+1. **Locked pre-execution approval.** Start the REPL locally, type a plain-text
+   request, read the Gate 1 card, and confirm the exact printed hash:
+
+   ```bash
+   commandagent --provider ollama --model "<your-model>"
+   ```
+
+   ```text
+   commandagent> Create a CLI --pattern filter command
+   commandagent> /confirm sha256:<card-hash>
+   ```
+
+   The Run does not start before `/confirm`; the card fixes the request, write
+   boundary, models, and required checks. The
+   [CLI getting started guide](docs/user/getting-started-cli.md) walks through
+   the same loop.
+2. **OS sandbox and readiness.** `commandagent --doctor` shows the sandbox
+   backend and provider reachability before a mutating Run; it is Seatbelt on
+   macOS, Landlock (kernel 5.13 or newer) on Linux, and `unavailable` where a
+   backend cannot be applied. See [SECURITY.md](SECURITY.md).
+3. **Operator-side caps.** Declare a Spend Cap (`run budget`, v1 provider-billed
+   or v2 declared tariff) under the operator root; the Run only selects the
+   declaration. See the [run budget guide](docs/guide/en/profile-tools.md).
+4. **Verification verdict and machine-readable output.** A headless execution
+   can exit `0` while the result still reports what was actually verified and
+   whether acceptance was checked:
+
+   ```bash
+   commandagent --yes --no-footer --summary-json \
+     --profile nextjs --ultra-plan-run "Create the app"
+   ```
+
+   Read the final JSON line and the exit codes as documented in
+   [headless execution](docs/user/headless.md): `verdict` and `assurance` are
+   reported separately, and process success never upgrades acceptance. A Run
+   whose final acceptance was never checked is reported as unverified rather
+   than successful.
 
 ## Key concepts
 
-| Term | One-line meaning |
-| --- | --- |
-| **Gate 1** | The pre-execution confirmation card; it fixes the request, write boundary, models, and required checks, and nothing runs until you confirm it. |
-| **Profile** | Task guidance plus the minimum set of checks for that task family (`generic`, `nextjs`, `python-cli`, or `data`). |
-| **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
-| **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
+CommandAgent is organized around four standard concepts. A **Run** is one
+`commandagent` execution; its result reports what was actually verified.
 
-CLI Gate 1 confirmation cards default to Japanese and render in English with
-`--lang en`, top-level `lang = "en"`, or `LANG=en_US.UTF-8`; `--lang ja`,
-`LC_ALL=C`, and an unset locale keep the Japanese labels. The management GUI
-currently renders its labels in Japanese. The card layout is always the same,
-so the
+| Concept | One-line meaning |
+| --- | --- |
+| **Approval** | In the REPL and the GUI, Pre-flight Approval (the Gate 1 confirmation card) fixes the request, write boundary, models, and required checks; the Run does not start until you confirm it. Direct commands such as `--prompt` run without this card. |
+| **Stack Template** | A Stack Preset (`profile`) supplies task guidance and the minimum checks for the task family (`generic`, `nextjs`, `python-cli`, or `data`), and an optional Pinned Rule Pack (`pack`) adds verification knowledge pinned by exact version and hash. |
+| **Verification Status** | The evidence-backed level (`assurance`) a Run actually earned, such as `static`, `partial`, or `full`; it is reported separately from the final verdict. |
+| **Admin Policy** | Optional operator-owned boundaries for a Run: the Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
+
+CLI Pre-flight Approval (Gate 1) confirmation cards default to English and
+render in Japanese under a `ja*` locale (`LANG=ja_JP.UTF-8`), with `--lang ja`,
+or with top-level `lang = "ja"`; `--lang en` and top-level `lang = "en"`
+override a `ja*` locale. The management GUI delegates the same Run through
+`/try/` and currently renders its labels in Japanese (including `トライアル`
+for a delegated Run). The card layout is always the same, so the
 [section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
 maps every Japanese label to its meaning.
 
@@ -48,7 +130,7 @@ played as a time-lapse.
   <img src="docs/assets/demo/cli-demo.gif" alt="Real terminal recording of the CommandAgent REPL: a request, the Gate 1 confirmation card, /confirm, and the phased run" width="900">
 </p>
 
-**GUI — one delegated Trial from the management GUI**
+**GUI — one delegated Run from the management GUI**
 
 <p align="center">
   <img src="docs/assets/demo/gui-demo.gif" alt="Real screen recording of the CommandAgent management GUI: sample goal, Gate 1 card, running phases, and the result" width="900">
@@ -56,7 +138,8 @@ played as a time-lapse.
 
 The GUI **Overview** is the product landing page: **Goal -> pre-execution
 confirmation -> plan/implement -> verify/repair -> verified result or honest
-failure**. It explains local-first operation, Gate 1, bounded writes, evidence,
+failure**. It explains local-first operation, Pre-flight Approval (Gate 1),
+bounded writes, evidence,
 and the [four extension layers](docs/guide/en/extensions.md) before showing live
 readiness and active-session data. Start at `/try/`, watch an active session at
 `/try/status/`, find sessions at `/try/history/`, and read terminal evidence at
@@ -149,16 +232,16 @@ one:
    the doctor and its provider reachability checks, and the first Gate 1
    confirmation
 2. [Detailed tutorial](docs/guide/en/tutorial.md) — a 20-minute walkthrough
-   with real screens through Gate 1–4 and one GUI Trial
+   with real screens through Gate 1–4 and one GUI Run
 3. [CLI reference](docs/guide/en/cli-reference.md) — every public flag,
    default, and conflict
 
 Other entry points:
 
 - [GUI getting started](docs/user/getting-started-gui.md) — setup readiness,
-  sample Trial, Gate 1, separate status/history/result pages, and the copyable
-  working directory (isolated per session by default, or an existing relative
-  directory selected below `--execution-root`)
+  sample Run, Pre-flight Approval (Gate 1), separate status/history/result
+  pages, and the copyable working directory (isolated per session by default,
+  or an existing relative directory selected below `--execution-root`)
 - [Extensions](docs/guide/en/extensions.md) — four layers, pack/profile supply,
   bounded draft-profile registration, assurance boundaries, and the path from
   a private extension to review;
@@ -333,10 +416,10 @@ commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 
-Inside the REPL, a run always goes through Gate 1: type the request as plain
-text, review the Gate 1 card, and enter `/confirm <hash>` with the printed
-hash. These commands work directly in the REPL to inspect state or control the
-TUI session:
+Inside the REPL, a Run always goes through Pre-flight Approval (Gate 1): type
+the request as plain text, review the Gate 1 card, and enter `/confirm <hash>`
+with the printed hash. These commands work directly in the REPL to inspect
+state or control the TUI session:
 
 | Command | Purpose |
 | --- | --- |

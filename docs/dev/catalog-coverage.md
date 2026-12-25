@@ -3,7 +3,7 @@
 ## 列挙方法
 
 ```bash
-rg -n 'pipeline_probe|claims.binding|claims_binding|reconciliation|results-schema|rerun|investigation-binding|verify_origin|evidence' src workspace/management/scripts
+rg -n 'pipeline_probe|claims.binding|claims_binding|reconciliation|results-schema|rerun|investigation-binding|verify_origin|evidence' src scripts/management
 find workspace/management/runs -type f \( -name 'investigation-binding.json' -o -name 'claims-binding.json' -o -name '*regression*.json' \)
 ```
 

@@ -68,6 +68,14 @@ pub(super) fn parse_preset_key_deferring_env(
     defer_env: bool,
 ) -> anyhow::Result<()> {
     let guard = DeferGuard::enter(defer_env);
+    if key == super::cold_start::PRESET_KEY {
+        let result = super::cold_start::parse_preset_value(path, line_no, name, key, value);
+        if defer_env && result.is_err() && guard.deferred_a_reference() {
+            return Ok(());
+        }
+        result?;
+        return Ok(());
+    }
     let result = parse_preset_key(path, line_no, name, key, value, source, preset);
     if defer_env && result.is_err() && guard.deferred_a_reference() {
         return Ok(());

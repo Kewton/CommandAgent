@@ -19,11 +19,12 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | Fields | Implemented order |
 | --- | --- |
 | `prompt_layout`, `plan_preset` | CLI > preset > top-level key > computed/built-in default |
-| `lang` | CLI `--lang` > top-level key > `LC_ALL`/`LANG` (`en*` -> `en`, `ja*` -> `ja`, otherwise `ja`) |
+| `lang` | CLI `--lang` > top-level key > `LC_ALL`/`LC_MESSAGES`/`LANG` (`ja*` -> `ja`, otherwise `en`) |
 | `narration` | `--quiet` > preset > top-level key > `normal` |
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
 | `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict`, `stream_idle_timeout_secs`, `stream_total_timeout_secs` | CLI > preset > built-in/provider-dependent default |
+| `cold_start_timeout_secs` | preset only; off by default, auto-enabled at `120` for declared CommandInfer; disabled by `--chat-retries 0` |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`; used only by `ollama` roles |
@@ -99,7 +100,7 @@ copying forward existing state.
 ## Presets
 
 Select a preset with `--preset <name>`, or rely on a top-level `default_preset`
-when `--preset` is omitted. A preset section accepts all 29 current keys below.
+when `--preset` is omitted. A preset section accepts all 30 current keys below.
 String/enumeration values must be double-quoted; numeric values are unquoted
 integers.
 
@@ -121,6 +122,7 @@ integers.
 | `classifier_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, `"gemini"`, or `"anthropic"` | planner provider |
 | `context_budget` | non-negative platform-sized integer | `65536` |
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
+| `cold_start_timeout_secs` | positive 64-bit integer; bounded cold-start wait ceiling in seconds for on-demand `openai-compatible` / CommandInfer endpoints; no CLI flag; `--chat-retries 0` disables cold-start waiting | unset: off, except declared CommandInfer which uses `120` |
 | `step_wall_clock_cap_secs` | non-negative 64-bit integer, applied per structured stage | `900` (15 minutes); a run without structured stages keeps one cap for the whole step |
 | `num_predict` | positive integer (`${ENV}` expansion allowed); zero, a negative, or a non-integer is a configuration error | `8192` |
 | `profile` | profile string | inferred, then `"generic"` |
@@ -134,6 +136,7 @@ integers.
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
 | `classifier_disable_thinking` | `true` or `false`; when `true`, the generic `openai-compatible` Classifier role adds `"chat_template_kwargs": {"enable_thinking": false}` to its Chat Completions body and sends no `reasoning_effort`, so a thinking model can answer within the 64-token classifier cap; requires at least one `openai-compatible` role and is never sent to `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, or the Responses API | `false` |
 | `compatible_reasoning_replay` | `true` or `false`; when `true`, generic `openai-compatible` roles replay the provider's own reasoning blocks on every later request (non-streaming and `stream = "on"` SSE); requires at least one `openai-compatible` role; a non-empty `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` wins over it | `false` |
+| `verify_commands` | one quoted command or an array of quoted commands (repeatable declaration); passing shows only that the given command(s) passed on the final tree and does not vouch for how strong the command is; in this release a passing declaration ends at `reduced` (or `static`), never `full` | no declaration |
 
 `extends` performs single inheritance. The child wins for every field it
 defines, while missing fields come from the parent. Parents may themselves
@@ -222,7 +225,7 @@ higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 29 accepted keys are the same as
+lower layer to be visited. Do not assume the 30 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier
@@ -284,7 +287,7 @@ Only thirteen keys are valid at the top level of a `config.toml` file:
 | `stream` | `"on"` or `"off"` | `--stream` |
 | `prompt_layout` | `"stable"` or `"legacy"` | `--prompt-layout` |
 | `plan_preset` | `"none"` or `"profile"` | `--plan-preset` |
-| `lang` | `"en"` or `"ja"`; selects the language for CLI Gate 1 confirmation cards (default `ja` when unset, `C`, or `POSIX`) | `--lang` |
+| `lang` | `"en"` or `"ja"`; selects the language for CLI Gate 1 confirmation cards (default `en`; `ja*` locales select `ja`) | `--lang` |
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
 | `request_pattern_endpoint` | `http` or `https` URL without userinfo (default `https://api.typesafe.ai/v1/systemone`) | none |

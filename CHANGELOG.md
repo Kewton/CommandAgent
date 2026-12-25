@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-25
+
+### Added
+
+- `--verify-cmd` (repeatable) and the preset key `verify_commands`: verify an existing repository with commands you declare. They run before the first provider call as a baseline and again on the final tree. Zero executed tests is not a pass. In this release a passing declaration never gives `full`, because changes that weaken existing tests are not detected yet: assurance stays `reduced` (or `static`). Exit code 0 means every declared command exited 0, not that the change is accepted. Gate on `assurance`, not on `next_action`. (#1515, part)
+- CommandInfer: when a preset declares it, CommandAgent reads the served model and `max_model_len` once at startup and picks a context budget that fits. `--init-config` can write that preset. (#1516)
+- CommandInfer and other on-demand `openai-compatible` servers: a bounded, cancellable wait while the model is loading. It is on for a declared CommandInfer (120 seconds) and off otherwise; set `cold_start_timeout_secs` in the preset. `--chat-retries 0` turns it off. (#1508)
+- GUI server: `--runs-root` and `--bench-root` choose where run records and bench data are read. When they are absent the pages show an empty state. (#1200)
+
+### Changed
+
+- **The Gate 1 card in the CLI is now English by default.** It is Japanese when the first non-empty value of `LC_ALL`, `LC_MESSAGES`, `LANG` starts with `ja`, or with `--lang ja` or `lang = "ja"`. Environments with `LANG=C` or `C.UTF-8`, common in CI, containers and SSH, change from Japanese to English. (#1518)
+- CommandInfer: an `openai-compatible` preset whose `base_url` uses `${COMMANDINFER_BASE_URL}` counts as declared. A `context_budget` larger than the served `max_model_len` is now an error at startup, and a loopback server gets a 600-second chat timeout unless you set one. (#1516)
+- README, guides and `--help` introduce four standard terms (Approval, Stack Template, Verification Status, Admin Policy) and say who the product fits. Flag names, JSON keys and exit codes are unchanged. (#1509, #1517)
+- GUI server: `score-time.svg` answers 404 instead of 500 when the map file is missing, and `/api/runs` answers an empty list instead of 500 when the records are absent. (#1200)
+- Repository: the maintenance scripts and the data that tests read no longer depend on the internal archives. The archives themselves are unchanged. (#1200, phases 1 and 2)
+
+### Fixed
+
+- python-cli: the behaviour probe supplies values for required options and arguments shown in the program's own `--help`, so a correct program no longer fails. When no valid value can be derived the result is `partial`, not a pass. (#1563)
+- Rust 1.101 clippy findings, and a config test that could fail by chance. (#1569, #1532)
+
 ## [0.1.25] - 2026-12-24
 
 ### Added
