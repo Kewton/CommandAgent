@@ -175,6 +175,7 @@ class ScrubChangedFilesTests(unittest.TestCase):
             head = commit(root, {"feature-new.txt": "new\n"}, "feature new")
             git(root, "checkout", "-q", "main")
             base = commit(root, {"main-only.txt": "main\n"}, "main only")
+            git(root, "checkout", "-q", "feature")
             result = run_script(
                 root, event="pull_request", base=base, head=head
             )
@@ -276,6 +277,77 @@ class ScrubChangedFilesTests(unittest.TestCase):
             self.assertEqual(allowed.returncode, 0, allowed.stderr)
             self.assertIn("findings: 0", allowed.stdout)
             self.assertNotIn("secret_value", allowed.stdout)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(root, {"base.txt": "base\n"}, "base")
+            weird = "w\n::error::x.txt"
+            head = commit(root, {weird: token + "\n"}, "weird secret")
+            result = run_script(root, event="push", base=base, head=head)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertFalse(any(line.startswith("::") for line in lines))
+            self.assertIn("findings: 1", result.stdout)
+            self.assertIn("secret_value", result.stdout)
+            self.assertNotIn(token, result.stdout)
+
+    def test_missing_changed_path_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(root, {"a.txt": "one\n"}, "base")
+            head = commit(root, {"a.txt": "changed\n"}, "change")
+            (root / "a.txt").unlink()
+            result = run_script(root, event="push", base=base, head=head)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing changed path", result.stderr)
+
+    def test_pull_request_rename_case_missing_path_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            commit(root, {"a.txt": "one\n"}, "base")
+            git(root, "checkout", "-q", "-b", "feature")
+            head = commit(root, {"a.txt": "pr change\n"}, "pr change")
+            git(root, "checkout", "-q", "main")
+            git(root, "mv", "a.txt", "b.txt")
+            git(root, "commit", "-q", "-m", "rename")
+            base = git(root, "rev-parse", "HEAD")
+            result = run_script(
+                root, event="pull_request", base=base, head=head
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing changed path", result.stderr)
+
+    def test_dangling_symlink_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(root, {"base.txt": "base\n"}, "base")
+            (root / "link").symlink_to("missing-target")
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", "link")
+            head = git(root, "rev-parse", "HEAD")
+            result = run_script(root, event="push", base=base, head=head)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dangling symlink", result.stderr)
+
+    def test_paths_starting_with_dash_or_tilde_are_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(root, {"base.txt": "base\n"}, "base")
+            head = commit(
+                root,
+                {"-leading.txt": "ok\n", "~tilde.txt": "ok\n"},
+                "names",
+            )
+            result = run_script(root, event="push", base=base, head=head)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("checked files: 2", result.stdout)
+            self.assertIn("-leading.txt", result.stdout)
+            self.assertIn("~tilde.txt", result.stdout)
 
     def test_allow_list_missing_unreadable_or_malformed_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

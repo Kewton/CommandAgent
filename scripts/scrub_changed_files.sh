@@ -158,12 +158,20 @@ while IFS= read -r -d '' status && IFS= read -r -d '' path; do
     continue
   fi
   files_checked=$((files_checked + 1))
+  if [ -L "$path" ] && [ ! -e "$path" ]; then
+    printf 'dangling symlink: %q\n' "$path" >&2
+    exit 1
+  fi
+  if [ ! -e "$path" ]; then
+    printf 'missing changed path: %q\n' "$path" >&2
+    exit 1
+  fi
   printf 'checked %q\n' "$path"
   set +e
   if [ -n "$ALLOW_FINGERPRINTS" ]; then
-    output="$(python3 "$BENCH_PY" scrub --path "$path" --ci --allow-fingerprints "$ALLOW_FINGERPRINTS")"
+    output="$(python3 "$BENCH_PY" scrub "--path=./$path" --ci --allow-fingerprints "$ALLOW_FINGERPRINTS")"
   else
-    output="$(python3 "$BENCH_PY" scrub --path "$path" --ci)"
+    output="$(python3 "$BENCH_PY" scrub "--path=./$path" --ci)"
   fi
   scrub_status=$?
   set -e
@@ -178,7 +186,7 @@ while IFS= read -r -d '' status && IFS= read -r -d '' path; do
       done <<<"$output"
     fi
   else
-    echo "scrub failed for $path with exit code $scrub_status" >&2
+    printf 'scrub failed for %q with exit code %s\n' "$path" "$scrub_status" >&2
     exit 1
   fi
 done <"$LIST_FILE"
