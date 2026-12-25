@@ -244,7 +244,7 @@ impl ProbeWorkspaceCleanup {
     }
 }
 
-fn ensure_real_directory(path: &Path) -> bool {
+pub(super) fn ensure_real_directory(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata.is_dir(),
         Err(_) => {
