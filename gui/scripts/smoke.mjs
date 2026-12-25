@@ -513,7 +513,21 @@ async function runProviderCase(smokeCase, probeBinary) {
         .waitFor({ timeout: 10_000 });
       if (index < rolePairs.length - 1) {
         await page.locator("[data-testid='close-session']").click();
+        const previousOrigin = await page.evaluate(() => performance.timeOrigin);
         await page.locator("[data-testid='start-new-run']").click();
+        await page.waitForFunction(
+          (origin) => performance.timeOrigin !== origin,
+          previousOrigin,
+        );
+        await page
+          .locator("[data-testid='trial-provider'] option[value='gemini']")
+          .waitFor({ state: "attached" });
+        await page
+          .locator("[data-testid='trial-planner-provider'] option[value='gemini']")
+          .waitFor({ state: "attached" });
+        await page
+          .locator("[data-testid='trial-provider'] option[value='openai-compatible']")
+          .waitFor({ state: "attached" });
       }
     }
     await page.screenshot({
