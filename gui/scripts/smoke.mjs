@@ -356,6 +356,13 @@ async function runProviderCase(smokeCase, probeBinary) {
     if (entry.type() === "error") consoleErrors.push(entry.text());
   });
   try {
+    let created = null;
+    await page.route("**/api/sessions", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      const response = await route.fetch();
+      created = await response.json();
+      await route.fulfill({ response });
+    });
     const prefix = displayBasePath(smokeCase.serverBasePath);
     const trialUrl = new URL(`${prefix}try/`, server.origin).href;
     const response = await page.goto(trialUrl, { waitUntil: "networkidle" });
@@ -392,6 +399,7 @@ async function runProviderCase(smokeCase, probeBinary) {
       await page.locator("[data-testid='gate-one-card']").waitFor();
       const gateOneText = await page.locator("[data-testid='gate-one-card-markdown']").innerText();
       await page.locator("[data-testid='gate-one-confirm']").check();
+      created = null;
       const createRequestPromise = page.waitForRequest((candidate) => {
         const url = new URL(candidate.url());
         return candidate.method() === "POST" && url.pathname.endsWith("/api/sessions");
@@ -405,8 +413,10 @@ async function runProviderCase(smokeCase, probeBinary) {
         createRequestPromise,
         createResponsePromise,
       ]);
+      if (created === null) {
+        throw new Error("POST /api/sessions response body was not captured");
+      }
       const createBody = createRequest.postDataJSON();
-      const created = await createResponse.json();
       const runDirectory = join(executionRoot, ".commandagent", "runs", created.id);
       const delegatedArgs = (
         await readEventually(join(runDirectory, "delegated-args.txt"))
