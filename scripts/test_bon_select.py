@@ -10,7 +10,7 @@ import bon_select
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 SUITE = (
     REPOSITORY_ROOT
-    / "workspace"
+    / "scripts"
     / "management"
     / "bench"
     / "suites"
@@ -18,7 +18,7 @@ SUITE = (
 )
 BASELINE = (
     REPOSITORY_ROOT
-    / "workspace"
+    / "scripts"
     / "management"
     / "bench"
     / "suites"

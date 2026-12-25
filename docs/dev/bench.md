@@ -8,7 +8,7 @@ reproducible run, while leaving adjudication to reviewers.
 From the repository root, choose a workspace outside the checkout:
 
 ```bash
-python3 workspace/management/scripts/bench.py run \
+python3 scripts/management/bench.py run \
   --suite dfix-synthesis --workspace-root /tmp/commandagent-bench --dry-run
 ```
 
@@ -120,7 +120,7 @@ report skeleton for human review.
 退避フェーズ後、各`artifacts/<run>/`へ`acceptance-sheet.md`を自動生成する。生成失敗は`sheet_generation_failed`として`uat-meta.json`へ記録し、計測は継続する。円環workspaceは、次のように単独実行した人手計測のworkspaceを`--run`へ渡して生成する。
 
 ```bash
-python3 workspace/management/scripts/acceptance_sheet.py --run <workflow-circle workspace> --out <report>/acceptance-sheet.md
+python3 scripts/management/acceptance_sheet.py --run <workflow-circle workspace> --out <report>/acceptance-sheet.md
 ```
 # ローカル受理前の必須検査
 
@@ -128,8 +128,8 @@ CIのPython checksと同一内容を、コミット前にリポジトリルー�
 
 ```bash
 python -m pip install --disable-pip-version-check ruff==0.16.0
-ruff check workspace/management/scripts
-python -m unittest discover -s workspace/management/scripts -p 'test_*.py'
+ruff check scripts/management
+python -m unittest discover -s scripts/management -p 'test_*.py'
 ```
 
 CIとの差異を防ぐため、対象ディレクトリを省略したRuff実行や別のunittest探索範囲を受理判定に使わない。Ruffのimport順・format違反は機械的整形で解消し、ロジック変更を伴う警告は別途レビューへ回す。

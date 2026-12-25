@@ -14,13 +14,13 @@ class FirstLoopDocDriftTests(unittest.TestCase):
     def test_referenced_commands_and_assets_exist(self) -> None:
         text = GUIDE.read_text(encoding="utf-8")
         paths = [
-            "workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html",
-            "workspace/management/bench/suites/cli-create-elevated-cli-assist-v1-1.toml",
-            "workspace/management/scripts/bench.py",
-            "workspace/management/scripts/classify_runs.py",
-            "workspace/management/scripts/pack_conformance.py",
-            "workspace/management/scripts/scaffold.py",
-            "workspace/management/runs/band_summary_cli.md",
+            "scripts/management/bench/assets/ingest/list/data/snapshots/events-list.html",
+            "scripts/management/bench/suites/cli-create-elevated-cli-assist-v1-1.toml",
+            "scripts/management/bench.py",
+            "scripts/management/classify_runs.py",
+            "scripts/management/pack_conformance.py",
+            "scripts/management/scaffold.py",
+            "tests/fixtures/band-catalog/band_summary_cli.md",
             "packs/cli-assist/1.1.0/assist.yaml",
         ]
         missing = [path for path in paths if not (ROOT / path).is_file()]
@@ -50,13 +50,13 @@ class FirstLoopDocDriftTests(unittest.TestCase):
 
     def test_pack_loop_uses_the_real_scaffold_and_pin_contract(self) -> None:
         guide = GUIDE.read_text(encoding="utf-8")
-        scaffold = (ROOT / "workspace/management/scripts/scaffold.py").read_text(
+        scaffold = (ROOT / "scripts/management/scaffold.py").read_text(
             encoding="utf-8"
         )
         conformance = (
-            ROOT / "workspace/management/scripts/pack_conformance.py"
+            ROOT / "scripts/management/pack_conformance.py"
         ).read_text(encoding="utf-8")
-        bench = (ROOT / "workspace/management/scripts/bench.py").read_text(
+        bench = (ROOT / "scripts/management/bench.py").read_text(
             encoding="utf-8"
         )
         for marker in [
