@@ -63,7 +63,7 @@ fn temporary_path_forms(root: &Path) -> Vec<String> {
             }
         }
     }
-    forms.sort_by(|a, b| b.len().cmp(&a.len()));
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
     forms
 }
 
