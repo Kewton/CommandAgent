@@ -18,6 +18,7 @@ use super::required_option_probe;
 const GOAL: &str = "--pattern で行を絞り込む CLI コマンドを作ってください";
 const FIXTURES: &str = "tests/corpus/apps/python-cli-required-option-probe/fixtures";
 const ISSUE1563_FIXTURES: &str = "tests/corpus/apps/issue1563-required-option-kinds/fixtures";
+const ISSUE1587_FIXTURES: &str = "tests/corpus/apps/issue1587-python-cli-no-help/fixtures";
 
 fn stage_fixture_from(dir: &Path, base: &str, fixture: &str) {
     let target = dir.join("src/app/main.py");
@@ -35,6 +36,10 @@ fn stage_fixture(dir: &Path, fixture: &str) {
 
 fn stage_issue1563_fixture(dir: &Path, fixture: &str) {
     stage_fixture_from(dir, ISSUE1563_FIXTURES, fixture);
+}
+
+fn stage_issue1587_fixture(dir: &Path, fixture: &str) {
+    stage_fixture_from(dir, ISSUE1587_FIXTURES, fixture);
 }
 
 fn stage_script(dir: &Path, script: &str) {
@@ -1755,4 +1760,686 @@ print(args.folder + ":" + sys.stdin.read())
         value["details"]["moved_leftover_directories"],
         serde_json::json!([])
     );
+}
+
+const ISSUE1587_GOAL: &str = "Create a CLI that counts lines, words and characters of a file";
+const NO_HELP_PREEXISTING_SAMPLE: &str =
+    ".commandagent/evidence/python-cli-fixtures/no-help-required-sample.txt";
+
+#[test]
+fn working_cli_without_help_is_partial_with_run_evidence_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1587_fixture(dir.path(), "working_no_help_cli.py");
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    assert_eq!(
+        report.reasons,
+        vec!["python_cli_behavior_probe_not_checked:required_arguments_missing".to_string()]
+    );
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["status"], "partial");
+    assert_eq!(value["ok"], false);
+    let details = &value["details"];
+    assert_eq!(details["mode"], "required_option_pattern");
+    assert_eq!(details["not_checked_reason"], "required_arguments_missing");
+    assert_eq!(details["required_options"], serde_json::json!([]));
+    assert_eq!(details["required_positionals"], serde_json::json!([]));
+    assert_eq!(details["leftover_directories"], serde_json::json!([]));
+    assert_eq!(details["moved_leftover_directories"], serde_json::json!([]));
+    assert_eq!(details["first_exit_code"], 0);
+    assert_eq!(details["second_exit_code"], 0);
+    assert_eq!(details["third_exit_code"], 2);
+    let first_stdout = details["first_stdout"].as_str().unwrap();
+    let second_stdout = details["second_stdout"].as_str().unwrap();
+    assert!(!first_stdout.trim().is_empty(), "{details}");
+    assert!(!second_stdout.trim().is_empty(), "{details}");
+    assert_ne!(first_stdout, second_stdout);
+    assert_eq!(details["changed_by_input"], true);
+    let first_fixture = details["first_fixture_file"].as_str().unwrap();
+    let second_fixture = details["second_fixture_file"].as_str().unwrap();
+    assert_eq!(first_fixture, second_fixture);
+    assert!(
+        first_fixture.ends_with("no-help-required-sample.txt"),
+        "{first_fixture}"
+    );
+    assert!(std::fs::symlink_metadata(dir.path().join(first_fixture)).is_err());
+    assert!(
+        !dir.path()
+            .join(".commandagent/evidence/python-cli-fixtures")
+            .exists()
+    );
+}
+
+#[test]
+fn no_help_samples_differ_in_lines_words_chars_first_and_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import json
+import sys
+
+if len(sys.argv) != 2:
+    print("usage: app <file>", file=sys.stderr)
+    raise SystemExit(2)
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = handle.read()
+lines = data.splitlines()
+print(json.dumps([len(lines), len(data.split()), len(data), lines[0], lines[-1]]))
+"#,
+    );
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    let details = &value["details"];
+    let first: Vec<serde_json::Value> =
+        serde_json::from_str(details["first_stdout"].as_str().unwrap()).unwrap();
+    let second: Vec<serde_json::Value> =
+        serde_json::from_str(details["second_stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(first.len(), 5, "{details}");
+    assert_eq!(second.len(), 5, "{details}");
+    for index in 0..5 {
+        assert_ne!(first[index], second[index], "index {index}: {details}");
+    }
+}
+
+#[test]
+fn no_help_stdin_reader_stays_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+
+if len(sys.argv) > 1:
+    raise SystemExit(2)
+data = sys.stdin.read()
+if not data.strip():
+    raise SystemExit(1)
+print("got:" + data.strip())
+"#,
+    );
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn no_help_table_matches_partial_only_for_differing_zero_exit_stdout() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "file-name-only",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+print(sys.argv[1])
+"#,
+            "failed",
+        ),
+        (
+            "line-count-only",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+with open(sys.argv[1], encoding="utf-8") as handle:
+    print(len(handle.read().splitlines()))
+"#,
+            "partial",
+        ),
+        (
+            "working-usage-stderr-exit-2",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = handle.read()
+print(f"{len(data.splitlines())} {len(data.split())} {len(data)}")
+"#,
+            "partial",
+        ),
+        (
+            "working-usage-stdout-exit-2",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE")
+    raise SystemExit(2)
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = handle.read()
+print(f"{len(data.splitlines())} {len(data.split())} {len(data)}")
+"#,
+            "partial",
+        ),
+        (
+            "working-sys-exit-usage-exit-1",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit("unsupported option")
+if len(sys.argv) != 2:
+    raise SystemExit("usage: app FILE")
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = handle.read()
+print(f"{len(data.splitlines())} {len(data.split())} {len(data)}")
+"#,
+            "partial",
+        ),
+        (
+            "working-with-help-argparse",
+            r#"import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    data = handle.read()
+print(f"{len(data.splitlines())} {len(data.split())} {len(data)}")
+"#,
+            "pass",
+        ),
+        (
+            "always-exit-2-with-text",
+            r#"import sys
+print("always broken", file=sys.stderr)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-2-with-text-with-help",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+print("always broken", file=sys.stderr)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-2-without-text",
+            r#"import sys
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-2-without-text-with-help",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "prints-file-content-stderr-exit-2",
+            r#"import sys
+if len(sys.argv) != 2:
+    raise SystemExit(2)
+try:
+    data = open(sys.argv[1], encoding="utf-8").read()
+except OSError:
+    raise SystemExit(2)
+print(data, file=sys.stderr, end="")
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "prints-file-content-stderr-exit-2-with-help",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+if len(sys.argv) != 2:
+    raise SystemExit(2)
+print(open(sys.argv[1], encoding="utf-8").read(), file=sys.stderr, end="")
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "prints-time-stderr-exit-2",
+            r#"import sys
+import time
+print(time.time_ns(), file=sys.stderr)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "prints-time-stderr-exit-2-with-help",
+            r#"import sys
+import time
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+print(time.time_ns(), file=sys.stderr)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "prints-random-stderr-exit-2",
+            r#"import random
+import sys
+print(random.random(), file=sys.stderr)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "prints-random-stderr-exit-2-with-help",
+            r#"import random
+import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+print(random.random(), file=sys.stderr)
+raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "needs-two-files",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 3:
+    print("usage: app FILE FILE", file=sys.stderr)
+    raise SystemExit(2)
+print("two")
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-1-without-traceback",
+            r#"import sys
+print("broken", file=sys.stderr)
+raise SystemExit(1)
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-1-without-traceback-with-help",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+print("broken", file=sys.stderr)
+raise SystemExit(1)
+"#,
+            "failed",
+        ),
+        (
+            "catch-all-exit-2",
+            r#"import sys
+try:
+    if len(sys.argv) != 2:
+        raise ValueError("missing")
+    raise RuntimeError("boom")
+except BaseException:
+    raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "catch-all-exit-2-with-help",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+try:
+    if len(sys.argv) != 2:
+        raise ValueError("missing")
+    raise RuntimeError("boom")
+except BaseException:
+    raise SystemExit(2)
+"#,
+            "failed",
+        ),
+        (
+            "needs-argument-ignores-content",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+print("same output")
+"#,
+            "failed",
+        ),
+        (
+            "needs-argument-ignores-content-with-help",
+            r#"import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+parser.parse_args()
+print("same output")
+"#,
+            "failed",
+        ),
+        (
+            "traceback-when-given-argument",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+open(sys.argv[1], encoding="utf-8").read()
+raise RuntimeError("broken on file")
+"#,
+            "failed",
+        ),
+        (
+            "traceback-when-given-argument-with-help",
+            r#"import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+parser.parse_args()
+raise RuntimeError("broken on file")
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-1-with-traceback",
+            r#"raise RuntimeError("always broken with traceback")
+"#,
+            "failed",
+        ),
+        (
+            "always-exit-1-with-traceback-with-help",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: tool FILE")
+    raise SystemExit(0)
+raise RuntimeError("always broken with traceback")
+"#,
+            "failed",
+        ),
+        (
+            "greet-name-limit",
+            r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: greet NAME", file=sys.stderr)
+    raise SystemExit(2)
+print("hello " + sys.argv[1])
+"#,
+            "failed",
+        ),
+        (
+            "ignores-content-prints-time-exits-0-limit",
+            r#"import sys
+import time
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+print(time.time_ns())
+"#,
+            "partial",
+        ),
+    ];
+
+    for (name, script, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        stage_script(dir.path(), script);
+        let report = run_probe(dir.path(), ISSUE1587_GOAL);
+        assert_eq!(&report.status, expected, "{name}: {report:?}");
+        if *expected == "partial" {
+            assert_eq!(
+                report.reasons,
+                vec![
+                    "python_cli_behavior_probe_not_checked:required_arguments_missing".to_string()
+                ],
+                "{name}: {report:?}"
+            );
+            let value = evidence(dir.path(), &report);
+            assert_eq!(
+                value["details"]["not_checked_reason"], "required_arguments_missing",
+                "{name}"
+            );
+            assert_eq!(
+                value["details"]["changed_by_input"], true,
+                "{name}: {value}"
+            );
+            assert!(
+                value["details"].get("third_exit_code").is_some(),
+                "{name}: {value}"
+            );
+        } else if *expected == "failed" {
+            if !name.ends_with("with-help") {
+                assert!(
+                    report
+                        .reasons
+                        .iter()
+                        .all(|reason| !reason.contains("third_exit_code")),
+                    "{name}: {report:?}"
+                );
+            }
+            assert!(!report.reasons.is_empty(), "{name}: {report:?}");
+            let value = evidence(dir.path(), &report);
+            if name.starts_with("always-exit-1-with-traceback") && !name.ends_with("with-help") {
+                // Traceback in the no-arg run falls back to today's failed probe.
+                assert!(
+                    value["details"].get("first_stderr").is_some(),
+                    "{name}: {value}"
+                );
+            } else {
+                assert!(
+                    !value["details"]["first_exit_code"].is_null(),
+                    "{name}: {value}"
+                );
+                assert!(
+                    value["details"].get("third_exit_code").is_some(),
+                    "{name}: {value}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_help_failed_report_records_runs_without_third_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+if sys.argv[1:] == ["--help"]:
+    raise SystemExit(2)
+if len(sys.argv) != 2:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+print("same output")
+"#,
+    );
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .all(|reason| !reason.contains("third_exit_code")),
+        "{:?}",
+        report.reasons
+    );
+    assert_eq!(
+        report.reasons,
+        vec!["python_cli_behavior_probe_failed:stdout_not_changed_by_input".to_string()]
+    );
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["status"], "failed");
+    let details = &value["details"];
+    assert_eq!(details["first_exit_code"], 0);
+    assert_eq!(details["second_exit_code"], 0);
+    assert_eq!(details["third_exit_code"], 2);
+    assert_eq!(details["changed_by_input"], false);
+    let first_fixture = details["first_fixture_file"].as_str().unwrap();
+    let second_fixture = details["second_fixture_file"].as_str().unwrap();
+    assert_eq!(first_fixture, second_fixture);
+    assert!(std::fs::symlink_metadata(dir.path().join(first_fixture)).is_err());
+}
+
+#[test]
+fn no_help_sample_pre_existing_same_name_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1587_fixture(dir.path(), "working_no_help_cli.py");
+    let preexisting = dir.path().join(NO_HELP_PREEXISTING_SAMPLE);
+    std::fs::create_dir_all(preexisting.parent().unwrap()).unwrap();
+    std::fs::write(&preexisting, "keep existing").unwrap();
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(&preexisting).unwrap(),
+        "keep existing"
+    );
+    let value = evidence(dir.path(), &report);
+    let sample = value["details"]["first_fixture_file"].as_str().unwrap();
+    assert_eq!(
+        sample,
+        value["details"]["second_fixture_file"].as_str().unwrap()
+    );
+    assert_ne!(sample, NO_HELP_PREEXISTING_SAMPLE);
+    assert!(
+        sample.ends_with("no-help-required-sample-2.txt"),
+        "{sample}"
+    );
+    assert!(std::fs::symlink_metadata(dir.path().join(sample)).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&preexisting).unwrap(),
+        "keep existing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_help_sample_replaced_by_symlink_does_not_change_link_target() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import os
+import sys
+import time
+
+argv = sys.argv[1:]
+if argv == ["--help"]:
+    raise SystemExit(2)
+if len(argv) != 1:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+path = argv[0]
+try:
+    os.remove(path)
+except FileNotFoundError:
+    pass
+os.symlink(os.path.abspath("target.txt"), path)
+print(time.time_ns())
+"#,
+    );
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "keep target").unwrap();
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep target");
+    let value = evidence(dir.path(), &report);
+    let sample = value["details"]["first_fixture_file"].as_str().unwrap();
+    assert_eq!(
+        sample,
+        value["details"]["second_fixture_file"].as_str().unwrap()
+    );
+    assert!(std::fs::symlink_metadata(dir.path().join(sample)).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep target");
+}
+
+#[cfg(unix)]
+#[test]
+fn no_help_sample_symlinked_fixtures_directory_falls_back_to_current_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1587_fixture(dir.path(), "working_no_help_cli.py");
+    let evidence_dir = crate::runtime_paths::evidence_dir(dir.path());
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let target = dir.path().join("target-fixtures");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, evidence_dir.join("python-cli-fixtures")).unwrap();
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        std::fs::read_dir(&target).unwrap().next().is_none(),
+        "sample must not be created through the symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_help_sample_symlinked_workspace_directory_falls_back_to_current_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_issue1587_fixture(dir.path(), "working_no_help_cli.py");
+    let target = dir.path().join("target-workspace");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join(".commandagent")).unwrap();
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(!target.join("evidence/python-cli-fixtures").exists());
+}
+
+#[test]
+fn no_help_sample_second_recreate_failure_falls_back_without_error() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import os
+import sys
+
+argv = sys.argv[1:]
+if argv == ["--help"]:
+    raise SystemExit(2)
+if len(argv) != 1:
+    print("usage: app FILE", file=sys.stderr)
+    raise SystemExit(2)
+path = argv[0]
+try:
+    os.remove(path)
+except FileNotFoundError:
+    pass
+os.mkdir(path)
+print("replaced with a directory")
+"#,
+    );
+
+    let report = run_probe(dir.path(), ISSUE1587_GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["details"]["first_exit_code"], 2);
+    assert!(value["details"].get("first_stderr").is_some(), "{value}");
 }

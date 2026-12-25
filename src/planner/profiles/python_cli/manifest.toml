@@ -18,7 +18,7 @@ prompt = "Create pyproject.toml, exactly one src/<package>/main.py entrypoint, a
 
 [[plan.phases]]
 id = "cli-implementation"
-prompt = "Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: {goal}. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error."
+prompt = "Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: {goal}. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error. Always provide a usable --help output that exits zero and lists the required arguments and options."
 
 [[plan.phases]]
 id = "cli-validation"
