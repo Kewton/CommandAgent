@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
+import os
 import shlex
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -1238,11 +1242,12 @@ class ScrubTests(unittest.TestCase):
     def test_every_match_of_every_kind_on_a_line_is_reported(self) -> None:
         first_token = "sk-" + "abcdefghijklmnop"
         second_token = "sk-" + "qrstuvwxyzabcdef"
+        first_value = "Ab" + "1234567890abcdef"
+        second_value = "Cd" + "1234567890abcdef"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "many.txt").write_text(
-                "api_key: Ab1234567890abcdef "
-                "token: Cd1234567890abcdef "
+                f"api_key: {first_value} token: {second_value} "
                 f"{first_token} {second_token}\n",
                 encoding="utf-8",
             )
@@ -1253,14 +1258,15 @@ class ScrubTests(unittest.TestCase):
             self.assertEqual(kinds.count("named_adjacent_value"), 0)
 
     def test_code_expression_exclusion_only_in_source_files(self) -> None:
+        code_value = "Configuration" + "Options"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for suffix in (".rs", ".ts", ".tsx", ".js", ".mjs", ".py"):
                 (root / f"sample{suffix}").write_text(
-                    "token: ConfigurationOptions,\n", encoding="utf-8"
+                    f"token: {code_value},\n", encoding="utf-8"
                 )
             (root / "notes.md").write_text(
-                "token: ConfigurationOptions,\n", encoding="utf-8"
+                f"token: {code_value},\n", encoding="utf-8"
             )
             result = bench.scrub_path(root)
             named = [
@@ -1273,12 +1279,12 @@ class ScrubTests(unittest.TestCase):
             (root / "sample.py").write_text(
                 "\n".join(
                     [
-                        "token: ConfigurationOptions,",
-                        'token: "ConfigurationOptions",',
-                        "token: ConfigurationOptions2,",
-                        "token: ConfigurationOptions",
-                        "token: ConfigurationOptions extra",
-                        "token: ConfigurationOptions.callback()",
+                        f"token: {code_value},",
+                        f'token: "{code_value}",',
+                        f"token: {code_value}2,",
+                        f"token: {code_value}",
+                        f"token: {code_value} extra",
+                        f"token: {code_value}.callback()",
                     ]
                 )
                 + "\n",
@@ -1293,10 +1299,11 @@ class ScrubTests(unittest.TestCase):
             self.assertEqual(found_lines, [2, 3, 4, 5])
 
     def test_multiline_named_value_reported_once_as_adjacent(self) -> None:
+        adjacent_value = "Ab" + "1234567890abcdef"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "multiline.txt").write_text(
-                "token:\nAb1234567890abcdef\n", encoding="utf-8"
+                f"token:\n{adjacent_value}\n", encoding="utf-8"
             )
             result = bench.scrub_path(root)
             adjacent = [
@@ -1313,7 +1320,7 @@ class ScrubTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "nextline.txt").write_text(
-                "plain text\napi_key: Ab1234567890abcdef\n", encoding="utf-8"
+                f"plain text\napi_key: {adjacent_value}\n", encoding="utf-8"
             )
             result = bench.scrub_path(root)
             self.assertEqual(
@@ -1355,6 +1362,229 @@ class ScrubTests(unittest.TestCase):
                     self.assertTrue(
                         any(item["kind"] == kind for item in result.findings)
                     )
+
+    def test_allow_fingerprints_match_kind_and_value_and_reject_change(self) -> None:
+        allowed = "Ab1234567890abcdef"
+        changed = "Ab1234567890abcdeX"
+        other = "Cd1234567890abcdef"
+        fingerprints = {
+            ("named_value", digest(allowed.encode("utf-8"))): "test value"
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "values.txt").write_text(
+                f"api_key: {allowed}\n"
+                f"token: {changed}\n"
+                f"secret: {other}\n"
+                f"api_key: {other}\n",
+                encoding="utf-8",
+            )
+            result = bench.scrub_path(root, allow_fingerprints=fingerprints)
+            self.assertEqual(
+                [
+                    item["line"]
+                    for item in result.findings
+                    if item["kind"] == "named_value"
+                ],
+                [2, 3, 4],
+            )
+        wrong_kind = {
+            ("secret_value", digest(allowed.encode("utf-8"))): "test value"
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "value.txt").write_text(
+                f"api_key: {allowed}\n", encoding="utf-8"
+            )
+            result = bench.scrub_path(root, allow_fingerprints=wrong_kind)
+            self.assertFalse(result.ok)
+
+    def test_listed_fingerprint_is_reported_without_the_option(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "note.txt").write_text(f"{token}\n", encoding="utf-8")
+            allow = root / "allow.sha256"
+            allow.write_text(
+                f"secret_value {digest(token.encode('utf-8'))} test value\n",
+                encoding="utf-8",
+            )
+            plain = bench.scrub_path(root)
+            self.assertFalse(plain.ok)
+            self.assertEqual(
+                [item["kind"] for item in plain.findings], ["secret_value"]
+            )
+            explicit = bench.scrub_path(
+                root, allow_fingerprints=bench.load_allow_fingerprints(allow)
+            )
+            self.assertTrue(explicit.ok)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = bench.main(["scrub", "--path", str(root / "note.txt")])
+            self.assertEqual(code, 3)
+            self.assertIn("secret_value", out.getvalue())
+
+    def test_allow_fingerprint_file_validation_fails_closed(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            note = root / "note.txt"
+            note.write_text(f"{token}\n", encoding="utf-8")
+            allow = root / "allow.sha256"
+            allow.write_text(
+                f"secret_value {digest(token.encode('utf-8'))} test value\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(bench.BenchError):
+                bench.load_allow_fingerprints(root / "missing.sha256")
+            with self.assertRaises(bench.BenchError):
+                bench.load_allow_fingerprints(root)
+            malformed = [
+                "secret_value not-a-digest reason\n",
+                f"unknown_kind {'a' * 64} reason\n",
+                f"secret_value {'a' * 64}\n",
+                f"secret_value {'a' * 64} \n",
+                f"secret_value {'a' * 64} reason\n\n",
+            ]
+            for content in malformed:
+                with self.subTest(content=content.strip()):
+                    allow.write_text(content, encoding="utf-8")
+                    with self.assertRaises(bench.BenchError):
+                        bench.load_allow_fingerprints(allow)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                missing_code = bench.main(
+                    [
+                        "scrub",
+                        "--path",
+                        str(note),
+                        "--allow-fingerprints",
+                        str(root / "missing.sha256"),
+                    ]
+                )
+            self.assertEqual(missing_code, 2)
+            malformed_allow = root / "malformed.sha256"
+            malformed_allow.write_text("broken list\n", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                bad_code = bench.main(
+                    [
+                        "scrub",
+                        "--path",
+                        str(note),
+                        "--allow-fingerprints",
+                        str(malformed_allow),
+                    ]
+                )
+            self.assertEqual(bad_code, 2)
+            valid_allow = root / "valid.sha256"
+            valid_allow.write_text(
+                f"secret_value {digest(token.encode('utf-8'))} test value\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                bench.main(
+                    [
+                        "scrub",
+                        "--allow-fingerprints",
+                        str(valid_allow),
+                        "--check-allow-list",
+                    ]
+                ),
+                0,
+            )
+
+    def test_scrub_ci_output_prints_path_line_and_kind_only(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "note.txt").write_text(
+                f"first line\nkey {token}\n", encoding="utf-8"
+            )
+            (root / "clean.txt").write_text("nothing here\n", encoding="utf-8")
+            previous = Path.cwd()
+            os.chdir(root)
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = bench.main(["scrub", "--path", "note.txt", "--ci"])
+                self.assertEqual(code, 3)
+                self.assertEqual(
+                    out.getvalue().splitlines(),
+                    ["note.txt\t2\tsecret_value"],
+                )
+                self.assertNotIn(token, out.getvalue())
+                self.assertNotIn("chars", out.getvalue())
+                clean_out = io.StringIO()
+                with contextlib.redirect_stdout(clean_out):
+                    clean_code = bench.main(
+                        ["scrub", "--path", "clean.txt", "--ci"]
+                    )
+                self.assertEqual(clean_code, 0)
+                self.assertEqual(clean_out.getvalue(), "")
+            finally:
+                os.chdir(previous)
+
+    def test_tracked_fingerprint_command_outputs_only_fingerprints(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        named = "Ab1234567890abcdef"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(
+                ["git", "-C", str(root), "init", "-q"], check=True
+            )
+            (root / "note.txt").write_text(
+                f"{token}\napi_key: {named}\n", encoding="utf-8"
+            )
+            subprocess.run(
+                ["git", "-C", str(root), "add", "note.txt"], check=True
+            )
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = bench.main(
+                    [
+                        "scrub-fingerprints",
+                        "--root",
+                        str(root),
+                        "--reason",
+                        "code expression",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    f"named_value {digest(named.encode('utf-8'))} "
+                    "code expression",
+                    f"secret_value {digest(token.encode('utf-8'))} "
+                    "code expression",
+                ],
+            )
+            self.assertNotIn(token, out.getvalue())
+            self.assertNotIn(named, out.getvalue())
+            allow = root / "allow.sha256"
+            allow.write_text(lines[0] + "\n", encoding="utf-8")
+            filtered = io.StringIO()
+            with contextlib.redirect_stdout(filtered):
+                filtered_code = bench.main(
+                    [
+                        "scrub-fingerprints",
+                        "--root",
+                        str(root),
+                        "--allow-fingerprints",
+                        str(allow),
+                    ]
+                )
+            self.assertEqual(filtered_code, 0)
+            self.assertEqual(
+                filtered.getvalue().splitlines(),
+                [f"secret_value {digest(token.encode('utf-8'))} test value"],
+            )
+            loaded = bench.load_allow_fingerprints(allow)
+            self.assertIn(
+                ("named_value", digest(named.encode("utf-8"))), loaded
+            )
 
 
 if __name__ == "__main__":
