@@ -165,25 +165,40 @@ class ScrubChangedFilesTests(unittest.TestCase):
             self.assertIn("checked files: 0", result.stdout)
             self.assertNotIn("could not list the files", result.stderr)
 
-    def test_pull_request_uses_merge_base_of_base_and_head(self) -> None:
+    def test_pull_request_merge_commit_uses_first_parent_when_base_moved(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             init_repo(root)
             commit(root, {"base.txt": "base\n"}, "base")
             git(root, "checkout", "-q", "-b", "feature")
             commit(root, {"feature-old.txt": "old\n"}, "feature old")
-            head = commit(root, {"feature-new.txt": "new\n"}, "feature new")
+            commit(root, {"feature-new.txt": "new\n"}, "feature new")
             git(root, "checkout", "-q", "main")
-            base = commit(root, {"main-only.txt": "main\n"}, "main only")
-            git(root, "checkout", "-q", "feature")
+            commit(root, {"main-only.txt": "main\n"}, "main only")
+            git(root, "merge", "--no-ff", "-m", "merge feature", "feature")
+            merge_head = git(root, "rev-parse", "HEAD")
             result = run_script(
-                root, event="pull_request", base=base, head=head
+                root, event="pull_request", base="", head=merge_head
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             lines = result.stdout.splitlines()
             self.assertIn("checked feature-old.txt", lines)
             self.assertIn("checked feature-new.txt", lines)
             self.assertNotIn("checked main-only.txt", lines)
+            self.assertIn("checked files: 2", lines)
+
+    def test_pull_request_one_parent_head_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            head = commit(root, {"base.txt": "base\n"}, "base")
+            result = run_script(
+                root, event="pull_request", base="", head=head
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("could not list the files", result.stderr)
+            self.assertIn("HEAD is not a merge commit", result.stderr)
+            self.assertNotIn("no changed files", result.stdout)
 
     def test_new_branch_push_falls_back_to_default_branch_merge_base(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -248,10 +263,78 @@ class ScrubChangedFilesTests(unittest.TestCase):
             result = run_script(root, event="push", base=base, head=head)
             self.assertEqual(result.returncode, 0, result.stderr)
             lines = result.stdout.splitlines()
-            self.assertFalse(any(line.startswith("::") for line in lines))
-            weird_lines = [line for line in lines if "weird" in line]
-            self.assertEqual(len(weird_lines), 1)
-            self.assertTrue(weird_lines[0].startswith("checked "))
+            self.assertFalse(
+                any(line.lstrip().startswith("::") for line in lines)
+            )
+            self.assertNotIn("##[", result.stdout)
+            self.assertIn(
+                "checked weird\\x0a\\x3a\\x3aerror\\x3a\\x3apath.txt", lines
+            )
+
+    def test_path_escaping_covers_special_names_for_all_output_lines(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        names = [
+            " leading-space.txt",
+            "with space.txt",
+            "new\nline.txt",
+            "::error::name.txt",
+            "##[group]name.txt",
+            "日本語.txt",
+            "ctrl\x01name.txt",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(root, {"base.txt": "base\n"}, "base")
+            head = commit(
+                root,
+                {name: token + "\n" for name in names},
+                "special names",
+            )
+            result = run_script(root, event="push", base=base, head=head)
+            combined = result.stdout + result.stderr
+            for line in combined.splitlines():
+                self.assertFalse(line.lstrip().startswith("::"), line)
+                self.assertNotIn("##[", line)
+            self.assertIn("checked \\x20leading-space.txt", result.stdout)
+            self.assertIn("checked with\\x20space.txt", result.stdout)
+            self.assertIn("checked new\\x0aline.txt", result.stdout)
+            self.assertIn(
+                "checked \\x3a\\x3aerror\\x3a\\x3aname.txt", result.stdout
+            )
+            self.assertIn(
+                "checked \\x23\\x23\\x5bgroup\\x5dname.txt", result.stdout
+            )
+            self.assertIn(
+                "checked \\xe6\\x97\\xa5\\xe6\\x9c\\xac\\xe8\\xaa\\x9e.txt",
+                result.stdout,
+            )
+            self.assertIn("checked ctrl\\x01name.txt", result.stdout)
+            self.assertIn(f"findings: {len(names)}", result.stdout)
+            self.assertIn(
+                "finding \\x3a\\x3aerror\\x3a\\x3aname.txt\t1\tsecret_value",
+                result.stdout.splitlines(),
+            )
+            self.assertNotIn(token, combined)
+
+    def test_missing_changed_path_error_escapes_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(root, {"base.txt": "base\n"}, "base")
+            weird = "missing\n::error ##[.txt"
+            head = commit(root, {weird: "x\n"}, "weird missing")
+            (root / weird).unlink()
+            result = run_script(root, event="push", base=base, head=head)
+            self.assertNotEqual(result.returncode, 0)
+            for line in result.stderr.splitlines():
+                self.assertFalse(line.lstrip().startswith("::"), line)
+                self.assertNotIn("##[", line)
+            self.assertIn(
+                "missing changed path: "
+                "missing\\x0a\\x3a\\x3aerror\\x20\\x23\\x23\\x5b.txt",
+                result.stderr,
+            )
 
     def test_findings_are_counted_only_and_exit_zero(self) -> None:
         token = "sk-" + "abcdefghijklmnop"
@@ -263,7 +346,10 @@ class ScrubChangedFilesTests(unittest.TestCase):
             head = commit(root, {"secret.txt": token + "\n"}, "secret")
             result = run_script(root, event="push", base=base, head=head)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("secret.txt\t1\tsecret_value", result.stdout.splitlines())
+            self.assertIn(
+                "finding secret.txt\t1\tsecret_value",
+                result.stdout.splitlines(),
+            )
             self.assertIn("findings: 1", result.stdout)
             self.assertNotIn(token, result.stdout)
             self.assertNotIn("…", result.stdout)
@@ -287,8 +373,12 @@ class ScrubChangedFilesTests(unittest.TestCase):
             result = run_script(root, event="push", base=base, head=head)
             self.assertEqual(result.returncode, 0, result.stderr)
             lines = result.stdout.splitlines()
-            self.assertFalse(any(line.startswith("::") for line in lines))
+            self.assertFalse(
+                any(line.lstrip().startswith("::") for line in lines)
+            )
+            self.assertNotIn("##[", result.stdout)
             self.assertIn("findings: 1", result.stdout)
+            self.assertIn("finding w\\x0a\\x3a\\x3aerror\\x3a\\x3ax.txt", result.stdout)
             self.assertIn("secret_value", result.stdout)
             self.assertNotIn(token, result.stdout)
 
@@ -303,22 +393,29 @@ class ScrubChangedFilesTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing changed path", result.stderr)
 
-    def test_pull_request_rename_case_missing_path_fails(self) -> None:
+    def test_pull_request_rename_case_reads_the_renamed_file(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             init_repo(root)
             commit(root, {"a.txt": "one\n"}, "base")
             git(root, "checkout", "-q", "-b", "feature")
-            head = commit(root, {"a.txt": "pr change\n"}, "pr change")
+            commit(root, {"a.txt": token + "\n"}, "pr change")
             git(root, "checkout", "-q", "main")
             git(root, "mv", "a.txt", "b.txt")
             git(root, "commit", "-q", "-m", "rename")
-            base = git(root, "rev-parse", "HEAD")
+            git(root, "merge", "--no-ff", "-m", "merge feature", "feature")
+            merge_head = git(root, "rev-parse", "HEAD")
             result = run_script(
-                root, event="pull_request", base=base, head=head
+                root, event="pull_request", base="", head=merge_head
             )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("missing changed path", result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertIn("checked b.txt", lines)
+            self.assertFalse(any("checked a.txt" in line for line in lines))
+            self.assertIn("findings: 1", result.stdout)
+            self.assertIn(
+                "finding b.txt\t1\tsecret_value", lines
+            )
 
     def test_dangling_symlink_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -346,8 +443,8 @@ class ScrubChangedFilesTests(unittest.TestCase):
             result = run_script(root, event="push", base=base, head=head)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("checked files: 2", result.stdout)
-            self.assertIn("-leading.txt", result.stdout)
-            self.assertIn("~tilde.txt", result.stdout)
+            self.assertIn("checked -leading.txt", result.stdout)
+            self.assertIn("checked \\x7etilde.txt", result.stdout)
 
     def test_allow_list_missing_unreadable_or_malformed_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -402,11 +499,14 @@ class ScrubChangedFilesTests(unittest.TestCase):
                     fake_bench.parent.mkdir(parents=True, exist_ok=True)
                     fake_bench.write_text(
                         "import sys\n"
+                        "if sys.argv[1:2] == ['escape-path']:\n"
+                        "    print(sys.argv[-1])\n"
+                        "    sys.exit(0)\n"
                         "if '--check-allow-list' in sys.argv:\n"
                         "    sys.exit(0)\n"
                         f"code = {code}\n"
                         "if code == 3:\n"
-                        "    print('changed.txt\\t1\\tsecret_value')\n"
+                        "    print('finding changed.txt\\t1\\tsecret_value')\n"
                         "sys.exit(code)\n",
                         encoding="utf-8",
                     )

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 [--allow-fingerprints <file>]" >&2
+  echo "usage: scrub_changed_files.sh [--allow-fingerprints <file>]" >&2
 }
 
 ALLOW_FINGERPRINTS=""
@@ -17,7 +17,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "unknown argument: $1" >&2
+      echo "unknown argument" >&2
       usage
       exit 2
       ;;
@@ -44,8 +44,12 @@ fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 BENCH_PY="$SCRIPT_DIR/management/bench.py"
 if [ ! -f "$BENCH_PY" ]; then
-  fail_list "missing $BENCH_PY"
+  fail_list "scrub helper is missing"
 fi
+
+escape_for_log() {
+  python3 "$BENCH_PY" escape-path -- "$1"
+}
 
 LIST_FILE=""
 trap 'if [ -n "$LIST_FILE" ]; then rm -f "$LIST_FILE"; fi' EXIT
@@ -98,15 +102,11 @@ BEFORE_MISSING=0
 
 case "$EVENT_NAME" in
   pull_request | pull_request_target)
-    if [ -z "$BASE_SHA" ]; then
-      fail_list "base commit is not set"
+    if ! git rev-parse --verify --quiet "${HEAD_COMMIT}^2" >/dev/null; then
+      fail_list "HEAD is not a merge commit"
     fi
-    if ! git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
-      fail_list "base commit ${BASE_SHA} is not available"
-    fi
-    BASE_COMMIT="$(git rev-parse --verify "${BASE_SHA}^{commit}")"
-    if ! RANGE_START="$(git merge-base "$BASE_COMMIT" "$HEAD_COMMIT")"; then
-      fail_list "cannot find merge base of base and head"
+    if ! RANGE_START="$(git rev-parse --verify "${HEAD_COMMIT}^1")"; then
+      fail_list "cannot resolve the merge commit first parent"
     fi
     ;;
   push)
@@ -131,7 +131,8 @@ esac
 
 if [ -n "$ALLOW_FINGERPRINTS" ]; then
   if ! python3 "$BENCH_PY" scrub --allow-fingerprints "$ALLOW_FINGERPRINTS" --check-allow-list; then
-    echo "could not validate allow fingerprint list: $ALLOW_FINGERPRINTS" >&2
+    escaped_allow="$(escape_for_log "$ALLOW_FINGERPRINTS")"
+    printf 'could not validate allow fingerprint list: %s\n' "$escaped_allow" >&2
     exit 1
   fi
 fi
@@ -157,16 +158,17 @@ while IFS= read -r -d '' status && IFS= read -r -d '' path; do
     deleted_count=$((deleted_count + 1))
     continue
   fi
-  files_checked=$((files_checked + 1))
+  escaped_path="$(escape_for_log "$path")"
   if [ -L "$path" ] && [ ! -e "$path" ]; then
-    printf 'dangling symlink: %q\n' "$path" >&2
+    printf 'dangling symlink: %s\n' "$escaped_path" >&2
     exit 1
   fi
   if [ ! -e "$path" ]; then
-    printf 'missing changed path: %q\n' "$path" >&2
+    printf 'missing changed path: %s\n' "$escaped_path" >&2
     exit 1
   fi
-  printf 'checked %q\n' "$path"
+  files_checked=$((files_checked + 1))
+  printf 'checked %s\n' "$escaped_path"
   set +e
   if [ -n "$ALLOW_FINGERPRINTS" ]; then
     output="$(python3 "$BENCH_PY" scrub "--path=./$path" --ci --allow-fingerprints "$ALLOW_FINGERPRINTS")"
@@ -186,7 +188,7 @@ while IFS= read -r -d '' status && IFS= read -r -d '' path; do
       done <<<"$output"
     fi
   else
-    printf 'scrub failed for %q with exit code %s\n' "$path" "$scrub_status" >&2
+    printf 'scrub failed for %s with exit code %s\n' "$escaped_path" "$scrub_status" >&2
     exit 1
   fi
 done <"$LIST_FILE"

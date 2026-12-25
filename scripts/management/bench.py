@@ -66,6 +66,9 @@ NAME_VALUE_PATTERN = re.compile(
     r"(?i)(api[_-]?key|secret|token|authorization)\s*[:=]\s*[\"']?"
     r"([A-Za-z0-9+/_\-.]{16,})[\"']?"
 )
+ALLOWED_PATH_CHARACTERS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-"
+)
 SOURCE_CODE_SUFFIXES = frozenset({".rs", ".ts", ".tsx", ".js", ".mjs", ".py"})
 FINGERPRINT_KINDS = frozenset(
     {"secret_value", "named_value", "named_adjacent_value"}
@@ -190,6 +193,17 @@ def sha256_file(path: Path) -> str:
 
 def _masked(value: str) -> str:
     return f"{value[:2]}…({len(value)} chars)"
+
+
+def escape_path(value: str) -> str:
+    escaped: list[str] = []
+    for character in value:
+        if character in ALLOWED_PATH_CHARACTERS:
+            escaped.append(character)
+        else:
+            for byte in character.encode("utf-8", "surrogateescape"):
+                escaped.append(f"\\x{byte:02x}")
+    return "".join(escaped)
 
 
 def _is_source_code_expression(
@@ -331,28 +345,30 @@ def scrub_path(
 
 
 def load_allow_fingerprints(path: Path) -> dict[tuple[str, str], str]:
+    safe_path = escape_path(str(path))
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
+        reason = error.strerror or type(error).__name__
         raise BenchError(
-            f"cannot read allow fingerprint list {path}: {error}"
+            f"cannot read allow fingerprint list {safe_path}: {reason}"
         ) from error
     fingerprints: dict[tuple[str, str], str] = {}
     for number, raw_line in enumerate(text.splitlines(), start=1):
         if not raw_line.strip():
-            raise BenchError(f"{path}:{number}: empty fingerprint line")
+            raise BenchError(f"{safe_path}:{number}: empty fingerprint line")
         parts = raw_line.split(None, 2)
         if len(parts) != 3:
             raise BenchError(
-                f"{path}:{number}: expected kind, sha256, and reason"
+                f"{safe_path}:{number}: expected kind, sha256, and reason"
             )
         kind, digest, reason = parts
         if kind not in FINGERPRINT_KINDS:
-            raise BenchError(f"{path}:{number}: unknown fingerprint kind")
+            raise BenchError(f"{safe_path}:{number}: unknown fingerprint kind")
         if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-            raise BenchError(f"{path}:{number}: invalid sha256 fingerprint")
+            raise BenchError(f"{safe_path}:{number}: invalid sha256 fingerprint")
         if not reason.strip():
-            raise BenchError(f"{path}:{number}: reason must not be empty")
+            raise BenchError(f"{safe_path}:{number}: reason must not be empty")
         fingerprints[(kind, digest)] = reason
     return fingerprints
 
@@ -363,6 +379,7 @@ def tracked_fingerprint_lines(
     reason: str = "test value",
 ) -> list[str]:
     root = root.expanduser().resolve()
+    safe_root = escape_path(str(root))
     try:
         listed = subprocess.run(
             ["git", "-C", str(root), "ls-files", "-z"],
@@ -370,11 +387,12 @@ def tracked_fingerprint_lines(
             capture_output=True,
         )
     except OSError as error:
-        raise BenchError(f"cannot list tracked files in {root}: {error}") from error
+        reason = error.strerror or type(error).__name__
+        raise BenchError(f"cannot list tracked files in {safe_root}: {reason}") from error
     if listed.returncode != 0:
-        detail = listed.stderr.decode("utf-8", "replace").strip()
+        detail = escape_path(listed.stderr.decode("utf-8", "replace").strip())
         raise BenchError(
-            f"cannot list tracked files in {root}: "
+            f"cannot list tracked files in {safe_root}: "
             f"git exited {listed.returncode}: {detail}"
         )
     collected: set[tuple[str, str]] = set()
@@ -2634,6 +2652,10 @@ def build_parser() -> argparse.ArgumentParser:
     scrub_parser.add_argument("--allow-fingerprints", type=Path)
     scrub_parser.add_argument("--ci", action="store_true")
     scrub_parser.add_argument("--check-allow-list", action="store_true")
+    escape_parser = subparsers.add_parser(
+        "escape-path", help="escape a path for CI log output"
+    )
+    escape_parser.add_argument("path")
     fingerprint_parser = subparsers.add_parser(
         "scrub-fingerprints",
         help="print reviewed allow-list fingerprint lines for tracked files",
@@ -2650,14 +2672,15 @@ def _ci_display_path(target_arg: str, finding_path: str) -> str:
         display = target.as_posix()
     else:
         display = (target / finding_path).as_posix()
-    if display.startswith("::") or not display.isprintable():
-        return json.dumps(display)
-    return display
+    return escape_path(display)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.subcommand == "escape-path":
+        print(escape_path(args.path))
+        return 0
     if args.subcommand in {"scrub", "scrub-fingerprints"}:
         try:
             fingerprints = (
@@ -2702,7 +2725,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.ci:
             for finding in result.findings:
                 print(
-                    f"{_ci_display_path(raw_path, finding['path'])}"
+                    f"finding {_ci_display_path(raw_path, finding['path'])}"
                     f"\t{finding.get('line', '-')}\t{finding['kind']}"
                 )
         else:

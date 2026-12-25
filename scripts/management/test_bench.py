@@ -1524,7 +1524,7 @@ class ScrubTests(unittest.TestCase):
                 self.assertEqual(code, 3)
                 self.assertEqual(
                     out.getvalue().splitlines(),
-                    ["note.txt\t2\tsecret_value"],
+                    ["finding note.txt\t2\tsecret_value"],
                 )
                 self.assertNotIn(token, out.getvalue())
                 self.assertNotIn("chars", out.getvalue())
@@ -1537,6 +1537,17 @@ class ScrubTests(unittest.TestCase):
                 self.assertEqual(clean_out.getvalue(), "")
             finally:
                 os.chdir(previous)
+
+    def test_escape_path_only_keeps_safe_path_characters(self) -> None:
+        self.assertEqual(
+            bench.escape_path(" lead\n::##[日\x01"),
+            "\\x20lead\\x0a\\x3a\\x3a\\x23\\x23\\x5b"
+            "\\xe6\\x97\\xa5\\x01",
+        )
+        self.assertEqual(
+            bench.escape_path("safe/path.name-1_x"),
+            "safe/path.name-1_x",
+        )
 
     def test_tracked_fingerprint_command_outputs_only_fingerprints(self) -> None:
         token = "sk-" + "abcdefghijklmnop"
