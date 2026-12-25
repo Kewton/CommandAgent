@@ -797,8 +797,8 @@ fn cargo_package_include_covers_production_assets_outside_src() {
     )
     .unwrap();
     for include in [
-        "community_mini_app/assets/app-spec.schema.yaml",
-        "community_mini_app/assets/computed-chain-app.spec.yaml",
+        "include_str!(\"community_mini_app/assets/app-spec.schema.yaml\")",
+        "include_str!(\"community_mini_app/assets/computed-chain-app.spec.yaml\")",
     ] {
         assert!(
             production.contains(include),
