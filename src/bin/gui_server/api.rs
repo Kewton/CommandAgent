@@ -83,14 +83,46 @@ impl Document {
         self.id = super::public_projection::redact_text(&self.id, root);
     }
 
-    /// Replace the execution root and scrub registered secrets from the
-    /// document body, path, and id. A JSON body keeps its fixed schema; a body
-    /// whose dynamic key would expose a secret is refused without leaking.
-    pub(super) fn redact(&mut self, root: &FilePath) -> Result<(), SecretScrubError> {
-        self.content = super::public_projection::redact_document(&self.content, root)?;
-        self.path = super::public_projection::redact_text(&self.path, root);
-        self.id = super::public_projection::redact_text(&self.id, root);
+    /// Replace the execution/archive roots and scrub registered secrets from
+    /// the document body, path, and id. A JSON body keeps its fixed schema; a
+    /// body whose dynamic key would expose a secret is refused without leaking.
+    pub(super) fn redact(&mut self, roots: &[&FilePath]) -> Result<(), SecretScrubError> {
+        self.content = redact_document_roots(&self.content, roots)?;
+        self.path = redact_text_roots(&self.path, roots);
+        self.id = redact_text_roots(&self.id, roots);
         Ok(())
+    }
+}
+
+fn redaction_roots(state: &AppState) -> [&FilePath; 3] {
+    [
+        state.repository_root.as_path(),
+        state.runs_root.as_path(),
+        state.bench_root.as_path(),
+    ]
+}
+
+fn redact_text_roots(value: impl Into<String>, roots: &[&FilePath]) -> String {
+    let mut text = value.into();
+    for root in roots {
+        text = super::public_projection::redact_text(text, root);
+    }
+    text
+}
+
+fn redact_document_roots(content: &str, roots: &[&FilePath]) -> Result<String, SecretScrubError> {
+    let mut text = content.to_string();
+    for root in roots {
+        text = super::public_projection::redact_document(&text, root)?;
+    }
+    Ok(text)
+}
+
+fn display_root_for_reports(state: &AppState) -> &FilePath {
+    if state.runs_root.starts_with(&state.repository_root) {
+        state.repository_root.as_path()
+    } else {
+        state.runs_root.as_path()
     }
 }
 
@@ -119,9 +151,10 @@ pub struct EvidenceQuery {
 pub type ApiError = GuiError;
 
 pub async fn runs(State(state): State<AppState>) -> Result<Json<RunIndex>, ApiError> {
-    let root = state.repository_root.join("workspace/management/runs");
-    let catalog_root = state.repository_root.as_path();
-    let mut entries = directory_entries(&root).await?;
+    let root = state.runs_root.as_path();
+    let roots = redaction_roots(&state);
+    let report_display_root = display_root_for_reports(&state);
+    let mut entries = directory_entries(root).await?;
     entries.retain(|path| path.is_dir());
     let total = entries.len();
     entries.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
@@ -134,21 +167,19 @@ pub async fn runs(State(state): State<AppState>) -> Result<Json<RunIndex>, ApiEr
         let report = preferred_report(&path).await;
         let (report_path, extracted_status) = match report {
             Some(report) => {
-                let content = document(&state.repository_root, &report)
+                let content = document(root, &report)
                     .await
                     .map_or_else(|_| String::new(), |document| document.content);
-                let relative = relative_string(&state.repository_root, &report)?;
+                let relative = relative_string(report_display_root, &report)?;
                 (Some(relative), extract_status(&content))
             }
             None => (None, status_value("not recorded")),
         };
-        let status_text =
-            super::public_projection::redact_text(extracted_status.text, catalog_root);
+        let status_text = redact_text_roots(extracted_status.text, &roots);
         summaries.push(RunSummary {
-            id: super::public_projection::redact_text(id, catalog_root),
+            id: redact_text_roots(id, &roots),
             modified_epoch_seconds,
-            report_path: report_path
-                .map(|path| super::public_projection::redact_text(path, catalog_root)),
+            report_path: report_path.map(|path| redact_text_roots(path, &roots)),
             status: status_text.clone(),
             status_text,
             state: extracted_status.state,
@@ -171,12 +202,12 @@ pub async fn run_detail(
     Path(id): Path<String>,
 ) -> Result<Json<RunDetail>, ApiError> {
     require_component(&id)?;
-    let runs_root = state.repository_root.join("workspace/management/runs");
-    let catalog_root = state.repository_root.as_path();
+    let runs_root = state.runs_root.as_path();
+    let roots = redaction_roots(&state);
     // `checked_existing_directory` walks every component below the runs root
     // with no-follow, so a run id that is a symlink (inward or outward) is
     // refused here rather than resolved.
-    let run_root = checked_existing_directory(&runs_root, FilePath::new(&id)).await?;
+    let run_root = checked_existing_directory(runs_root, FilePath::new(&id)).await?;
     let documents = collect_documents(&run_root, 4).await?;
     let acceptance_file = choose_acceptance(&documents);
     let (acceptance_path, acceptance) = match acceptance_file {
@@ -187,19 +218,15 @@ pub async fn run_detail(
             // swap of the run directory for a symlink between the check above
             // and this read is refused instead of followed.
             let content = document_with_roots(
-                &runs_root,
+                runs_root,
                 &FilePath::new(&id).join(FilePath::new(&relative)),
                 &run_root,
             )
             .await?
             .content;
             (
-                Some(super::public_projection::redact_text(
-                    relative,
-                    catalog_root,
-                )),
-                super::public_projection::redact_document(&content, catalog_root)
-                    .map_err(projection_refused)?,
+                Some(redact_text_roots(relative, &roots)),
+                redact_document_roots(&content, &roots).map_err(projection_refused)?,
             )
         }
         None => (None, "No acceptance sheet or report was found.".to_string()),
@@ -207,11 +234,11 @@ pub async fn run_detail(
     let evidence = documents
         .iter()
         .filter(|path| acceptance_file != Some(*path))
-        .filter_map(|path| document_summary(&run_root, catalog_root, path))
+        .filter_map(|path| document_summary_roots(&run_root, &roots, path))
         .take(MAX_LIST_ENTRIES)
         .collect();
     Ok(Json(RunDetail {
-        id: super::public_projection::redact_text(id, catalog_root),
+        id: redact_text_roots(id, &roots),
         acceptance_path,
         acceptance,
         evidence,
@@ -224,7 +251,8 @@ pub async fn run_evidence(
     Query(query): Query<EvidenceQuery>,
 ) -> Result<Json<Document>, ApiError> {
     require_component(&id)?;
-    let runs_root = state.repository_root.join("workspace/management/runs");
+    let runs_root = state.runs_root.as_path();
+    let roots = redaction_roots(&state);
     let run_root = runs_root.join(&id);
     let relative = FilePath::new(&query.path);
     ensure_readable_document(relative)?;
@@ -234,16 +262,14 @@ pub async fn run_evidence(
     // (`id` = the file name, `path` = the query path), so the response shape is
     // unchanged from reading below the run directory directly.
     let mut value =
-        document_with_roots(&runs_root, &FilePath::new(&id).join(relative), &run_root).await?;
-    value
-        .redact(state.repository_root.as_path())
-        .map_err(projection_refused)?;
+        document_with_roots(runs_root, &FilePath::new(&id).join(relative), &run_root).await?;
+    value.redact(&roots).map_err(projection_refused)?;
     Ok(Json(value))
 }
 
 pub async fn bands(State(state): State<AppState>) -> Result<Json<Vec<Document>>, ApiError> {
-    let root = state.repository_root.join("workspace/management/runs");
-    documents_matching(&state.repository_root, &root, 1, |path| {
+    let roots = redaction_roots(&state);
+    documents_matching(&roots, state.runs_root.as_path(), 1, |path| {
         path.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("band_summary") && name.ends_with(".md"))
@@ -252,23 +278,28 @@ pub async fn bands(State(state): State<AppState>) -> Result<Json<Vec<Document>>,
 }
 
 pub async fn band_means(State(state): State<AppState>) -> Result<Json<Vec<BandMean>>, ApiError> {
+    let runs_root = state.runs_root.as_path();
     let mut sources = BTreeMap::new();
     for band in BAND_VALUES {
         if !sources.contains_key(band.source) {
-            let path = state.repository_root.join(band.source);
-            let text = match tokio::fs::try_exists(&path).await {
-                Ok(false) => None,
-                Ok(true) => {
-                    let path = checked_existing_path_without_symlinks(
-                        &state.repository_root,
-                        FilePath::new(band.source),
-                    )
-                    .await?;
-                    Some(read_text(&path).await?)
+            let source_path = FilePath::new(band.source);
+            let text = match source_path.file_name() {
+                Some(name) => {
+                    let relative = FilePath::new(name);
+                    let path = runs_root.join(relative);
+                    match tokio::fs::symlink_metadata(&path).await {
+                        Ok(metadata)
+                            if metadata.file_type().is_file()
+                                && !metadata.file_type().is_symlink() =>
+                        {
+                            Some(read_text(&path).await?)
+                        }
+                        Ok(_) => None,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => return Err(internal("document read failed")),
+                    }
                 }
-                Err(_) => {
-                    return Err(internal("document read failed"));
-                }
+                None => None,
             };
             sources.insert(band.source, text);
         }
@@ -294,9 +325,9 @@ pub async fn band_means(State(state): State<AppState>) -> Result<Json<Vec<BandMe
 }
 
 pub async fn maps(State(state): State<AppState>) -> Result<Json<Vec<DocumentSummary>>, ApiError> {
-    let root = state.repository_root.join("workspace/management/runs");
-    let catalog_root = state.repository_root.as_path();
-    let documents = collect_documents(&root, 1).await?;
+    let root = state.runs_root.as_path();
+    let roots = redaction_roots(&state);
+    let documents = collect_documents(root, 1).await?;
     Ok(Json(
         documents
             .iter()
@@ -305,21 +336,19 @@ pub async fn maps(State(state): State<AppState>) -> Result<Json<Vec<DocumentSumm
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("score_time_map."))
             })
-            .filter_map(|path| document_summary(&root, catalog_root, path))
+            .filter_map(|path| document_summary_roots(root, &roots, path))
             .collect(),
     ))
 }
 
 pub async fn score_time_map(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let path = state
-        .repository_root
-        .join("workspace/management/runs/score_time_map.svg");
+    let path = state.runs_root.join("score_time_map.svg");
     let bytes = tokio::fs::read(&path)
         .await
-        .map_err(|_| internal("document read failed"))?;
+        .map_err(|_| not_found(DOCUMENT_NOT_FOUND))?;
     let body = String::from_utf8_lossy(&bytes).into_owned();
-    let body = super::public_projection::redact_document(&body, state.repository_root.as_path())
-        .map_err(projection_refused)?;
+    let roots = redaction_roots(&state);
+    let body = redact_document_roots(&body, &roots).map_err(projection_refused)?;
     Ok((
         StatusCode::OK,
         [
@@ -342,7 +371,8 @@ pub async fn packs(
 
 pub async fn contracts(State(state): State<AppState>) -> Result<Json<Vec<Document>>, ApiError> {
     let root = state.repository_root.join("docs");
-    documents_matching(&state.repository_root, &root, 3, |path| {
+    let roots = redaction_roots(&state);
+    documents_matching(&roots, &root, 3, |path| {
         path.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.contains("contract") && name.ends_with(".md"))
@@ -351,8 +381,9 @@ pub async fn contracts(State(state): State<AppState>) -> Result<Json<Vec<Documen
 }
 
 pub async fn suites(State(state): State<AppState>) -> Result<Json<Vec<Document>>, ApiError> {
-    let root = state.repository_root.join("workspace/management/bench");
-    documents_matching(&state.repository_root, &root, 2, |path| {
+    let root = state.bench_root.as_path();
+    let roots = redaction_roots(&state);
+    documents_matching(&roots, root, 2, |path| {
         path.extension().and_then(|ext| ext.to_str()) == Some("toml")
     })
     .await
@@ -361,13 +392,13 @@ pub async fn suites(State(state): State<AppState>) -> Result<Json<Vec<Document>>
 pub async fn reports(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DocumentSummary>>, ApiError> {
-    let root = state.repository_root.join("workspace/management/runs");
-    let catalog_root = state.repository_root.as_path();
-    let documents = collect_documents(&root, 2).await?;
+    let root = state.runs_root.as_path();
+    let roots = redaction_roots(&state);
+    let documents = collect_documents(root, 2).await?;
     let mut reports = documents
         .iter()
         .filter(|path| is_measurement_report(path))
-        .filter_map(|path| document_summary(&root, catalog_root, path))
+        .filter_map(|path| document_summary_roots(root, &roots, path))
         .collect::<Vec<_>>();
     reports.sort_by(|left, right| right.path.cmp(&left.path));
     reports.truncate(MAX_LIST_ENTRIES);
@@ -378,21 +409,20 @@ pub async fn report_content(
     State(state): State<AppState>,
     Query(query): Query<EvidenceQuery>,
 ) -> Result<Json<Document>, ApiError> {
-    let root = state.repository_root.join("workspace/management/runs");
+    let root = state.runs_root.as_path();
+    let roots = redaction_roots(&state);
     let relative = FilePath::new(&query.path);
     ensure_readable_document(relative)?;
     if !is_measurement_report(relative) {
         return Err(not_found("requested document is not a measurement report"));
     }
-    let mut value = document(&root, relative).await?;
-    value
-        .redact(state.repository_root.as_path())
-        .map_err(projection_refused)?;
+    let mut value = document(root, relative).await?;
+    value.redact(&roots).map_err(projection_refused)?;
     Ok(Json(value))
 }
 
 async fn documents_matching(
-    catalog_root: &FilePath,
+    catalog_roots: &[&FilePath],
     root: &FilePath,
     max_depth: usize,
     predicate: impl Fn(&FilePath) -> bool,
@@ -401,7 +431,7 @@ async fn documents_matching(
     let mut documents = Vec::new();
     for path in paths.into_iter().filter(|path| predicate(path)) {
         let mut value = document(root, &path).await?;
-        value.redact(catalog_root).map_err(projection_refused)?;
+        value.redact(catalog_roots).map_err(projection_refused)?;
         documents.push(value);
     }
     documents.sort_by(|left, right| left.path.cmp(&right.path));
@@ -533,6 +563,19 @@ pub(super) fn document_summary(
     })
 }
 
+fn document_summary_roots(
+    root: &FilePath,
+    catalog_roots: &[&FilePath],
+    path: &FilePath,
+) -> Option<DocumentSummary> {
+    let size_bytes = path.metadata().ok()?.len();
+    Some(DocumentSummary {
+        id: redact_text_roots(path.file_name()?.to_str()?, catalog_roots),
+        path: redact_text_roots(relative_string(root, path).ok()?, catalog_roots),
+        size_bytes,
+    })
+}
+
 pub(super) async fn collect_documents(
     root: &FilePath,
     max_depth: usize,
@@ -580,9 +623,11 @@ pub(super) async fn collect_documents(
 }
 
 async fn directory_entries(root: &FilePath) -> Result<Vec<PathBuf>, ApiError> {
-    let mut entries = tokio::fs::read_dir(root)
-        .await
-        .map_err(|_| internal("directory read failed"))?;
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(internal("directory read failed")),
+    };
     let mut paths = Vec::new();
     while let Some(entry) = entries
         .next_entry()

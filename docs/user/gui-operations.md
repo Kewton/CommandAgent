@@ -215,7 +215,7 @@ Then run both `/` and `/proxy/commandagent/` against isolated workspaces:
 ```bash
 cd gui
 npm run smoke -- \
-  --output ../dev-reports/gui-smoke \
+  --output ../workspace/tmp/gui-smoke \
   --commandagent-bin ../target/release/commandagent
 ```
 

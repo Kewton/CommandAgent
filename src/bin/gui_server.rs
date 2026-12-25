@@ -61,9 +61,14 @@ mod trial_process;
 #[path = "gui_server/workspace_policy.rs"]
 mod workspace_policy;
 
+const DEFAULT_RUNS_ROOT: &str = "workspace/management/runs";
+const DEFAULT_BENCH_ROOT: &str = "workspace/management/bench";
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub repository_root: PathBuf,
+    pub runs_root: PathBuf,
+    pub bench_root: PathBuf,
     pub static_root: PathBuf,
     pub base_path: String,
     pub commandagent_bin: PathBuf,
@@ -91,6 +96,16 @@ struct Arguments {
     execution_root: Option<PathBuf>,
     #[arg(long)]
     extension_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Set the repository runs/bands root (default: the managed runs path below --repository-root)."
+    )]
+    runs_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Set the repository bench suites root (default: the managed bench path below --repository-root)."
+    )]
+    bench_root: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "off")]
     trial_token_auth: TrialTokenAuthArg,
     #[arg(long)]
@@ -187,6 +202,16 @@ async fn serve() -> anyhow::Result<()> {
             arguments.repository_root.display()
         )
     })?;
+    let runs_root = resolve_archive_root(
+        &repository_root,
+        arguments.runs_root.as_deref(),
+        DEFAULT_RUNS_ROOT,
+    );
+    let bench_root = resolve_archive_root(
+        &repository_root,
+        arguments.bench_root.as_deref(),
+        DEFAULT_BENCH_ROOT,
+    );
     let trial_workspace = workspace_policy::TrialWorkspace::configure(
         &repository_root,
         arguments.execution_root.as_deref(),
@@ -238,6 +263,8 @@ async fn serve() -> anyhow::Result<()> {
     );
     let state = AppState {
         repository_root,
+        runs_root,
+        bench_root,
         static_root: arguments.static_dir,
         base_path: base_path.clone(),
         commandagent_bin,
@@ -347,6 +374,21 @@ fn set_private_permissions(root: &Path) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 fn set_private_permissions(_: &Path) -> anyhow::Result<()> {
     Ok(())
+}
+
+fn resolve_archive_root(
+    repository_root: &Path,
+    configured: Option<&Path>,
+    default_relative: &str,
+) -> PathBuf {
+    let path = match configured {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => std::env::current_dir()
+            .unwrap_or_else(|_| repository_root.to_path_buf())
+            .join(path),
+        None => repository_root.join(default_relative),
+    };
+    path.canonicalize().unwrap_or(path)
 }
 
 fn discover_commandagent(repository_root: &Path) -> Option<PathBuf> {
