@@ -140,6 +140,14 @@ class ScoreRetrospectiveTests(unittest.TestCase):
         self.assertEqual(plan, sample)
 
     def test_repository_scan_covers_all_run_level_band_rows(self) -> None:
+        runs_root = REPOSITORY_ROOT / "workspace" / "management" / "runs"
+        if not runs_root.is_dir():
+            reason = (
+                "archive records are absent; this test verifies the archive "
+                "and moves with it in Phase 3"
+            )
+            print(reason)
+            self.skipTest(reason)
         module = score_retrospective.load_band_module()
         finals, checkpoints = score_retrospective.scan_profiles(module)
 
