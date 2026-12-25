@@ -24,6 +24,8 @@ const packageMetadata = JSON.parse(
   await readFile(join(managedPlaywrightPath, "package.json"), "utf8"),
 );
 
+const OPENED_DOCUMENT_WAIT_TIMEOUT_MS = 30_000;
+const RECORDER_EVALUATE_TIMEOUT_MS = 3_000;
 const cases = [
   { id: "root", buildBasePath: "/", serverBasePath: "/" },
   {
@@ -3031,9 +3033,6 @@ async function runChecked(command, arguments_, cwd, env) {
 }
 
 // --- opened-document timeout recorder:start ---
-const OPENED_DOCUMENT_WAIT_TIMEOUT_MS = 30_000;
-const RECORDER_EVALUATE_TIMEOUT_MS = 3_000;
-
 async function installOpenedDocumentRecorder(page) {
   await page.addInitScript(recordFocusScrollEvents);
 }
@@ -3136,9 +3135,7 @@ async function waitForOpenedDocument(page, label, predicate) {
       timeout: OPENED_DOCUMENT_WAIT_TIMEOUT_MS,
     });
   } catch (error) {
-    const timedOut =
-      error?.name === "TimeoutError" || /Timeout/i.test(String(error?.message ?? ""));
-    if (timedOut) {
+    if (error?.name === "TimeoutError") {
       try {
         await recordOpenedDocumentTimeout(page, label);
       } catch (recorderError) {
