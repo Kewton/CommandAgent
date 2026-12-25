@@ -154,6 +154,20 @@ class ScrubChangedFilesTests(unittest.TestCase):
                     )
                     self.assertNotIn("no changed files", result.stdout)
 
+    def test_unsupported_event_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            head = commit(root, {"base.txt": "base\n"}, "base")
+            for event in ("pull_request_target", "workflow_dispatch"):
+                with self.subTest(event=event):
+                    result = run_script(
+                        root, event=event, base=head, head=head
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("unsupported event", result.stderr)
+                    self.assertNotIn("no changed files", result.stdout)
+
     def test_no_changed_files_is_distinct_from_list_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

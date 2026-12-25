@@ -101,7 +101,7 @@ RANGE_END="$HEAD_COMMIT"
 BEFORE_MISSING=0
 
 case "$EVENT_NAME" in
-  pull_request | pull_request_target)
+  pull_request)
     if ! git rev-parse --verify --quiet "${HEAD_COMMIT}^2" >/dev/null; then
       fail_list "HEAD is not a merge commit"
     fi
