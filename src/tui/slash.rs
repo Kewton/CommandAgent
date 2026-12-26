@@ -11,7 +11,7 @@ use crate::providers::ChatClient;
 mod command_dispatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TuiTerminalStatus {
+pub(crate) enum TuiTerminalStatus {
     Completed,
     Partial,
     Failed,
@@ -69,8 +69,14 @@ impl TuiCommandCompletionGuard {
             "tui_command_finalize",
             &self.config.workspace_root,
         );
-        let completion =
-            emit_tui_command_stop_with_status(&self.config, &self.command, result, status);
+        let completion = emit_tui_command_stop_with_status(
+            &self.config,
+            &self.command,
+            result,
+            status,
+            "repl_ready",
+            "ready",
+        );
         self.finalized = true;
         completion
     }
@@ -147,6 +153,8 @@ impl Drop for TuiCommandCompletionGuard {
             &self.command,
             &result,
             TuiTerminalStatus::Aborted,
+            "repl_ready",
+            "ready",
         );
     }
 }
@@ -807,14 +815,23 @@ pub(crate) fn emit_tui_command_stop(
     command: &str,
     result: &anyhow::Result<String>,
 ) -> crate::eval_events::CompletionProjection {
-    emit_tui_command_stop_with_status(config, command, result, status_without_ui(result))
+    emit_tui_command_stop_with_status(
+        config,
+        command,
+        result,
+        status_without_ui(result),
+        "repl_ready",
+        "ready",
+    )
 }
 
-fn emit_tui_command_stop_with_status(
+pub(crate) fn emit_tui_command_stop_with_status(
     config: &Config,
     command: &str,
     result: &anyhow::Result<String>,
     terminal_status: TuiTerminalStatus,
+    session_status: &str,
+    repl_status: &str,
 ) -> crate::eval_events::CompletionProjection {
     let requested_ok = terminal_status.ok();
     let mut completion_snapshot =
@@ -853,8 +870,8 @@ fn emit_tui_command_stop_with_status(
         "profile_inferred": &completion.profile_inferred,
         "profile_inference_source": &completion.profile_inference_source,
         "requested_port": &completion.requested_port,
-        "session_status": "repl_ready",
-        "repl_status": "ready",
+        "session_status": session_status,
+        "repl_status": repl_status,
         "command_completion_state": &event_projection.command_completion,
         "runtime_acceptance_status": &completion.runtime_acceptance,
         "final_acceptance_status": &completion.final_acceptance,
@@ -1605,6 +1622,99 @@ mod tests {
         assert_eq!(output.lines().count(), 2, "{output}");
         assert!(output.contains("Unknown command: /hepl"), "{output}");
         assert!(output.contains("Did you mean /help?"), "{output}");
+    }
+
+    fn assert_same_time_shape(left: &serde_json::Value, right: &serde_json::Value, key: &str) {
+        match (left, right) {
+            (serde_json::Value::Null, serde_json::Value::Null)
+            | (serde_json::Value::Bool(_), serde_json::Value::Bool(_))
+            | (serde_json::Value::Number(_), serde_json::Value::Number(_))
+            | (serde_json::Value::String(_), serde_json::Value::String(_)) => {}
+            (serde_json::Value::Array(left), serde_json::Value::Array(right)) => {
+                assert_eq!(left.len(), right.len(), "time array shape for {key}");
+                for (left, right) in left.iter().zip(right) {
+                    assert_same_time_shape(left, right, key);
+                }
+            }
+            (serde_json::Value::Object(left), serde_json::Value::Object(right)) => {
+                let mut left_keys: Vec<_> = left.keys().collect();
+                let mut right_keys: Vec<_> = right.keys().collect();
+                left_keys.sort();
+                right_keys.sort();
+                assert_eq!(left_keys, right_keys, "time object keys for {key}");
+                for key in left_keys {
+                    assert_same_time_shape(&left[key], &right[key], key);
+                }
+            }
+            _ => panic!("time/duration field {key} changed shape: {left} vs {right}"),
+        }
+    }
+
+    fn is_time_or_duration_field(key: &str) -> bool {
+        key.contains("time_profile")
+            || key.ends_with("_ms")
+            || key.contains("duration")
+            || matches!(
+                key,
+                "occurred_at_epoch_ms" | "timestamp" | "started_at" | "created_at"
+            )
+    }
+
+    #[test]
+    fn existing_caller_and_direct_builder_events_compare_with_time_shape_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let make_config = |events: &std::path::Path| {
+            let mut cfg = config();
+            cfg.workspace_root = workspace.clone();
+            cfg.eval_events_path = Some(events.to_path_buf());
+            cfg
+        };
+        let caller_events = workspace.join(".commandagent/runs/caller/events.jsonl");
+        let direct_events = workspace.join(".commandagent/runs/direct/events.jsonl");
+        let caller_cfg = make_config(&caller_events);
+        let direct_cfg = make_config(&direct_events);
+        let result: anyhow::Result<String> = Err(anyhow::anyhow!("same failure"));
+        emit_tui_command_stop(&caller_cfg, "/ultra-plan-run", &result);
+        emit_tui_command_stop_with_status(
+            &direct_cfg,
+            "/ultra-plan-run",
+            &result,
+            TuiTerminalStatus::Failed,
+            "repl_ready",
+            "ready",
+        );
+        let caller = std::fs::read_to_string(&caller_events)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "tui_command_stop")
+            .expect("caller stop event");
+        let direct = std::fs::read_to_string(&direct_events)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "tui_command_stop")
+            .expect("direct stop event");
+        let caller_map = caller.as_object().unwrap();
+        let direct_map = direct.as_object().unwrap();
+        let mut caller_keys: Vec<_> = caller_map.keys().collect();
+        let mut direct_keys: Vec<_> = direct_map.keys().collect();
+        caller_keys.sort();
+        direct_keys.sort();
+        assert_eq!(caller_keys, direct_keys);
+        for key in caller_keys {
+            if is_time_or_duration_field(key) {
+                assert_same_time_shape(&caller[key], &direct[key], key);
+            } else {
+                assert_eq!(caller[key], direct[key], "field {key} changed");
+            }
+        }
+        assert_eq!(caller["session_status"], "repl_ready");
+        assert_eq!(caller["repl_status"], "ready");
+        assert!(caller["time_profile"].is_object());
+        assert!(caller["time_profile_total_ms"].is_number());
     }
 
     #[test]

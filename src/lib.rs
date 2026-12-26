@@ -279,6 +279,7 @@ fn run_resolved_config_with_summary(
         Action::Runs(_) | Action::UxDemo | Action::ModelProbe
     ))
     .then(|| tools::git_state::RunReporter::start(&config.workspace_root));
+    let _exit_scope = crate::tui::repl::run_exit::SessionScope::enter(&config);
     cli_panic_boundary::catch_cli_run(&config, || {
         run_config(config.clone(), repl_pack_context, summary_source)
     })
@@ -359,7 +360,15 @@ fn run_config(
         guard.finalize(&result);
     }
     if records_run {
-        emit_run_stop(&config, &result);
+        if crate::tui::repl::run_exit::has_protected_paths() {
+            let end = match &result {
+                Ok(()) => crate::tui::repl::run_exit::normal_end_or_exit(),
+                Err(error) => crate::tui::repl::run_exit::EndKind::Error(error.to_string()),
+            };
+            crate::tui::repl::run_exit::finish_process(end);
+        } else {
+            emit_run_stop(&config, &result);
+        }
     }
     result
 }
@@ -917,8 +926,21 @@ fn emit_run_start(config: &Config) {
 }
 
 fn emit_run_stop(config: &Config, result: &anyhow::Result<()>) {
+    if crate::tui::repl::run_exit::is_protected_path(config.eval_events_path.as_deref()) {
+        return;
+    }
+    let reap_path =
+        crate::tui::repl::run_exit::reap_events_path(config.eval_events_path.as_deref());
+    write_run_stop_record(config, result, reap_path.as_deref());
+}
+
+pub(crate) fn write_run_stop_record(
+    config: &Config,
+    result: &anyhow::Result<()>,
+    reap_events_path: Option<&std::path::Path>,
+) {
     bounded_process::reap_registered_server_children_for_workspace(
-        config.eval_events_path.as_deref(),
+        reap_events_path,
         "run_stop",
         &config.workspace_root,
     );

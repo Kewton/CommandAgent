@@ -285,6 +285,10 @@ impl NextRequest {
         ) {
             return Err(refusal.to_string());
         }
+        crate::tui::repl::run_exit::update_current(
+            run.config.eval_events_path.as_deref(),
+            run.config,
+        );
         let pre = Snapshot::capture(&run, &self.sandbox_path, &self.sheet_suffix, &self.notice);
         let state = run.boundary_shell.state().clone();
         let cancel_return = if self.request_in_flight {
@@ -321,6 +325,12 @@ impl NextRequest {
         let new_path = crate::eval_events::default_run_events_path(&run.config.workspace_root);
         let parts = build_run(run.config.clone(), Some(new_path.clone()))
             .map_err(|error| format!("could not rebuild provider clients: {error}"))?;
+        crate::tui::repl::run_exit::protect_rotation(
+            run.config.eval_events_path.as_deref(),
+            run.config,
+            &new_path,
+            &parts.config,
+        );
         let catalog = current_catalog(run.config);
         let _new_scope = crate::sensitive_data::install_scope(
             catalog,
@@ -374,6 +384,10 @@ impl NextRequest {
                 crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
                 self.sheet_suffix = saved.snapshot.sheet_suffix.clone();
                 self.notice = saved.snapshot.notice.clone();
+                crate::tui::repl::run_exit::update_current(
+                    run.config.eval_events_path.as_deref(),
+                    run.config,
+                );
                 self.cancel_return = saved.cancel_return;
                 self.control_return = saved.control_return;
                 self.request_in_flight = saved.request_in_flight;
@@ -386,6 +400,10 @@ impl NextRequest {
                     crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
                     self.sheet_suffix = snapshot.sheet_suffix;
                     self.notice = snapshot.notice;
+                    crate::tui::repl::run_exit::update_current(
+                        run.config.eval_events_path.as_deref(),
+                        run.config,
+                    );
                     self.clear_pending();
                     return Ok(());
                 }
@@ -393,6 +411,10 @@ impl NextRequest {
                     .cancel_pending_confirmation()
                     .map_err(|error| error.to_string())?;
                 *run.active_pack_directory = None;
+                crate::tui::repl::run_exit::update_current(
+                    run.config.eval_events_path.as_deref(),
+                    run.config,
+                );
                 self.clear_pending();
                 Ok(())
             }
@@ -806,10 +828,10 @@ mod tests {
                 .any(|w| w == b"\"tui_command_stop\"")
         );
 
-        let catalog_secret = "ISSUE1607_SCOPE_SECRET";
+        let catalog_secret = format!("ISSUE1607_SCOPE_{}", "SECRET");
         let mut catalog = crate::sensitive_data::SecretCatalog::new();
         catalog
-            .register_credential("TEST_KEY", catalog_secret)
+            .register_credential("TEST_KEY", &catalog_secret)
             .unwrap();
         let _scope = crate::sensitive_data::install_scope(
             catalog,
@@ -840,7 +862,7 @@ mod tests {
         assert_eq!(
             crate::sensitive_data::current()
                 .unwrap()
-                .scrub_text(catalog_secret),
+                .scrub_text(&catalog_secret),
             "<redacted>"
         );
 
@@ -865,7 +887,7 @@ mod tests {
         assert_eq!(
             crate::sensitive_data::current()
                 .unwrap()
-                .scrub_text(catalog_secret),
+                .scrub_text(&catalog_secret),
             "<redacted>"
         );
 

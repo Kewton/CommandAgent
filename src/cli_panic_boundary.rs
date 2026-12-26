@@ -373,24 +373,35 @@ fn finalize_internal_panic(
     ));
 
     let recovery = save_recovery_note_safely(context, diagnostic);
+    let protected =
+        crate::tui::repl::run_exit::is_protected_path(context.eval_events_path.as_deref());
+    if crate::tui::repl::run_exit::has_protected_paths() {
+        crate::tui::repl::run_exit::finish_process(crate::tui::repl::run_exit::EndKind::Panic {
+            location: diagnostic.location.clone(),
+        });
+    }
+    let reap_path =
+        crate::tui::repl::run_exit::reap_events_path(context.eval_events_path.as_deref());
     run_finalizer_step("reaping registered server children", || {
         crate::bounded_process::reap_registered_server_children_for_workspace(
-            context.eval_events_path.as_deref(),
+            reap_path.as_deref(),
             "internal_panic",
             &context.workspace_root,
         );
         Ok(())
     });
-    run_finalizer_step("writing internal panic terminal event", || {
-        crate::eval_events::append_event_failsafe(
-            context.eval_events_path.as_deref(),
-            internal_panic_stop_event(context, diagnostic, &recovery),
-        )
-    });
-    run_finalizer_step("writing internal panic run summary", || {
-        write_internal_panic_summary(context, diagnostic, &recovery);
-        Ok(())
-    });
+    if !protected {
+        run_finalizer_step("writing internal panic terminal event", || {
+            crate::eval_events::append_event_failsafe(
+                context.eval_events_path.as_deref(),
+                internal_panic_stop_event(context, diagnostic, &recovery),
+            )
+        });
+        run_finalizer_step("writing internal panic run summary", || {
+            write_internal_panic_summary(context, diagnostic, &recovery);
+            Ok(())
+        });
+    }
     recovery
 }
 

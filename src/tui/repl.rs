@@ -6,6 +6,7 @@ pub mod model_switch;
 mod next_request;
 #[path = "repl/pack_selection.rs"]
 pub mod pack_selection;
+pub(crate) mod run_exit;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -114,9 +115,15 @@ pub(crate) fn run_with_pack_context(
                         eprintln!("press Ctrl+C again to exit");
                         continue;
                     }
-                    PromptInterruptAction::Exit => break,
+                    PromptInterruptAction::Exit => {
+                        run_exit::record_normal_end(run_exit::NormalEnd::CtrlC);
+                        break;
+                    }
                 },
-                Err(ReadlineError::Eof) => break,
+                Err(ReadlineError::Eof) => {
+                    run_exit::record_normal_end(run_exit::NormalEnd::Eof);
+                    break;
+                }
                 Err(err) => return Err(err.into()),
             }
         };
@@ -177,6 +184,7 @@ pub(crate) fn run_with_pack_context(
         }
         crate::structured_budget::outcome::begin_command(&config);
         if crate::tui::slash::is_exit_command(line) {
+            run_exit::record_normal_end(run_exit::NormalEnd::Exit);
             break;
         }
         let _ = editor.add_history_entry(line);
@@ -471,6 +479,14 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
+            let mut dispatch_config = config.clone();
+            apply_confirmed_identity(&mut dispatch_config, &identity);
+            let command = format!("/run-ultra-plan {}", continuation.plan_workspace_path);
+            run_exit::record_dispatch_start(
+                config.eval_events_path.as_deref(),
+                &dispatch_config,
+                &command,
+            );
             let confirmed_text = format!(
                 "Persisted directive confirmation: `{}`\n\nContinuing target run `{}` at directive round {} in the same workspace.",
                 continuation.directive_hash,
@@ -487,9 +503,6 @@ pub(crate) fn run_with_pack_context(
                 },
                 &confirmed_text,
             )?;
-            let mut dispatch_config = config.clone();
-            apply_confirmed_identity(&mut dispatch_config, &identity);
-            let command = format!("/run-ultra-plan {}", continuation.plan_workspace_path);
             let result = boundary_shell.dispatch_directive(&continuation, || {
                 with_confirmed_pack_in(&pack_context, &dispatch_config, &identity, || {
                     crate::tui::slash::handle_command(
@@ -501,6 +514,7 @@ pub(crate) fn run_with_pack_context(
                     )
                 })
             });
+            run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &result);
             let (generated, unmeasured_complete) =
                 next_request::sheet_for_result(&identity, &config, &result)?;
             let generated = crate::tui::boundary_shell::sheet::with_directive_metadata(
@@ -567,6 +581,20 @@ pub(crate) fn run_with_pack_context(
                 }
             };
             next_request.discard();
+            let mut dispatch_config = config.clone();
+            apply_confirmed_identity(&mut dispatch_config, &identity);
+            let command = format!(
+                "/ultra-plan-run --profile {} {}",
+                identity.profile, identity.request
+            );
+            // The route_confirmed event is already in the stream; record the
+            // confirmation's command and dispatch config before any rendering
+            // or transcript write can fail or panic.
+            run_exit::record_dispatch_start(
+                config.eval_events_path.as_deref(),
+                &dispatch_config,
+                &command,
+            );
             let confirmed_text = format!(
                 "Persisted confirmation: `{}`\n\nDispatching {} × {} × {}.",
                 resolved_hash, identity.profile, identity.intent, identity.task_family
@@ -577,12 +605,6 @@ pub(crate) fn run_with_pack_context(
                 "Gate 1 confirmation",
                 &confirmed_text,
             )?;
-            let mut dispatch_config = config.clone();
-            apply_confirmed_identity(&mut dispatch_config, &identity);
-            let command = format!(
-                "/ultra-plan-run --profile {} {}",
-                identity.profile, identity.request
-            );
             let result = boundary_shell.dispatch(|_| {
                 with_confirmed_pack_in(&pack_context, &dispatch_config, &identity, || {
                     crate::tui::slash::handle_command(
@@ -594,6 +616,7 @@ pub(crate) fn run_with_pack_context(
                     )
                 })
             });
+            run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &result);
             let (generated, unmeasured_complete) =
                 next_request::sheet_for_result(&identity, &config, &result)?;
             let sheet_path = next_request.persist_run_sheet(
