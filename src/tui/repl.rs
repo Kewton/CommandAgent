@@ -140,16 +140,7 @@ pub(crate) fn run_with_pack_context(
             GateOneInput::Cancel => {
                 match next_request.restore(run_refs!(), next_request::RestoreTarget::Cancel) {
                     Ok(()) => {
-                        let destination = if matches!(
-                            boundary_shell.state(),
-                            crate::tui::boundary_shell::BoundaryState::AcceptanceReady(_)
-                                | crate::tui::boundary_shell::BoundaryState::FailureReady(_)
-                                | crate::tui::boundary_shell::BoundaryState::UnmeasuredComplete(_)
-                        ) {
-                            "the finished run's actions"
-                        } else {
-                            "Collecting"
-                        };
+                        let destination = next_request::cancel_destination(boundary_shell.state());
                         render_and_remember(
                             &renderer,
                             &mut last_result,
@@ -319,11 +310,7 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             }
-            let _ = next_request.begin(
-                run_refs!(),
-                next_request::BeginKind::PackStart,
-                &pack_context,
-            );
+            let _ = next_request.begin(run_refs!(), next_request::BeginKind::PackStart);
             let changed = begin_gate_four_pack_change(
                 &mut boundary_shell,
                 &identity,
@@ -387,11 +374,7 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let _ = next_request.begin(
-                run_refs!(),
-                next_request::BeginKind::DirectiveStart,
-                &pack_context,
-            );
+            let _ = next_request.begin(run_refs!(), next_request::BeginKind::DirectiveStart);
             let directive = match begin_directive_for(
                 &mut boundary_shell,
                 active_identity.as_ref(),
@@ -687,22 +670,19 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let card_note = match next_request.begin(
-                run_refs!(),
-                next_request::BeginKind::PlainRequest,
-                &pack_context,
-            ) {
-                Ok(note) => note,
-                Err(refused) => {
-                    render_and_remember(
-                        &renderer,
-                        &mut last_result,
-                        format!("Gate 1 request refused: {refused}"),
-                    )?;
-                    ui.reset_interrupt();
-                    continue;
-                }
-            };
+            let card_note =
+                match next_request.begin(run_refs!(), next_request::BeginKind::PlainRequest) {
+                    Ok(note) => note,
+                    Err(refused) => {
+                        render_and_remember(
+                            &renderer,
+                            &mut last_result,
+                            format!("Gate 1 request refused: {refused}"),
+                        )?;
+                        ui.reset_interrupt();
+                        continue;
+                    }
+                };
             let (proposal, pack, suppressed_profile) = match route_gate_one_with_profile(
                 &config,
                 &pack_context,

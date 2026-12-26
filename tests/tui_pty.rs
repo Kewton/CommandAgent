@@ -2361,11 +2361,21 @@ fn tui_pty_same_session_request_after_finished_runs() {
     let bin = env!("CARGO_BIN_EXE_commandagent");
     let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
-    for (label, first_kind) in [
-        ("failed", FirstRunKind::Failed),
-        ("interrupted", FirstRunKind::Interrupted),
-        ("full", FirstRunKind::Full),
-    ] {
+    let scene = commandagent::env_compat::var("COMMANDAGENT_PTY_SCENE")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let scenes: Vec<(&str, FirstRunKind)> = match scene.as_deref() {
+        None => vec![
+            ("failed", FirstRunKind::Failed),
+            ("interrupted", FirstRunKind::Interrupted),
+            ("full", FirstRunKind::Full),
+        ],
+        Some("failed") => vec![("failed", FirstRunKind::Failed)],
+        Some("interrupted") => vec![("interrupted", FirstRunKind::Interrupted)],
+        Some("full") => vec![("full", FirstRunKind::Full)],
+        Some(other) => panic!("unknown COMMANDAGENT_PTY_SCENE {other:?}"),
+    };
+    for (label, first_kind) in scenes {
         let tmp = tempfile::Builder::new()
             .prefix(&format!("issue1607-pty-{label}-"))
             .tempdir_in(&scratch)
@@ -2519,6 +2529,22 @@ fn first_run_events_and_sheet(
     (events, sheet)
 }
 
+fn assert_run_stop_status(events: &std::path::Path, expected: &str, label: &str) {
+    let text = std::fs::read_to_string(events).unwrap_or_default();
+    let stop = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| {
+            event.get("event").and_then(|value| value.as_str()) == Some("tui_command_stop")
+        })
+        .unwrap_or_else(|| panic!("{label}: run stream has no tui_command_stop: {text}"));
+    assert_eq!(
+        stop.get("status").and_then(|value| value.as_str()),
+        Some(expected),
+        "{label}: unexpected first-run stop: {stop}"
+    );
+}
+
 fn repl_two_request_command_line(
     bin: &str,
     cwd: &std::path::Path,
@@ -2615,6 +2641,7 @@ fn run_failed_two_request_script(
         session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
         confirm_and_wait_gate_four(&mut session, &transcript, &first_hash)?;
         let (old_events, old_sheet) = first_run_events_and_sheet(workspace);
+        assert_run_stop_status(&old_events, "failed", "failed");
         let old_events_bytes = std::fs::read(&old_events).unwrap();
         let old_sheet_bytes = std::fs::read(&old_sheet).unwrap();
         let second_hash = second_request_until_new_card(&mut session, &transcript, request)?;
@@ -2774,6 +2801,7 @@ fn run_interrupted_two_request_script(
     );
     let mut command = script_command(&command_line);
     configure_repl_state_environment(&mut command, home, xdg_state);
+    command.env_remove("COMMANDAGENT_NO_INTERRUPT");
     let result = (|| {
         let mut session = PtySession::spawn(command)?;
         session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
@@ -2791,6 +2819,7 @@ fn run_interrupted_two_request_script(
         session.wait_for_transcript_text(&transcript, "## Gate 4", offset, STEP_TIMEOUT)?;
         session.wait_for_text_then_prompt("Gate 4", mark, STEP_TIMEOUT)?;
         let (old_events, old_sheet) = first_run_events_and_sheet(workspace);
+        assert_run_stop_status(&old_events, "interrupted", "interrupted");
         let old_events_bytes = std::fs::read(&old_events).unwrap();
         let old_sheet_bytes = std::fs::read(&old_sheet).unwrap();
         let second_hash = second_request_until_new_card(&mut session, &transcript, request)?;

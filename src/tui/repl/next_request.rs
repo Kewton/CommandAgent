@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::providers::ChatClient;
 use crate::sensitive_data::RedactionContext;
 use crate::tui::boundary_shell::BoundaryShell;
+use crate::tui::boundary_shell::BoundaryState;
 use crate::tui::boundary_shell::confirmation::ConfirmationIdentity;
 use crate::tui::repl::pack_selection::ReplPackContext;
 
@@ -117,6 +118,19 @@ pub(crate) fn render_gate_one_card(
     render_gate_one_full_card(config, identity, pack_context, note)
 }
 
+pub(crate) fn cancel_destination(state: &BoundaryState) -> &'static str {
+    if matches!(
+        state,
+        BoundaryState::AcceptanceReady(_)
+            | BoundaryState::FailureReady(_)
+            | BoundaryState::UnmeasuredComplete(_)
+    ) {
+        "the finished run's actions"
+    } else {
+        "Collecting"
+    }
+}
+
 pub(crate) fn sheet_for_result(
     identity: &ConfirmationIdentity,
     config: &Config,
@@ -156,6 +170,7 @@ struct Snapshot {
     scope: Option<RedactionContext>,
     sandbox_path: Option<PathBuf>,
     sheet_suffix: Option<String>,
+    notice: Option<String>,
 }
 
 impl Clone for Snapshot {
@@ -171,6 +186,7 @@ impl Clone for Snapshot {
             scope: self.scope.clone(),
             sandbox_path: self.sandbox_path.clone(),
             sheet_suffix: self.sheet_suffix.clone(),
+            notice: self.notice.clone(),
         }
     }
 }
@@ -180,6 +196,7 @@ impl Snapshot {
         run: &RunRefs<'_>,
         sandbox_path: &Option<PathBuf>,
         sheet_suffix: &Option<String>,
+        notice: &Option<String>,
     ) -> Self {
         Self {
             config: run.config.clone(),
@@ -192,6 +209,7 @@ impl Snapshot {
             scope: crate::sensitive_data::current(),
             sandbox_path: sandbox_path.clone(),
             sheet_suffix: sheet_suffix.clone(),
+            notice: notice.clone(),
         }
     }
 }
@@ -206,6 +224,7 @@ struct Saved {
 pub(crate) struct NextRequest {
     sandbox_path: Option<PathBuf>,
     pub(crate) sheet_suffix: Option<String>,
+    notice: Option<String>,
     rollback: Option<Saved>,
     cancel_return: Option<Snapshot>,
     control_return: Option<Snapshot>,
@@ -217,6 +236,7 @@ impl NextRequest {
         Self {
             sandbox_path,
             sheet_suffix: None,
+            notice: None,
             rollback: None,
             cancel_return: None,
             control_return: None,
@@ -228,7 +248,6 @@ impl NextRequest {
         &mut self,
         run: RunRefs<'_>,
         kind: BeginKind,
-        _pack_context: &ReplPackContext,
     ) -> Result<Option<String>, String> {
         match kind {
             BeginKind::PackStart => {
@@ -240,6 +259,7 @@ impl NextRequest {
                         &run,
                         &self.sandbox_path,
                         &self.sheet_suffix,
+                        &self.notice,
                     ));
                 }
                 self.rollback = None;
@@ -253,6 +273,7 @@ impl NextRequest {
                         &run,
                         &self.sandbox_path,
                         &self.sheet_suffix,
+                        &self.notice,
                     ));
                 }
                 return Ok(None);
@@ -264,7 +285,7 @@ impl NextRequest {
         ) {
             return Err(refusal.to_string());
         }
-        let pre = Snapshot::capture(&run, &self.sandbox_path, &self.sheet_suffix);
+        let pre = Snapshot::capture(&run, &self.sandbox_path, &self.sheet_suffix, &self.notice);
         let state = run.boundary_shell.state().clone();
         let cancel_return = if self.request_in_flight {
             self.cancel_return.clone().unwrap_or_else(|| pre.clone())
@@ -295,7 +316,7 @@ impl NextRequest {
             self.cancel_return = Some(cancel_return);
             self.control_return = None;
             self.request_in_flight = true;
-            return Ok(None);
+            return Ok(self.notice.clone());
         }
         let new_path = crate::eval_events::default_run_events_path(&run.config.workspace_root);
         let parts = build_run(run.config.clone(), Some(new_path.clone()))
@@ -327,6 +348,7 @@ impl NextRequest {
         let notice = format!("Note: new run event stream: {}", new_path.display());
         self.sandbox_path = Some(new_path);
         self.sheet_suffix = Some(suffix);
+        self.notice = Some(notice.clone());
         self.rollback = Some(saved);
         self.cancel_return = Some(cancel_return);
         self.control_return = None;
@@ -351,6 +373,7 @@ impl NextRequest {
                 self.sandbox_path = saved.snapshot.sandbox_path.clone();
                 crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
                 self.sheet_suffix = saved.snapshot.sheet_suffix.clone();
+                self.notice = saved.snapshot.notice.clone();
                 self.cancel_return = saved.cancel_return;
                 self.control_return = saved.control_return;
                 self.request_in_flight = saved.request_in_flight;
@@ -362,6 +385,7 @@ impl NextRequest {
                     self.sandbox_path = snapshot.sandbox_path;
                     crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
                     self.sheet_suffix = snapshot.sheet_suffix;
+                    self.notice = snapshot.notice;
                     self.clear_pending();
                     return Ok(());
                 }
@@ -793,9 +817,8 @@ mod tests {
             Some(&locals.old_events),
         );
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        let context = pack_context(&locals.workspace);
         let notice = next
-            .begin(locals.refs(), BeginKind::PlainRequest, &context)
+            .begin(locals.refs(), BeginKind::PlainRequest)
             .unwrap()
             .expect("rotation shows a notice");
         let new_path = locals.config.eval_events_path.clone().unwrap();
@@ -847,9 +870,7 @@ mod tests {
         );
 
         // Rotate again, create a card that needs its own confirmation, then cancel.
-        let _notice = next
-            .begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        let _notice = next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         let card = locals
             .boundary_shell
             .begin_gate_one(
@@ -909,9 +930,7 @@ mod tests {
         crate::tools::os_sandbox::set_events_path(Some(locals.old_events.clone()));
         let _ = crate::tools::os_sandbox::status().expect("sandbox status installed");
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        let context = pack_context(&locals.workspace);
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         let new_path = locals.config.eval_events_path.clone().unwrap();
         let events = crate::eval_events::event_reader::read_lenient(&new_path);
         let status_events: Vec<_> = events
@@ -947,10 +966,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), false);
         assert!(crate::tools::os_sandbox::status().is_none());
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         let new_path = locals.config.eval_events_path.clone().unwrap();
         let events = crate::eval_events::event_reader::read_lenient(&new_path);
         assert!(!events.iter().any(
@@ -965,8 +982,7 @@ mod tests {
         let mut locals = finished_locals(temp.path(), false);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
         let context = pack_context(&locals.workspace);
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         locals
             .boundary_shell
             .begin_gate_one(
@@ -1008,8 +1024,7 @@ mod tests {
                 .config
                 .provider_label(crate::config::ProviderRole::Planner)
         );
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         let card = locals
             .boundary_shell
             .begin_gate_one(
@@ -1035,10 +1050,8 @@ mod tests {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), false);
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         let card = locals
             .boundary_shell
             .begin_gate_one(
@@ -1092,10 +1105,8 @@ mod tests {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), false);
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        next.begin(locals.refs(), BeginKind::PackStart, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PackStart).unwrap();
         simulate_pack_card(&mut locals);
         assert!(matches!(
             locals.boundary_shell.state(),
@@ -1113,9 +1124,7 @@ mod tests {
         );
         let bytes_before_request = std::fs::read(&locals.old_events).unwrap();
         // The next plain request still rotates because the stream has route_confirmed.
-        let notice = next
-            .begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        let notice = next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         assert!(notice.is_some());
         assert_ne!(
             locals.config.eval_events_path,
@@ -1132,16 +1141,13 @@ mod tests {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), false);
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        next.begin(locals.refs(), BeginKind::PackStart, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PackStart).unwrap();
         simulate_pack_card(&mut locals);
         let old_bytes = std::fs::read(&locals.old_events).unwrap();
         let pack_shell = locals.boundary_shell.clone();
         // A refused plain request keeps the pack card and its stream.
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         assert_ne!(
             locals.config.eval_events_path,
             Some(locals.old_events.clone())
@@ -1158,8 +1164,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&locals.old_events).unwrap(), old_bytes);
         // An accepted replacement card returns on n to the finished state before /pack.
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         locals
             .boundary_shell
             .begin_gate_one(
@@ -1188,9 +1193,8 @@ mod tests {
         for confirmed in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let mut locals = finished_locals(temp.path(), false);
-            let context = pack_context(&locals.workspace);
             let mut next = NextRequest::new(Some(locals.old_events.clone()));
-            next.begin(locals.refs(), BeginKind::DirectiveStart, &context)
+            next.begin(locals.refs(), BeginKind::DirectiveStart)
                 .unwrap();
             let directive = locals
                 .boundary_shell
@@ -1214,9 +1218,7 @@ mod tests {
             }
             let old_bytes = std::fs::read(&locals.old_events).unwrap();
             let artifact = directive.path().to_path_buf();
-            let notice = next
-                .begin(locals.refs(), BeginKind::PlainRequest, &context)
-                .unwrap();
+            let notice = next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
             assert!(notice.is_some());
             assert!(matches!(
                 locals.boundary_shell.state(),
@@ -1241,7 +1243,6 @@ mod tests {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), false);
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
         let mut running_shell = BoundaryShell::new(
             locals.config.state_dir.join("boundary-confirmations"),
@@ -1269,7 +1270,7 @@ mod tests {
         ));
         locals.boundary_shell = running_shell;
         let refused = next
-            .begin(locals.refs(), BeginKind::PlainRequest, &context)
+            .begin(locals.refs(), BeginKind::PlainRequest)
             .unwrap_err();
         assert!(
             refused.contains("wait for it to finish or interrupt it"),
@@ -1303,11 +1304,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), true);
         let old_bytes = std::fs::read(&locals.old_events).unwrap();
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        let notice = next
-            .begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        let notice = next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         assert!(notice.is_some());
         assert_ne!(
             locals.config.eval_events_path,
@@ -1359,11 +1357,8 @@ mod tests {
         assert!(matches!(shell.state(), BoundaryState::AcceptanceReady(_)));
         locals.boundary_shell = shell;
         let old_bytes = std::fs::read(&locals.old_events).unwrap();
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        let notice = next
-            .begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        let notice = next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
         assert!(notice.is_some());
         assert_ne!(
             locals.config.eval_events_path,
@@ -1410,10 +1405,11 @@ mod tests {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let temp = tempfile::tempdir().unwrap();
         let mut locals = finished_locals(temp.path(), false);
-        let context = pack_context(&locals.workspace);
         let mut next = NextRequest::new(Some(locals.old_events.clone()));
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        let notice = next
+            .begin(locals.refs(), BeginKind::PlainRequest)
+            .unwrap()
+            .expect("rotation shows a notice");
         let first = locals
             .boundary_shell
             .begin_gate_one(
@@ -1428,8 +1424,12 @@ mod tests {
         let first_hash = first.card_hash().unwrap();
         let stream = locals.config.eval_events_path.clone();
         let stream_bytes = std::fs::read(stream.as_ref().unwrap()).unwrap();
-        next.begin(locals.refs(), BeginKind::PlainRequest, &context)
-            .unwrap();
+        let replacement_notice = next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        assert_eq!(
+            replacement_notice.as_deref(),
+            Some(notice.as_str()),
+            "a replacement card on the rotated stream keeps the notice"
+        );
         next.restore(locals.refs(), RestoreTarget::Rollback)
             .unwrap();
         assert_eq!(locals.config.eval_events_path, stream);

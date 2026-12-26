@@ -46,7 +46,9 @@ ordinary request, not a confirmation.
 Known limits: `/pack` flows still share the finished run's stream, so their
 summary overwrites it, and a `/pack` run that fails before its own stop can read
 the previous stop; a route refusal leaves a run directory with only classifier
-events, which `/runs` lists without a result.
+events, and cancelling a rotated card with `n` leaves a directory with only
+`bash_sandbox_status` and `route_proposed`; `/runs` lists such directories
+without a result.
 
 ## `GEMINI_API_KEY is not set`
 

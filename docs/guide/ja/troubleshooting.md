@@ -40,7 +40,9 @@ stream は変わりません。同じカードハッシュの 2 回目は、1 �
 
 既知の制限: `/pack` の run は終了した run と同じ stream を共有するため summary を上書きし、
 `/pack` の run が stop を書く前に失敗すると前の stop を読むことがあります。route が拒否された
-場合は classifier の event だけが入った run ディレクトリが残り、`/runs` には結果なしで表示されます。
+場合は classifier の event だけが入った run ディレクトリが残り、回転したカードを `n` でキャンセル
+した場合も `bash_sandbox_status` と `route_proposed` だけのディレクトリが残ります。`/runs` には
+これらが結果なしで表示されます。
 
 ## `GEMINI_API_KEY is not set`
 
