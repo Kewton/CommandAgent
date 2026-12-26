@@ -626,7 +626,7 @@ mod tests {
     }
 
     impl PathClient {
-        fn new(label: &'static str, path: PathBuf) -> Box<dyn ChatClient> {
+        fn boxed(label: &'static str, path: PathBuf) -> Box<dyn ChatClient> {
             Box::new(Self {
                 label,
                 path: Arc::new(Mutex::new(path)),
@@ -774,8 +774,8 @@ mod tests {
         };
         Locals {
             config,
-            planner: PathClient::new("old-planner", old_events.clone()),
-            execution: PathClient::new("old-executor", old_events.clone()),
+            planner: PathClient::boxed("old-planner", old_events.clone()),
+            execution: PathClient::boxed("old-executor", old_events.clone()),
             boundary_shell: shell,
             active_identity: Some(identity),
             active_pack_directory: None,
