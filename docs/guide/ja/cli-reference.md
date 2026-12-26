@@ -210,7 +210,7 @@ backend が使えないとき字句検査だけで続けます。検証コマン
 回転・保護された run の summary の変更ファイルは runner が記録したパスのみで、記録がなければ
 `not recorded`（未記録）となり、run/evidence ディレクトリは含みません。終了済み run を
 `COMMANDAGENT_EVAL_EVENTS` で開き直す既存の起動時 `run_start`・summary 書き換えは制限として残り、
-セッション終了時に open segment を閉じます。
+セッション終了時に開いたままの区間を閉じます。
 
 `/provider` が切り替えられるのは組み込みの 5 名 `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`
 だけです。汎用 `openai-compatible` は base URL やキー変数を含めて起動前に

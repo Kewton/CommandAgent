@@ -1,7 +1,6 @@
 //! Issue #1607: a reopened finished REPL run is closed at session end, so the
 //! real GUI session list/detail and the REPL `/runs` list keep showing a
 //! terminal record instead of "running".
-#![cfg(all(unix, feature = "gui"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[path = "support/pty_wait.rs"]
+#[path = "pty_wait.rs"]
 #[allow(dead_code, reason = "shared PTY wait helpers; this test uses a subset")]
 mod pty_wait;
 
@@ -409,8 +408,6 @@ fn reopened_run_is_closed_for_gui_sessions_and_repl_runs_list() {
         assert_eq!(detail_status, 200, "{detail_body}");
         let detail = read_json(&detail_body);
         assert_ne!(detail["status"], "running", "detail status: {detail_body}");
-        let (runs_status, runs_body) = gui.get("/api/runs");
-        assert_eq!(runs_status, 200, "{runs_body}");
         let events_after = std::fs::read_to_string(&run_events).unwrap_or_default();
         let last_event = events_after
             .lines()

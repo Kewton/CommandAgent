@@ -2474,14 +2474,12 @@ fn tui_pty_same_session_request_after_finished_runs() {
                     .count()
             })
             .collect();
-        let required_confirmed = if matches!(
-            label,
-            "interrupted" | "reopen_cancel" | "refused" | "directive_failed"
-        ) {
-            1
-        } else {
-            2
-        };
+        let required_confirmed =
+            if matches!(label, "reopen_cancel" | "refused" | "directive_failed") {
+                1
+            } else {
+                2
+            };
         assert!(
             confirmed_counts.iter().filter(|count| **count > 0).count() >= required_confirmed,
             "{label}: expected {required_confirmed} confirmed stream(s): {confirmed_counts:?}"
@@ -2996,6 +2994,11 @@ fn run_interrupted_two_request_script(
         )?;
         assert_snapshots_unchanged(&snapshots, "interrupted after cancel");
         assert_summary_isolated(&old_events, workspace, "interrupted after cancel");
+        let third_hash = second_request_until_new_card(&mut session, &transcript, request)?;
+        assert_ne!(third_hash, "");
+        confirm_and_wait_gate_four(&mut session, &transcript, &third_hash)?;
+        assert_snapshots_unchanged(&snapshots, "interrupted after third run");
+        assert_summary_isolated(&old_events, workspace, "interrupted after third run");
         session.send(b"/exit\r")?;
         let output = session.finish(Duration::from_secs(30))?;
         assert_snapshots_unchanged(&snapshots, "interrupted after exit");
@@ -3110,8 +3113,7 @@ fn run_full_two_request_script(
             second_request_until_new_card(&mut session, &transcript, request)?;
         let third_events = collect_run_events(workspace)
             .into_iter()
-            .filter(|path| path != &first_events.0 && path != &second_events)
-            .next()
+            .find(|path| path != &first_events.0 && path != &second_events)
             .expect("third cancelled card run events");
         let third_id = third_events
             .parent()
@@ -3369,7 +3371,7 @@ fn run_reopen_script(
         let last = old_events_text
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .last()
+            .next_back()
             .expect("reopened stream has events");
         assert_eq!(
             last["event"], "run_stop",
