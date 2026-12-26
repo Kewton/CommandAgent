@@ -1,0 +1,35 @@
+case_id = "issue1588-release-ready"
+source = "Issue #1588 synthetic expectations for release_ready and next_action none when assurance is reduced or declared verification failed"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/expected-rows.json = [
+  "\"case\": \"declared-pass\"",
+  "\"case\": \"declared-static-app\"",
+  "\"case\": \"declared-failure\"",
+  "\"case\": \"undeclared-reduced\"",
+  "\"declared_verify\": \"declared_verify_not_trusted\"",
+  "\"declared_verify\": \"declared_verify_static_assurance\"",
+  "\"declared_verify\": \"declared_verify_run_failed\"",
+  "\"release_quality\": \"not_checked\"",
+  "\"release_quality\": \"failed\"",
+  "\"next_action\": \"run_acceptance_or_review_changes\"",
+  "\"next_action\": \"fix_command_failure\"",
+  "\"next_action\": \"none\""
+]
+fixtures/force-stopped-events.jsonl = [
+  "\"event\":\"plan_final_contract\"",
+  "\"event\":\"ultra_final_acceptance\"",
+  "\"next_action\":\"none\""
+]

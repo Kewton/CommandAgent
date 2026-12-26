@@ -774,10 +774,11 @@ fn project_terminal_details(events: &[Value]) -> TerminalDetails {
             .or_else(|| {
                 latest_event(events, "ultra_final_acceptance")
                     .and_then(|event| non_empty_string(event, "next_action"))
-            })
-            .or_else(|| {
-                latest_event(events, "plan_final_contract")
-                    .and_then(|event| non_empty_string(event, "next_action"))
+                    .or_else(|| {
+                        latest_event(events, "plan_final_contract")
+                            .and_then(|event| non_empty_string(event, "next_action"))
+                    })
+                    .filter(|value| *value != "none")
             })
             .map(str::to_string),
     }
@@ -1941,6 +1942,50 @@ mod tests {
             }
         );
         assert_eq!(project_terminal_details(&[]), TerminalDetails::default());
+    }
+
+    #[test]
+    fn terminal_details_drop_intermediate_none_when_the_final_event_has_none() {
+        let events = vec![
+            serde_json::json!({
+                "event": "ultra_final_acceptance",
+                "next_action": "none"
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "reduced"
+            }),
+        ];
+
+        assert_eq!(
+            project_terminal_details(&events),
+            TerminalDetails {
+                assurance_reason: None,
+                stop_reason: None,
+                next_action: None,
+            }
+        );
+
+        let final_none = vec![
+            serde_json::json!({
+                "event": "plan_final_contract",
+                "next_action": "repair_release_gate_failure"
+            }),
+            serde_json::json!({
+                "event": "ultra_final_acceptance",
+                "next_action": "none"
+            }),
+            serde_json::json!({
+                "event": "run_stop",
+                "next_action": "none"
+            }),
+        ];
+        assert_eq!(
+            project_terminal_details(&final_none).next_action,
+            Some("none".to_string())
+        );
     }
 
     #[test]

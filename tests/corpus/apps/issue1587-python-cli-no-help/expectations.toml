@@ -1,0 +1,46 @@
+case_id = "issue1587-python-cli-no-help"
+source = "Issue #1587 (2026-12-25) python-cli probe: a working CLI without a usable --help reports partial when a probe-created sample file changes its output, and broken CLIs stay failed"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["python-cli", "required option"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/working_no_help_cli.py = [
+  "len(sys.argv) != 2",
+  "print(\"usage: app <filename>\", file=sys.stderr)",
+  "print(f\"{lines} {words} {chars}\")"
+]
+fixtures/working_with_help_cli.py = [
+  "parser.add_argument(\"file\")",
+  "with open(args.file, encoding=\"utf-8\") as handle:"
+]
+fixtures/broken_ignores_input_cli.py = [
+  "len(sys.argv) != 2",
+  "print(\"fixed output\")"
+]
+fixtures/broken_traceback_cli.py = [
+  "raise RuntimeError(\"broken every run\")"
+]
+fixtures/broken_with_help_cli.py = [
+  "parser.add_argument(\"file\")",
+  "raise RuntimeError(\"broken with help\")"
+]

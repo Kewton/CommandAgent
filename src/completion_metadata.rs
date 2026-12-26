@@ -41,14 +41,14 @@ pub(crate) fn apply_full_snapshot(snapshot: &mut CompletionSnapshot) {
     snapshot.assurance_reason.clear();
 }
 
-pub(crate) fn apply_config_completion_projection(
-    config: &Config,
-    projection: &mut CompletionProjection,
-) {
-    declared::apply_terminal_projection(config, projection);
-    let (level, reason) = (
-        &mut projection.assurance_level,
-        &mut projection.assurance_reason,
+pub(crate) fn apply_config_completion_projection(config: &Config, p: &mut CompletionProjection) {
+    declared::apply_terminal_projection(config, p);
+    let (level, reason) = (&mut p.assurance_level, &mut p.assurance_reason);
+    cap_assurance(&p.effective_profile, level, reason);
+    crate::planner::adjudication::lower_release_completion(
+        matches!(p.command_completion.as_str(), "completed" | "partial"),
+        &p.assurance_level,
+        &mut p.release_quality_completion,
+        &mut p.next_action,
     );
-    cap_assurance(&projection.effective_profile, level, reason);
 }

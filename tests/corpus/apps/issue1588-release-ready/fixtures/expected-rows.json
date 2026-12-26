@@ -1,0 +1,45 @@
+{
+  "schema_version": "issue1588.release-ready.fixture/v1",
+  "rows": [
+    {
+      "case": "declared-pass",
+      "exit_code": 0,
+      "assurance": "reduced",
+      "declared_verify": "declared_verify_not_trusted",
+      "release_quality": "not_checked",
+      "next_action": "run_acceptance_or_review_changes"
+    },
+    {
+      "case": "declared-static-app",
+      "exit_code": 0,
+      "assurance": "static",
+      "declared_verify": "declared_verify_static_assurance",
+      "release_quality": "not_checked",
+      "next_action": "run_acceptance_or_review_changes"
+    },
+    {
+      "case": "declared-failure",
+      "exit_code": 1,
+      "assurance": "reduced",
+      "declared_verify": "declared_verify_run_failed",
+      "release_quality": "failed",
+      "next_action": "fix_command_failure"
+    },
+    {
+      "case": "undeclared-reduced",
+      "exit_code": 0,
+      "assurance": "reduced",
+      "declared_verify": null,
+      "release_quality": "not_checked",
+      "next_action": "run_acceptance_or_review_changes"
+    }
+  ],
+  "intermediate_acceptance": {
+    "release_quality_completion": "release_ready",
+    "next_action": "none"
+  },
+  "fallback_rules": {
+    "ultra_final_acceptance_next_action": "none",
+    "force_stopped_next_action": null
+  }
+}

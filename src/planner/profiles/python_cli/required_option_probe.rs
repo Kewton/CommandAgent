@@ -22,9 +22,21 @@
 //! checked) even if the CLI ignores `--pattern`; and a parenthesized word
 //! without `|` at the start of a usage word (hand-written `(--word WORD)`,
 //! metavar `N (MB)`) is read as an argument name and the run fails, as before
-//! this Issue.
+//! this Issue. When `--help` is unusable, the probe runs once without
+//! arguments and, when that exits non-zero without a Python traceback or
+//! timeout, runs twice more with one probe-created sample file as the only
+//! argument. Both runs use the same path and file name; only the content
+//! differs (line count, word count, character count, first and last line).
+//! Partial (not checked) is reported only when both file runs exit 0 with
+//! non-empty, differing stdout; every other outcome stays `failed` as before.
+//! Known limits that stay `failed`: CLIs that need two or more files; that
+//! need a number or text argument (for example `greet NAME`); that accept only
+//! number lists or a fixed file format and reject the samples with an error
+//! exit; that need a number and crash on a file. A CLI that needs an argument,
+//! ignores its content, prints a time and exits 0 stays `partial` (never full).
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -33,10 +45,17 @@ use super::help_binding;
 use super::required_option_values::{
     self, CleanupOutcome, Derivation, DerivedValues, RequiredArgDecl, ValueKind,
 };
-use super::{CliRun, run_cli, write_behavior_report};
+use super::{CliRun, display_path, run_cli, write_behavior_report};
+use crate::minimal_loop::python_traceback::{PipelineErrorExtractionStatus, extract};
 use crate::planner::profile::ProfileBehaviorProbeReport;
+use crate::runtime_paths;
 
 const MODE: &str = "required_option_pattern";
+const NO_HELP_NO_ARG_STDIN: &str = "anvil\n";
+const NO_HELP_FIXTURES_DIR: &str = "python-cli-fixtures";
+const NO_HELP_SAMPLE_FILE: &str = "no-help-required-sample.txt";
+const NO_HELP_SAMPLE_A: &str = "alpha one\nbeta two\n";
+const NO_HELP_SAMPLE_B: &str = "gamma delta epsilon zeta eta theta iota\nkappa lambda mu nu xi omicron\npi rho sigma tau upsilon phi chi\npsi omega\n";
 
 pub(super) fn probe(
     root: &Path,
@@ -48,7 +67,7 @@ pub(super) fn probe(
     // no-argument probe so a CLI that works without arguments is not judged
     // from help it cannot produce.
     if help.exit_code != Some(0) {
-        return Ok(None);
+        return probe_without_usable_help(root, entrypoint);
     }
     let help_text = format!("{}\n{}", help.stdout, help.stderr);
     // The original entry point: a request naming --pattern and help listing
@@ -68,6 +87,7 @@ pub(super) fn probe(
             &parsed.declarations,
             "mutually_exclusive_group",
             CleanupOutcome::default(),
+            None,
         )?));
     }
     let declarations = parsed.declarations;
@@ -91,10 +111,205 @@ pub(super) fn probe(
                 &declarations,
                 &reason,
                 outcome,
+                None,
             )?));
         }
     };
     run_checks(root, entrypoint, derived, legacy_pattern, &mut cleanup)
+}
+
+fn probe_without_usable_help(
+    root: &Path,
+    entrypoint: &Path,
+) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+    let no_arg = run_cli(root, entrypoint, &[], NO_HELP_NO_ARG_STDIN)?;
+    let Some(no_arg_code) = no_arg.exit_code else {
+        return Ok(None);
+    };
+    if no_arg_code == 0 || has_python_traceback(root, &no_arg.stderr) {
+        return Ok(None);
+    }
+    let Some(mut sample) = prepare_no_help_sample(root) else {
+        return Ok(None);
+    };
+    let sample_arg = sample.display_path.clone();
+    let first = run_cli(root, entrypoint, &[sample_arg.as_str()], "")?;
+    if sample.rewrite(NO_HELP_SAMPLE_B).is_err() {
+        return Ok(None);
+    }
+    let second = run_cli(root, entrypoint, &[sample_arg.as_str()], "")?;
+    let sample_path = sample.display_path.clone();
+    drop(sample);
+    let partial = first.exit_code == Some(0)
+        && second.exit_code == Some(0)
+        && !first.stdout.trim().is_empty()
+        && !second.stdout.trim().is_empty()
+        && first.stdout != second.stdout
+        && !has_python_traceback(root, &first.stderr)
+        && !has_python_traceback(root, &second.stderr)
+        && first.stdout != no_arg.stdout
+        && second.stdout != no_arg.stdout;
+    let recorded = recorded_runs(&first, &second, &no_arg, &sample_path);
+    if partial {
+        return Ok(Some(write_not_checked_report(
+            root,
+            entrypoint,
+            &[],
+            "required_arguments_missing",
+            CleanupOutcome::default(),
+            Some(recorded),
+        )?));
+    }
+    let mut details = json!({"entrypoint": entrypoint.to_string_lossy()});
+    merge_recorded(&mut details, &recorded);
+    Ok(Some(write_behavior_report(
+        root,
+        "failed",
+        failed_without_help_reasons(&first, &second),
+        Some(details),
+    )?))
+}
+
+fn has_python_traceback(root: &Path, stderr: &str) -> bool {
+    extract(stderr, root).status != PipelineErrorExtractionStatus::NoTraceback
+}
+
+fn recorded_runs(
+    first: &CliRun,
+    second: &CliRun,
+    third: &CliRun,
+    sample_path: &str,
+) -> serde_json::Value {
+    json!({
+        "first_exit_code": first.exit_code,
+        "second_exit_code": second.exit_code,
+        "third_exit_code": third.exit_code,
+        "first_stdout": crate::eval_events::body_snippet(&first.stdout),
+        "second_stdout": crate::eval_events::body_snippet(&second.stdout),
+        "third_stdout": crate::eval_events::body_snippet(&third.stdout),
+        "first_stderr": crate::eval_events::body_tail_snippet(&first.stderr),
+        "second_stderr": crate::eval_events::body_tail_snippet(&second.stderr),
+        "third_stderr": crate::eval_events::body_tail_snippet(&third.stderr),
+        "changed_by_input": first.stdout != second.stdout,
+        "first_fixture_file": sample_path,
+        "second_fixture_file": sample_path,
+    })
+}
+
+fn merge_recorded(details: &mut serde_json::Value, recorded: &serde_json::Value) {
+    if let (Some(object), Some(recorded)) = (details.as_object_mut(), recorded.as_object()) {
+        for (key, value) in recorded {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn failed_without_help_reasons(first: &CliRun, second: &CliRun) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if first.exit_code != Some(0) {
+        reasons.push(format!(
+            "python_cli_behavior_probe_failed:first_exit_code:{:?}",
+            first.exit_code
+        ));
+    }
+    if second.exit_code != Some(0) {
+        reasons.push(format!(
+            "python_cli_behavior_probe_failed:second_exit_code:{:?}",
+            second.exit_code
+        ));
+    }
+    if first.stdout.trim().is_empty() || second.stdout.trim().is_empty() {
+        reasons.push("python_cli_behavior_probe_failed:stdout_empty".to_string());
+    }
+    if first.stdout == second.stdout {
+        reasons.push("python_cli_behavior_probe_failed:stdout_not_changed_by_input".to_string());
+    }
+    if reasons.is_empty() {
+        reasons.push("python_cli_behavior_probe_failed:stdout_not_changed_by_input".to_string());
+    }
+    reasons
+}
+
+struct NoHelpSample {
+    path: PathBuf,
+    display_path: String,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl NoHelpSample {
+    fn rewrite(&mut self, content: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        create_new_file(&self.path, content)
+    }
+}
+
+impl Drop for NoHelpSample {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| !metadata.is_dir()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        remove_created_dirs(&mut self.created_dirs);
+    }
+}
+
+fn prepare_no_help_sample(root: &Path) -> Option<NoHelpSample> {
+    let workspace = runtime_paths::workspace_dir(root);
+    let evidence = runtime_paths::evidence_dir(root);
+    let fixtures = evidence.join(NO_HELP_FIXTURES_DIR);
+    let mut created_dirs = Vec::new();
+    for dir in [&workspace, &evidence, &fixtures] {
+        let existed = std::fs::symlink_metadata(dir).is_ok();
+        if !required_option_values::ensure_real_directory(dir) {
+            remove_created_dirs(&mut created_dirs);
+            return None;
+        }
+        if !existed {
+            created_dirs.push(dir.clone());
+        }
+    }
+    let mut index = 1usize;
+    loop {
+        let name = if index == 1 {
+            NO_HELP_SAMPLE_FILE.to_string()
+        } else {
+            format!("no-help-required-sample-{index}.txt")
+        };
+        let path = fixtures.join(name);
+        match create_new_file(&path, NO_HELP_SAMPLE_A) {
+            Ok(()) => {
+                return Some(NoHelpSample {
+                    display_path: display_path(root, &path),
+                    path,
+                    created_dirs,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(_) => {
+                remove_created_dirs(&mut created_dirs);
+                return None;
+            }
+        }
+    }
+}
+
+fn create_new_file(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(content.as_bytes())
+}
+
+fn remove_created_dirs(created_dirs: &mut Vec<PathBuf>) {
+    while let Some(dir) = created_dirs.pop() {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
 }
 
 fn write_not_checked_report(
@@ -103,13 +318,14 @@ fn write_not_checked_report(
     declarations: &[RequiredArgDecl],
     reason: &str,
     outcome: CleanupOutcome,
+    recorded: Option<serde_json::Value>,
 ) -> anyhow::Result<ProfileBehaviorProbeReport> {
     let CleanupOutcome {
         leftover_directories,
         moved_leftover_directories,
     } = outcome;
     let moved_leftover_directories = moved_leftover_json(&moved_leftover_directories);
-    let details = json!({
+    let mut details = json!({
         "mode": MODE,
         "entrypoint": entrypoint.to_string_lossy(),
         "not_checked_reason": reason,
@@ -118,6 +334,9 @@ fn write_not_checked_report(
         "leftover_directories": leftover_directories,
         "moved_leftover_directories": moved_leftover_directories,
     });
+    if let Some(recorded) = recorded {
+        merge_recorded(&mut details, &recorded);
+    }
     write_behavior_report(
         root,
         "partial",

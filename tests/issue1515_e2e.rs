@@ -193,6 +193,7 @@ struct Run {
     stdout: String,
     stderr: String,
     summary: Option<Value>,
+    summary_md: String,
     events: Vec<Value>,
     requests: Vec<Value>,
 }
@@ -205,6 +206,7 @@ fn run_cli(root: &Path, server: Server, extra: &[&str], path_prefix: Option<&Pat
     command
         .current_dir(root)
         .env("HOME", root.join("home"))
+        .env("LC_ALL", "ja_JP.UTF-8")
         .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
         .env_remove("OPENAI_API_KEY")
         .args([
@@ -253,11 +255,14 @@ fn run_cli(root: &Path, server: Server, extra: &[&str], path_prefix: Option<&Pat
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect::<Vec<_>>();
+    let summary_md =
+        std::fs::read_to_string(root.join(".commandagent/summary.md")).unwrap_or_default();
     Run {
         success: output.status.success(),
         stdout,
         stderr,
         summary,
+        summary_md,
         events,
         requests,
     }
@@ -717,6 +722,252 @@ fn ultra_plan_with_two_phases() -> commandagent::planner::ultra_plan::UltraPlan 
             },
         ],
     }
+}
+
+fn ultra_plan_process_server(
+    goal: &'static str,
+    write_path: &'static str,
+    content: &'static str,
+) -> Server {
+    Server::spawn(move |_index, body| {
+        let text = body["messages"].to_string();
+        if text.contains("You are CommandAgent's ultra planner") {
+            return text_reply(&format!(
+                "goal: \"{goal}\"\nprofile: \"generic\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"write-artifact\"\n    prompt: \"Write {write_path}\"\n  - id: \"confirm-artifact\"\n    prompt: \"Confirm {write_path}\"\n"
+            ));
+        }
+        if text.contains("You are a deterministic planning component") {
+            let plan = json!({
+                "goal": goal,
+                "steps": [{
+                    "id": "write-artifact",
+                    "kind": "implement",
+                    "expected_result": "pass",
+                    "instruction": format!("Write {write_path}"),
+                    "expected_paths": [write_path],
+                    "verify": [],
+                }]
+            });
+            return text_reply(&plan.to_string());
+        }
+        let answered = body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|message| message["role"] == "tool");
+        if answered {
+            text_reply("done")
+        } else {
+            write_reply(write_path, content)
+        }
+    })
+}
+
+fn last_event<'a>(run: &'a Run, name: &str) -> &'a Value {
+    event(run, name)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no {name} event:\n{}\n{}", run.stdout, run.stderr))
+}
+
+fn assert_ultra_plan_row(run: &Run, expected: &Value, case: &str) -> (Value, String) {
+    let final_event = last_event(run, "run_stop").clone();
+    let summary = summary(run);
+    let exit_code = if run.success { 0 } else { 1 };
+    assert_eq!(exit_code, expected["exit_code"], "{case}: {summary}");
+    assert_eq!(
+        final_event["assurance_level"], expected["assurance"],
+        "{case}: {final_event}"
+    );
+    assert_eq!(
+        final_event["declared_verify_note"], expected["declared_verify"],
+        "{case}: {final_event}"
+    );
+    assert_eq!(
+        final_event["release_quality_completion"], expected["release_quality"],
+        "{case}: {final_event}"
+    );
+    assert_eq!(
+        final_event["next_action"], expected["next_action"],
+        "{case}: {final_event}"
+    );
+    assert_eq!(
+        summary["exit_code"], expected["exit_code"],
+        "{case}: {summary}"
+    );
+    assert_eq!(
+        summary["next_action"], expected["next_action"],
+        "{case}: {summary}"
+    );
+    assert!(
+        run.summary_md.contains(&format!(
+            "Release quality completion: {}",
+            expected["release_quality"].as_str().unwrap()
+        )),
+        "{case}: {}",
+        run.summary_md
+    );
+    assert!(
+        run.summary_md.contains(&format!(
+            "Next action: {}",
+            expected["next_action"].as_str().unwrap()
+        )),
+        "{case}: {}",
+        run.summary_md
+    );
+    assert!(
+        run.summary_md.contains(&format!(
+            "Declared verification: {}",
+            expected["declared_verify"].as_str().unwrap()
+        )),
+        "{case}: {}",
+        run.summary_md
+    );
+    if expected["next_action"] == "run_acceptance_or_review_changes" {
+        assert!(
+            run.summary_md.contains("- 結果: 受入未検証（処理は終了）"),
+            "{case}: {}",
+            run.summary_md
+        );
+    }
+    (final_event, run.summary_md.clone())
+}
+
+#[test]
+fn ultra_plan_run_declared_pass_is_not_release_ready() {
+    let root = tempfile::tempdir().unwrap();
+    prepare_workspace(root.path());
+    let server = ultra_plan_process_server("Write the answer file", "src/answer.txt", "ok\n");
+    let run = run_cli(
+        root.path(),
+        server,
+        &[
+            "--verify-cmd",
+            "python3 verify.py",
+            "--ultra-plan-run",
+            "Write the answer file",
+        ],
+        None,
+    );
+    assert!(run.success, "{}\n{}", run.stdout, run.stderr);
+    let expected = json!({
+        "exit_code": 0,
+        "assurance": "reduced",
+        "declared_verify": "declared_verify_not_trusted",
+        "release_quality": "not_checked",
+        "next_action": "run_acceptance_or_review_changes",
+    });
+    assert_ultra_plan_row(&run, &expected, "declared-pass");
+    let final_acceptance = last_event(&run, "ultra_final_acceptance");
+    assert_eq!(
+        final_acceptance["release_quality_completion"], "release_ready",
+        "the plan's own intermediate acceptance stays release_ready: {final_acceptance}"
+    );
+}
+
+#[test]
+fn ultra_plan_run_declared_static_app_is_not_release_ready() {
+    let root = tempfile::tempdir().unwrap();
+    prepare_workspace(root.path());
+    std::fs::write(root.path().join("src/answer.txt"), "ok\n").unwrap();
+    let server = ultra_plan_process_server(
+        "ちょっとしたメモアプリを作って",
+        "memo.jsx",
+        "import { useState } from \"react\";\nexport default function Memo() {\n  const [notes, setNotes] = useState([]);\n  return <form onSubmit={() => setNotes([...notes, \"x\"])}><input /><button>Add</button></form>;\n}\n",
+    );
+    let run = run_cli(
+        root.path(),
+        server,
+        &[
+            "--verify-cmd",
+            "python3 verify.py",
+            "--ultra-plan-run",
+            "ちょっとしたメモアプリを作って",
+        ],
+        None,
+    );
+    assert!(run.success, "{}\n{}", run.stdout, run.stderr);
+    let expected = json!({
+        "exit_code": 0,
+        "assurance": "static",
+        "declared_verify": "declared_verify_static_assurance",
+        "release_quality": "not_checked",
+        "next_action": "run_acceptance_or_review_changes",
+    });
+    assert_ultra_plan_row(&run, &expected, "declared-static-app");
+}
+
+#[test]
+fn ultra_plan_run_declared_failure_is_not_release_ready() {
+    let root = tempfile::tempdir().unwrap();
+    prepare_workspace(root.path());
+    let server = ultra_plan_process_server("Write the answer file", "src/answer.txt", "bad\n");
+    let run = run_cli(
+        root.path(),
+        server,
+        &[
+            "--verify-cmd",
+            "python3 verify.py",
+            "--ultra-plan-run",
+            "Write the answer file",
+        ],
+        None,
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    let expected = json!({
+        "exit_code": 1,
+        "assurance": "reduced",
+        "declared_verify": "declared_verify_run_failed",
+        "release_quality": "failed",
+        "next_action": "fix_command_failure",
+    });
+    assert_ultra_plan_row(&run, &expected, "declared-failure");
+}
+
+#[test]
+fn ultra_plan_run_without_declaration_reduced_is_not_release_ready() {
+    let root = tempfile::tempdir().unwrap();
+    prepare_workspace(root.path());
+    let server = ultra_plan_process_server("Write the answer file", "src/answer.txt", "ok\n");
+    let run = run_cli(
+        root.path(),
+        server,
+        &["--ultra-plan-run", "Write the answer file"],
+        None,
+    );
+    assert!(run.success, "{}\n{}", run.stdout, run.stderr);
+    let final_event = last_event(&run, "run_stop");
+    assert_eq!(final_event["assurance_level"], "reduced", "{final_event}");
+    assert_eq!(
+        final_event["release_quality_completion"], "not_checked",
+        "{final_event}"
+    );
+    assert_eq!(
+        final_event["next_action"], "run_acceptance_or_review_changes",
+        "{final_event}"
+    );
+    let summary = summary(&run);
+    assert_eq!(summary["exit_code"], 0, "{summary}");
+    assert_eq!(
+        summary["next_action"], "run_acceptance_or_review_changes",
+        "{summary}"
+    );
+    assert!(
+        run.summary_md
+            .contains("Release quality completion: not_checked"),
+        "{}",
+        run.summary_md
+    );
+    assert!(
+        run.summary_md
+            .contains("Next action: run_acceptance_or_review_changes"),
+        "{}",
+        run.summary_md
+    );
+    assert!(
+        run.summary_md.contains("- 結果: 受入未検証（処理は終了）"),
+        "{}",
+        run.summary_md
+    );
 }
 
 #[test]

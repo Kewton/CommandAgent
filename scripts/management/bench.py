@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -49,8 +49,12 @@ EVENT_SEARCH_PATTERNS = {
     "*_plan_synthesized": re.compile(r"^[a-z0-9_]+_plan_synthesized$"),
     "*_adjudicated": re.compile(r"^[a-z0-9_]+_adjudicated$"),
 }
+SK_SECRET_PATTERN = re.compile(
+    r"(?:^|(?<=[^a-z])|(?<=\\[ntr])|(?<=\\u[0-9A-Fa-f]{4}))"
+    r"sk-[A-Za-z0-9_-]{16,}"
+)
 SECRET_VALUE_PATTERNS = (
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    SK_SECRET_PATTERN,
     re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"ghp_[A-Za-z0-9]{36,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
@@ -61,6 +65,13 @@ SECRET_VALUE_PATTERNS = (
 NAME_VALUE_PATTERN = re.compile(
     r"(?i)(api[_-]?key|secret|token|authorization)\s*[:=]\s*[\"']?"
     r"([A-Za-z0-9+/_\-.]{16,})[\"']?"
+)
+ALLOWED_PATH_CHARACTERS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-"
+)
+SOURCE_CODE_SUFFIXES = frozenset({".rs", ".ts", ".tsx", ".js", ".mjs", ".py"})
+FINGERPRINT_KINDS = frozenset(
+    {"secret_value", "named_value", "named_adjacent_value"}
 )
 ENV_DUMP_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*=.+$")
 ENV_DUMP_ALLOW = {"NODE_ENV", "PATH", "HOME", "PWD", "OLDPWD", "SHELL", "USER"}
@@ -184,7 +195,49 @@ def _masked(value: str) -> str:
     return f"{value[:2]}…({len(value)} chars)"
 
 
-def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubResult:
+def escape_path(value: str) -> str:
+    escaped: list[str] = []
+    for character in value:
+        if character in ALLOWED_PATH_CHARACTERS:
+            escaped.append(character)
+        else:
+            for byte in character.encode("utf-8", "surrogateescape"):
+                escaped.append(f"\\x{byte:02x}")
+    return "".join(escaped)
+
+
+def _is_source_code_expression(
+    suffix: str, line: str, match: re.Match[str]
+) -> bool:
+    if suffix not in SOURCE_CODE_SUFFIXES:
+        return False
+    value = match.group(2)
+    if not value or any(character.isdigit() for character in value):
+        return False
+    start, end = match.span(2)
+    if start > 0 and line[start - 1] in "\"'":
+        return False
+    if end < len(line) and line[end] in "\"'":
+        return False
+    if (
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", value)
+        is None
+    ):
+        return False
+    trailing = line[end:]
+    if not trailing:
+        return False
+    if trailing[0] in "(,;:?)":
+        return True
+    return re.match(r"\.[A-Za-z_]", trailing) is not None
+
+
+def scrub_path(
+    path: Path,
+    scrub_allow: Sequence[dict[str, str]] = (),
+    allow_fingerprints: Mapping[tuple[str, str], str] | None = None,
+    collect_fingerprints: Callable[[str, str], None] | None = None,
+) -> ScrubResult:
     """Detect secrets, dangerous files, dumps, and bulky derivatives.
 
     The target is secret existence, not vocabulary: name mentions without a
@@ -196,6 +249,7 @@ def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubR
     allow_patterns = [
         (re.compile(item["pattern"]), item["reason"]) for item in allow_records
     ]
+    fingerprints = allow_fingerprints or {}
 
     def add(kind: str, file_path: Path, detail: str, line: int | None = None) -> None:
         relative = (
@@ -207,6 +261,16 @@ def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubR
         if line is not None:
             record["line"] = line
         findings.append(record)
+
+    def add_value(kind: str, file_path: Path, value: str, line: int) -> None:
+        if any(pattern.search(value) for pattern, _ in allow_patterns):
+            return
+        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        if (kind, digest) in fingerprints:
+            return
+        if collect_fingerprints is not None:
+            collect_fingerprints(kind, digest)
+        add(kind, file_path, _masked(value), line)
 
     files = (
         [path]
@@ -235,33 +299,31 @@ def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubR
             add("unreadable", file_path, str(error))
             continue
         text_lines = text.splitlines()
+        suffix = file_path.suffix.lower()
         dump_streak = 0
         for number, line in enumerate(text_lines, start=1):
-            real_match = next(
-                (
-                    pattern.search(line)
-                    for pattern in SECRET_VALUE_PATTERNS
-                    if pattern.search(line)
-                ),
-                None,
-            )
-            if real_match and not any(
-                pattern.search(real_match.group(0)) for pattern, _ in allow_patterns
-            ):
-                add("secret_value", file_path, _masked(real_match.group(0)), number)
-            name_match = NAME_VALUE_PATTERN.search(line)
-            if name_match:
-                if not any(
-                    pattern.search(name_match.group(2)) for pattern, _ in allow_patterns
-                ):
-                    add("named_value", file_path, _masked(name_match.group(2)), number)
-            elif number < len(text_lines):
-                next_match = NAME_VALUE_PATTERN.search(line + "\n" + text_lines[number])
-                if next_match and next_match.group(2):
-                    add(
+            for pattern in SECRET_VALUE_PATTERNS:
+                for real_match in pattern.finditer(line):
+                    add_value(
+                        "secret_value", file_path, real_match.group(0), number
+                    )
+            for name_match in NAME_VALUE_PATTERN.finditer(line):
+                if _is_source_code_expression(suffix, line, name_match):
+                    continue
+                add_value("named_value", file_path, name_match.group(2), number)
+            if number < len(text_lines):
+                joined = line + "\n" + text_lines[number]
+                for next_match in NAME_VALUE_PATTERN.finditer(joined):
+                    if next_match.start() >= len(line) or next_match.end() <= len(
+                        line
+                    ):
+                        continue
+                    if _is_source_code_expression(suffix, joined, next_match):
+                        continue
+                    add_value(
                         "named_adjacent_value",
                         file_path,
-                        _masked(next_match.group(2)),
+                        next_match.group(2),
                         number,
                     )
             if (
@@ -280,6 +342,80 @@ def scrub_path(path: Path, scrub_allow: Sequence[dict[str, str]] = ()) -> ScrubR
                 )
                 dump_streak = 0
     return ScrubResult(not findings, tuple(findings), allow_records)
+
+
+def load_allow_fingerprints(path: Path) -> dict[tuple[str, str], str]:
+    safe_path = escape_path(str(path))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        raise BenchError(
+            f"cannot read allow fingerprint list {safe_path}: {reason}"
+        ) from error
+    fingerprints: dict[tuple[str, str], str] = {}
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            raise BenchError(f"{safe_path}:{number}: empty fingerprint line")
+        parts = raw_line.split(None, 2)
+        if len(parts) != 3:
+            raise BenchError(
+                f"{safe_path}:{number}: expected kind, sha256, and reason"
+            )
+        kind, digest, reason = parts
+        if kind not in FINGERPRINT_KINDS:
+            raise BenchError(f"{safe_path}:{number}: unknown fingerprint kind")
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise BenchError(f"{safe_path}:{number}: invalid sha256 fingerprint")
+        if not reason.strip():
+            raise BenchError(f"{safe_path}:{number}: reason must not be empty")
+        fingerprints[(kind, digest)] = reason
+    return fingerprints
+
+
+def tracked_fingerprint_lines(
+    root: Path,
+    allow_fingerprints: Mapping[tuple[str, str], str] | None = None,
+    reason: str = "test value",
+) -> list[str]:
+    root = root.expanduser().resolve()
+    safe_root = escape_path(str(root))
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            check=False,
+            capture_output=True,
+        )
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        raise BenchError(f"cannot list tracked files in {safe_root}: {reason}") from error
+    if listed.returncode != 0:
+        detail = escape_path(listed.stderr.decode("utf-8", "replace").strip())
+        raise BenchError(
+            f"cannot list tracked files in {safe_root}: "
+            f"git exited {listed.returncode}: {detail}"
+        )
+    collected: set[tuple[str, str]] = set()
+
+    def collect(kind: str, digest: str) -> None:
+        collected.add((kind, digest))
+
+    for entry in listed.stdout.split(b"\0"):
+        if not entry:
+            continue
+        relative = os.fsdecode(entry)
+        file_path = root / relative
+        if not file_path.is_file():
+            continue
+        scrub_path(
+            file_path,
+            allow_fingerprints=allow_fingerprints,
+            collect_fingerprints=collect,
+        )
+    return [
+        f"{kind} {digest} {reason}"
+        for kind, digest in sorted(collected)
+    ]
 
 
 def _require_table(parent: dict[str, Any], key: str) -> dict[str, Any]:
@@ -2512,22 +2648,94 @@ def build_parser() -> argparse.ArgumentParser:
         help="directory for the release binary (default: campaign workspace bin/)",
     )
     scrub_parser = subparsers.add_parser("scrub", help="scan a report or artifact tree")
-    scrub_parser.add_argument("--path", required=True, type=Path)
+    scrub_parser.add_argument("--path")
+    scrub_parser.add_argument("--allow-fingerprints", type=Path)
+    scrub_parser.add_argument("--ci", action="store_true")
+    scrub_parser.add_argument("--check-allow-list", action="store_true")
+    escape_parser = subparsers.add_parser(
+        "escape-path", help="escape a path for CI log output"
+    )
+    escape_parser.add_argument("path")
+    fingerprint_parser = subparsers.add_parser(
+        "scrub-fingerprints",
+        help="print reviewed allow-list fingerprint lines for tracked files",
+    )
+    fingerprint_parser.add_argument("--root", type=Path, default=Path("."))
+    fingerprint_parser.add_argument("--allow-fingerprints", type=Path)
+    fingerprint_parser.add_argument("--reason", default="test value")
     return parser
+
+
+def _ci_display_path(target_arg: str, finding_path: str) -> str:
+    target = Path(target_arg)
+    if target.is_file():
+        display = target.as_posix()
+    else:
+        display = (target / finding_path).as_posix()
+    return escape_path(display)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.subcommand == "scrub":
-        result = scrub_path(args.path.expanduser().resolve())
-        print(
-            json.dumps(
-                {"ok": result.ok, "findings": list(result.findings)},
-                ensure_ascii=False,
-                indent=2,
+    if args.subcommand == "escape-path":
+        print(escape_path(args.path))
+        return 0
+    if args.subcommand in {"scrub", "scrub-fingerprints"}:
+        try:
+            fingerprints = (
+                load_allow_fingerprints(args.allow_fingerprints.expanduser())
+                if args.allow_fingerprints is not None
+                else None
             )
-        )
+        except BenchError as error:
+            print(f"bench: {error}", file=sys.stderr)
+            return 2
+        if args.subcommand == "scrub-fingerprints":
+            try:
+                lines = tracked_fingerprint_lines(
+                    args.root, fingerprints, args.reason
+                )
+            except BenchError as error:
+                print(f"bench: {error}", file=sys.stderr)
+                return 2
+            for line in lines:
+                print(line)
+            return 0
+        if args.check_allow_list:
+            if args.allow_fingerprints is None:
+                print(
+                    "bench: --check-allow-list requires --allow-fingerprints",
+                    file=sys.stderr,
+                )
+                return 2
+            return 0
+        if args.path is None:
+            print("bench: scrub requires --path", file=sys.stderr)
+            return 2
+        raw_path = args.path
+        target = Path(raw_path)
+        if raw_path.startswith("~"):
+            target = target.expanduser()
+        resolved_target = target.resolve()
+        if not resolved_target.exists():
+            print("bench: scrub path does not exist", file=sys.stderr)
+            return 2
+        result = scrub_path(resolved_target, allow_fingerprints=fingerprints)
+        if args.ci:
+            for finding in result.findings:
+                print(
+                    f"finding {_ci_display_path(raw_path, finding['path'])}"
+                    f"\t{finding.get('line', '-')}\t{finding['kind']}"
+                )
+        else:
+            print(
+                json.dumps(
+                    {"ok": result.ok, "findings": list(result.findings)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         return 0 if result.ok else 3
     if args.dry_run and args.resume:
         parser.error("--dry-run and --resume cannot be combined")
