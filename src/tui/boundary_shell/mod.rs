@@ -14,6 +14,7 @@ pub mod pack_catalog;
 pub mod pin_check;
 pub mod presentation;
 pub mod recovery_run;
+pub mod restore;
 pub mod route;
 pub mod sheet;
 pub mod transcript;

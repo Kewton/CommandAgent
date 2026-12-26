@@ -54,7 +54,11 @@ pub(crate) fn run_with_pack_context(
     let mut execution = crate::providers::client_from_config(&config, false)?;
     let mut planner = crate::providers::client_from_config(&config, true)?;
     let mut boundary_shell = boundary_shell_for(&config);
-    let mut active_identity = boundary_shell.restore_latest_terminal()?;
+    let restored = crate::tui::boundary_shell::restore::restore_repl_startup(&mut boundary_shell);
+    for notice in restored.notices() {
+        eprintln!("{notice}");
+    }
+    let mut active_identity = restored.into_identity();
     // The exact directory the latest Gate 1 card froze, if it pinned a pack. Its
     // confirmation revalidates this directory, not a re-searched selector.
     let mut active_pack_directory: Option<std::path::PathBuf> = None;

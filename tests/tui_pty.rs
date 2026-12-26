@@ -126,6 +126,98 @@ fn tui_pty_first_run_without_yes_shows_setup_question() {
 
 #[test]
 #[ignore]
+fn tui_pty_restarts_after_a_confirmed_run_in_same_and_another_folder() {
+    if commandagent::env_compat::var("COMMANDAGENT_PTY_TESTS")
+        .ok()
+        .as_deref()
+        != Some("1")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_commandagent");
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("issue1602-pty-")
+        .tempdir_in(&scratch)
+        .unwrap();
+    let home = tmp.path().join("home");
+    let xdg_state = tmp.path().join("xdg-state");
+    let state_dir = tmp.path().join("state");
+    let first_folder = tmp.path().join("first-workspace");
+    let other_folder = tmp.path().join("other-workspace");
+    for dir in [&home, &xdg_state, &state_dir, &first_folder, &other_folder] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (host, _completed, stop, server) = start_ultra_plan_ollama();
+    let first =
+        run_repl_confirm_then_exit_script(bin, &first_folder, &state_dir, &home, &xdg_state, &host);
+    let same = run_repl_restart_script(bin, &first_folder, &state_dir, &home, &xdg_state, &host);
+    let other = run_repl_restart_script(bin, &other_folder, &state_dir, &home, &xdg_state, &host);
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    let first = first.expect("script(1) PTY helper and fake Ollama must be available");
+    let first_text = String::from_utf8_lossy(&first.stdout).to_string()
+        + &String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first.status.success(),
+        "confirmed run PTY failed. output={first_text:?}"
+    );
+    assert!(
+        first_text.contains("Failure and next action"),
+        "confirmed run did not reach its terminal Gate 4. output={first_text:?}"
+    );
+    let confirmations = state_dir.join("boundary-confirmations");
+    let confirmation_path = std::fs::read_dir(&confirmations)
+        .expect("confirmation directory was not created")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+        .expect("confirmed run did not persist a confirmation record");
+
+    let same = same.expect("restart in the same folder must reach the prompt");
+    assert_clean_repl_restart(&same, "same folder");
+    assert!(
+        confirmation_path.is_file(),
+        "restart in the same folder removed the persisted confirmation record"
+    );
+
+    let other = other.expect("restart in another folder must reach the prompt");
+    assert_clean_repl_restart(&other, "another folder");
+    assert!(
+        confirmation_path.is_file(),
+        "restart in another folder removed the persisted confirmation record"
+    );
+}
+
+fn assert_clean_repl_restart(output: &std::process::Output, label: &str) {
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "PTY restart failed for {label}. output={text:?}"
+    );
+    assert!(
+        text.contains("commandagent>"),
+        "PTY restart for {label} did not reach the prompt. output={text:?}"
+    );
+    for forbidden in [
+        "persisted boundary session has no terminal evidence",
+        "Gate 4",
+        "Failure and next action",
+        "D-3c acceptance sheet",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "PTY restart for {label} showed old run output {forbidden:?}. output={text:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
 fn tui_pty_labels_gate_one_classifier_without_planning_wording() {
     if commandagent::env_compat::var("COMMANDAGENT_PTY_TESTS")
         .ok()
@@ -1840,5 +1932,98 @@ fn run_setup_question_script(
     session.send(b"n\n")?;
     session.wait_for_prompt(mark, STEP_TIMEOUT)?;
     session.send(b"/exit\n")?;
+    session.finish(Duration::from_secs(20))
+}
+
+fn configure_repl_state_environment(
+    command: &mut std::process::Command,
+    home: &std::path::Path,
+    xdg_state: &std::path::Path,
+) {
+    command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", xdg_state)
+        .env_remove("COMMANDAGENT_EVAL_EVENTS")
+        .env("COMMANDAGENT_NO_SPINNER", "1")
+        .env("COMMANDAGENT_NO_INTERRUPT", "1")
+        .env("COMMANDAGENT_NO_MARKDOWN", "1");
+}
+
+fn repl_cli_command_line(
+    bin: &str,
+    cwd: &std::path::Path,
+    state_dir: &std::path::Path,
+    host: &str,
+    extra: &[&str],
+) -> String {
+    let mut args = queue_cli_args(cwd, state_dir, host);
+    args.extend(extra.iter().map(|arg| (*arg).to_string()));
+    let args = args
+        .into_iter()
+        .map(|arg| shell_quote(&arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("stty rows 24 cols 120; exec {} {args}", shell_quote(bin))
+}
+
+fn run_repl_confirm_then_exit_script(
+    bin: &str,
+    cwd: &std::path::Path,
+    state_dir: &std::path::Path,
+    home: &std::path::Path,
+    xdg_state: &std::path::Path,
+    host: &str,
+) -> std::io::Result<std::process::Output> {
+    let command_line = repl_cli_command_line(
+        bin,
+        cwd,
+        state_dir,
+        host,
+        &[
+            "--stream",
+            "off",
+            "--profile",
+            "nextjs",
+            "--intent",
+            "create",
+            "--no-footer",
+        ],
+    );
+    let mut command = script_command(&command_line);
+    configure_repl_state_environment(&mut command, home, xdg_state);
+    let mut session = PtySession::spawn(command)?;
+    session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
+    let transcript = state_dir.join("boundary-transcript.md");
+    let mark = session.mark();
+    let offset = file_len(&transcript);
+    session.send(
+        "あなたが考える最高に面白くかっこいいスペースインベーダーゲームを、CJKの長い説明を保ったまま3011番ポートで作ってください\r"
+            .as_bytes(),
+    )?;
+    let card_hash = session.wait_for_gate_one_hash(&transcript, offset, STEP_TIMEOUT)?;
+    session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
+    let mark = session.mark();
+    let offset = file_len(&transcript);
+    session.send(format!("/confirm {card_hash}\r").as_bytes())?;
+    session.wait_for_transcript_text(&transcript, "## Gate 4", offset, Duration::from_secs(60))?;
+    session.wait_for_text_then_prompt("Failure and next action", mark, STEP_TIMEOUT)?;
+    session.send(b"/exit\r")?;
+    session.finish(Duration::from_secs(60))
+}
+
+fn run_repl_restart_script(
+    bin: &str,
+    cwd: &std::path::Path,
+    state_dir: &std::path::Path,
+    home: &std::path::Path,
+    xdg_state: &std::path::Path,
+    host: &str,
+) -> std::io::Result<std::process::Output> {
+    let command_line = repl_cli_command_line(bin, cwd, state_dir, host, &["--no-footer"]);
+    let mut command = script_command(&command_line);
+    configure_repl_state_environment(&mut command, home, xdg_state);
+    let mut session = PtySession::spawn(command)?;
+    session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
+    session.send(b"/exit\r")?;
     session.finish(Duration::from_secs(20))
 }

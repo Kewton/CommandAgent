@@ -8,6 +8,20 @@ model IDs. In the TUI, `/status` shows effective configuration and readiness;
 written under `<workspace>/.commandagent/runs/<run-id>/`; existing `.anvil/` run
 inputs remain readable during migration.
 
+## REPL starts in Collecting after a previous run
+
+After a confirmed run ends and CommandAgent exits, the next REPL process starts in
+the normal Collecting state and leads to a new Gate 1. A confirmation is restored
+only when the current event stream has a matching `route_confirmed` card and a
+later Gate-1 execution `tui_command_stop`, and the record's workspace is the
+current workspace. You do not need to move or clean `boundary-confirmations` under
+the state directory (`--state-dir`, default `~/.local/state/commandagent`).
+
+If a confirmation record is damaged, startup prints one warning line with the
+count and first path, leaves the record untouched, and continues in Collecting.
+To confirm that same card again, move the damaged record file out of
+`boundary-confirmations` yourself; CommandAgent never deletes or moves it.
+
 ## `GEMINI_API_KEY is not set`
 
 This is the exact startup error when either selected provider role is Gemini
