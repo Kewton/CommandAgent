@@ -7,6 +7,19 @@ TUI の `/status` は実効設定と readiness、`/runs` は最近の run と re
 runtime evidence は通常 `<workspace>/.commandagent/runs/<run-id>/` に書き込まれます。既存の
 `.anvil/` run 入力は移行期間中も読み取り可能です。
 
+## 前回の run 後に REPL が Collecting で始まる
+
+確認済みの run が終わって CommandAgent を終了したあと、次に起動した REPL は通常の Collecting 状態から
+始まり、新しい Gate 1 へ進みます。確認が復元されるのは、現在の event stream に一致する
+`route_confirmed` カードと、そのあとの Gate 1 実行の `tui_command_stop` があり、
+記録の workspace が現在の workspace と一致する場合だけです。
+state directory（`--state-dir`、既定は `~/.local/state/commandagent`）配下の
+`boundary-confirmations` を移動または掃除する必要はありません。
+
+確認レコードが壊れている場合、起動時に件数と最初のパスだけを 1 行で警告し、レコードには触れずに
+Collecting のまま続行します。同じカードを再確認したいときは、壊れたレコードファイルを
+`boundary-confirmations` の外へ自分で移動してください。CommandAgent は削除も移動もしません。
+
 ## `GEMINI_API_KEY is not set`
 
 選択したいずれかのプロバイダ役割が Gemini で、プロセス環境とアクティブなワークスペースの
