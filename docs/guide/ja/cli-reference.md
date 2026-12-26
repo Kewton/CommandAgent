@@ -200,6 +200,14 @@ backend が使えないとき字句検査だけで続けます。検証コマン
 コードを実行します。許可された範囲外のツールが拒否されたときは、次の一手が
 `elevated_model` ではなく `approval_required` になります。
 
+同じ REPL セッションで run が終わったあとの新しいプレーンテキストの依頼は、それ自体の確認が必要な
+新しい Gate 1 カードになります。前のカードの確認や confirmed-run のツールスコープは引き継がれ
+ません。新しいカードを `n` でキャンセルすると終了した run の操作へ戻ります（終了した run が
+なければ Collecting）。現在の stream に `route_confirmed` がある場合、次の依頼は既定の
+`.commandagent/runs/<new id>/events.jsonl` に回転し（`UnmeasuredComplete` のあとも、
+`COMMANDAGENT_EVAL_EVENTS` 設定時も含む）、確認前に新しいパスの 1 行通知を表示します。run の
+直後の `y` / `n` は通常の依頼です。`/pack` の run が stream を共有する点は既知の制限です。
+
 `/provider` が切り替えられるのは組み込みの 5 名 `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`
 だけです。汎用 `openai-compatible` は base URL やキー変数を含めて起動前に
 `--provider`、`--base-url`、`--api-key-env`、または preset で設定します。変更する場合は

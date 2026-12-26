@@ -2,6 +2,8 @@
 mod confirmed_scope;
 #[path = "repl/model_switch.rs"]
 pub mod model_switch;
+#[path = "repl/next_request.rs"]
+mod next_request;
 #[path = "repl/pack_selection.rs"]
 pub mod pack_selection;
 
@@ -14,10 +16,11 @@ use rustyline::error::ReadlineError;
 use crate::config::Config;
 use crate::tools::profile_tools::pre_run::refused_before_gate_one;
 #[cfg(test)]
+use crate::tui::boundary_shell::interactive_confirm::cancel_pending_gate_one;
+#[cfg(test)]
 use crate::tui::boundary_shell::interactive_confirm::handle_gate_one_input;
 use crate::tui::boundary_shell::interactive_confirm::{
-    GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one,
-    handle_gate_one_input_with_explicit,
+    GateOneInput, awaiting_confirmation_hash, handle_gate_one_input_with_explicit,
 };
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
@@ -29,7 +32,7 @@ pub fn run(config: Config) -> anyhow::Result<()> {
 }
 
 pub(crate) fn run_with_pack_context(
-    mut config: Config,
+    config: Config,
     pack_context: pack_selection::ReplPackContext,
 ) -> anyhow::Result<()> {
     crate::planner::structured_stages::session_policy::resolve_from_env()?;
@@ -53,9 +56,12 @@ pub(crate) fn run_with_pack_context(
     }
     let ui = TerminalUi::new_with_input_queue(&config);
     let renderer = TerminalMarkdownRenderer::for_stdout();
-    let mut execution = crate::providers::client_from_config(&config, false)?;
-    let mut planner = crate::providers::client_from_config(&config, true)?;
-    let mut boundary_shell = boundary_shell_for(&config);
+    let next_request::RunParts {
+        mut config,
+        mut planner,
+        mut execution,
+        mut boundary_shell,
+    } = next_request::build_run(config, None)?;
     let restored = crate::tui::boundary_shell::restore::restore_repl_startup(&mut boundary_shell);
     for notice in restored.notices() {
         eprintln!("{notice}");
@@ -65,6 +71,20 @@ pub(crate) fn run_with_pack_context(
     // confirmation revalidates this directory, not a re-searched selector.
     let mut active_pack_directory: Option<std::path::PathBuf> = None;
     let mut directive_round = 0_u32;
+    let mut next_request = next_request::NextRequest::new(config.eval_events_path.clone());
+    macro_rules! run_refs {
+        () => {
+            next_request::RunRefs::new(
+                &mut config,
+                &mut planner,
+                &mut execution,
+                &mut boundary_shell,
+                &mut active_identity,
+                &mut active_pack_directory,
+                &mut directive_round,
+            )
+        };
+    }
     let mut editor = ReplEditor::new(&config)?;
     let history_path = crate::tui::history::prepare_workspace_history_path(
         &config.state_dir,
@@ -118,12 +138,24 @@ pub(crate) fn run_with_pack_context(
                 continue;
             }
             GateOneInput::Cancel => {
-                match cancel_pending_gate_one(&mut boundary_shell, &mut active_pack_directory) {
+                match next_request.restore(run_refs!(), next_request::RestoreTarget::Cancel) {
                     Ok(()) => {
+                        let destination = if matches!(
+                            boundary_shell.state(),
+                            crate::tui::boundary_shell::BoundaryState::AcceptanceReady(_)
+                                | crate::tui::boundary_shell::BoundaryState::FailureReady(_)
+                                | crate::tui::boundary_shell::BoundaryState::UnmeasuredComplete(_)
+                        ) {
+                            "the finished run's actions"
+                        } else {
+                            "Collecting"
+                        };
                         render_and_remember(
                             &renderer,
                             &mut last_result,
-                            "Cancelled the pending Gate 1 card; returning to Collecting.",
+                            format!(
+                                "Cancelled the pending Gate 1 card; returning to {destination}."
+                            ),
                         )?;
                     }
                     Err(error) => {
@@ -287,6 +319,11 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             }
+            let _ = next_request.begin(
+                run_refs!(),
+                next_request::BeginKind::PackStart,
+                &pack_context,
+            );
             let changed = begin_gate_four_pack_change(
                 &mut boundary_shell,
                 &identity,
@@ -350,6 +387,11 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
+            let _ = next_request.begin(
+                run_refs!(),
+                next_request::BeginKind::DirectiveStart,
+                &pack_context,
+            );
             let directive = match begin_directive_for(
                 &mut boundary_shell,
                 active_identity.as_ref(),
@@ -477,16 +519,12 @@ pub(crate) fn run_with_pack_context(
                 })
             });
             let (generated, unmeasured_complete) =
-                crate::tui::boundary_shell::sheet::generate_with_outcome(
-                    &identity,
-                    config.eval_events_path.as_deref(),
-                    result.is_ok(),
-                )?;
+                next_request::sheet_for_result(&identity, &config, &result)?;
             let generated = crate::tui::boundary_shell::sheet::with_directive_metadata(
                 generated,
                 &continuation,
             );
-            let sheet_path = crate::tui::boundary_shell::sheet::persist_directive_round_for_events(
+            let sheet_path = next_request.persist_directive_sheet(
                 &config.state_dir,
                 &identity,
                 &generated,
@@ -508,6 +546,7 @@ pub(crate) fn run_with_pack_context(
             )?;
             render_and_remember(&renderer, &mut last_result, rendered)?;
             directive_round = continuation.directive_round;
+            next_request.discard();
             ui.reset_interrupt();
             continue;
         }
@@ -544,6 +583,7 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
+            next_request.discard();
             let confirmed_text = format!(
                 "Persisted confirmation: `{}`\n\nDispatching {} × {} × {}.",
                 resolved_hash, identity.profile, identity.intent, identity.task_family
@@ -572,12 +612,8 @@ pub(crate) fn run_with_pack_context(
                 })
             });
             let (generated, unmeasured_complete) =
-                crate::tui::boundary_shell::sheet::generate_with_outcome(
-                    &identity,
-                    config.eval_events_path.as_deref(),
-                    result.is_ok(),
-                )?;
-            let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
+                next_request::sheet_for_result(&identity, &config, &result)?;
+            let sheet_path = next_request.persist_run_sheet(
                 &config.state_dir,
                 &identity,
                 &generated,
@@ -651,6 +687,22 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
+            let card_note = match next_request.begin(
+                run_refs!(),
+                next_request::BeginKind::PlainRequest,
+                &pack_context,
+            ) {
+                Ok(note) => note,
+                Err(refused) => {
+                    render_and_remember(
+                        &renderer,
+                        &mut last_result,
+                        format!("Gate 1 request refused: {refused}"),
+                    )?;
+                    ui.reset_interrupt();
+                    continue;
+                }
+            };
             let (proposal, pack, suppressed_profile) = match route_gate_one_with_profile(
                 &config,
                 &pack_context,
@@ -660,6 +712,8 @@ pub(crate) fn run_with_pack_context(
             ) {
                 Ok(routed) => routed,
                 Err(refused) => {
+                    let _ =
+                        next_request.restore(run_refs!(), next_request::RestoreTarget::Rollback);
                     render_and_remember(&renderer, &mut last_result, refused)?;
                     ui.reset_interrupt();
                     continue;
@@ -697,31 +751,38 @@ pub(crate) fn run_with_pack_context(
                 ) {
                 Ok(identity) => identity,
                 Err(error) => {
-                    let correction = format!(
-                        "Route remains typed unknown; correct or clarify the request before Gate 1: {error}"
-                    );
+                    let _ =
+                        next_request.restore(run_refs!(), next_request::RestoreTarget::Rollback);
+                    let (heading, message) =
+                        crate::tui::boundary_shell::next_request::refusal_output(&error);
                     crate::tui::boundary_shell::transcript::append(
                         &config.state_dir,
-                        "Route correction required",
-                        &correction,
+                        heading,
+                        &message,
                     )?;
-                    render_and_remember(&renderer, &mut last_result, correction)?;
+                    render_and_remember(&renderer, &mut last_result, message)?;
                     ui.reset_interrupt();
                     continue;
                 }
             };
-            let full_card = render_gate_one_full_card(&config, identity, &pack_context)?;
+            let full_card = next_request::render_gate_one_full_card(
+                &config,
+                identity,
+                &pack_context,
+                card_note.as_deref(),
+            )?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
                 &full_card,
             )?;
-            let card = render_gate_one_card(
+            let card = next_request::render_gate_one_card(
                 &config,
                 identity,
                 &pack_context,
                 interactive_tty,
                 strict_confirmation,
+                card_note.as_deref(),
             )?;
             render_and_remember(&renderer, &mut last_result, card)?;
             // Keep the exact directory this card froze, so its confirmation
@@ -1021,6 +1082,7 @@ fn revalidate_confirmed_pack(
 
 /// The boundary shell of the REPL's state directory and event stream, in its collecting
 /// state.
+#[cfg(test)]
 fn boundary_shell_for(config: &Config) -> crate::tui::boundary_shell::BoundaryShell {
     crate::tui::boundary_shell::BoundaryShell::new(
         config.state_dir.join("boundary-confirmations"),
@@ -1036,12 +1098,7 @@ fn render_gate_one_full_card(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     pack_context: &pack_selection::ReplPackContext,
 ) -> anyhow::Result<String> {
-    crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale(
-        identity,
-        pack_context.locator(),
-        config.eval_events_path.as_deref(),
-        pack_context.locale(),
-    )
+    next_request::render_gate_one_full_card(config, identity, pack_context, None)
 }
 
 fn render_gate_one_card(
@@ -1051,15 +1108,14 @@ fn render_gate_one_card(
     interactive_tty: bool,
     strict_confirmation: bool,
 ) -> anyhow::Result<String> {
-    if interactive_tty && !strict_confirmation {
-        return crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
-            identity,
-            pack_context.locator(),
-            config.eval_events_path.as_deref(),
-            pack_context.locale(),
-        );
-    }
-    render_gate_one_full_card(config, identity, pack_context)
+    next_request::render_gate_one_card(
+        config,
+        identity,
+        pack_context,
+        interactive_tty,
+        strict_confirmation,
+        None,
+    )
 }
 
 fn render_gate_one_detail(

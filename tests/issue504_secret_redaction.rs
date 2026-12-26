@@ -1148,6 +1148,7 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
             "src/tui/boundary_shell/sheet.rs",
             "persist_directive_round_for_events",
         ),
+        ("src/tui/boundary_shell/sheet.rs", "persist_named_sheet"),
         (
             "src/tui/boundary_shell/directive.rs",
             "persist_at_epoch_for_gate_scoped",

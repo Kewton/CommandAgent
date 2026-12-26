@@ -20,6 +20,28 @@ state directory（`--state-dir`、既定は `~/.local/state/commandagent`）配�
 Collecting のまま続行します。同じカードを再確認したいときは、壊れたレコードファイルを
 `boundary-confirmations` の外へ自分で移動してください。CommandAgent は削除も移動もしません。
 
+## 同じ REPL セッションで run が終わったあとに新しい依頼を出す
+
+full・limited・failed・interrupted のいずれの run が終わったあとも、同じ REPL セッションで
+新しいプレーンテキストの依頼を入力すると新しい Gate 1 カードが表示されます。このカードは
+それ自体の確認が必要で、前のカードの確認や confirmed-run のツールスコープは引き継がれません。
+新しい Gate 1 が始まるまでは、終了した run の `/directive`、`/pack`、`/packs`、recovery
+操作は従来どおり使えます。新しいカードを `n` でキャンセルすると、終了した run の操作へ戻ります
+（終了した run がない場合は Collecting へ戻ります）。終了した run の証拠、判定、sheet、event
+stream は変わりません。同じカードハッシュの 2 回目は、1 回目の sheet を上書きせず run 用の
+サフィックス付き名前に書き込みます。
+
+現在の event stream に `route_confirmed` が既にある場合、次の依頼は既定の
+`.commandagent/runs/<new id>/events.jsonl` に新しい run event stream を作ります
+（`COMMANDAGENT_EVAL_EVENTS` が設定されていても同じです）。回転した Gate 1 カードには確認前に
+新しいパスの 1 行通知が表示されます。`UnmeasuredComplete` のあとの 2 回目の依頼も同じように
+回転するようになります（以前は古い stream のまま Gate 1 に進んでいました）。run の直後に
+入力した `y` や `n` は確認ではなく通常の依頼として扱われます。
+
+既知の制限: `/pack` の run は終了した run と同じ stream を共有するため summary を上書きし、
+`/pack` の run が stop を書く前に失敗すると前の stop を読むことがあります。route が拒否された
+場合は classifier の event だけが入った run ディレクトリが残り、`/runs` には結果なしで表示されます。
+
 ## `GEMINI_API_KEY is not set`
 
 選択したいずれかのプロバイダ役割が Gemini で、プロセス環境とアクティブなワークスペースの

@@ -1986,6 +1986,23 @@ const QUICKSTART_ULTRA_PLAN: &str = "goal: \"Create a CLI --pattern filter comma
 
 const QUICKSTART_STEP_PLAN: &str = r#"{"goal":"Create a CLI --pattern filter command","steps":[{"id":"write-app","kind":"implement","expected_result":"pass","instruction":"Write the app files","expected_paths":["pyproject.toml","src/demo_cli/__init__.py","src/demo_cli/main.py","README.md"],"verify":[]}]}"#;
 
+const FULL_RUN_FILES: &[(&str, &str)] = &[
+    (
+        "pyproject.toml",
+        "[project]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n\n[project.scripts]\ndemo-cli = \"app.main:main\"\n",
+    ),
+    (
+        "src/app/main.py",
+        "import argparse\nimport sys\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(description=\"Print stdin with a prefix.\")\n    parser.parse_args()\n    data = sys.stdin.read().strip()\n    value = data or \"empty\"\n    print(f\"demo: {value}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+    ),
+    (
+        "README.md",
+        "# demo-cli\n\nA small CLI that reads standard input and prints a prefixed line.\n\n## Usage\n\n```sh\npython3 src/app/main.py\n```\n\nThe command reads standard input and prints it with a `demo:` prefix.\n",
+    ),
+];
+
+const FULL_RUN_STEP_PLAN: &str = r#"{"goal":"Create a CLI --pattern filter command","steps":[{"id":"write-app","kind":"implement","expected_result":"pass","instruction":"Write the app files","expected_paths":["pyproject.toml","src/app/main.py","README.md"],"verify":[]}]}"#;
+
 struct QuickstartProvider {
     base_url: String,
     stop: Arc<AtomicBool>,
@@ -2040,6 +2057,18 @@ fn quickstart_tool_reply(arguments: &serde_json::Value, call_id: usize) -> Strin
 }
 
 fn start_quickstart_provider(workspace: &std::path::Path) -> QuickstartProvider {
+    start_provider_with_files(workspace, QUICKSTART_FILES, QUICKSTART_STEP_PLAN)
+}
+
+fn start_full_provider(workspace: &std::path::Path) -> QuickstartProvider {
+    start_provider_with_files(workspace, FULL_RUN_FILES, FULL_RUN_STEP_PLAN)
+}
+
+fn start_provider_with_files(
+    workspace: &std::path::Path,
+    files: &'static [(&'static str, &'static str)],
+    step_plan: &'static str,
+) -> QuickstartProvider {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -2081,11 +2110,11 @@ fn start_quickstart_provider(workspace: &std::path::Path) -> QuickstartProvider 
                         } else if joined.contains("ultra planner") {
                             quickstart_text_reply(QUICKSTART_ULTRA_PLAN)
                         } else if joined.contains("deterministic planning component") {
-                            quickstart_text_reply(QUICKSTART_STEP_PLAN)
+                            quickstart_text_reply(step_plan)
                         } else if messages.last().and_then(|message| message["role"].as_str())
                             == Some("tool")
                         {
-                            let missing = QUICKSTART_FILES
+                            let missing = files
                                 .iter()
                                 .find(|entry| !workspace.join(entry.0).is_file())
                                 .copied();
@@ -2103,7 +2132,7 @@ fn start_quickstart_provider(workspace: &std::path::Path) -> QuickstartProvider 
                                 None => quickstart_text_reply("done"),
                             }
                         } else {
-                            let (relative, content) = QUICKSTART_FILES[0];
+                            let (relative, content) = files[0];
                             call_id += 1;
                             quickstart_tool_reply(
                                 &serde_json::json!({
@@ -2316,4 +2345,635 @@ fn run_repl_restart_script(
     session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
     session.send(b"/exit\r")?;
     session.finish(Duration::from_secs(20))
+}
+
+#[test]
+#[ignore]
+fn tui_pty_same_session_request_after_finished_runs() {
+    if commandagent::env_compat::var("COMMANDAGENT_PTY_TESTS")
+        .ok()
+        .as_deref()
+        != Some("1")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_commandagent");
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    for (label, first_kind) in [
+        ("failed", FirstRunKind::Failed),
+        ("interrupted", FirstRunKind::Interrupted),
+        ("full", FirstRunKind::Full),
+    ] {
+        let tmp = tempfile::Builder::new()
+            .prefix(&format!("issue1607-pty-{label}-"))
+            .tempdir_in(&scratch)
+            .unwrap();
+        let home = tmp.path().join("home");
+        let xdg_state = tmp.path().join("xdg-state");
+        let state_dir = tmp.path().join("state");
+        let workspace = tmp.path().join("workspace");
+        for dir in [&home, &xdg_state, &state_dir, &workspace] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let output = match first_kind {
+            FirstRunKind::Failed => {
+                run_failed_two_request_script(bin, &workspace, &state_dir, &home, &xdg_state)
+            }
+            FirstRunKind::Interrupted => {
+                run_interrupted_two_request_script(bin, &workspace, &state_dir, &home, &xdg_state)
+            }
+            FirstRunKind::Full => {
+                run_full_two_request_script(bin, &workspace, &state_dir, &home, &xdg_state)
+            }
+        };
+        let output = output.unwrap_or_else(|error| panic!("{label} PTY script failed: {error}"));
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        let transcript =
+            std::fs::read_to_string(state_dir.join("boundary-transcript.md")).unwrap_or_default();
+        assert!(
+            output.status.success(),
+            "{label} two-request PTY failed. output={text:?}"
+        );
+        assert_second_request_seen(&text, &transcript, label);
+        assert_no_internal_state(&text, label);
+        assert_no_internal_state(&transcript, label);
+        let runs: Vec<_> = collect_run_events(&workspace);
+        assert!(
+            runs.len() >= 2,
+            "{label}: expected a separate event stream for the second request, got {runs:?}. output={text:?}"
+        );
+        let confirmed_counts: Vec<usize> = runs
+            .iter()
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .matches("\"event\":\"route_confirmed\"")
+                    .count()
+            })
+            .collect();
+        assert!(
+            confirmed_counts.iter().filter(|count| **count > 0).count() >= 2,
+            "{label}: second run was not confirmed in its own stream: {confirmed_counts:?}"
+        );
+        assert!(
+            runs.iter().any(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .contains("\"event\":\"tui_command_stop\"")
+            }),
+            "{label}: no run stop was recorded"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FirstRunKind {
+    Failed,
+    Interrupted,
+    Full,
+}
+
+fn assert_second_request_seen(text: &str, transcript: &str, label: &str) {
+    assert!(
+        text.contains("Note: new run event stream:"),
+        "{label}: rotated run notice was not shown. output={text:?}"
+    );
+    assert!(
+        !text
+            .contains("Route remains typed unknown; correct or clarify the request before Gate 1:"),
+        "{label}: second request was refused as typed unknown. output={text:?}"
+    );
+    assert!(
+        transcript.matches("## Gate 1 proposal").count() >= 2,
+        "{label}: second Gate 1 card was not recorded. transcript={transcript:?}"
+    );
+}
+
+fn assert_no_internal_state(text: &str, label: &str) {
+    for forbidden in [
+        "FailureReady(",
+        "AcceptanceReady(",
+        "UnmeasuredComplete(",
+        "TerminalPresentation {",
+        "card_hash:",
+        "Route remains typed unknown; correct or clarify the request before Gate 1:",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "{label}: internal state text {forbidden:?} reached the screen or transcript. text={text:?}"
+        );
+    }
+}
+
+fn collect_run_events(workspace: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let runs = workspace.join(".commandagent/runs");
+    if let Ok(entries) = std::fs::read_dir(&runs) {
+        for entry in entries.flatten() {
+            let events = entry.path().join("events.jsonl");
+            if events.is_file() {
+                paths.push(events);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+fn assert_only_first_run_confirmed(workspace: &std::path::Path, label: &str) {
+    let confirmed_streams = collect_run_events(workspace)
+        .iter()
+        .filter(|path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .contains("\"event\":\"route_confirmed\"")
+        })
+        .count();
+    assert_eq!(
+        confirmed_streams, 1,
+        "{label}: second run dispatched before its own confirmation"
+    );
+}
+
+fn first_run_events_and_sheet(
+    workspace: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let runs = collect_run_events(workspace);
+    let events = runs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| panic!("no first run events under {}", workspace.display()));
+    let sheet_dir = workspace.parent().unwrap().join("state/boundary-sheets");
+    let sheet = std::fs::read_dir(&sheet_dir)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.extension().and_then(|value| value.to_str()) == Some("md"))
+        })
+        .unwrap_or_else(|| panic!("no first run sheet under {}", sheet_dir.display()));
+    (events, sheet)
+}
+
+fn repl_two_request_command_line(
+    bin: &str,
+    cwd: &std::path::Path,
+    state_dir: &std::path::Path,
+    host: &str,
+    extra: &[&str],
+) -> String {
+    let mut args = queue_cli_args(cwd, state_dir, host);
+    args.extend(extra.iter().map(|arg| (*arg).to_string()));
+    let args = args
+        .into_iter()
+        .map(|arg| shell_quote(&arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("stty rows 24 cols 120; exec {} {args}", shell_quote(bin))
+}
+
+fn confirm_and_wait_gate_four(
+    session: &mut PtySession,
+    transcript: &std::path::Path,
+    card_hash: &str,
+) -> std::io::Result<()> {
+    let mark = session.mark();
+    let offset = file_len(transcript);
+    session.send(format!("/confirm {card_hash}\r").as_bytes())?;
+    session.wait_for_transcript_text(transcript, "## Gate 4", offset, Duration::from_secs(90))?;
+    session.wait_for_text_then_prompt("Failure and next action", mark, Duration::from_secs(90))?;
+    Ok(())
+}
+
+fn second_request_until_new_card(
+    session: &mut PtySession,
+    transcript: &std::path::Path,
+    request: &str,
+) -> std::io::Result<String> {
+    let mark = session.mark();
+    let offset = file_len(transcript);
+    session.send(request.as_bytes())?;
+    session.wait_for_text("Note: new run event stream:", mark, Duration::from_secs(30))?;
+    session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
+    session.wait_for_gate_one_hash(transcript, offset, STEP_TIMEOUT)
+}
+
+fn wait_for_terminal_gate(
+    session: &mut PtySession,
+    transcript: &std::path::Path,
+    from: usize,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    session.poll_until("terminal Gate 3 or Gate 4 in transcript", timeout, |_| {
+        let text = std::fs::read_to_string(transcript).unwrap_or_default();
+        let tail = text.get(from..).unwrap_or_default();
+        (tail.contains("## Gate 3")
+            || tail.contains("## Gate 4")
+            || tail.contains("## Unmeasured completion"))
+        .then_some(())
+    })
+}
+
+fn run_failed_two_request_script(
+    bin: &str,
+    workspace: &std::path::Path,
+    state_dir: &std::path::Path,
+    home: &std::path::Path,
+    xdg_state: &std::path::Path,
+) -> std::io::Result<std::process::Output> {
+    let (host, _completed, stop, server) = start_ultra_plan_ollama();
+    let request = "あなたが考える最高に面白くかっこいいスペースインベーダーゲームを、CJKの長い説明を保ったまま3011番ポートで作ってください\r";
+    let command_line = repl_two_request_command_line(
+        bin,
+        workspace,
+        state_dir,
+        &host,
+        &[
+            "--stream",
+            "off",
+            "--profile",
+            "nextjs",
+            "--intent",
+            "create",
+            "--no-footer",
+        ],
+    );
+    let mut command = script_command(&command_line);
+    configure_repl_state_environment(&mut command, home, xdg_state);
+    let result = (|| {
+        let mut session = PtySession::spawn(command)?;
+        session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
+        let transcript = state_dir.join("boundary-transcript.md");
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(request.as_bytes())?;
+        let first_hash = session.wait_for_gate_one_hash(&transcript, offset, STEP_TIMEOUT)?;
+        session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
+        confirm_and_wait_gate_four(&mut session, &transcript, &first_hash)?;
+        let (old_events, old_sheet) = first_run_events_and_sheet(workspace);
+        let old_events_bytes = std::fs::read(&old_events).unwrap();
+        let old_sheet_bytes = std::fs::read(&old_sheet).unwrap();
+        let second_hash = second_request_until_new_card(&mut session, &transcript, request)?;
+        assert_eq!(
+            std::fs::read(&old_events).unwrap(),
+            old_events_bytes,
+            "failed run stream changed before the second confirmation"
+        );
+        assert_eq!(
+            std::fs::read(&old_sheet).unwrap(),
+            old_sheet_bytes,
+            "failed run sheet changed before the second confirmation"
+        );
+        assert_only_first_run_confirmed(workspace, "failed");
+        confirm_and_wait_gate_four(&mut session, &transcript, &second_hash)?;
+        assert_eq!(
+            std::fs::read(&old_events).unwrap(),
+            old_events_bytes,
+            "failed run stream changed after the second run"
+        );
+        assert_eq!(
+            std::fs::read(&old_sheet).unwrap(),
+            old_sheet_bytes,
+            "failed run sheet changed after the second run"
+        );
+        assert!(
+            std::fs::read_dir(state_dir.join("boundary-sheets"))
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains("-run-")),
+            "the repeated card hash did not get a rotated sheet name"
+        );
+        let before_exit = std::fs::read(&old_events).unwrap();
+        session.send(b"/exit\r")?;
+        let output = session.finish(Duration::from_secs(30))?;
+        assert!(
+            std::fs::read(&old_events)
+                .unwrap()
+                .starts_with(&before_exit),
+            "REPL exit rewrote the failed run's earlier bytes"
+        );
+        Ok(output)
+    })();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    result
+}
+
+fn start_interrupt_then_fail_ollama() -> (
+    String,
+    mpsc::Receiver<()>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let mut chat_count = 0usize;
+        while !thread_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let Ok(request) = read_http_request(&mut stream) else {
+                        continue;
+                    };
+                    if request.starts_with("GET /api/tags ") {
+                        let body = r#"{"models":[{"name":"m"}]}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        continue;
+                    }
+                    chat_count += 1;
+                    if chat_count == 1 {
+                        let first = serde_json::json!({
+                            "message": {"role": "assistant", "content": "{\"goal\":\"test\","},
+                            "done": false
+                        })
+                        .to_string()
+                            + "\n";
+                        let second = serde_json::json!({
+                            "message": {"role": "assistant", "content": "\"steps\":[{\"id\":\"s1\",\"kind\":\"report\",\"instruction\":\"say done\",\"expected_paths\":[],\"verify\":[],\"expected_result\":\"pass\"}]}"},
+                            "done": false
+                        })
+                        .to_string()
+                            + "\n";
+                        let terminal = "{\"done\":true}\n";
+                        let total = first.len() + second.len() + terminal.len();
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(headers.as_bytes());
+                        let _ = stream.write_all(first.as_bytes());
+                        let _ = stream.flush();
+                        let _ = started_tx.try_send(());
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(20)))
+                            .unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !thread_stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                            let mut probe = [0_u8; 1];
+                            match stream.read(&mut probe) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        continue;
+                    }
+                    let body = r#"{"error":"issue1607 second run failed"}"#;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (host, started_rx, stop, handle)
+}
+
+fn run_interrupted_two_request_script(
+    bin: &str,
+    workspace: &std::path::Path,
+    state_dir: &std::path::Path,
+    home: &std::path::Path,
+    xdg_state: &std::path::Path,
+) -> std::io::Result<std::process::Output> {
+    let (host, started, stop, server) = start_interrupt_then_fail_ollama();
+    let request = "Fix a Next.js compile error\r";
+    let command_line = repl_two_request_command_line(
+        bin,
+        workspace,
+        state_dir,
+        &host,
+        &["--stream", "off", "--no-footer"],
+    );
+    let mut command = script_command(&command_line);
+    configure_repl_state_environment(&mut command, home, xdg_state);
+    let result = (|| {
+        let mut session = PtySession::spawn(command)?;
+        session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
+        let transcript = state_dir.join("boundary-transcript.md");
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(request.as_bytes())?;
+        let first_hash = session.wait_for_gate_one_hash(&transcript, offset, STEP_TIMEOUT)?;
+        session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(format!("/confirm {first_hash}\r").as_bytes())?;
+        session.wait_for_signal(&started, "planner call at fake Ollama", STEP_TIMEOUT)?;
+        session.send(CTRL_C)?;
+        session.wait_for_transcript_text(&transcript, "## Gate 4", offset, STEP_TIMEOUT)?;
+        session.wait_for_text_then_prompt("Gate 4", mark, STEP_TIMEOUT)?;
+        let (old_events, old_sheet) = first_run_events_and_sheet(workspace);
+        let old_events_bytes = std::fs::read(&old_events).unwrap();
+        let old_sheet_bytes = std::fs::read(&old_sheet).unwrap();
+        let second_hash = second_request_until_new_card(&mut session, &transcript, request)?;
+        assert_eq!(
+            std::fs::read(&old_events).unwrap(),
+            old_events_bytes,
+            "interrupted run stream changed before the second confirmation"
+        );
+        assert_eq!(
+            std::fs::read(&old_sheet).unwrap(),
+            old_sheet_bytes,
+            "interrupted run sheet changed before the second confirmation"
+        );
+        assert_only_first_run_confirmed(workspace, "interrupted");
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(format!("/confirm {second_hash}\r").as_bytes())?;
+        session.wait_for_transcript_text(
+            &transcript,
+            "## Gate 4",
+            offset,
+            Duration::from_secs(60),
+        )?;
+        session.wait_for_text_then_prompt(
+            "Failure and next action",
+            mark,
+            Duration::from_secs(60),
+        )?;
+        assert_eq!(
+            std::fs::read(&old_events).unwrap(),
+            old_events_bytes,
+            "interrupted run stream changed after the second run"
+        );
+        assert_eq!(
+            std::fs::read(&old_sheet).unwrap(),
+            old_sheet_bytes,
+            "interrupted run sheet changed after the second run"
+        );
+        let before_exit = std::fs::read(&old_events).unwrap();
+        session.send(b"/exit\r")?;
+        let output = session.finish(Duration::from_secs(30))?;
+        assert!(
+            std::fs::read(&old_events)
+                .unwrap()
+                .starts_with(&before_exit),
+            "REPL exit rewrote the interrupted run's earlier bytes"
+        );
+        Ok(output)
+    })();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    result
+}
+
+fn run_full_two_request_script(
+    bin: &str,
+    workspace: &std::path::Path,
+    state_dir: &std::path::Path,
+    home: &std::path::Path,
+    xdg_state: &std::path::Path,
+) -> std::io::Result<std::process::Output> {
+    let provider = start_full_provider(workspace);
+    let command_line =
+        repl_quickstart_command_line(bin, workspace, state_dir, &provider.base_url, &[]);
+    let mut command = script_command(&command_line);
+    command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", xdg_state)
+        .env("COMMANDAGENT_NO_SPINNER", "1")
+        .env("COMMANDAGENT_NO_INTERRUPT", "1")
+        .env("COMMANDAGENT_NO_MARKDOWN", "1")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("COMMANDAGENT_EVAL_EVENTS")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env("LANG", "en_US.UTF-8");
+    let result = (|| {
+        let mut session = PtySession::spawn(command)?;
+        session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
+        let transcript = state_dir.join("boundary-transcript.md");
+        let request = "Create a CLI --pattern filter command\r";
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(request.as_bytes())?;
+        let first_hash = session.wait_for_gate_one_hash(&transcript, offset, STEP_TIMEOUT)?;
+        session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(format!("/confirm {first_hash}\r").as_bytes())?;
+        wait_for_terminal_gate(&mut session, &transcript, offset, Duration::from_secs(90))?;
+        session.wait_for_prompt(mark, Duration::from_secs(90))?;
+        let first_events = first_run_events_and_sheet(workspace);
+        let old_events_bytes = std::fs::read(&first_events.0).unwrap();
+        let old_events_text = String::from_utf8_lossy(&old_events_bytes).to_string();
+        let transcript_text = std::fs::read_to_string(&transcript).unwrap_or_default();
+        assert!(
+            old_events_text.contains("\"assurance_level\":\"full\""),
+            "first run was not a full run: events={old_events_text} transcript_tail={:?}",
+            &transcript_text[transcript_text.len().saturating_sub(1800)..]
+        );
+        let old_sheet_bytes = std::fs::read(&first_events.1).unwrap();
+        let second_hash = second_request_until_new_card(&mut session, &transcript, request)?;
+        assert_eq!(
+            std::fs::read(&first_events.0).unwrap(),
+            old_events_bytes,
+            "full run stream changed before the second confirmation"
+        );
+        assert_eq!(
+            std::fs::read(&first_events.1).unwrap(),
+            old_sheet_bytes,
+            "full run sheet changed before the second confirmation"
+        );
+        assert_only_first_run_confirmed(workspace, "full");
+        let mark = session.mark();
+        let offset = file_len(&transcript);
+        session.send(format!("/confirm {second_hash}\r").as_bytes())?;
+        wait_for_terminal_gate(&mut session, &transcript, offset, Duration::from_secs(90))?;
+        session.wait_for_prompt(mark, Duration::from_secs(90))?;
+        assert_ne!(second_hash, "");
+        assert_eq!(
+            std::fs::read(&first_events.0).unwrap(),
+            old_events_bytes,
+            "full run stream changed after the second run"
+        );
+        assert_eq!(
+            std::fs::read(&first_events.1).unwrap(),
+            old_sheet_bytes,
+            "full run sheet changed after the second run"
+        );
+        let before_exit = std::fs::read(&first_events.0).unwrap();
+        session.send(b"/exit\r")?;
+        let output = session.finish(Duration::from_secs(30))?;
+        assert!(
+            std::fs::read(&first_events.0)
+                .unwrap()
+                .starts_with(&before_exit),
+            "REPL exit rewrote the full run's earlier bytes"
+        );
+        Ok(output)
+    })();
+    drop(provider);
+    result
+}
+
+fn repl_quickstart_command_line(
+    bin: &str,
+    workspace: &std::path::Path,
+    state_dir: &std::path::Path,
+    base_url: &str,
+    extra: &[&str],
+) -> String {
+    let mut args: Vec<String> = [
+        "--cwd".to_string(),
+        workspace.to_string_lossy().into_owned(),
+        "--state-dir".to_string(),
+        state_dir.to_string_lossy().into_owned(),
+        "--provider".to_string(),
+        "openai-compatible".to_string(),
+        "--base-url".to_string(),
+        format!("{base_url}/v1"),
+        "--model".to_string(),
+        QUICKSTART_MODEL.to_string(),
+        "--planner-provider".to_string(),
+        "openai-compatible".to_string(),
+        "--planner-model".to_string(),
+        QUICKSTART_MODEL.to_string(),
+        "--chat-timeout-secs".to_string(),
+        "30".to_string(),
+        "--chat-retries".to_string(),
+        "0".to_string(),
+        "--max-iterations".to_string(),
+        "12".to_string(),
+        "--stream".to_string(),
+        "off".to_string(),
+        "--no-footer".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    args.extend(extra.iter().map(|arg| (*arg).to_string()));
+    let args = args
+        .into_iter()
+        .map(|arg| shell_quote(&arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("stty rows 24 cols 120; exec {} {args}", shell_quote(bin))
 }

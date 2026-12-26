@@ -22,6 +22,32 @@ count and first path, leaves the record untouched, and continues in Collecting.
 To confirm that same card again, move the damaged record file out of
 `boundary-confirmations` yourself; CommandAgent never deletes or moves it.
 
+## A new request in the same REPL session after a run ends
+
+After a full, limited, failed, or interrupted run ends, typing a new plain-text
+request in the same REPL session shows a new Gate 1 card. That card needs its
+own confirmation; nothing from the previous card carries over, including the
+earlier confirmed-run tool scope. Until the new Gate 1 starts, `/directive`,
+`/pack`, `/packs`, and the recovery actions for the finished run keep working.
+Cancelling the new card with `n` returns to the finished run's actions (or to
+Collecting when there was no finished run). The finished run's evidence,
+verdict, sheet, and event stream stay unchanged; a second request with the same
+card hash writes a run-suffixed sheet name instead of overwriting the first.
+
+When the current event stream already contains a `route_confirmed` event, the
+next request starts a fresh run event stream under the default
+`.commandagent/runs/<new id>/events.jsonl` location (even when
+`COMMANDAGENT_EVAL_EVENTS` is set). The rotated Gate 1 card prints a one-line
+notice with the new path before confirmation. After `UnmeasuredComplete`, a
+second request now also rotates this way (it previously reached Gate 1 on the
+old stream). A request typed right after a run that starts with `y` or `n` is an
+ordinary request, not a confirmation.
+
+Known limits: `/pack` flows still share the finished run's stream, so their
+summary overwrites it, and a `/pack` run that fails before its own stop can read
+the previous stop; a route refusal leaves a run directory with only classifier
+events, which `/runs` lists without a result.
+
 ## `GEMINI_API_KEY is not set`
 
 This is the exact startup error when either selected provider role is Gemini

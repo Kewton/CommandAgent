@@ -31,10 +31,31 @@ pub fn generate_or_failed_fallback(
     command_succeeded: bool,
     allow_failed_fallback: bool,
 ) -> anyhow::Result<(GeneratedSheet, bool)> {
+    generate_or_failed_fallback_with_reason(
+        identity,
+        events_path,
+        command_succeeded,
+        allow_failed_fallback,
+        None,
+    )
+}
+
+/// [`generate_or_failed_fallback`] with the run's real failure reason for the
+/// fallback Gate 4; the reason is scrubbed by the sheet writer and terminal
+/// presenter that consume the generated markdown, never printed directly.
+pub fn generate_or_failed_fallback_with_reason(
+    identity: &ConfirmationIdentity,
+    events_path: Option<&Path>,
+    command_succeeded: bool,
+    allow_failed_fallback: bool,
+    failure_reason: Option<&str>,
+) -> anyhow::Result<(GeneratedSheet, bool)> {
     match generate_with_outcome(identity, events_path, command_succeeded) {
         Ok(generated) => Ok(generated),
         Err(error) if allow_failed_fallback => {
-            let reason = error.to_string();
+            let reason = failure_reason
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
             Ok((
                 GeneratedSheet {
                     markdown: format!(
@@ -238,21 +259,26 @@ pub fn persist_for_events(
     sheet: &GeneratedSheet,
     events_path: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
+    persist_for_events_with_suffix(state_root, identity, sheet, events_path, "")
+}
+
+/// [`persist_for_events`] with a suffix for a rotated run (`""` keeps the old
+/// name and overwrite behaviour).
+pub fn persist_for_events_with_suffix(
+    state_root: &Path,
+    identity: &ConfirmationIdentity,
+    sheet: &GeneratedSheet,
+    events_path: Option<&Path>,
+    name_suffix: &str,
+) -> anyhow::Result<PathBuf> {
     let directory = state_root.join("boundary-sheets");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("create sheet directory {}", directory.display()))?;
     let path = directory.join(format!(
-        "{}.md",
+        "{}{name_suffix}.md",
         identity.card_hash()?.trim_start_matches("sha256:")
     ));
-    let content = crate::eval_events::final_sink(
-        &sheet.markdown,
-        events_path,
-        Some(Path::new(&identity.workspace)),
-    );
-    std::fs::write(&path, content.as_bytes())
-        .with_context(|| format!("write acceptance sheet {}", path.display()))?;
-    Ok(path)
+    persist_named_sheet(&path, identity, sheet, events_path)
 }
 
 pub fn with_directive_metadata(
@@ -289,21 +315,50 @@ pub fn persist_directive_round_for_events(
     round: u32,
     events_path: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
+    persist_directive_round_for_events_with_suffix(
+        state_root,
+        identity,
+        sheet,
+        round,
+        events_path,
+        "",
+    )
+}
+
+/// [`persist_directive_round_for_events`] with a suffix for a rotated run
+/// (`""` keeps the old name and overwrite behaviour).
+pub fn persist_directive_round_for_events_with_suffix(
+    state_root: &Path,
+    identity: &ConfirmationIdentity,
+    sheet: &GeneratedSheet,
+    round: u32,
+    events_path: Option<&Path>,
+    name_suffix: &str,
+) -> anyhow::Result<PathBuf> {
     let directory = state_root.join("boundary-sheets");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("create sheet directory {}", directory.display()))?;
     let path = directory.join(format!(
-        "{}-directive-round-{round}.md",
+        "{}-directive-round-{round}{name_suffix}.md",
         identity.card_hash()?.trim_start_matches("sha256:")
     ));
+    persist_named_sheet(&path, identity, sheet, events_path)
+}
+
+fn persist_named_sheet(
+    path: &Path,
+    identity: &ConfirmationIdentity,
+    sheet: &GeneratedSheet,
+    events_path: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     let content = crate::eval_events::final_sink(
         &sheet.markdown,
         events_path,
         Some(Path::new(&identity.workspace)),
     );
-    std::fs::write(&path, content.as_bytes())
-        .with_context(|| format!("write directive acceptance sheet {}", path.display()))?;
-    Ok(path)
+    std::fs::write(path, content.as_bytes())
+        .with_context(|| format!("write acceptance sheet {}", path.display()))?;
+    Ok(path.to_path_buf())
 }
 
 fn string<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
