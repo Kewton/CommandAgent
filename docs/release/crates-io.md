@@ -39,6 +39,11 @@ TTY, a wrong case count, a timeout or any failed case makes the run fail. Do
 not publish while the dispatched run on that commit is failing, cancelled, or
 not yet completed successfully.
 
+The release workflow itself also runs `scripts/ci-pty.sh` in its `pty` job, and
+`build` needs that job. A failing PTY case at tag time therefore blocks the
+build artifacts, the GitHub release and the Homebrew formula. The manual
+dispatch above remains the pre-tag check of the commit before the tag exists.
+
 ## Package verification
 
 After the listing checks, verify that the packaged crate builds both with
