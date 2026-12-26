@@ -193,7 +193,7 @@ fn damaged_notice(count: usize, first: Option<&Path>) -> String {
     let first = first
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    one_line_notice(&format!(
+    one_line_notice(format!(
         "{count} damaged confirmation {noun} ignored and left in place (first: {first})"
     ))
 }

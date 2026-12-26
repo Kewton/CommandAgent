@@ -368,11 +368,8 @@ fn repl_startup_reports_many_damaged_records_once_and_never_deletes_them() {
         notice.contains("2 damaged confirmation records"),
         "{notice}"
     );
-    assert!(
-        notice.contains(first_bad.to_str().unwrap())
-            || notice.contains(second_bad.to_str().unwrap()),
-        "{notice}"
-    );
+    assert!(notice.contains(first_bad.to_str().unwrap()), "{notice}");
+    assert!(!notice.contains(second_bad.to_str().unwrap()), "{notice}");
     assert!(!notice.contains("broken"), "{notice}");
     assert!(!notice.contains('\n'), "{notice}");
     assert_eq!(std::fs::read(&first_bad).unwrap(), first_bytes);
@@ -427,6 +424,36 @@ fn repl_startup_handles_a_damaged_owning_record_and_reconfirm_is_refused() {
     ));
     restarted.cancel_pending_confirmation().unwrap();
     assert!(matches!(restarted.state(), BoundaryState::Collecting));
+}
+
+#[test]
+fn unchanged_restore_latest_terminal_still_errors_where_the_repl_entry_restores_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let confirmations = temp.path().join("state/boundary-confirmations");
+    let root = workspace(temp.path(), "workspace");
+    let old_events = run_events(&root, "old-run");
+    let mut first = shell(&confirmations, &old_events, &root);
+    let (identity, _) = confirm_run(&mut first, &root, "create the report");
+    emit_stop(&old_events, "/ultra-plan-run", false, &identity.profile);
+
+    let new_events = run_events(&root, "new-run");
+    let mut legacy = shell(&confirmations, &new_events, &root);
+    let error = legacy
+        .restore_latest_terminal()
+        .expect_err("the unchanged base startup call must keep its terminal-evidence error");
+    assert!(
+        error
+            .to_string()
+            .contains("persisted boundary session has no terminal evidence"),
+        "{error:#}"
+    );
+    assert!(matches!(legacy.state(), BoundaryState::Collecting));
+
+    let mut repl = shell(&confirmations, &new_events, &root);
+    let restored = restore_repl_startup(&mut repl);
+    assert!(restored.identity().is_none());
+    assert!(restored.notices().is_empty(), "{:?}", restored.notices());
+    assert!(matches!(repl.state(), BoundaryState::Collecting));
 }
 
 #[test]

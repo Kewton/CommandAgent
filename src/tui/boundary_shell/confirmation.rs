@@ -577,8 +577,7 @@ pub(crate) fn inspect_confirmation_root(root: &Path) -> anyhow::Result<Confirmat
             first_damaged: None,
         });
     }
-    let mut damaged_count = 0;
-    let mut first_damaged = None;
+    let mut damaged_paths = Vec::new();
     for entry in std::fs::read_dir(root)
         .with_context(|| format!("read confirmation directory {}", root.display()))?
     {
@@ -587,15 +586,13 @@ pub(crate) fn inspect_confirmation_root(root: &Path) -> anyhow::Result<Confirmat
             continue;
         }
         if load_confirmation_file(&path).is_err() {
-            damaged_count += 1;
-            if first_damaged.is_none() {
-                first_damaged = Some(path);
-            }
+            damaged_paths.push(path);
         }
     }
+    damaged_paths.sort();
     Ok(ConfirmationInspection {
-        damaged_count,
-        first_damaged,
+        damaged_count: damaged_paths.len(),
+        first_damaged: damaged_paths.into_iter().next(),
     })
 }
 
