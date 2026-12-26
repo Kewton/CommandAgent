@@ -279,6 +279,10 @@ stream (including after `UnmeasuredComplete`, even when
 `COMMANDAGENT_EVAL_EVENTS` is set) and the card shows a one-line notice of the
 new path before confirmation. A bare `y` or `n` typed after a run is an ordinary
 request. `/pack` runs still share the finished run's stream as a known limit.
+Rotated/protected runs list only runner-recorded changed paths in their summary
+(`not recorded` when absent), omit run/evidence directories, and reopening a
+finished run with `COMMANDAGENT_EVAL_EVENTS` keeps its existing startup
+`run_start`/summary rewrite while closing the open segment when the session ends.
 
 `/provider` switches only among the five built-in providers `ollama`,
 `lm-studio`, `openai`, `gemini`, and `anthropic`. The generic `openai-compatible` provider,

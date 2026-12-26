@@ -48,7 +48,18 @@ summary overwrites it, and a `/pack` run that fails before its own stop can read
 the previous stop; a route refusal leaves a run directory with only classifier
 events, and cancelling a rotated card with `n` leaves a directory with only
 `bash_sandbox_status` and `route_proposed`; `/runs` lists such directories
-without a result.
+without a result. Later rotated runs (and protected first runs after rotation)
+list in `Changed files` only the paths recorded by the runner's tool/step
+events; edits made by Bash or other unrecorded processes are not captured, and
+when no paths were recorded the list says `not recorded` (a truncated list says
+`at least N`) rather than using workspace-wide git status; plan, evidence and
+run directories are not listed. Single-request REPLs, headless runs and GUI
+delegation keep the git-status list. Reopening a finished run with
+`COMMANDAGENT_EVAL_EVENTS` still appends its return `run_start` and rewrites
+the summary to running at startup (existing behavior kept as a limit); ending
+that session closes the open segment. `/directive` or `/pack` after cancelling
+a second card keeps the protected stream's recorded list and never adds the
+cancelled run directory.
 
 ## `GEMINI_API_KEY is not set`
 

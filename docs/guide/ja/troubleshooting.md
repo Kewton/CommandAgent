@@ -42,7 +42,15 @@ stream は変わりません。同じカードハッシュの 2 回目は、1 �
 `/pack` の run が stop を書く前に失敗すると前の stop を読むことがあります。route が拒否された
 場合は classifier の event だけが入った run ディレクトリが残り、回転したカードを `n` でキャンセル
 した場合も `bash_sandbox_status` と `route_proposed` だけのディレクトリが残ります。`/runs` には
-これらが結果なしで表示されます。
+これらが結果なしで表示されます。回転後の later run（および回転後に保護された first run）の
+`Changed files` は runner の tool/step event が記録したパスだけになり、Bash や記録されない
+外部プロセスによる変更は含まれません。記録がない場合は workspace 全体の git status を使わず
+`not recorded`（日本語では未記録）、切り詰められた一覧は `at least N` 相当として表示し、plan・
+evidence・run ディレクトリは載りません。単発の REPL、headless、GUI delegation は従来どおり
+git status の一覧です。終了済み run のファイルを `COMMANDAGENT_EVAL_EVENTS` で開き直すと、起動時に
+その run の `run_start` が追記され summary が running に書き換わる既存挙動は制限として残ります
+（終了時には open segment を閉じます）。2 枚目のカードをキャンセルした後の `/directive` や
+`/pack` は保護された stream の記録済み一覧を使い、キャンセルした run のディレクトリを加えません。
 
 ## `GEMINI_API_KEY is not set`
 
