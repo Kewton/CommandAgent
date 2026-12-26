@@ -396,7 +396,6 @@ pub(crate) fn test_protect_failure_and_command(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestStreamFailure {
     Panic,
-    PoisonedLock,
 }
 
 #[cfg(test)]
@@ -405,22 +404,10 @@ thread_local! {
 }
 
 #[cfg(test)]
-static TEST_STREAM_POISON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 pub(crate) fn set_test_stream_failure(path: &Path, failure: TestStreamFailure) {
     TEST_STREAM_FAILURE.with(|slot| {
         *slot.borrow_mut() = Some((path.to_path_buf(), failure));
     });
-}
-
-#[cfg(test)]
-pub(crate) fn poison_test_stream_lock() {
-    let _ = std::thread::spawn(|| {
-        let _held = TEST_STREAM_POISON_LOCK.lock().unwrap();
-        panic!("test stream lock poison");
-    })
-    .join();
 }
 
 #[cfg(test)]
@@ -433,14 +420,8 @@ fn maybe_fail_test_stream(path: &Path) {
             None
         }
     });
-    match failure {
-        Some(TestStreamFailure::Panic) => panic!("test stream close panic"),
-        Some(TestStreamFailure::PoisonedLock) => {
-            let _held = TEST_STREAM_POISON_LOCK
-                .lock()
-                .expect("test stream lock was poisoned");
-        }
-        None => {}
+    if matches!(failure, Some(TestStreamFailure::Panic)) {
+        panic!("test stream close panic");
     }
 }
 

@@ -55,6 +55,15 @@ fn server_children() -> &'static Mutex<Vec<RegisteredServerChild>> {
     SERVER_CHILDREN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+#[cfg(test)]
+pub(crate) fn poison_server_child_registry_for_test() {
+    let _ = std::thread::spawn(|| {
+        let _held = server_children().lock().unwrap();
+        panic!("test poison server child registry");
+    })
+    .join();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundedProcessOutcomeKind {
     Exited,
@@ -188,20 +197,24 @@ pub fn register_server_child(
         origin_phase: origin_phase.into(),
         workspace_root: workspace_root.to_path_buf(),
     };
-    let mut children = server_children().lock().expect("server child registry");
+    let mut children = server_children()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     children.retain(|child| child.pid != entry.pid);
     children.push(entry);
 }
 
 pub fn unregister_server_child(pid: u32) {
-    let mut children = server_children().lock().expect("server child registry");
+    let mut children = server_children()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     children.retain(|child| child.pid != pid);
 }
 
 pub fn registered_server_child(pid: u32) -> Option<RegisteredServerChild> {
     server_children()
         .lock()
-        .expect("server child registry")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .find(|child| child.pid == pid)
         .cloned()
@@ -227,7 +240,9 @@ pub fn reap_registered_server_children_for_workspace(
     workspace_root: &Path,
 ) -> usize {
     let children = {
-        let mut guard = server_children().lock().expect("server child registry");
+        let mut guard = server_children()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut remaining = Vec::new();
         let mut matched = Vec::new();
         for child in std::mem::take(&mut *guard) {

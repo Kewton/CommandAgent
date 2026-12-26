@@ -412,7 +412,7 @@ fn reopened_run_is_closed_for_gui_sessions_and_repl_runs_list() {
         let last_event = events_after
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .last()
+            .next_back()
             .expect("reopened run has events");
         assert_eq!(
             last_event["event"], "run_stop",

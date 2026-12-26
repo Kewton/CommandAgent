@@ -1449,18 +1449,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn panic_boundary_survives_poisoned_lock_and_closes_remaining_streams() {
+    fn panic_boundary_recovers_poisoned_registry_and_closes_remaining_streams() {
+        crate::cli_pack::tests::own_process::run(
+            "cli_panic_boundary::tests::panic_boundary_recovers_poisoned_registry_and_closes_remaining_streams",
+            poisoned_registry_scenario,
+        );
+    }
+
+    #[cfg(unix)]
+    fn poisoned_registry_scenario() {
         let fixture = protected_fixture();
         let _scope = crate::tui::repl::run_exit::SessionScope::enter(&fixture.config);
         protect_fixture(&fixture);
-        crate::tui::repl::run_exit::poison_test_stream_lock();
-        crate::tui::repl::run_exit::set_test_stream_failure(
-            &fixture.bad,
-            crate::tui::repl::run_exit::TestStreamFailure::PoisonedLock,
-        );
         let startup_bytes = std::fs::read(&fixture.startup).unwrap();
         let startup_summary = std::fs::read_to_string(&fixture.startup_summary).unwrap();
         let child = spawn_registered_test_child(&fixture.workspace);
+        crate::bounded_process::poison_server_child_registry_for_test();
         request_test_fault();
         let result = catch_with_context(context(&fixture.workspace, &fixture.startup), || {
             inject_test_fault_if_requested();
@@ -1470,43 +1474,72 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct ReadOnlyStderr {
-        saved: i32,
-    }
-
+    const STDERR_CHILD_ENV: &str = "COMMANDAGENT_TEST_ISSUE1607_STDERR_CHILD";
     #[cfg(unix)]
-    impl ReadOnlyStderr {
-        fn enter() -> Self {
-            use std::os::fd::AsRawFd;
-            // SAFETY: fd 2 is the process stderr descriptor; `dup` returns a
-            // new owned descriptor or -1, which the assertion handles.
-            let saved = unsafe { libc::dup(2) };
-            assert!(saved >= 0, "dup stderr failed");
-            let read_only = std::fs::File::open("/dev/null").unwrap();
-            // SAFETY: `read_only` is a live descriptor and fd 2 is the stderr
-            // slot this guard saves and restores on drop.
-            let result = unsafe { libc::dup2(read_only.as_raw_fd(), 2) };
-            assert!(result >= 0, "dup2 stderr failed");
-            Self { saved }
-        }
-    }
-
+    const STDERR_RESULT_ENV: &str = "COMMANDAGENT_TEST_ISSUE1607_STDERR_RESULT";
     #[cfg(unix)]
-    impl Drop for ReadOnlyStderr {
-        fn drop(&mut self) {
-            // SAFETY: `self.saved` is the owned duplicate of fd 2; restoring
-            // it onto fd 2 and closing the duplicate only touches descriptors
-            // this guard owns.
-            unsafe {
-                libc::dup2(self.saved, 2);
-                libc::close(self.saved);
-            }
-        }
-    }
+    const STDERR_TEST_NAME: &str = "cli_panic_boundary::tests::panic_boundary_survives_closed_stderr_and_closes_remaining_streams";
 
     #[cfg(unix)]
     #[test]
     fn panic_boundary_survives_closed_stderr_and_closes_remaining_streams() {
+        if std::env::var_os(STDERR_CHILD_ENV).is_some() {
+            let result_path = std::path::PathBuf::from(
+                std::env::var_os(STDERR_RESULT_ENV).expect("closed-stderr result path"),
+            );
+            let probe = std::panic::catch_unwind(|| {
+                eprintln!("issue1607 closed stderr probe");
+            });
+            assert!(
+                probe.is_err(),
+                "eprintln! must panic when stderr has no reader"
+            );
+            run_closed_stderr_boundary_scenario();
+            std::fs::write(result_path, "ok").unwrap();
+            return;
+        }
+        use std::os::fd::FromRawFd;
+        let mut fds = [0_i32; 2];
+        // SAFETY: `fds` is a valid two-element array for `pipe`; success fills
+        // both owned descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fds[0]` is the pipe read end, closed before the child starts
+        // so every write to the inherited write end fails with EPIPE.
+        unsafe {
+            libc::close(fds[0]);
+        }
+        // SAFETY: `fds[1]` is the owned pipe write end moved into `OwnedFd`.
+        let stderr = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let result_path = scratch.join(format!("issue1607-stderr-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&result_path);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", STDERR_TEST_NAME, "--nocapture"])
+            .env(STDERR_CHILD_ENV, "1")
+            .env(STDERR_RESULT_ENV, &result_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::from(stderr));
+        let output = command.output().unwrap();
+        let recorded = std::fs::read_to_string(&result_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&result_path);
+        assert!(
+            output.status.success(),
+            "closed-stderr child failed: {output:?}\nstdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            recorded,
+            "ok",
+            "closed-stderr child did not record success: stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_closed_stderr_boundary_scenario() {
         let fixture = protected_fixture();
         let _scope = crate::tui::repl::run_exit::SessionScope::enter(&fixture.config);
         protect_fixture(&fixture);
@@ -1517,13 +1550,10 @@ mod tests {
         let startup_summary = std::fs::read_to_string(&fixture.startup_summary).unwrap();
         let child = spawn_registered_test_child(&fixture.workspace);
         request_test_fault();
-        let result = {
-            let _stderr = ReadOnlyStderr::enter();
-            catch_with_context(context(&fixture.workspace, &fixture.startup), || {
-                inject_test_fault_if_requested();
-                Ok(())
-            })
-        };
+        let result = catch_with_context(context(&fixture.workspace, &fixture.startup), || {
+            inject_test_fault_if_requested();
+            Ok(())
+        });
         assert_protected_finalization(&fixture, &startup_bytes, &startup_summary, result, child);
     }
 
