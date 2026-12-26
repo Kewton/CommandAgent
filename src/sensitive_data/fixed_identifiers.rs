@@ -1030,6 +1030,7 @@ pub const FIXED_LABELS: &[&str] = &[
     "completion_contract_path_merge_enabled",
     "completion_contract_verification_enabled",
     "elevated_model",
+    "approval_required",
     "external_contract_checked",
     "external_contract_ok",
     "human_directive",

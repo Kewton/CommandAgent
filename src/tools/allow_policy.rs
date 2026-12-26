@@ -17,6 +17,85 @@ pub enum AllowTarget {
     BashVerify,
 }
 
+/// The tool permission policy the GUI delegates to its CLI child with and the
+/// REPL grants for one confirmed Gate 1 card run. Both surfaces read this one
+/// definition so the granted scope cannot drift from the GUI's `--allow`.
+pub const CONFIRMED_RUN_POLICY: &str = "read,write,bash:verify";
+
+/// The targets named by [`CONFIRMED_RUN_POLICY`], parsed through the same
+/// `AllowTarget` vocabulary the CLI `--allow` flag uses.
+pub fn confirmed_run_targets() -> BTreeSet<AllowTarget> {
+    CONFIRMED_RUN_POLICY
+        .split(',')
+        .map(|raw| {
+            AllowTarget::from_str(raw.trim(), true)
+                .expect("CONFIRMED_RUN_POLICY names a valid AllowTarget")
+        })
+        .collect()
+}
+
+/// The effective permission scope of one confirmed run under the active startup
+/// policy. A confirmation grants the GUI scope, but a narrower explicit
+/// `--allow` is never widened and `--yes` stays everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmedScope {
+    All,
+    Targets(BTreeSet<AllowTarget>),
+}
+
+impl ConfirmedScope {
+    pub fn targets(&self) -> Option<&BTreeSet<AllowTarget>> {
+        match self {
+            Self::All => None,
+            Self::Targets(targets) => Some(targets),
+        }
+    }
+
+    pub fn allows(&self, target: AllowTarget) -> bool {
+        match self {
+            Self::All => true,
+            Self::Targets(targets) => targets.contains(&target),
+        }
+    }
+
+    /// Whether confirming the card already covers the full GUI confirmation
+    /// scope, so a narrow `--allow` has nothing to widen.
+    pub fn covers_confirmed_scope(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Targets(targets) => *targets == confirmed_run_targets(),
+        }
+    }
+}
+
+/// The one definition of the scope a confirmed run may exercise under the
+/// active startup policy. The grant installer and every confirmation card read
+/// this function instead of re-deriving the scope.
+pub fn effective_confirmed_scope() -> ConfirmedScope {
+    ACTIVE_POLICY.with(|active| match &*active.borrow() {
+        ActivePolicy::All => ConfirmedScope::All,
+        ActivePolicy::Explicit(allowed) => {
+            let confirmed = confirmed_run_targets();
+            ConfirmedScope::Targets(allowed.intersection(&confirmed).copied().collect())
+        }
+        ActivePolicy::LegacyApproval => ConfirmedScope::Targets(confirmed_run_targets()),
+    })
+}
+
+/// Install the confirmed run's scope for the current thread as a guard that
+/// restores the previous policy on drop, including on panic.
+pub(crate) fn install_confirmed_scope() -> ScopedPolicy {
+    let next = match effective_confirmed_scope() {
+        ConfirmedScope::All => ActivePolicy::All,
+        ConfirmedScope::Targets(targets) => ActivePolicy::Explicit(targets),
+    };
+    let previous = ACTIVE_POLICY.with(|active| std::mem::replace(&mut *active.borrow_mut(), next));
+    ScopedPolicy {
+        previous,
+        _not_send: PhantomData,
+    }
+}
+
 impl AllowTarget {
     pub const fn as_str(self) -> &'static str {
         match self {

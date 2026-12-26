@@ -4,6 +4,7 @@
 //! locale-independent; only the reader-facing card text is selected here.
 
 use crate::planner::pack::catalog::PackSource;
+use crate::tools::allow_policy::{AllowTarget, ConfirmedScope};
 
 use super::generic_route;
 
@@ -367,6 +368,55 @@ impl GateOneLocale {
                 "実行前にこの ID と完全一致する内容を確認してください。CLI では /confirm {card_hash} を使用します。"
             ),
         }
+    }
+
+    /// The granted scope of one confirmed run, from the shared effective-scope
+    /// function, as a short phrase cards can embed.
+    pub fn granted_scope_summary(self, scope: &ConfirmedScope) -> String {
+        match scope {
+            ConfirmedScope::All => match self {
+                Self::En => "all tools (--yes)".to_string(),
+                Self::Ja => "すべてのツール（--yes）".to_string(),
+            },
+            ConfirmedScope::Targets(targets) => {
+                if targets.is_empty() {
+                    return match self {
+                        Self::En => "no tools; other commands are refused".to_string(),
+                        Self::Ja => "なし。その他のコマンドは拒否されます".to_string(),
+                    };
+                }
+                let names = [
+                    AllowTarget::Read,
+                    AllowTarget::Write,
+                    AllowTarget::BashVerify,
+                ]
+                .into_iter()
+                .filter(|target| targets.contains(target))
+                .map(|target| match target {
+                    AllowTarget::Read => "read".to_string(),
+                    AllowTarget::Write => "write".to_string(),
+                    AllowTarget::BashVerify => match self {
+                        Self::En => "verification commands (bash:verify)".to_string(),
+                        Self::Ja => "検証コマンド（bash:verify）".to_string(),
+                    },
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+                match self {
+                    Self::En => format!("{names}; other commands are refused"),
+                    Self::Ja => format!("{names}。その他のコマンドは拒否されます"),
+                }
+            }
+        }
+    }
+
+    /// The one-line granted-scope statement for a confirmation card.
+    pub fn granted_scope_line(self, scope: &ConfirmedScope) -> String {
+        let heading = match self {
+            Self::En => "- Granted scope (this confirmed run only): ",
+            Self::Ja => "- 許可される範囲（この確認済み実行のみ）: ",
+        };
+        format!("{heading}{}", self.granted_scope_summary(scope))
     }
 
     pub fn passed_runs_line(self, denominator: u16, full: u16, rate: &str) -> String {

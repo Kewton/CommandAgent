@@ -251,11 +251,23 @@ execution before the remaining session configuration, `/last` repeats the most
 recent result, and `/clear` clears the terminal screen.
 
 `/confirm` always accepts the full hash printed on the latest pending Gate 1
-card. By default it also accepts a matching canonical `sha256:` prefix with at
-least eight hexadecimal digits, such as `/confirm sha256:77cd5e23`. Set
+card; at an interactive prompt the summary card's `[y]` key (`y`) confirms the
+same pending card, while `n` or `/cancel` discards it. By default `/confirm`
+also accepts a matching canonical `sha256:` prefix with at least eight
+hexadecimal digits, such as `/confirm sha256:77cd5e23`. Set
 `COMMANDAGENT_STRICT_CONFIRM=1` before starting CommandAgent to require the
 full hash. Prefixes are expanded to the frozen full hash before confirmation is
-persisted.
+persisted. Confirming a Gate 1 card grants the same tool scope as the GUI
+(`read,write,bash:verify`, intersected with a narrower `--allow`) for that
+confirmed run only. Automatic recovery attempts counted on the card run within
+that same confirmation and the same scope; another run and `/directive`
+continuation follow their own confirmation. Other commands are still refused; `--yes`
+allows everything, and headless runs without `--yes` or `--allow` keep the
+refusal. Only the permission scope matches the GUI: the GUI requires the OS
+sandbox, while the REPL's default `--sandbox auto` continues with lexical
+checks only when no sandbox backend is available. Verification commands run
+code in this workspace. When a tool is refused outside the granted scope, the
+next action is `approval_required` instead of `elevated_model`.
 
 `/provider` switches only among the five built-in providers `ollama`,
 `lm-studio`, `openai`, `gemini`, and `anthropic`. The generic `openai-compatible` provider,
@@ -341,7 +353,9 @@ instead of asking you to pull the tag you never chose. See
   overrides hint at `--no-preset`.
 - `--allow` accepts `read`, `write`, and `bash:verify` as repeated or
   comma-separated values. Once supplied, omitted tool classes are blocked;
-  `--yes` is the backward-compatible all-tools alias.
+  `--yes` is the backward-compatible all-tools alias. A confirmed REPL Gate 1
+  card grants `read,write,bash:verify` for that run only and intersects with
+  (never widens) an explicit `--allow`.
 - Clap rejects some combinations while parsing: `--workflow` conflicts with
   `--intent`; `--origin` requires `--workflow`; the `--doctor`/`--extensions`/
   `--runs`/`--operator-check` JSON group and the pack direct-action group accept only one member
