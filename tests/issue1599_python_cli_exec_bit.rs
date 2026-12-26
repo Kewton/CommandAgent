@@ -23,7 +23,7 @@ use commandagent::providers::{AssistantReply, ChatClient};
 use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
 use commandagent::tui::NOOP_UI;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const GOAL: &str =
     "Create a small Python CLI that reads stdin and prints output that changes with the input.";
@@ -250,14 +250,33 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: `geteuid` takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(unix)]
+fn parse_mode(mode: &str) -> u32 {
+    u32::from_str_radix(mode.trim_start_matches("0o"), 8).unwrap()
+}
+
+fn read_events(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
 fn run_intermediate_scenario(
     entrypoint_content: &'static str,
     intermediate_error_after: Option<usize>,
-) -> (tempfile::TempDir, anyhow::Result<String>, PathBuf) {
+) -> (tempfile::TempDir, anyhow::Result<String>, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let events_path = root.join(".commandagent/runs/issue1599/events.jsonl");
-    let cfg = config(root.clone(), events_path);
+    let cfg = config(root.clone(), events_path.clone());
     let mut planner = ScriptedClient::new(
         vec![
             AssistantReply::text(PHASE_PLAN_PYPROJECT_ONLY),
@@ -285,12 +304,12 @@ fn run_intermediate_scenario(
     let plan = two_phase_plan();
     let result = run_ultra_plan_with_ui(&mut planner, &mut execution, &plan, &cfg, &NOOP_UI);
     let entrypoint = root.join("src/app/main.py");
-    (dir, result, entrypoint)
+    (dir, result, entrypoint, events_path)
 }
 
 #[test]
 fn issue1599_intermediate_model_repair_created_entrypoint_without_exec_bit_passes() {
-    let (_dir, result, entrypoint) = run_intermediate_scenario(VALID_CLI, None);
+    let (_dir, result, entrypoint, _events_path) = run_intermediate_scenario(VALID_CLI, None);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(result.unwrap(), "ultra-plan-run complete: 2 phases");
     assert_eq!(std::fs::read(&entrypoint).unwrap(), VALID_CLI.as_bytes());
@@ -298,8 +317,12 @@ fn issue1599_intermediate_model_repair_created_entrypoint_without_exec_bit_passe
     assert_ne!(mode_of(&entrypoint) & 0o111, 0);
 }
 
-#[test]
-fn issue1599_final_acceptance_model_repair_created_entrypoint_without_exec_bit_passes() {
+fn run_final_acceptance_scenario() -> (
+    tempfile::TempDir,
+    PathBuf,
+    anyhow::Result<String>,
+    Vec<Value>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let events_path = root.join(".commandagent/runs/issue1599-final/events.jsonl");
@@ -330,11 +353,13 @@ fn issue1599_final_acceptance_model_repair_created_entrypoint_without_exec_bit_p
     execution.final_fallback = tool_reply(vec![write_call("src/app/main.py", VALID_CLI)]);
     let plan = two_phase_plan();
     let result = run_ultra_plan_with_ui(&mut planner, &mut execution, &plan, &cfg, &NOOP_UI);
-    let events = std::fs::read_to_string(&events_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .collect::<Vec<_>>();
+    let events = read_events(&events_path);
+    (dir, root, result, events)
+}
+
+#[test]
+fn issue1599_final_acceptance_model_repair_created_entrypoint_without_exec_bit_passes() {
+    let (_dir, root, result, events) = run_final_acceptance_scenario();
     assert!(
         events
             .iter()
@@ -344,7 +369,7 @@ fn issue1599_final_acceptance_model_repair_created_entrypoint_without_exec_bit_p
     assert!(
         events.iter().any(|event| {
             event["event"] == "ultra_phase_profile_check"
-                && event["ok"] == false
+                && event["ok"] == json!(false)
                 && event["reason"]
                     .as_str()
                     .is_some_and(|reason| reason.contains("entrypoint missing"))
@@ -357,6 +382,24 @@ fn issue1599_final_acceptance_model_repair_created_entrypoint_without_exec_bit_p
     assert_eq!(std::fs::read(&entrypoint).unwrap(), VALID_CLI.as_bytes());
     #[cfg(unix)]
     assert_ne!(mode_of(&entrypoint) & 0o111, 0);
+    let final_events = events
+        .iter()
+        .filter(|event| {
+            event["event"] == "profile_invariant_repair"
+                && event["final_phase"] == json!(true)
+                && event["changed"] == json!(true)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(final_events.len(), 1, "{final_events:#?}");
+    let event = final_events[0];
+    assert_eq!(event["phase_id"], "verify");
+    assert_eq!(event["phase_index"], 2);
+    assert_eq!(event["total_phases"], 2);
+    assert_eq!(event["final_phase"], json!(true));
+    assert_eq!(event["method"], "deterministic");
+    assert_eq!(event["changed"], json!(true));
+    assert_eq!(event["ok"], json!(true));
+    assert_eq!(event["bounded_repair"], json!(false));
 }
 
 #[test]
@@ -383,7 +426,7 @@ fn issue1599_missing_entrypoint_is_not_repaired_and_still_fails() {
 #[cfg(unix)]
 #[test]
 fn issue1599_unreadable_entrypoint_is_not_repaired_and_still_fails() {
-    if unsafe { libc::geteuid() } == 0 {
+    if running_as_root() {
         eprintln!("skipping issue1599 unreadable-entrypoint test: running as root");
         return;
     }
@@ -417,11 +460,12 @@ fn issue1599_symlinked_entrypoint_is_not_repaired_and_still_fails() {
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("pyproject.toml"), PYPROJECT).unwrap();
     let entrypoint = root.join("src/app/main.py");
     std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
-    let target = dir.path().join("outside-main.py");
+    let target = outside.path().join("outside-main.py");
     std::fs::write(&target, VALID_CLI).unwrap();
     set_mode(&target, 0o644);
     symlink(&target, &entrypoint).unwrap();
@@ -434,6 +478,45 @@ fn issue1599_symlinked_entrypoint_is_not_repaired_and_still_fails() {
     );
     assert!(!PythonCliProfile.post_step_repair(root, GOAL).unwrap());
     assert_eq!(mode_of(&target) & 0o777, 0o644);
+    assert!(
+        !PythonCliProfile
+            .verify_invariant(root, GOAL, &ProfileSnapshot::None)
+            .is_pass()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn issue1599_symlinked_parent_directory_is_not_repaired_and_still_fails() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("pyproject.toml"), PYPROJECT).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let target_dir = outside.path().join("pkg");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let target = target_dir.join("main.py");
+    std::fs::write(&target, VALID_CLI).unwrap();
+    set_mode(&target, 0o644);
+    let app_dir = root.join("src/app");
+    symlink(&target_dir, &app_dir).unwrap();
+    let report = PythonCliProfile.verify_final(root, GOAL);
+    assert!(!report.is_pass());
+    assert!(
+        !PythonCliProfile
+            .deterministic_repair(root, GOAL, &report)
+            .unwrap()
+    );
+    assert!(!PythonCliProfile.post_step_repair(root, GOAL).unwrap());
+    assert_eq!(mode_of(&target) & 0o777, 0o644);
+    assert!(
+        std::fs::symlink_metadata(&app_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert!(
         !PythonCliProfile
             .verify_invariant(root, GOAL, &ProfileSnapshot::None)
@@ -508,7 +591,7 @@ fn issue1599_broken_syntax_is_not_repaired_by_deterministic_repair() {
 
 #[test]
 fn issue1599_broken_syntax_fails_the_intermediate_phase() {
-    let (_dir, result, entrypoint) = run_intermediate_scenario(BROKEN_CLI, None);
+    let (_dir, result, entrypoint, _events_path) = run_intermediate_scenario(BROKEN_CLI, None);
     let error = result
         .expect_err("broken syntax must not pass the phase")
         .to_string();
@@ -523,9 +606,32 @@ fn issue1599_broken_syntax_fails_the_intermediate_phase() {
 
 #[test]
 fn issue1599_intermediate_model_repair_ending_in_error_still_sets_the_bit() {
-    let (_dir, result, _entrypoint) = run_intermediate_scenario(VALID_CLI, Some(1));
+    let (_dir, result, entrypoint, events_path) = run_intermediate_scenario(VALID_CLI, Some(1));
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(result.unwrap(), "ultra-plan-run complete: 2 phases");
+    let events = read_events(&events_path);
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "profile_invariant_repair"
+                && event["final_phase"] == json!(false)
+                && event["method"] == "model"
+                && event["ok"] == json!(false)
+        }),
+        "model repair Err event missing: {events:#?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "profile_invariant_repair"
+                && event["final_phase"] == json!(false)
+                && event["method"] == "deterministic"
+                && event["changed"] == json!(true)
+                && event["ok"] == json!(true)
+        }),
+        "post-error deterministic repair event missing: {events:#?}"
+    );
+    assert_eq!(std::fs::read(&entrypoint).unwrap(), VALID_CLI.as_bytes());
+    #[cfg(unix)]
+    assert_ne!(mode_of(&entrypoint) & 0o111, 0);
 }
 
 fn extension_root(corpus_app: &str) -> PathBuf {
@@ -572,13 +678,14 @@ fn issue1599_multiple_entrypoints_follow_the_same_conditions() {
     }
 
     let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("pyproject.toml"), PYPROJECT).unwrap();
     let alpha = root.join("src/alpha/main.py");
     std::fs::create_dir_all(alpha.parent().unwrap()).unwrap();
     std::fs::write(&alpha, VALID_CLI).unwrap();
     set_mode(&alpha, 0o644);
-    let target = root.join("outside-main.py");
+    let target = outside.path().join("outside-main.py");
     std::fs::write(&target, VALID_CLI).unwrap();
     set_mode(&target, 0o644);
     let beta = root.join("src/beta/main.py");
@@ -659,6 +766,135 @@ fn issue1599_nextjs_profile_does_not_request_a_second_deterministic_pass() {
     let base = descriptor_for_name("nextjs").unwrap();
     let profile = ManifestDrivenProfile::overlay("acme-nextjs", base, overlay);
     assert!(!profile.deterministic_repair_preserves_content());
+}
+
+fn assert_event_order(expected: &Value, final_phase: bool) {
+    let events = if final_phase {
+        let (_dir, _root, result, events) = run_final_acceptance_scenario();
+        assert!(result.is_ok(), "{result:?}");
+        events
+    } else {
+        let (_dir, result, _entrypoint, events_path) = run_intermediate_scenario(VALID_CLI, None);
+        assert!(result.is_ok(), "{result:?}");
+        read_events(&events_path)
+    };
+    let observed = events
+        .iter()
+        .filter(|event| {
+            event["event"] == "profile_invariant_repair"
+                && event["final_phase"] == json!(final_phase)
+        })
+        .collect::<Vec<_>>();
+    let expected = expected.as_array().unwrap();
+    assert_eq!(observed.len(), expected.len(), "{observed:#?}");
+    for (event, expected) in observed.iter().zip(expected) {
+        assert_eq!(event["method"], expected["method"]);
+        assert_eq!(event["changed"], expected["changed"]);
+        assert_eq!(event["ok"], expected["ok"]);
+        if let Some(final_expected) = expected.get("final_phase") {
+            assert_eq!(event["final_phase"], *final_expected);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue1599_corpus_cases_run() {
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/apps/issue1599-python-cli-exec-bit");
+    let raw = std::fs::read_to_string(corpus_dir.join("fixtures/cases.json")).unwrap();
+    let corpus: Value = serde_json::from_str(&raw).unwrap();
+    for case in corpus["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let state = case["state"].as_str().unwrap();
+        if state == "unreadable" && running_as_root() {
+            eprintln!("skipping issue1599 corpus unreadable case {id}: running as root");
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("pyproject.toml"), PYPROJECT).unwrap();
+        let entrypoint = root.join("src/app/main.py");
+        let content = match case["content"].as_str() {
+            Some("valid") => VALID_CLI,
+            Some("broken") => BROKEN_CLI,
+            _ => "",
+        };
+        let mode = case["mode"].as_str().map(parse_mode).unwrap_or(0o644);
+        let mut target = None;
+        match state {
+            "normal_file" | "unreadable" => {
+                std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+                std::fs::write(&entrypoint, content).unwrap();
+                set_mode(&entrypoint, mode);
+            }
+            "missing" => {}
+            "directory" => {
+                std::fs::create_dir_all(&entrypoint).unwrap();
+            }
+            "symlink_outside" => {
+                use std::os::unix::fs::symlink;
+                std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+                let target_path = outside.path().join("outside-main.py");
+                std::fs::write(&target_path, content).unwrap();
+                set_mode(&target_path, mode);
+                symlink(&target_path, &entrypoint).unwrap();
+                target = Some(target_path);
+            }
+            "symlink_parent" => {
+                use std::os::unix::fs::symlink;
+                std::fs::create_dir_all(root.join("src")).unwrap();
+                let target_dir = outside.path().join("pkg");
+                std::fs::create_dir_all(&target_dir).unwrap();
+                let target_path = target_dir.join("main.py");
+                std::fs::write(&target_path, content).unwrap();
+                set_mode(&target_path, mode);
+                symlink(&target_dir, root.join("src/app")).unwrap();
+                target = Some(target_path);
+            }
+            other => panic!("{id}: unknown state {other}"),
+        }
+        let report = PythonCliProfile.verify_final(root, GOAL);
+        let changed = PythonCliProfile
+            .deterministic_repair(root, GOAL, &report)
+            .unwrap();
+        assert_eq!(
+            changed,
+            case["expect_deterministic_changed"].as_bool().unwrap(),
+            "{id}: deterministic changed"
+        );
+        let bit_set = entrypoint.is_file() && mode_of(&entrypoint) & 0o111 != 0;
+        assert_eq!(
+            bit_set,
+            case["expect_bit_set"].as_bool().unwrap(),
+            "{id}: bit set"
+        );
+        assert_eq!(
+            PythonCliProfile
+                .verify_invariant(root, GOAL, &ProfileSnapshot::None)
+                .is_pass(),
+            case["expect_invariant_pass"].as_bool().unwrap(),
+            "{id}: invariant pass"
+        );
+        if let Some(expected_target_mode) = case["expect_target_mode"].as_str() {
+            let target = target.as_ref().expect("target path");
+            assert_eq!(
+                mode_of(target) & 0o777,
+                parse_mode(expected_target_mode),
+                "{id}: target mode"
+            );
+        }
+        if case["expect_content_preserved"].as_bool() == Some(true) {
+            assert_eq!(
+                std::fs::read(&entrypoint).unwrap(),
+                content.as_bytes(),
+                "{id}: content preserved"
+            );
+        }
+    }
+    assert_event_order(&corpus["event_order"]["intermediate"], false);
+    assert_event_order(&corpus["event_order"]["final_acceptance"], true);
 }
 
 #[cfg(unix)]

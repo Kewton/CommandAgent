@@ -77,6 +77,9 @@ use crate::planner::recovery_contract_authority::handoff_commands;
 use crate::planner::ultra_plan::follow_up_continuation;
 #[path = "phase/compile_snapshot.rs"]
 mod compile_snapshot;
+#[path = "phase/content_free_repair.rs"]
+mod content_free_repair;
+use content_free_repair::final_repair_step;
 #[path = "phase/effects.rs"]
 mod effects;
 #[path = "phase/flow.rs"]
@@ -91,8 +94,6 @@ mod model_verifier_edit;
 mod plan_step_events;
 #[path = "phase/recovery_fix.rs"]
 pub(super) mod recovery_fix;
-#[path = "phase/content_free_repair.rs"]
-mod repair_pass;
 #[path = "phase/repair_session_policy.rs"]
 pub(super) mod repair_session_policy;
 #[path = "phase/state.rs"]
@@ -2576,7 +2577,7 @@ pub(super) fn repair_intermediate_profile_invariant(
     setup_authority_state: &mut UltraRunSetupAuthorityState,
 ) -> anyhow::Result<VerificationReport> {
     let runtime = resolve_profile_runtime(&plan.profile);
-    let (mut retry, deterministic_error) = repair_pass::first_pass(
+    let (mut retry, deterministic_error) = content_free_repair::first_pass(
         config,
         runtime,
         plan,
@@ -2720,7 +2721,7 @@ pub(super) fn repair_intermediate_profile_invariant(
             crate::minimal_loop::loop_run::continue_unless_run_cap_stop(err)?;
         }
     }
-    if let Some(report) = repair_pass::after_model(
+    if let Some(report) = content_free_repair::after_model(
         config,
         runtime,
         plan,

@@ -881,7 +881,7 @@ pub fn run_ultra_plan_with_ui(
                     }
                 };
                 clear_final_acceptance_browser_probe_evidence(config);
-                super::repair_pass::final_repair_step(plan, config, &acceptance_report)?;
+                super::final_repair_step(plan, config, &acceptance_report);
                 let (regenerated_report, regenerated_deterministic_remedies) =
                     ultra_final_acceptance_report_with_deterministic_remedies(
                         plan,
@@ -1295,7 +1295,7 @@ pub fn run_ultra_plan_with_ui(
                             &mut ultra_context.truncated,
                         );
                         clear_final_acceptance_browser_probe_evidence(config);
-                        super::repair_pass::final_repair_step(plan, config, &acceptance_report)?;
+                        super::final_repair_step(plan, config, &acceptance_report);
                         (acceptance_report, deterministic_remedies_applied) =
                             ultra_final_acceptance_report_with_deterministic_remedies(
                                 plan,
@@ -1375,7 +1375,7 @@ pub fn run_ultra_plan_with_ui(
             }
             evidence_no_source_change_count = 0;
             clear_final_acceptance_browser_probe_evidence(config);
-            super::repair_pass::final_repair_step(plan, config, &acceptance_report)?;
+            super::final_repair_step(plan, config, &acceptance_report);
             (acceptance_report, deterministic_remedies_applied) =
                 ultra_final_acceptance_report_with_deterministic_remedies(
                     plan,
