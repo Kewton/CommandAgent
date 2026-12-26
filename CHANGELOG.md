@@ -19,7 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - python-cli: a working program that needs one input file and has no usable `--help` is no longer judged failed. It ends `partial`, as not checked, when two sample runs exit 0 with different, non-empty output. Such a run can now exit 0 where it exited 1 before, so gate on `assurance`, not only on the exit code. An unchecked result never becomes `full`. (#1587)
 - CI: the step that looks for key-shaped values in changed files had checked no file and still passed. It now reads every changed file, and fails when the file list cannot be computed or a finding is not on the reviewed list of test values. (#1580)
-- Tests: time limits in the stage wall-clock tests and waits in the GUI smokes no longer fail by chance on a busy machine. The session-index smoke records what is needed to find the cause of a remaining rare timeout. (#1536, #1589, #1537, part)
+- Tests: time limits in the stage wall-clock tests and waits in the GUI smokes are now much less likely to fail by chance on a busy machine. The session-index smoke records what is needed to find the cause of a remaining rare timeout. (#1536, #1589, #1537, part)
 
 ### Known issues
 
