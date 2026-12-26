@@ -8,7 +8,7 @@
 //! to one CLI invocation so parallel tests cannot observe each other.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -52,14 +52,15 @@ enum Action {
 }
 
 #[derive(Clone)]
-struct ProtectedRun {
+struct RunRecord {
     config: Config,
     command: String,
     failure: Option<String>,
 }
 
 struct SessionExit {
-    protected: BTreeMap<PathBuf, ProtectedRun>,
+    protected: BTreeSet<PathBuf>,
+    runs: BTreeMap<PathBuf, RunRecord>,
     current: Option<PathBuf>,
     normal_end: Option<NormalEnd>,
 }
@@ -75,7 +76,8 @@ pub(crate) struct SessionScope {
 impl SessionScope {
     pub(crate) fn enter(config: &Config) -> Self {
         let next = SessionExit {
-            protected: BTreeMap::new(),
+            protected: BTreeSet::new(),
+            runs: BTreeMap::new(),
             current: config.eval_events_path.clone(),
             normal_end: None,
         };
@@ -93,7 +95,11 @@ impl Drop for SessionScope {
 }
 
 fn with_session<R>(operation: impl FnOnce(&mut SessionExit) -> R) -> Option<R> {
-    SESSION.with(|slot| slot.borrow_mut().as_mut().map(operation))
+    SESSION.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().map(operation))
+    })
 }
 
 fn config_for_path(config: &Config, path: &Path) -> Config {
@@ -110,19 +116,21 @@ pub(crate) fn protect_rotation(
 ) {
     with_session(|session| {
         if let Some(old_path) = old_path {
+            session.protected.insert(old_path.to_path_buf());
             session
-                .protected
+                .runs
                 .entry(old_path.to_path_buf())
-                .or_insert_with(|| ProtectedRun {
+                .or_insert_with(|| RunRecord {
                     config: config_for_path(old_config, old_path),
                     command: "/ultra-plan-run".to_string(),
                     failure: None,
                 });
         }
+        session.protected.insert(new_path.to_path_buf());
         session
-            .protected
+            .runs
             .entry(new_path.to_path_buf())
-            .or_insert_with(|| ProtectedRun {
+            .or_insert_with(|| RunRecord {
                 config: config_for_path(new_config, new_path),
                 command: "/ultra-plan-run".to_string(),
                 failure: None,
@@ -131,16 +139,14 @@ pub(crate) fn protect_rotation(
     });
 }
 
-pub(crate) fn update_current(path: Option<&Path>, config: &Config) {
+pub(crate) fn update_current(path: Option<&Path>) {
     with_session(|session| {
         session.current = path.map(Path::to_path_buf);
-        if let Some(path) = path
-            && let Some(entry) = session.protected.get_mut(path)
-            && entry.config.eval_events_path.as_deref() != Some(path)
-        {
-            entry.config = config_for_path(config, path);
-        }
     });
+}
+
+pub(crate) fn current_events_path() -> Option<PathBuf> {
+    with_session(|session| session.current.clone()).flatten()
 }
 
 pub(crate) fn record_dispatch_start(path: Option<&Path>, config: &Config, command: &str) {
@@ -148,11 +154,17 @@ pub(crate) fn record_dispatch_start(path: Option<&Path>, config: &Config, comman
         return;
     };
     with_session(|session| {
-        if let Some(entry) = session.protected.get_mut(path) {
-            entry.config = config_for_path(config, path);
-            entry.command = command.to_string();
-            entry.failure = None;
-        }
+        let record = session
+            .runs
+            .entry(path.to_path_buf())
+            .or_insert_with(|| RunRecord {
+                config: config_for_path(config, path),
+                command: String::new(),
+                failure: None,
+            });
+        record.config = config_for_path(config, path);
+        record.command = command.to_string();
+        record.failure = None;
     });
 }
 
@@ -162,8 +174,8 @@ pub(crate) fn record_dispatch_result(path: Option<&Path>, result: &anyhow::Resul
     };
     let failure = result.as_ref().err().map(ToString::to_string);
     with_session(|session| {
-        if let Some(entry) = session.protected.get_mut(path) {
-            entry.failure = failure;
+        if let Some(record) = session.runs.get_mut(path) {
+            record.failure = failure;
         }
     });
 }
@@ -187,21 +199,31 @@ pub(crate) fn is_protected_path(path: Option<&Path>) -> bool {
         return false;
     };
     SESSION.with(|slot| {
-        slot.borrow().as_ref().is_some_and(|session| {
-            session.protected.contains_key(path)
-                || path
-                    .canonicalize()
-                    .ok()
-                    .is_some_and(|canonical| session.protected.contains_key(&canonical))
-        })
+        slot.try_borrow()
+            .ok()
+            .and_then(|borrowed| {
+                borrowed.as_ref().map(|session| {
+                    session.protected.contains(path)
+                        || path
+                            .canonicalize()
+                            .ok()
+                            .is_some_and(|canonical| session.protected.contains(&canonical))
+                })
+            })
+            .unwrap_or(false)
     })
 }
 
 pub(crate) fn has_protected_paths() -> bool {
     SESSION.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|session| !session.protected.is_empty())
+        slot.try_borrow()
+            .ok()
+            .and_then(|borrowed| {
+                borrowed
+                    .as_ref()
+                    .map(|session| !session.protected.is_empty())
+            })
+            .unwrap_or(false)
     })
 }
 
@@ -214,44 +236,75 @@ pub(crate) fn reap_events_path(path: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub(crate) fn finish_process(end: EndKind) {
-    let entries: Vec<(PathBuf, ProtectedRun)> = with_session(|session| {
+    let entries: Vec<(PathBuf, RunRecord)> = with_session(|session| {
         session
             .protected
             .iter()
-            .map(|(path, run)| (path.clone(), run.clone()))
+            .filter_map(|path| {
+                session
+                    .runs
+                    .get(path)
+                    .map(|run| (path.clone(), run.clone()))
+            })
             .collect()
     })
     .unwrap_or_default();
     if entries.is_empty() {
         return;
     }
+    if let Some(workspace_root) = entries
+        .first()
+        .map(|(_, run)| run.config.workspace_root.clone())
+    {
+        // Reap registered server children once for the workspace, never per
+        // stream; a poisoned registry or a closed stderr must not stop the
+        // stream closing below.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::bounded_process::reap_registered_server_children_for_workspace(
+                None,
+                "run_stop",
+                &workspace_root,
+            );
+        }));
+    }
     for (path, run) in entries {
-        crate::bounded_process::reap_registered_server_children_for_workspace(
-            None,
-            "run_stop",
-            &run.config.workspace_root,
-        );
-        let events = crate::eval_events::event_reader::read_lenient(&path);
-        let segment = last_segment(&events);
-        let action = action_for(segment, &end, run.failure.as_deref());
-        match action {
-            Action::Nothing => {}
-            Action::RunStop => {
-                let config = config_for_path(&run.config, &path);
-                crate::write_run_stop_record(&config, &Ok(()), None);
-            }
-            Action::TuiStop { status, reason } => {
-                let config = config_for_path(&run.config, &path);
-                let result: anyhow::Result<String> = Err(anyhow::anyhow!(reason));
-                let _ = crate::tui::slash::emit_tui_command_stop_with_status(
-                    &config,
-                    &run.command,
-                    &result,
-                    status,
-                    "process_exited",
-                    "not_applicable",
-                );
-            }
+        let end = end.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish_stream(&path, &run, &end);
+        }));
+        if result.is_err() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "warning: failed to close a protected run stream"
+            );
+        }
+    }
+}
+
+fn finish_stream(path: &Path, run: &RunRecord, end: &EndKind) {
+    #[cfg(test)]
+    maybe_fail_test_stream(path);
+    let events = crate::eval_events::event_reader::read_lenient(path);
+    let segment = last_segment(&events);
+    let action = action_for(segment, end, run.failure.as_deref());
+    match action {
+        Action::Nothing => {}
+        Action::RunStop => {
+            let config = config_for_path(&run.config, path);
+            crate::write_run_stop_record_without_reap(&config, &Ok(()));
+        }
+        Action::TuiStop { status, reason } => {
+            let config = config_for_path(&run.config, path);
+            let result: anyhow::Result<String> = Err(anyhow::anyhow!(reason));
+            let _ = crate::tui::slash::emit_tui_command_stop_with_status(
+                &config,
+                &run.command,
+                &result,
+                status,
+                "process_exited",
+                "not_applicable",
+            );
         }
     }
 }
@@ -327,15 +380,68 @@ pub(crate) fn test_protect_failure_and_command(
     failure: Option<&str>,
 ) {
     with_session(|session| {
-        session.protected.insert(
+        session.protected.insert(path.to_path_buf());
+        session.runs.insert(
             path.to_path_buf(),
-            ProtectedRun {
+            RunRecord {
                 config: config_for_path(config, path),
                 command: command.to_string(),
                 failure: failure.map(str::to_string),
             },
         );
     });
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestStreamFailure {
+    Panic,
+    PoisonedLock,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_FAILURE: RefCell<Option<(PathBuf, TestStreamFailure)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+static TEST_STREAM_POISON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn set_test_stream_failure(path: &Path, failure: TestStreamFailure) {
+    TEST_STREAM_FAILURE.with(|slot| {
+        *slot.borrow_mut() = Some((path.to_path_buf(), failure));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn poison_test_stream_lock() {
+    let _ = std::thread::spawn(|| {
+        let _held = TEST_STREAM_POISON_LOCK.lock().unwrap();
+        panic!("test stream lock poison");
+    })
+    .join();
+}
+
+#[cfg(test)]
+fn maybe_fail_test_stream(path: &Path) {
+    let failure = TEST_STREAM_FAILURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(failed, _)| failed == path) {
+            slot.take().map(|(_, failure)| failure)
+        } else {
+            None
+        }
+    });
+    match failure {
+        Some(TestStreamFailure::Panic) => panic!("test stream close panic"),
+        Some(TestStreamFailure::PoisonedLock) => {
+            let _held = TEST_STREAM_POISON_LOCK
+                .lock()
+                .expect("test stream lock was poisoned");
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +841,152 @@ mod tests {
         crate::eval_events::write_run_summary(Some(&events), "Status: completed");
         let summary = std::fs::read_to_string(events.parent().unwrap().join("summary.md")).unwrap();
         assert!(summary.contains("unrelated-git-change.txt"), "{summary}");
+    }
+
+    #[test]
+    fn first_run_record_survives_rotation_under_second_panic_error_and_exit() {
+        for (end, expected_second_status, expected_second_kind, expected_second_reason) in [
+            (
+                EndKind::Panic {
+                    location: "src/second.rs:4:5".to_string(),
+                },
+                "aborted",
+                "tui_command_aborted",
+                "internal_panic at src/second.rs:4:5",
+            ),
+            (
+                EndKind::Error("second process error".to_string()),
+                "failed",
+                "tui_command_failed",
+                "second process error",
+            ),
+            (
+                EndKind::Exit,
+                "failed",
+                "tui_command_failed",
+                "run ended before its stop was recorded",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let first = workspace.join(".commandagent/runs/first/events.jsonl");
+            let second = workspace.join(".commandagent/runs/second/events.jsonl");
+            let config = config(temp.path(), &first);
+            write_events(
+                &first,
+                &[serde_json::json!({"event": "route_confirmed", "profile": "python-cli"})],
+            );
+            write_events(
+                &second,
+                &[serde_json::json!({"event": "route_confirmed", "profile": "python-cli"})],
+            );
+            let _scope = SessionScope::enter(&config);
+            record_dispatch_start(
+                Some(&first),
+                &config,
+                "/ultra-plan-run --profile python-cli first request",
+            );
+            record_dispatch_result(
+                Some(&first),
+                &Err(anyhow::anyhow!("first failed before start")),
+            );
+            protect_rotation(Some(&first), &config, &second, &config);
+            record_dispatch_start(
+                Some(&second),
+                &config,
+                "/ultra-plan-run --profile python-cli second request",
+            );
+            finish_process(end);
+            let first_stop = latest_stop(&first);
+            assert_eq!(first_stop["status"], "failed");
+            assert_eq!(first_stop["failure_kind"], "tui_command_failed");
+            assert_eq!(first_stop["stop_reason"], "first failed before start");
+            assert_eq!(
+                first_stop["command"],
+                "/ultra-plan-run --profile python-cli first request"
+            );
+            assert_eq!(first_stop["session_status"], "process_exited");
+            assert_eq!(first_stop["repl_status"], "not_applicable");
+            let first_text = std::fs::read_to_string(&first).unwrap();
+            assert!(!first_text.contains("second"), "{first_text}");
+            assert!(!first_text.contains("internal_panic"), "{first_text}");
+            let second_stop = latest_stop(&second);
+            assert_eq!(second_stop["status"], expected_second_status);
+            assert_eq!(second_stop["failure_kind"], expected_second_kind);
+            assert_eq!(second_stop["stop_reason"], expected_second_reason);
+            assert_eq!(
+                second_stop["command"],
+                "/ultra-plan-run --profile python-cli second request"
+            );
+        }
+    }
+
+    #[test]
+    fn three_runs_keep_their_own_reason_and_command() {
+        for end in [
+            EndKind::Panic {
+                location: "src/third.rs:9:1".to_string(),
+            },
+            EndKind::Error("third process error".to_string()),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let first = workspace.join(".commandagent/runs/first/events.jsonl");
+            let second = workspace.join(".commandagent/runs/second/events.jsonl");
+            let third = workspace.join(".commandagent/runs/third/events.jsonl");
+            let config = config(temp.path(), &first);
+            for path in [&first, &second, &third] {
+                write_events(
+                    path,
+                    &[serde_json::json!({"event": "route_confirmed", "profile": "python-cli"})],
+                );
+            }
+            let _scope = SessionScope::enter(&config);
+            let commands = [
+                "/ultra-plan-run --profile python-cli first request",
+                "/ultra-plan-run --profile python-cli second request",
+                "/ultra-plan-run --profile python-cli third request",
+            ];
+            let reasons = [
+                "first failed before start",
+                "second failed before start",
+                "third failed before start",
+            ];
+            record_dispatch_start(Some(&first), &config, commands[0]);
+            record_dispatch_result(Some(&first), &Err(anyhow::anyhow!(reasons[0])));
+            protect_rotation(Some(&first), &config, &second, &config);
+            record_dispatch_start(Some(&second), &config, commands[1]);
+            record_dispatch_result(Some(&second), &Err(anyhow::anyhow!(reasons[1])));
+            protect_rotation(Some(&second), &config, &third, &config);
+            record_dispatch_start(Some(&third), &config, commands[2]);
+            record_dispatch_result(Some(&third), &Err(anyhow::anyhow!(reasons[2])));
+            finish_process(end);
+            for (index, (path, reason, command)) in [
+                (&first, reasons[0], commands[0]),
+                (&second, reasons[1], commands[1]),
+                (&third, reasons[2], commands[2]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let stop = latest_stop(path);
+                assert_eq!(stop["status"], "failed", "run {index}: {stop}");
+                assert_eq!(stop["failure_kind"], "tui_command_failed");
+                assert_eq!(stop["stop_reason"], reason);
+                assert_eq!(stop["command"], command);
+                let text = std::fs::read_to_string(path).unwrap();
+                for (other, other_reason) in reasons.iter().enumerate() {
+                    if other != index {
+                        assert!(
+                            !text.contains(other_reason),
+                            "run {index} contains run {other}'s reason: {text}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

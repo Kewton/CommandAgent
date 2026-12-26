@@ -944,6 +944,14 @@ pub(crate) fn write_run_stop_record(
         "run_stop",
         &config.workspace_root,
     );
+    write_run_stop_record_body(config, result);
+}
+
+pub(crate) fn write_run_stop_record_without_reap(config: &Config, result: &anyhow::Result<()>) {
+    write_run_stop_record_body(config, result);
+}
+
+fn write_run_stop_record_body(config: &Config, result: &anyhow::Result<()>) {
     let (ok, stop_reason, failure_kind) = match result {
         Ok(()) => (true, "completed".to_string(), ""),
         Err(err) => {

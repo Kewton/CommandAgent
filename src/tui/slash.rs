@@ -1624,6 +1624,82 @@ mod tests {
         assert!(output.contains("Did you mean /help?"), "{output}");
     }
 
+    const TODAY_CALLER_FIELDS: &[&str] = &[
+        "action_hooks",
+        "assurance_level",
+        "assurance_reason",
+        "browser_readiness_applicable",
+        "browser_readiness_evidence_path",
+        "browser_readiness_execution_status",
+        "browser_readiness_status",
+        "build_commit",
+        "build_dirty",
+        "build_timestamp",
+        "command",
+        "command_completion_state",
+        "completion_contract_generated",
+        "completion_contract_path",
+        "completion_contract_path_merge_enabled",
+        "completion_contract_verification_enabled",
+        "completion_status",
+        "contract_origin",
+        "effective_profile",
+        "event",
+        "external_contract_checked",
+        "external_contract_ok",
+        "failure_kind",
+        "final_acceptance_status",
+        "interaction_evidence_applicable",
+        "interaction_evidence_execution_status",
+        "interaction_evidence_path",
+        "interaction_evidence_status",
+        "lifecycle_stage",
+        "next_action",
+        "occurred_at_epoch_ms",
+        "ok",
+        "planner_quality_issue_count",
+        "planner_quality_warning_count",
+        "planner_release_risk",
+        "planner_repaired",
+        "planner_retry_count",
+        "planner_verify_normalization_count",
+        "profile",
+        "profile_inference_source",
+        "profile_inferred",
+        "prompt_layout",
+        "recovery_next_action",
+        "recovery_prompt_path",
+        "recovery_ultra_plan_path",
+        "release_gate_reasons",
+        "release_gate_status",
+        "release_quality_completion",
+        "repl_status",
+        "requested_port",
+        "resumed_from",
+        "runtime_acceptance_status",
+        "schema_version",
+        "session_status",
+        "state_dimensions_changed",
+        "status",
+        "stop_reason",
+        "suggested_recovery_command",
+        "suggested_recovery_yaml_command",
+        "task_status",
+        "text_entry_target",
+        "text_input_state_change",
+        "time_profile",
+        "time_profile_builds_ms",
+        "time_profile_installs_ms",
+        "time_profile_probe_ms",
+        "time_profile_provider_eval_duration",
+        "time_profile_provider_load_duration",
+        "time_profile_provider_ms",
+        "time_profile_provider_prompt_eval_duration",
+        "time_profile_provider_total_duration",
+        "time_profile_total_ms",
+        "token_echoed",
+        "typed_token",
+    ];
     fn assert_same_time_shape(left: &serde_json::Value, right: &serde_json::Value, key: &str) {
         match (left, right) {
             (serde_json::Value::Null, serde_json::Value::Null)
@@ -1699,11 +1775,12 @@ mod tests {
             .expect("direct stop event");
         let caller_map = caller.as_object().unwrap();
         let direct_map = direct.as_object().unwrap();
-        let mut caller_keys: Vec<_> = caller_map.keys().collect();
-        let mut direct_keys: Vec<_> = direct_map.keys().collect();
-        caller_keys.sort();
-        direct_keys.sort();
+        let mut caller_keys: Vec<_> = caller_map.keys().map(String::as_str).collect();
+        let mut direct_keys: Vec<_> = direct_map.keys().map(String::as_str).collect();
+        caller_keys.sort_unstable();
+        direct_keys.sort_unstable();
         assert_eq!(caller_keys, direct_keys);
+        assert_eq!(caller_keys, TODAY_CALLER_FIELDS);
         for key in caller_keys {
             if is_time_or_duration_field(key) {
                 assert_same_time_shape(&caller[key], &direct[key], key);
