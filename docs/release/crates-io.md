@@ -21,6 +21,24 @@ Confirm that the listing contains:
   AppSpec fixtures included by `src/planner/profiles/community_mini_app.rs`.
 - `/Cargo.toml`, `/Cargo.lock`, `/LICENSE`, `/README.md`, and `/build.rs`.
 
+## PTY nightly check
+
+`ci.yml` does not run the ignored pseudo-terminal cases in `tests/tui_pty.rs`.
+The scheduled `pty-nightly` run covers only the default branch, so check the
+commit to be released directly: dispatch `pty-nightly` by hand on a ref that
+points at that commit (`workflow_dispatch` is enabled on the workflow) and
+require the dispatched run for the same commit to succeed before publishing.
+
+```sh
+gh workflow run pty-nightly.yml --ref <branch-or-tag-at-the-release-commit>
+gh run list --workflow pty-nightly.yml --commit <release-commit-sha>
+```
+
+The job's PTY step runs `scripts/ci-pty.sh` (eleven cases by name); a missing
+TTY, a wrong case count, a timeout or any failed case makes the run fail. Do
+not publish while the dispatched run on that commit is failing, cancelled, or
+not yet completed successfully.
+
 ## Package verification
 
 After the listing checks, verify that the packaged crate builds both with

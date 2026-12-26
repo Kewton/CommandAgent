@@ -3,7 +3,7 @@ set -euo pipefail
 
 export RUSTFLAGS="-D warnings"
 
-echo "Ignored Rust tests: 68 on Linux, 66 on macOS; the 10 PTY cases run nightly via scripts/ci-pty.sh (documented in docs/dev/ci-ignored-tests.md)"
+echo "Ignored Rust tests: 75 on Linux, 72 on macOS; the 11 PTY cases run nightly via scripts/ci-pty.sh (documented in docs/dev/ci-ignored-tests.md)"
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 # `cargo nextest run --all-targets` runs every test target, including
