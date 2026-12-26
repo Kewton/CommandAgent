@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run the eleven pseudo-terminal cases of tests/tui_pty.rs by name and check the result.
+# Run the twelve pseudo-terminal cases of tests/tui_pty.rs by name and check the result.
 #
 # The cases are #[ignore]d and return early (counting as a pass) unless
 # COMMANDAGENT_PTY_TESTS=1, so this script sets it, selects the cases with --exact, and
 # refuses to report success unless all of these hold:
 #   - a pseudo-terminal can be opened through script(1), the helper the cases use;
-#   - the ignored cases listed by tests/tui_pty.rs are exactly the eleven expected names;
-#   - cargo exits 0 and libtest reports 11 passed, 0 failed, 0 ignored;
+#   - the ignored cases listed by tests/tui_pty.rs are exactly the twelve expected names;
+#   - cargo exits 0 and libtest reports 12 passed, 0 failed, 0 ignored;
 #   - every expected name printed "ok".
 # No TTY (exit 3), a wrong count or name set (exit 4), a timeout (exit 5) and a failed case
 # (exit 1) are all non-zero; none is counted as a pass.
@@ -15,6 +15,7 @@ set -euo pipefail
 expected=(
   tui_pty_smoke
   tui_pty_first_run_without_yes_shows_setup_question
+  tui_pty_readme_quickstart_without_yes_writes_file
   tui_pty_labels_gate_one_classifier_without_planning_wording
   tui_pty_warns_when_ollama_is_stopped_and_keeps_prompt_usable
   tui_pty_warns_when_ollama_model_is_missing_and_keeps_prompt_usable
@@ -25,7 +26,7 @@ expected=(
   tui_pty_planner_interrupt_closes_http_and_reaches_gate_four_within_one_second
   tui_pty_screen_state_preserves_long_accepted_goal_across_footer_modes
 )
-expected_count=11
+expected_count=12
 suite_timeout_secs="${PTY_SUITE_TIMEOUT_SECS:-1500}"
 
 export COMMANDAGENT_PTY_TESTS=1

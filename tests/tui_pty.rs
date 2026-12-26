@@ -126,6 +126,60 @@ fn tui_pty_first_run_without_yes_shows_setup_question() {
 
 #[test]
 #[ignore]
+fn tui_pty_readme_quickstart_without_yes_writes_file() {
+    if commandagent::env_compat::var("COMMANDAGENT_PTY_TESTS")
+        .ok()
+        .as_deref()
+        != Some("1")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("issue1601-pty-")
+        .tempdir_in(&scratch)
+        .unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let workspace = tmp.path().join("workspace");
+    for dir in [&home, &state_dir, &workspace] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let provider = start_quickstart_provider(&workspace);
+    let output = run_quickstart_script(
+        env!("CARGO_BIN_EXE_commandagent"),
+        &workspace,
+        &home,
+        &state_dir,
+        &provider.base_url,
+    )
+    .expect("script(1) PTY helper and fake provider must be available");
+    drop(provider);
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "output={text:?}");
+    let written = workspace.join("src/demo_cli/main.py");
+    assert!(
+        written.is_file(),
+        "the confirmed Quickstart run did not write {}: output={text:?}",
+        written.display()
+    );
+    let content = std::fs::read_to_string(&written).unwrap();
+    assert!(content.contains("demo:"), "written content={content:?}");
+    assert!(
+        text.contains("bash:verify"),
+        "the Gate 1 card did not show the granted scope. output={text:?}"
+    );
+    assert!(
+        !text.contains("approval required for Write"),
+        "the confirmed Quickstart run was refused Write. output={text:?}"
+    );
+}
+
+#[test]
+#[ignore]
 fn tui_pty_labels_gate_one_classifier_without_planning_wording() {
     if commandagent::env_compat::var("COMMANDAGENT_PTY_TESTS")
         .ok()
@@ -1813,6 +1867,239 @@ fn run_first_run_script(
     )?;
     session.send(b"/exit\n")?;
     session.finish(Duration::from_secs(20))
+}
+
+const QUICKSTART_MODEL: &str = "issue-1601-fake-model";
+
+const QUICKSTART_FILES: &[(&str, &str)] = &[
+    (
+        "pyproject.toml",
+        "[project]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n\n[project.scripts]\ndemo-cli = \"demo_cli.main:main\"\n",
+    ),
+    ("src/demo_cli/__init__.py", ""),
+    (
+        "src/demo_cli/main.py",
+        "import sys\n\n\ndef main() -> int:\n    data = sys.stdin.read()\n    value = data.strip() or \"empty\"\n    print(f\"demo: {value}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+    ),
+    (
+        "README.md",
+        "# demo-cli\n\nA small CLI that reads stdin and prints a line.\n\n```\npython3 -m demo_cli.main\npython3 -m demo_cli.main --help\n```\n",
+    ),
+];
+
+const QUICKSTART_ULTRA_PLAN: &str = "goal: \"Create a CLI --pattern filter command\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"phase-1\"\n    prompt: \"Create the python-cli app\"\n  - id: \"phase-2\"\n    prompt: \"Verify the python-cli app\"\n";
+
+const QUICKSTART_STEP_PLAN: &str = r#"{"goal":"Create a CLI --pattern filter command","steps":[{"id":"write-app","kind":"implement","expected_result":"pass","instruction":"Write the app files","expected_paths":["pyproject.toml","src/demo_cli/__init__.py","src/demo_cli/main.py","README.md"],"verify":[]}]}"#;
+
+struct QuickstartProvider {
+    base_url: String,
+    stop: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for QuickstartProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+fn quickstart_text_reply(content: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-issue1601",
+        "object": "chat.completion",
+        "model": QUICKSTART_MODEL,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+    })
+    .to_string()
+}
+
+fn quickstart_tool_reply(arguments: &serde_json::Value, call_id: usize) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-issue1601",
+        "object": "chat.completion",
+        "model": QUICKSTART_MODEL,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("call-issue1601-{call_id}"),
+                    "type": "function",
+                    "function": {"name": "Write", "arguments": arguments.to_string()},
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+    })
+    .to_string()
+}
+
+fn start_quickstart_provider(workspace: &std::path::Path) -> QuickstartProvider {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let workspace = workspace.to_path_buf();
+    let server = thread::spawn(move || {
+        let mut call_id = 0usize;
+        while !thread_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let Ok(request) = read_http_request(&mut stream) else {
+                        continue;
+                    };
+                    let (head, body) = request
+                        .split_once("\r\n\r\n")
+                        .unwrap_or((request.as_str(), ""));
+                    let first = head.lines().next().unwrap_or_default();
+                    let path = first.split_whitespace().nth(1).unwrap_or_default();
+                    let reply = if first.starts_with("GET ") && path.ends_with("/models") {
+                        serde_json::json!({"object": "list", "data": [{"id": QUICKSTART_MODEL}]})
+                            .to_string()
+                    } else if first.starts_with("POST ") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                        let messages = parsed["messages"].as_array().cloned().unwrap_or_default();
+                        let joined = messages
+                            .iter()
+                            .filter_map(|message| message["content"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if joined.contains("D-3c route proposal classifier") {
+                            quickstart_text_reply(
+                                r#"{"profile":"python-cli","intent":"create","family":"filter"}"#,
+                            )
+                        } else if joined.contains("ultra planner") {
+                            quickstart_text_reply(QUICKSTART_ULTRA_PLAN)
+                        } else if joined.contains("deterministic planning component") {
+                            quickstart_text_reply(QUICKSTART_STEP_PLAN)
+                        } else if messages.last().and_then(|message| message["role"].as_str())
+                            == Some("tool")
+                        {
+                            let missing = QUICKSTART_FILES
+                                .iter()
+                                .find(|entry| !workspace.join(entry.0).is_file())
+                                .copied();
+                            match missing {
+                                Some((relative, content)) => {
+                                    call_id += 1;
+                                    quickstart_tool_reply(
+                                        &serde_json::json!({
+                                            "path": relative,
+                                            "content": content,
+                                        }),
+                                        call_id,
+                                    )
+                                }
+                                None => quickstart_text_reply("done"),
+                            }
+                        } else {
+                            let (relative, content) = QUICKSTART_FILES[0];
+                            call_id += 1;
+                            quickstart_tool_reply(
+                                &serde_json::json!({
+                                    "path": relative,
+                                    "content": content,
+                                }),
+                                call_id,
+                            )
+                        }
+                    } else {
+                        "{}".to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    QuickstartProvider {
+        base_url,
+        stop,
+        server: Some(server),
+    }
+}
+
+fn run_quickstart_script(
+    bin: &str,
+    workspace: &std::path::Path,
+    home: &std::path::Path,
+    state_dir: &std::path::Path,
+    base_url: &str,
+) -> std::io::Result<std::process::Output> {
+    let args = [
+        "--cwd".to_string(),
+        workspace.to_string_lossy().into_owned(),
+        "--state-dir".to_string(),
+        state_dir.to_string_lossy().into_owned(),
+        "--provider".to_string(),
+        "openai-compatible".to_string(),
+        "--base-url".to_string(),
+        format!("{base_url}/v1"),
+        "--model".to_string(),
+        QUICKSTART_MODEL.to_string(),
+        "--planner-provider".to_string(),
+        "openai-compatible".to_string(),
+        "--planner-model".to_string(),
+        QUICKSTART_MODEL.to_string(),
+        "--chat-timeout-secs".to_string(),
+        "30".to_string(),
+        "--chat-retries".to_string(),
+        "0".to_string(),
+        "--max-iterations".to_string(),
+        "12".to_string(),
+        "--stream".to_string(),
+        "off".to_string(),
+        "--no-footer".to_string(),
+    ]
+    .into_iter()
+    .map(|arg| shell_quote(&arg))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let command_line = format!("stty rows 24 cols 120; exec {} {args}", shell_quote(bin));
+    let mut command = script_command(&command_line);
+    command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state_dir)
+        .env("COMMANDAGENT_NO_SPINNER", "1")
+        .env("COMMANDAGENT_NO_INTERRUPT", "1")
+        .env("COMMANDAGENT_NO_MARKDOWN", "1")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env("LANG", "en_US.UTF-8");
+    let mut session = PtySession::spawn(command)?;
+    session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
+    let mark = session.mark();
+    session.send(b"Create a CLI --pattern filter command\r")?;
+    session.wait_for_text_then_prompt("Gate 1", mark, STEP_TIMEOUT)?;
+    let confirm_mark = session.mark();
+    session.send(b"y\r")?;
+    session.wait_for_prompt(confirm_mark, Duration::from_secs(30))?;
+    session.send(b"/exit\r")?;
+    session.finish(Duration::from_secs(30))
 }
 
 fn run_setup_question_script(
