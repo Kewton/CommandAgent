@@ -17,6 +17,10 @@ mod exec_fixture;
 #[path = "support/gui_wait.rs"]
 mod gui_wait;
 
+#[cfg(unix)]
+#[path = "support/issue1607_gui_reopen.rs"]
+mod issue1607_gui_reopen;
+
 // Issue #541 group 3, "GUI session / file polling": the 17 `gui_server`
 // functions below held a raw 3-5s polling bound in 30 places. J (Issue #621)
 // converted the 3 stop functions (7 places), the shared

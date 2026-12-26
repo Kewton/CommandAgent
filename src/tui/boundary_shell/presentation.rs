@@ -102,13 +102,29 @@ pub(super) fn render_gate_one_compact_for_events_with_locale(
     events_path: Option<&std::path::Path>,
     locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    render_gate_one_compact_for_events_with_locale_and_note(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+        None,
+    )
+}
+
+pub(super) fn render_gate_one_compact_for_events_with_locale_and_note(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+    note: Option<&str>,
+) -> anyhow::Result<String> {
     render_gate_one_for_surface(
         identity,
         pack_locator,
         GateOneSurface::CliCompact,
         events_path,
         locale,
-        None,
+        note,
     )
 }
 

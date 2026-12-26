@@ -10,6 +10,7 @@ pub mod family_catalog;
 pub mod generic_route;
 pub mod interactive_confirm;
 pub mod locale;
+pub mod next_request;
 pub mod pack_catalog;
 pub mod pin_check;
 pub mod presentation;
@@ -93,6 +94,7 @@ pub enum BoundaryState {
     Closed,
 }
 
+#[derive(Clone)]
 pub struct BoundaryShell {
     state: BoundaryState,
     confirmation_root: PathBuf,
@@ -329,18 +331,12 @@ impl BoundaryShell {
             declared_verify,
             profile_inference_suppressed,
         } = declaration_options;
-        if !matches!(
-            self.state,
-            BoundaryState::Collecting
-                | BoundaryState::AwaitingConfirmation { .. }
-                | BoundaryState::NeedsGateOne(_)
-                | BoundaryState::UnmeasuredComplete(_)
-        ) {
-            bail!("boundary shell cannot start Gate 1 from {:?}", self.state);
+        if let Some(refusal) = next_request::shared_gate_one_refusal(&self.state) {
+            return Err(anyhow::Error::new(refusal));
         }
         let selected = proposal
             .selected
-            .context("typed unknown route requires human correction before Gate 1")?;
+            .ok_or_else(|| anyhow::Error::new(next_request::GateOneStartRefusal::TypedUnknown))?;
         let generic = generic_route::is_generic_candidate(&selected);
         let mut identity = if let Some(profile) =
             crate::planner::extension_profiles::find(selected.profile.as_str())

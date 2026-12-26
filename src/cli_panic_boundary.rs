@@ -338,6 +338,8 @@ where
         Ok(result) => result,
         Err(payload) => {
             let payload_message = panic_payload_message(payload.as_ref());
+            let current_diagnostic = crate::tui::repl::run_exit::current_events_path()
+                .and_then(|path| nested_panic_diagnostic(Some(&path)));
             let diagnostic = captured
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -345,6 +347,7 @@ where
                 .rev()
                 .find(|diagnostic| diagnostic.message == payload_message)
                 .cloned()
+                .or(current_diagnostic)
                 .or_else(|| nested_panic_diagnostic(context.eval_events_path.as_deref()))
                 .unwrap_or_else(|| PanicDiagnostic::from_payload(payload.as_ref()));
             let recovery = finalize_internal_panic(&context, &diagnostic);
@@ -374,23 +377,40 @@ fn finalize_internal_panic(
 
     let recovery = save_recovery_note_safely(context, diagnostic);
     run_finalizer_step("reaping registered server children", || {
+        let reap_path =
+            crate::tui::repl::run_exit::reap_events_path(context.eval_events_path.as_deref());
         crate::bounded_process::reap_registered_server_children_for_workspace(
-            context.eval_events_path.as_deref(),
+            reap_path.as_deref(),
             "internal_panic",
             &context.workspace_root,
         );
         Ok(())
     });
-    run_finalizer_step("writing internal panic terminal event", || {
-        crate::eval_events::append_event_failsafe(
-            context.eval_events_path.as_deref(),
-            internal_panic_stop_event(context, diagnostic, &recovery),
-        )
-    });
-    run_finalizer_step("writing internal panic run summary", || {
-        write_internal_panic_summary(context, diagnostic, &recovery);
+    let mut protected = false;
+    run_finalizer_step("closing protected run streams", || {
+        protected =
+            crate::tui::repl::run_exit::is_protected_path(context.eval_events_path.as_deref());
+        if crate::tui::repl::run_exit::has_protected_paths() {
+            crate::tui::repl::run_exit::finish_process(
+                crate::tui::repl::run_exit::EndKind::Panic {
+                    location: diagnostic.location.clone(),
+                },
+            );
+        }
         Ok(())
     });
+    if !protected {
+        run_finalizer_step("writing internal panic terminal event", || {
+            crate::eval_events::append_event_failsafe(
+                context.eval_events_path.as_deref(),
+                internal_panic_stop_event(context, diagnostic, &recovery),
+            )
+        });
+        run_finalizer_step("writing internal panic run summary", || {
+            write_internal_panic_summary(context, diagnostic, &recovery);
+            Ok(())
+        });
+    }
     recovery
 }
 
@@ -1222,5 +1242,365 @@ mod tests {
         );
         assert!(restored, "the hook from before the guards must be back");
         assert_eq!(forwarded, 0, "owner-thread panics stay with the guards");
+    }
+    fn protected_test_config(workspace: &Path, events: &Path) -> Config {
+        let mut config = Config::from_cli(<crate::cli::Cli as clap::Parser>::parse_from([
+            "commandagent",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            workspace.join("state").to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--no-preset",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events.to_path_buf());
+        config
+    }
+
+    fn write_test_events(path: &Path, events: &[Value]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for event in events {
+            text.push_str(&serde_json::to_string(event).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    struct ProtectedFixture {
+        _temp: tempfile::TempDir,
+        workspace: PathBuf,
+        startup: PathBuf,
+        startup_summary: PathBuf,
+        bad: PathBuf,
+        good: PathBuf,
+        config: Config,
+    }
+
+    fn protected_fixture() -> ProtectedFixture {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let startup = workspace.join(".commandagent/runs/z-startup/events.jsonl");
+        let bad = workspace.join(".commandagent/runs/a-bad/events.jsonl");
+        let good = workspace.join(".commandagent/runs/b-good/events.jsonl");
+        write_test_events(
+            &startup,
+            &[
+                json!({"event": "run_start"}),
+                json!({"event": "route_confirmed"}),
+                json!({"event": "tui_command_stop", "ok": true, "status": "completed"}),
+                json!({"event": "run_stop", "ok": true, "status": "completed"}),
+            ],
+        );
+        write_test_events(&bad, &[json!({"event": "route_confirmed"})]);
+        write_test_events(&good, &[json!({"event": "route_confirmed"})]);
+        let startup_summary = startup.with_file_name("summary.md");
+        std::fs::write(&startup_summary, "Status: completed\n").unwrap();
+        let config = protected_test_config(&workspace, &startup);
+        ProtectedFixture {
+            _temp: temp,
+            workspace,
+            startup,
+            startup_summary,
+            bad,
+            good,
+            config,
+        }
+    }
+
+    fn protect_fixture(fixture: &ProtectedFixture) {
+        let config = &fixture.config;
+        crate::tui::repl::run_exit::protect_rotation(None, config, &fixture.startup, config);
+        crate::tui::repl::run_exit::protect_rotation(
+            Some(&fixture.startup),
+            config,
+            &fixture.bad,
+            config,
+        );
+        crate::tui::repl::run_exit::record_dispatch_start(
+            Some(&fixture.bad),
+            config,
+            "/ultra-plan-run --profile python-cli bad",
+        );
+        crate::tui::repl::run_exit::protect_rotation(
+            Some(&fixture.bad),
+            config,
+            &fixture.good,
+            config,
+        );
+        crate::tui::repl::run_exit::record_dispatch_start(
+            Some(&fixture.good),
+            config,
+            "/ultra-plan-run --profile python-cli good",
+        );
+    }
+
+    fn spawn_registered_test_child(workspace: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        command.process_group(0);
+        let child = command.spawn().unwrap();
+        crate::bounded_process::register_server_child(&child, "sleep 30", "test", workspace);
+        child
+    }
+
+    fn assert_test_child_stopped(mut child: std::process::Child) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child was not stopped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{status}");
+    }
+
+    fn assert_protected_finalization(
+        fixture: &ProtectedFixture,
+        startup_bytes: &[u8],
+        startup_summary: &str,
+        result: anyhow::Result<()>,
+        child: std::process::Child,
+    ) {
+        let error = result.expect_err("panic boundary must return an error");
+        let text = error.to_string();
+        assert!(text.contains("internal_panic"), "{text}");
+        assert!(
+            text.contains("recovery note: .commandagent/repairs/"),
+            "{text}"
+        );
+        assert_eq!(crate::cli_error_exit_code(&error), 1);
+        let note_path = text
+            .split("recovery note: ")
+            .nth(1)
+            .and_then(|tail| tail.split(' ').next())
+            .expect("recovery note path")
+            .trim_end_matches(';');
+        let note = std::fs::read_to_string(fixture.workspace.join(note_path)).unwrap();
+        assert!(note.contains("Reason: internal_panic"), "{note}");
+        assert_test_child_stopped(child);
+        assert_eq!(std::fs::read(&fixture.startup).unwrap(), startup_bytes);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.startup_summary).unwrap(),
+            startup_summary
+        );
+        let good = read_events(&fixture.good);
+        let good_stop = good
+            .iter()
+            .rev()
+            .find(|event| event.get("event").and_then(Value::as_str) == Some("tui_command_stop"))
+            .expect("remaining open stream was not closed");
+        assert_eq!(
+            good_stop.get("status").and_then(Value::as_str),
+            Some("aborted")
+        );
+        assert_eq!(
+            good_stop.get("failure_kind").and_then(Value::as_str),
+            Some("tui_command_aborted")
+        );
+        assert_eq!(
+            good_stop.get("command").and_then(Value::as_str),
+            Some("/ultra-plan-run --profile python-cli good")
+        );
+        assert_eq!(
+            good_stop.get("session_status").and_then(Value::as_str),
+            Some("process_exited")
+        );
+        assert_eq!(
+            good_stop.get("repl_status").and_then(Value::as_str),
+            Some("not_applicable")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panic_boundary_survives_second_stream_panic_and_closes_remaining_streams() {
+        let fixture = protected_fixture();
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&fixture.config);
+        protect_fixture(&fixture);
+        crate::tui::repl::run_exit::set_test_stream_failure(
+            &fixture.bad,
+            crate::tui::repl::run_exit::TestStreamFailure::Panic,
+        );
+        let startup_bytes = std::fs::read(&fixture.startup).unwrap();
+        let startup_summary = std::fs::read_to_string(&fixture.startup_summary).unwrap();
+        let child = spawn_registered_test_child(&fixture.workspace);
+        request_test_fault();
+        let result = catch_with_context(context(&fixture.workspace, &fixture.startup), || {
+            inject_test_fault_if_requested();
+            Ok(())
+        });
+        assert_protected_finalization(&fixture, &startup_bytes, &startup_summary, result, child);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panic_boundary_recovers_poisoned_registry_and_closes_remaining_streams() {
+        crate::cli_pack::tests::own_process::run(
+            "cli_panic_boundary::tests::panic_boundary_recovers_poisoned_registry_and_closes_remaining_streams",
+            poisoned_registry_scenario,
+        );
+    }
+
+    #[cfg(unix)]
+    fn poisoned_registry_scenario() {
+        let fixture = protected_fixture();
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&fixture.config);
+        protect_fixture(&fixture);
+        let startup_bytes = std::fs::read(&fixture.startup).unwrap();
+        let startup_summary = std::fs::read_to_string(&fixture.startup_summary).unwrap();
+        let child = spawn_registered_test_child(&fixture.workspace);
+        crate::bounded_process::poison_server_child_registry_for_test();
+        request_test_fault();
+        let result = catch_with_context(context(&fixture.workspace, &fixture.startup), || {
+            inject_test_fault_if_requested();
+            Ok(())
+        });
+        assert_protected_finalization(&fixture, &startup_bytes, &startup_summary, result, child);
+    }
+
+    #[cfg(unix)]
+    const STDERR_CHILD_ENV: &str = "COMMANDAGENT_TEST_ISSUE1607_STDERR_CHILD";
+    #[cfg(unix)]
+    const STDERR_RESULT_ENV: &str = "COMMANDAGENT_TEST_ISSUE1607_STDERR_RESULT";
+    #[cfg(unix)]
+    const STDERR_TEST_NAME: &str = "cli_panic_boundary::tests::panic_boundary_survives_closed_stderr_and_closes_remaining_streams";
+
+    #[cfg(unix)]
+    #[test]
+    fn panic_boundary_survives_closed_stderr_and_closes_remaining_streams() {
+        if std::env::var_os(STDERR_CHILD_ENV).is_some() {
+            let result_path = std::path::PathBuf::from(
+                std::env::var_os(STDERR_RESULT_ENV).expect("closed-stderr result path"),
+            );
+            let probe = std::panic::catch_unwind(|| {
+                eprintln!("issue1607 closed stderr probe");
+            });
+            assert!(
+                probe.is_err(),
+                "eprintln! must panic when stderr has no reader"
+            );
+            run_closed_stderr_boundary_scenario();
+            std::fs::write(result_path, "ok").unwrap();
+            return;
+        }
+        use std::os::fd::FromRawFd;
+        let mut fds = [0_i32; 2];
+        // SAFETY: `fds` is a valid two-element array for `pipe`; success fills
+        // both owned descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fds[0]` is the pipe read end, closed before the child starts
+        // so every write to the inherited write end fails with EPIPE.
+        unsafe {
+            libc::close(fds[0]);
+        }
+        // SAFETY: `fds[1]` is the owned pipe write end moved into `OwnedFd`.
+        let stderr = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let result_path = scratch.join(format!("issue1607-stderr-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&result_path);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", STDERR_TEST_NAME, "--nocapture"])
+            .env(STDERR_CHILD_ENV, "1")
+            .env(STDERR_RESULT_ENV, &result_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::from(stderr));
+        let output = command.output().unwrap();
+        let recorded = std::fs::read_to_string(&result_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&result_path);
+        assert!(
+            output.status.success(),
+            "closed-stderr child failed: {output:?}\nstdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            recorded,
+            "ok",
+            "closed-stderr child did not record success: stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_closed_stderr_boundary_scenario() {
+        let fixture = protected_fixture();
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&fixture.config);
+        protect_fixture(&fixture);
+        let mut permissions = std::fs::metadata(&fixture.bad).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&fixture.bad, permissions).unwrap();
+        let startup_bytes = std::fs::read(&fixture.startup).unwrap();
+        let startup_summary = std::fs::read_to_string(&fixture.startup_summary).unwrap();
+        let child = spawn_registered_test_child(&fixture.workspace);
+        request_test_fault();
+        let result = catch_with_context(context(&fixture.workspace, &fixture.startup), || {
+            inject_test_fault_if_requested();
+            Ok(())
+        });
+        assert_protected_finalization(&fixture, &startup_bytes, &startup_summary, result, child);
+    }
+
+    #[test]
+    fn panic_after_rotation_reads_panic_location_from_current_stream_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let startup = workspace.join(".commandagent/runs/startup/events.jsonl");
+        let current = workspace.join(".commandagent/runs/current/events.jsonl");
+        write_test_events(
+            &startup,
+            &[json!({
+                "event": "panic_caught",
+                "panic_message": "old panic",
+                "panic_location": "src/old.rs:1:1",
+            })],
+        );
+        write_test_events(
+            &current,
+            &[json!({
+                "event": "panic_caught",
+                "panic_message": "rotated slash panic",
+                "panic_location": "src/current.rs:42:7",
+            })],
+        );
+        let config = protected_test_config(&workspace, &startup);
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&config);
+        crate::tui::repl::run_exit::update_current(Some(&current));
+        let result = catch_with_context(context(&workspace, &startup), || {
+            std::panic::resume_unwind(Box::new("rotated slash panic"));
+        });
+        let error = result.expect_err("panic boundary must return an error");
+        let text = error.to_string();
+        assert!(text.contains("src/current.rs:42:7"), "{text}");
+        assert!(!text.contains("src/old.rs:1:1"), "{text}");
+        let note_path = text
+            .split("recovery note: ")
+            .nth(1)
+            .and_then(|tail| tail.split(' ').next())
+            .expect("recovery note path")
+            .trim_end_matches(';');
+        let note = std::fs::read_to_string(workspace.join(note_path)).unwrap();
+        assert!(
+            note.contains("Panic location: src/current.rs:42:7"),
+            "{note}"
+        );
+        assert!(!note.contains("src/old.rs:1:1"), "{note}");
     }
 }
