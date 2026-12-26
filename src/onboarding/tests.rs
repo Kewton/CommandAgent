@@ -1622,6 +1622,54 @@ fn bare_prompt_declines_when_asked_no_and_continues_with_yes() {
 }
 
 #[test]
+fn bare_prompt_with_yes_skips_first_run_question() {
+    // Decision (Issue #1600): a first run with `--yes` does not show the
+    // first-run setup question; a bare first run without it still asks.
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (cli, provider_options) = parse_cli(&["--yes"]);
+    let (plain_cli, plain_provider_options) = parse_cli(&[]);
+    let root = || Some(workspace.path().to_path_buf());
+    assert!(
+        bare_prompt_decision(
+            &plain_cli,
+            &plain_provider_options,
+            true,
+            true,
+            &root,
+            &|_| Ok(None),
+        )
+        .is_some(),
+        "without --yes a first run still asks"
+    );
+    assert!(
+        bare_prompt_decision(&cli, &provider_options, true, true, &root, &|_| Ok(None)).is_none(),
+        "--yes must not offer the first-run wizard"
+    );
+
+    let env = MapEnv::new(&[]);
+    let config = WizardConfig::new(home.path(), workspace.path(), &env)
+        .detection(ollama_detection("qwen3:latest"));
+    let mut terminal = ScriptedTerminal::tty();
+    let probe_calls = AtomicUsize::new(0);
+    let proceed = run_bare_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &|_| Ok(None),
+        &probe_calls,
+    )
+    .expect("first run with --yes");
+    assert!(!proceed, "--yes continues to the REPL");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert!(terminal.prompts.is_empty());
+    assert!(terminal.out.is_empty());
+    assert!(!home.path().join(".commandagent").exists());
+    assert!(list_tree(workspace.path()).is_empty());
+}
+
+#[test]
 fn bare_prompt_decision_skips_broken_config_and_offers_for_commented_template() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
