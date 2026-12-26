@@ -2,7 +2,7 @@
 
 The shared CI suite runs every non-ignored Rust target. The ignored tests remain
 opt-in for explicit environmental reasons; none is silently filtered by the
-workflow. The eleven pseudo-terminal cases run nightly (see below).
+workflow. The twelve pseudo-terminal cases run nightly (see below).
 
 ## How the count was taken
 
@@ -14,9 +14,10 @@ cargo test --all-targets -- --list --ignored
 ```
 
 Measured on macOS aarch64 with default features at base d6473c2f: **71** ignored
-tests through `cargo test --all-targets -- --list --ignored`. The new
-`tui_pty_first_run_without_yes_shows_setup_question` case in this change adds
-1, so this tree has **72**. The `#[ignore]` attributes in `src/` and `tests/`
+tests through `cargo test --all-targets -- --list --ignored`. The
+`tui_pty_first_run_without_yes_shows_setup_question` case from #1603 and
+`tui_pty_restarts_after_a_confirmed_run_in_same_and_another_folder` add 2, so
+this tree has **73**. The `#[ignore]` attributes in `src/` and `tests/`
 number 77 (counted with `grep -rE '^[[:space:]]*#\[ignore' src tests`; no
 `cfg_attr` ignore forms), and five of them are compiled out on macOS because
 they sit under `#[cfg(target_os = "linux")]`:
@@ -28,7 +29,7 @@ they sit under `#[cfg(target_os = "linux")]`:
 
 On Linux the two `#[cfg(target_os = "macos")]` cases
 (`applied_cargo_build_succeeds`, `macos_dependency_setup_child_stdin_is_null_child`)
-drop out and the five above are added, so Linux has **75** (derived as 72 - 2 +
+drop out and the five above are added, so Linux has **76** (derived as 73 - 2 +
 5 from the `cfg` attributes; not measured on a Linux host here). Re-run the
 command above on a Linux host to confirm it.
 
@@ -40,14 +41,14 @@ Other factors, checked:
 - Helpers and doc comments: lines that merely mention `#[ignore]` in a comment
   are not attributes and are not counted.
 - `tests/tui_pty.rs` returns early (a pass) unless `COMMANDAGENT_PTY_TESTS=1`; its
-  `cfg!(windows)` guard is a run-time check, so all 11 are listed on every target.
+  `cfg!(windows)` guard is a run-time check, so all 12 are listed on every target.
 - `--all-targets` does not include doctests; no ignored doctest was counted.
 
-## Inventory (macOS aarch64: 72)
+## Inventory (macOS aarch64: 73)
 
 | Category | Count | Reason / opt-in path |
 | --- | ---: | --- |
-| pseudo-terminal tests | 11 | Require a real PTY (`script(1)`); run nightly by `.github/workflows/pty-nightly.yml` through `scripts/ci-pty.sh`, or locally with `COMMANDAGENT_PTY_TESTS=1 bash scripts/ci-pty.sh`. |
+| pseudo-terminal tests | 12 | Require a real PTY (`script(1)`); run nightly by `.github/workflows/pty-nightly.yml` through `scripts/ci-pty.sh`, or locally with `COMMANDAGENT_PTY_TESTS=1 bash scripts/ci-pty.sh`. |
 | subprocess child entry points | 35 | Names ending in `_child`; invoked by their parent harnesses with controlled environment variables. Running them directly would bypass the parent assertions. Adds `sigint_finalizer_records_a_held_wallet_as_unavailable_child` (`src/lib.rs`) and `default_preset_env_reference_child`, `multiline_string_fake_default_preset_child`, `triple_quoted_default_preset_child` (`tests/issue1355_default_preset.rs`). |
 | provider HTTP smoke tests | 10 | `tests/live_provider.rs`; require live provider endpoints and credentials. |
 | parent harnesses and moved cases | 6 | Browser-probe harnesses (2), behavioral reprobe cases (2), probe-unavailable partial case (1), promoted profile run (1); each is covered by another test or run by its owning harness. |
@@ -60,16 +61,16 @@ Other factors, checked:
 
 ## Nightly PTY run
 
-`scripts/ci-pty.sh` runs only the eleven `tui_pty_*` cases, selected by name with
+`scripts/ci-pty.sh` runs only the twelve `tui_pty_*` cases, selected by name with
 `--ignored --exact`; it never uses a blanket `--include-ignored`, so the live
 provider smoke tests and container-only helpers are not started. It logs the
 platform, whether `script(1)` gave the child a terminal, the expected and listed
-case counts, each case name, and the final `11 of 11` line. It exits non-zero, and
+case counts, each case name, and the final `12 of 12` line. It exits non-zero, and
 so never counts as a pass, when:
 
 - no pseudo-terminal is available (exit 3, `UNVERIFIED`);
-- the ignored cases listed by `tests/tui_pty.rs` differ from the eleven expected
-  names, or a case did not print `ok`, or libtest did not report 11 passed, 0
+- the ignored cases listed by `tests/tui_pty.rs` differ from the twelve expected
+  names, or a case did not print `ok`, or libtest did not report 12 passed, 0
   failed, 0 ignored (exit 4);
 - the suite exceeds `PTY_SUITE_TIMEOUT_SECS` (default 1500, exit 5; the workflow
   also has a 45-minute job limit);
