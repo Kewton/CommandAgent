@@ -688,6 +688,22 @@ fn recommended_gate_four_action(
         .unwrap_or(NextAction::Close)
 }
 
+fn approval_required_guidance() -> &'static str {
+    if crate::tools::allow_policy::effective_confirmed_scope().covers_confirmed_scope() {
+        "承認が不足している: 確認したカードの許可範囲内で依頼し直すか、信頼できる workspace で `--yes` を使って再起動してください（拒否メッセージの `--allow ...` は確認で付与された範囲を表します）"
+    } else {
+        "承認が不足している: 確認したカードの許可範囲内で依頼し直すか、`/exit` 後に `--allow` を広げるか、信頼できる workspace で `--yes` を使って再起動してください（拒否メッセージの `--allow ...` は確認で付与された範囲を表します）"
+    }
+}
+
+fn approval_required_operation() -> &'static str {
+    if crate::tools::allow_policy::effective_confirmed_scope().covers_confirmed_scope() {
+        "確認したカードの許可範囲内で再入力するか、`/exit` 後に信頼できる workspace で `--yes` を付けて再起動する"
+    } else {
+        "確認したカードの許可範囲内で再入力するか、`/exit` 後に `--allow` を広げて再起動する（または信頼できる workspace で `--yes`）"
+    }
+}
+
 fn next_action_guidance(action: NextAction) -> &'static str {
     match action {
         NextAction::Retry => "同じ依頼を再入力し、新しい Gate 1 を確認",
@@ -695,9 +711,7 @@ fn next_action_guidance(action: NextAction) -> &'static str {
             "`/resume <run-id|yaml-path>` で失敗証拠を引き継ぎ、Gate 1 を確認"
         }
         NextAction::ElevatedModel => "`/exit` 後に上位モデルを指定して再起動し、同じ依頼を再入力",
-        NextAction::ApprovalRequired => {
-            "承認が不足している: 確認カードの許可範囲外のツールが拒否されました。`/exit` 後に `--yes` または `--allow` で明示的に許可して再起動するか、確認したカードの範囲内で依頼し直してください（拒否メッセージの `--allow ...` は確認で付与された範囲を表します）"
-        }
+        NextAction::ApprovalRequired => approval_required_guidance(),
         NextAction::PackChange => "`/pack <id@version>` で互換 pack を選び、Gate 1 を確認",
         NextAction::HumanDirective => "`/directive <instruction>` で追加指示を保存し、継続前に確認",
         NextAction::Close => "`/exit` で証拠を保存したまま終了",
@@ -713,9 +727,7 @@ fn next_action_operation(action: NextAction) -> &'static str {
         NextAction::ElevatedModel => {
             "`/exit` で終了し、上位モデルを指定して再起動後、同じ依頼を入力する"
         }
-        NextAction::ApprovalRequired => {
-            "`/exit` で終了し、`--yes` または `--allow` を付けて再起動するか、確認したカードの許可範囲内で再入力する"
-        }
+        NextAction::ApprovalRequired => approval_required_operation(),
         NextAction::PackChange => "`/pack <id@version>` を入力し、新しい Gate 1 を確認する",
         NextAction::HumanDirective => {
             "`/directive <instruction>` を入力し、表示された確認 ID を確認する"

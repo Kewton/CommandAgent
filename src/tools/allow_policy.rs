@@ -57,6 +57,15 @@ impl ConfirmedScope {
             Self::Targets(targets) => targets.contains(&target),
         }
     }
+
+    /// Whether confirming the card already covers the full GUI confirmation
+    /// scope, so a narrow `--allow` has nothing to widen.
+    pub fn covers_confirmed_scope(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Targets(targets) => *targets == confirmed_run_targets(),
+        }
+    }
 }
 
 /// The one definition of the scope a confirmed run may exercise under the

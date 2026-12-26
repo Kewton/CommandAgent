@@ -1590,7 +1590,12 @@ fn render_terminal(
                     ..
                 } => candidate.id != *id || candidate.version != *version,
             });
-    let mut actions = vec![
+    let approval_reason = approval_refusal.then(confirmed_scope::approval_required_reason);
+    let mut actions: Vec<(
+        crate::tui::boundary_shell::acceptance::NextAction,
+        bool,
+        &str,
+    )> = vec![
         (
             crate::tui::boundary_shell::acceptance::NextAction::Retry,
             true,
@@ -1602,11 +1607,11 @@ fn render_terminal(
             "availability must be earned by workflow evidence",
         ),
     ];
-    if approval_refusal {
+    if let Some(reason) = approval_reason.as_deref() {
         actions.push((
             crate::tui::boundary_shell::acceptance::NextAction::ApprovalRequired,
             true,
-            "this run's confirmation grants read, write, and verification commands (bash:verify); the refusal message names that scope as --allow",
+            reason,
         ));
     } else {
         actions.push((

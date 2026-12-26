@@ -58,20 +58,11 @@ fn stop_is_failure(event: &Value) -> bool {
 }
 
 fn reports_success(event: &Value) -> bool {
-    if event.get("ok").and_then(Value::as_bool) == Some(true) {
-        return true;
+    match event_name(event) {
+        Some("plan_step_completed") => true,
+        Some("tool_execute") => event.get("status").and_then(Value::as_str) == Some("ok"),
+        _ => false,
     }
-    if let Some(status) = event.get("status").and_then(Value::as_str)
-        && matches!(
-            status,
-            "ok" | "passed" | "completed" | "success" | "full_success"
-        )
-    {
-        return true;
-    }
-    event_name(event).is_some_and(|name| {
-        name.ends_with("_passed") || name.ends_with("_completed") || name.ends_with("_succeeded")
-    })
 }
 
 fn refusal_is_terminal_cause(tail: &[Value], index: usize) -> bool {
@@ -112,6 +103,17 @@ pub(super) fn approval_refusal_in_events(events: &[Value]) -> bool {
         .into_iter()
         .chain(missing_approval)
         .any(|index| refusal_is_terminal_cause(tail, index))
+}
+
+/// The next-action reason for an approval or allow-policy refusal. Built from
+/// the same effective scope and copy the card uses, so it never claims more
+/// than the run actually had.
+pub(super) fn approval_required_reason() -> String {
+    let summary = crate::tui::boundary_shell::locale::GateOneLocale::En
+        .granted_scope_summary(&crate::tools::allow_policy::effective_confirmed_scope());
+    format!(
+        "this run's confirmation grants: {summary}. The refusal message names that scope as --allow."
+    )
 }
 
 #[cfg(test)]
@@ -314,6 +316,38 @@ mod tests {
         threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
     }
 
+    #[derive(Clone)]
+    struct ScriptedRefusingExecutor;
+
+    impl ChatClient for ScriptedRefusingExecutor {
+        fn label(&self) -> &str {
+            "issue1601-refusing-executor"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            Ok(AssistantReply {
+                content: String::new(),
+                tool_calls: vec![ToolCall::new("Bash", json!({"command": "npm install"}))],
+                prompt_tokens: None,
+                completion_tokens: None,
+            })
+        }
+    }
+
     impl ChatClient for ScriptedExecutor {
         fn label(&self) -> &str {
             "issue1601-executor"
@@ -464,6 +498,20 @@ mod tests {
                 anyhow::bail!("interrupted by user")
             });
         assert!(interrupted.is_err());
+        assert!(!write_allowed(&root));
+
+        let panicked_in_dispatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::super::with_confirmed_pack_in(
+                &context,
+                &config,
+                &identity,
+                || -> anyhow::Result<()> {
+                    assert!(write_allowed(&root));
+                    panic!("simulated panic inside the confirmed dispatch");
+                },
+            )
+        }));
+        assert!(panicked_in_dispatch.is_err());
         assert!(!write_allowed(&root));
     }
 
@@ -714,6 +762,17 @@ mod tests {
             json!({"event": "loop_stop", "reason": "step_failed"}),
             failed.clone(),
         ]));
+        // A provider turn finishing is not a later step/tool success.
+        assert!(approval_refusal_in_events(&[
+            start.clone(),
+            json!({
+                "event": "loop_stop",
+                "reason": "recoverable_tool_error_repeated",
+                "error_kind": "allow_policy_rejected",
+            }),
+            json!({"event": "provider_turn_duration", "ok": true}),
+            failed.clone(),
+        ]));
         let mut earlier_run = vec![
             json!({"event": "tui_command_start"}),
             json!({
@@ -781,6 +840,143 @@ mod tests {
         );
         std::fs::write(&events_path, refused).unwrap();
         assert!(super::approval_refusal_after_dispatch(Some(&events_path)));
+    }
+
+    #[test]
+    fn issue1601_real_repeated_allow_refusal_is_detected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config = test_config(&root);
+        config.max_iterations = 12;
+        config.recovery_plan_auto_runs = 0;
+        let context = super::super::pack_selection::ReplPackContext::from_config(&config);
+        let (mut shell, identity) = generic_shell(&config);
+        let card_hash = identity.card_hash().unwrap();
+        let confirmed =
+            super::super::confirm_gate_one(&mut shell, &config, &context, None, &card_hash)
+                .unwrap();
+        let mut dispatch_config = config.clone();
+        super::super::apply_confirmed_identity(&mut dispatch_config, &confirmed);
+        let command = format!(
+            "/ultra-plan-run --profile {} {}",
+            confirmed.profile, confirmed.request
+        );
+        let mut planner = ScriptedPlanner {
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut execution = ScriptedRefusingExecutor;
+        let result = shell.dispatch(|_| {
+            super::super::with_confirmed_pack_in(&context, &dispatch_config, &confirmed, || {
+                crate::tui::slash::handle_command(
+                    &command,
+                    &dispatch_config,
+                    &mut planner,
+                    &mut execution,
+                    &crate::tui::NOOP_UI,
+                )
+            })
+        });
+        assert!(result.is_err(), "{result:?}");
+        let events_text =
+            std::fs::read_to_string(config.eval_events_path.as_deref().unwrap()).unwrap();
+        let events = events_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect::<Vec<_>>();
+        assert!(
+            events.iter().any(|event| event["event"] == "loop_stop"
+                && event["reason"] == "recoverable_tool_error_repeated"
+                && event["error_kind"] == "allow_policy_rejected"),
+            "{events_text}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "tui_command_stop" && event["status"] == "failed"),
+            "{events_text}"
+        );
+        assert!(super::approval_refusal_after_dispatch(
+            config.eval_events_path.as_deref()
+        ));
+    }
+
+    #[test]
+    fn issue1601_approval_required_text_matches_effective_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let config = test_config(&root);
+        let context = super::super::pack_selection::ReplPackContext::from_config(&config);
+        let (_shell, identity) = generic_shell(&config);
+        let terminal = crate::tui::boundary_shell::acceptance::TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\nfailed"
+                .to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+
+        {
+            let _startup = install(false, &[]);
+            let rendered =
+                super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+            let action_line = rendered
+                .lines()
+                .find(|line| line.starts_with("- approval_required:"))
+                .unwrap();
+            assert!(
+                action_line.contains(
+                    "grants: read, write, verification commands (bash:verify); other commands are refused"
+                ),
+                "{rendered}"
+            );
+            let guidance = rendered
+                .lines()
+                .find(|line| line.starts_with("- 次の一手:"))
+                .unwrap();
+            assert!(guidance.contains("範囲内で依頼し直す"), "{rendered}");
+            assert!(guidance.contains("--yes"), "{rendered}");
+            assert!(!guidance.contains("`--allow` を広げ"), "{rendered}");
+            let _grant = install_confirmed_scope();
+            assert!(write_allowed(&root));
+            assert!(bash_allowed(&root, "cargo test"));
+            assert!(!bash_allowed(&root, "npm install"));
+        }
+
+        {
+            let _startup = install(false, &[AllowTarget::Read]);
+            let rendered =
+                super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+            let action_line = rendered
+                .lines()
+                .find(|line| line.starts_with("- approval_required:"))
+                .unwrap();
+            assert!(
+                action_line.contains("grants: read; other commands are refused"),
+                "{rendered}"
+            );
+            assert!(!action_line.contains("write"), "{action_line}");
+            assert!(!action_line.contains("bash:verify"), "{action_line}");
+            let guidance = rendered
+                .lines()
+                .find(|line| line.starts_with("- 次の一手:"))
+                .unwrap();
+            assert!(guidance.contains("`--allow` を広げ"), "{rendered}");
+            assert!(guidance.contains("--yes"), "{rendered}");
+            let _grant = install_confirmed_scope();
+            assert!(!write_allowed(&root));
+            assert!(!bash_allowed(&root, "cargo test"));
+            assert!(
+                authorize_current(
+                    "Read",
+                    &json!({"path": "src/answer.txt"}),
+                    &root,
+                    false,
+                    false
+                )
+                .is_ok()
+            );
+        }
     }
 
     #[test]
