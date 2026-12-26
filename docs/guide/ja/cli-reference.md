@@ -136,7 +136,7 @@ full にはなりません。
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
 | --- | --- | --- | --- | --- |
-| `--yes` | なし | オフ | 全ツールを許可し、再開確認を省略します。認識された Bash 書き込みは引き続き workspace 内に制限されます。使用中ポートの所有プロセスを自動終了することはありません。信頼できるワークスペースでのみ使ってください。 | [使用中ポート](troubleshooting.md#preflight-port-n-is-busy) |
+| `--yes` | なし | オフ | 全ツールを許可し、再開確認を省略します。認識された Bash 書き込みは引き続き workspace 内に制限されます。使用中ポートの所有プロセスを自動終了することはありません。初回セットアップの質問を表示しません。`--yes` を付けないターミナルでの最初の素の起動では、これまでどおり尋ねます。信頼できるワークスペースでのみ使ってください。 | [使用中ポート](troubleshooting.md#preflight-port-n-is-busy) |
 | `--allow` | `<read\|write\|bash:verify>` | 従来の read 許可と変更ごとの承認 | 選択したツールクラスだけを許可します。read、write、bash:verify は反復指定またはカンマ区切りにできます。選択した変更は自動承認され、省略したクラスは拒否されます。 | [セキュリティモデル](../../../SECURITY.md) |
 | `--resume` | `<RESUME>` | なし | 直接 `--prompt` 実行で、指定した保存済み minimal-loop セッションを読み込みます。 | [セッションオプション](#排他関係と組み合わせ) |
 | `--offline` | なし | オフ | runtime の依存関係セットアップと、npm/pnpm/yarn/cargo install、curl、wget を含む Bash コマンドを、字句検査で常に拒否します。`--sandbox` が OS の backend を適用するときは、サンドボックス内のコマンドの外向きのネットワーク接続も OS が拒否します（macOS は loopback（TCP と UDP）と unix socket だけを許可します。Linux は Landlock ABI4（kernel 6.7）以上が要り、そのとき dev server の port への TCP だけを許可して UDP は制限しません。ABI4 未満では backend が適用されてもネットワークは閉じず、字句検査だけが働きます）。backend が使えないときも字句検査だけが働きます。provider/API 要求と `--offline` でない run には影響しません。 | [OS 書き込み・読み取り・ネットワークサンドボックス](#os-書き込み読み取りネットワークサンドボックス) |
