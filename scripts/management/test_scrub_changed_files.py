@@ -306,6 +306,7 @@ class ScrubChangedFilesTests(unittest.TestCase):
                 "special names",
             )
             result = run_script(root, event="push", base=base, head=head)
+            self.assertEqual(result.returncode, 1, result.stderr)
             combined = result.stdout + result.stderr
             for line in combined.splitlines():
                 self.assertFalse(line.lstrip().startswith("::"), line)
@@ -350,7 +351,7 @@ class ScrubChangedFilesTests(unittest.TestCase):
                 result.stderr,
             )
 
-    def test_findings_are_counted_only_and_exit_zero(self) -> None:
+    def test_findings_fail_the_step(self) -> None:
         token = "sk-" + "abcdefghijklmnop"
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
@@ -359,13 +360,14 @@ class ScrubChangedFilesTests(unittest.TestCase):
             base = commit(root, {"base.txt": "base\n"}, "base")
             head = commit(root, {"secret.txt": token + "\n"}, "secret")
             result = run_script(root, event="push", base=base, head=head)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(
                 "finding secret.txt\t1\tsecret_value",
                 result.stdout.splitlines(),
             )
             self.assertIn("findings: 1", result.stdout)
             self.assertNotIn(token, result.stdout)
+            self.assertNotIn(token, result.stderr)
             self.assertNotIn("…", result.stdout)
             allow = root / "allow.sha256"
             allow.write_text(
@@ -385,14 +387,16 @@ class ScrubChangedFilesTests(unittest.TestCase):
             weird = "w\n::error::x.txt"
             head = commit(root, {weird: token + "\n"}, "weird secret")
             result = run_script(root, event="push", base=base, head=head)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
             lines = result.stdout.splitlines()
             self.assertFalse(
                 any(line.lstrip().startswith("::") for line in lines)
             )
             self.assertNotIn("##[", result.stdout)
             self.assertIn("findings: 1", result.stdout)
-            self.assertIn("finding w\\x0a\\x3a\\x3aerror\\x3a\\x3ax.txt", result.stdout)
+            self.assertIn(
+                "finding w\\x0a\\x3a\\x3aerror\\x3a\\x3ax.txt", result.stdout
+            )
             self.assertIn("secret_value", result.stdout)
             self.assertNotIn(token, result.stdout)
 
@@ -423,6 +427,7 @@ class ScrubChangedFilesTests(unittest.TestCase):
             result = run_script(
                 root, event="pull_request", base="", head=merge_head
             )
+            self.assertEqual(result.returncode, 1, result.stderr)
             lines = result.stdout.splitlines()
             self.assertIn("checked b.txt", lines)
             self.assertFalse(any("checked a.txt" in line for line in lines))
@@ -532,7 +537,11 @@ class ScrubChangedFilesTests(unittest.TestCase):
                         script=script_copy,
                     )
                     if code in (0, 3):
-                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(
+                            result.returncode,
+                            1 if code == 3 else 0,
+                            result.stderr,
+                        )
                         expected = 1 if code == 3 else 0
                         self.assertIn(
                             f"findings: {expected}", result.stdout
@@ -543,6 +552,60 @@ class ScrubChangedFilesTests(unittest.TestCase):
                             f"scrub failed for changed.txt with exit code {code}",
                             result.stderr,
                         )
+
+    def test_delete_only_change_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            base = commit(
+                root,
+                {"gone1.txt": "one\n", "gone2.txt": "two\n"},
+                "base",
+            )
+            (root / "gone1.txt").unlink()
+            (root / "gone2.txt").unlink()
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", "delete files")
+            head = git(root, "rev-parse", "HEAD")
+            result = run_script(root, event="push", base=base, head=head)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("deleted files skipped: 2", result.stdout)
+            self.assertIn("checked files: 0", result.stdout)
+            self.assertIn("findings: 0", result.stdout)
+            self.assertNotIn("no changed files", result.stdout)
+
+    def test_no_changed_files_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            head = commit(root, {"base.txt": "base\n"}, "base")
+            result = run_script(root, event="push", base=head, head=head)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("no changed files", result.stdout)
+            self.assertIn("findings: 0", result.stdout)
+
+    def test_pull_request_finding_fails_the_step(self) -> None:
+        token = "sk-" + "abcdefghijklmnop"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            commit(root, {"base.txt": "base\n"}, "base")
+            git(root, "checkout", "-q", "-b", "feature")
+            commit(root, {"secret.txt": token + "\n"}, "secret")
+            git(root, "checkout", "-q", "main")
+            git(root, "merge", "--no-ff", "-m", "merge feature", "feature")
+            merge_head = git(root, "rev-parse", "HEAD")
+            result = run_script(
+                root, event="pull_request", base="", head=merge_head
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "finding secret.txt\t1\tsecret_value",
+                result.stdout.splitlines(),
+            )
+            self.assertIn("findings: 1", result.stdout)
+            self.assertNotIn(token, result.stdout)
+            self.assertNotIn(token, result.stderr)
 
 
 if __name__ == "__main__":

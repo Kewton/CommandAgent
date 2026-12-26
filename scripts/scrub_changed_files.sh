@@ -150,7 +150,7 @@ total_changes=0
 files_checked=0
 deleted_count=0
 findings_count=0
-findings_must_fail=0
+findings_must_fail=1
 
 while IFS= read -r -d '' status && IFS= read -r -d '' path; do
   total_changes=$((total_changes + 1))
