@@ -44,10 +44,25 @@ fn tui_pty_smoke() {
     }
     let bin = env!("CARGO_BIN_EXE_commandagent");
     let tmp = tempfile::tempdir().unwrap();
-    let output = run_first_run_script(bin, tmp.path())
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let workspace = tmp.path().join("workspace");
+    for dir in [&home, &state_dir, &workspace] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let output = run_first_run_script(bin, &workspace, &home, &state_dir)
         .expect("script(1) PTY helper must be available for release/manual UAT");
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "output={text:?}");
+    assert!(
+        !text.contains("設定を始めますか"),
+        "a --yes first run must not show the setup question. output={text:?}"
+    );
+    assert!(
+        !home.join(".commandagent/config.toml").exists(),
+        "--yes must not write the setup config"
+    );
     assert!(
         text.contains("commandagent>"),
         "PTY output did not contain prompt. output={text:?}"
@@ -65,6 +80,48 @@ fn tui_pty_smoke() {
             "PTY output did not contain stable first-run guidance {expected:?}. output={text:?}"
         );
     }
+}
+
+#[test]
+#[ignore]
+fn tui_pty_first_run_without_yes_shows_setup_question() {
+    if commandagent::env_compat::var("COMMANDAGENT_PTY_TESTS")
+        .ok()
+        .as_deref()
+        != Some("1")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let workspace = tmp.path().join("workspace");
+    for dir in [&home, &state_dir, &workspace] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let output = run_setup_question_script(
+        env!("CARGO_BIN_EXE_commandagent"),
+        &workspace,
+        &home,
+        &state_dir,
+    )
+    .expect("script(1) PTY helper must be available");
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "output={text:?}");
+    assert!(
+        text.contains("設定を始めますか [Y/n] "),
+        "PTY output did not show the first-run setup question. output={text:?}"
+    );
+    assert!(
+        text.contains("commandagent>"),
+        "declining the setup question did not reach the prompt. output={text:?}"
+    );
+    assert!(
+        !home.join(".commandagent/config.toml").exists(),
+        "declining the setup question must not write a config"
+    );
 }
 
 #[test]
@@ -1726,14 +1783,22 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn run_first_run_script(bin: &str, cwd: &std::path::Path) -> std::io::Result<std::process::Output> {
+fn run_first_run_script(
+    bin: &str,
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> std::io::Result<std::process::Output> {
     let command_line = format!(
-        "exec {} --yes --cwd {} --no-footer",
+        "exec {} --yes --cwd {} --state-dir {} --no-footer",
         shell_quote(bin),
-        shell_quote(&cwd.to_string_lossy())
+        shell_quote(&cwd.to_string_lossy()),
+        shell_quote(&state_dir.to_string_lossy())
     );
     let mut command = script_command(&command_line);
     command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state_dir)
         .env("COMMANDAGENT_NO_SPINNER", "1")
         .env("COMMANDAGENT_NO_INTERRUPT", "1")
         .env("COMMANDAGENT_NO_MARKDOWN", "1");
@@ -1746,6 +1811,34 @@ fn run_first_run_script(bin: &str, cwd: &std::path::Path) -> std::io::Result<std
         mark,
         STEP_TIMEOUT,
     )?;
+    session.send(b"/exit\n")?;
+    session.finish(Duration::from_secs(20))
+}
+
+fn run_setup_question_script(
+    bin: &str,
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> std::io::Result<std::process::Output> {
+    let command_line = format!(
+        "exec {} --cwd {} --state-dir {} --no-footer",
+        shell_quote(bin),
+        shell_quote(&cwd.to_string_lossy()),
+        shell_quote(&state_dir.to_string_lossy())
+    );
+    let mut command = script_command(&command_line);
+    command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state_dir)
+        .env("COMMANDAGENT_NO_SPINNER", "1")
+        .env("COMMANDAGENT_NO_INTERRUPT", "1")
+        .env("COMMANDAGENT_NO_MARKDOWN", "1");
+    let mut session = PtySession::spawn(command)?;
+    session.wait_for_text("設定を始めますか [Y/n] ", 0, STARTUP_TIMEOUT)?;
+    let mark = session.mark();
+    session.send(b"n\n")?;
+    session.wait_for_prompt(mark, STEP_TIMEOUT)?;
     session.send(b"/exit\n")?;
     session.finish(Duration::from_secs(20))
 }

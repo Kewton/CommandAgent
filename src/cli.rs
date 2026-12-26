@@ -674,7 +674,7 @@ pub struct Cli {
         long,
         action = ArgAction::SetTrue,
         help_heading = "Workspace and State",
-        help = "Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Use only in a trusted workspace."
+        help = "Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Skips the first-run setup question; a first bare start in a terminal without it still asks. Use only in a trusted workspace."
     )]
     pub yes: bool,
     #[arg(

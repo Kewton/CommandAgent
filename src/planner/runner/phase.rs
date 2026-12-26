@@ -77,6 +77,9 @@ use crate::planner::recovery_contract_authority::handoff_commands;
 use crate::planner::ultra_plan::follow_up_continuation;
 #[path = "phase/compile_snapshot.rs"]
 mod compile_snapshot;
+#[path = "phase/content_free_repair.rs"]
+mod content_free_repair;
+use content_free_repair::final_repair_step;
 #[path = "phase/effects.rs"]
 mod effects;
 #[path = "phase/flow.rs"]
@@ -2573,59 +2576,22 @@ pub(super) fn repair_intermediate_profile_invariant(
     failed_report: VerificationReport,
     setup_authority_state: &mut UltraRunSetupAuthorityState,
 ) -> anyhow::Result<VerificationReport> {
-    let mut retry = failed_report.clone();
     let runtime = resolve_profile_runtime(&plan.profile);
-    let deterministic_error =
-        match runtime.deterministic_repair(&config.workspace_root, &plan.goal, &failed_report) {
-            Ok(changed) => {
-                if changed {
-                    setup_authority_state.grant("manifest_repair");
-                    reconcile_run_dependency_setup(
-                        config,
-                        &plan.profile,
-                        DependencyReconciliationTrigger::ManifestRepair,
-                        setup_authority_state,
-                    )?;
-                }
-                retry = verify_invariant_with_hooks(
-                    config,
-                    resolve_profile_runtime(&plan.profile),
-                    plan,
-                    profile_snapshot,
-                );
-                emit_profile_invariant_repair_event(
-                    config,
-                    plan,
-                    phase,
-                    index,
-                    "deterministic",
-                    changed,
-                    retry.is_pass(),
-                    &retry.primary_reason(),
-                );
-                None
-            }
-            Err(err) => {
-                let message = err.to_string();
-                emit_profile_invariant_repair_event(
-                    config,
-                    plan,
-                    phase,
-                    index,
-                    "deterministic",
-                    false,
-                    false,
-                    &message,
-                );
-                Some(message)
-            }
-        };
+    let (mut retry, deterministic_error) = content_free_repair::first_pass(
+        config,
+        runtime,
+        plan,
+        phase,
+        index,
+        profile_snapshot,
+        failed_report,
+        setup_authority_state,
+    )?;
     if retry.is_pass() {
         return Ok(confirm_phase_build_after_profile_repair(
             config, plan, phase, index, step_plan, retry,
         ));
     }
-
     let expected_paths = runtime.filter_invariant_expected_paths(
         &config.workspace_root,
         runtime.expected_scaffold_paths(&config.workspace_root, &plan.goal),
@@ -2754,6 +2720,18 @@ pub(super) fn repair_intermediate_profile_invariant(
             );
             crate::minimal_loop::loop_run::continue_unless_run_cap_stop(err)?;
         }
+    }
+    if let Some(report) = content_free_repair::after_model(
+        config,
+        runtime,
+        plan,
+        phase,
+        index,
+        profile_snapshot,
+        &retry,
+        step_plan,
+    )? {
+        return Ok(report);
     }
     let fresh_evidence = fresh_profile_invariant_failure_evidence(
         config,
