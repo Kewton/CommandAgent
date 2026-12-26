@@ -565,6 +565,90 @@ fn identity_fields(identity: &ConfirmationIdentity) -> Vec<(String, &str)> {
     fields
 }
 
+pub(crate) struct ConfirmationInspection {
+    pub damaged_count: usize,
+    pub first_damaged: Option<PathBuf>,
+}
+
+pub(crate) fn inspect_confirmation_root(root: &Path) -> anyhow::Result<ConfirmationInspection> {
+    if !root.is_dir() {
+        return Ok(ConfirmationInspection {
+            damaged_count: 0,
+            first_damaged: None,
+        });
+    }
+    let mut damaged_paths = Vec::new();
+    for entry in std::fs::read_dir(root)
+        .with_context(|| format!("read confirmation directory {}", root.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        if load_confirmation_file(&path).is_err() {
+            damaged_paths.push(path);
+        }
+    }
+    damaged_paths.sort();
+    Ok(ConfirmationInspection {
+        damaged_count: damaged_paths.len(),
+        first_damaged: damaged_paths.into_iter().next(),
+    })
+}
+
+pub(crate) fn is_valid_card_hash(card_hash: &str) -> bool {
+    let Some(hex) = card_hash.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn load_confirmation_by_card_hash(
+    root: &Path,
+    card_hash: &str,
+) -> anyhow::Result<Option<ConfirmedDispatch>> {
+    if !is_valid_card_hash(card_hash) {
+        return Ok(None);
+    }
+    let hex = card_hash.trim_start_matches("sha256:");
+    let path = root.join(format!("{hex}.json"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let record = read_record(&path)?;
+    if record.card_hash != card_hash {
+        bail!("persisted confirmation record card hash does not match its canonical name");
+    }
+    let confirmed = ConfirmedDispatch {
+        record_path: path,
+        card_hash: card_hash.to_string(),
+        identity: record.identity,
+    };
+    confirmed.validate()?;
+    Ok(Some(confirmed))
+}
+
+fn load_confirmation_file(path: &Path) -> anyhow::Result<ConfirmedDispatch> {
+    let record = read_record(path)?;
+    if record.schema_version != CONFIRMATION_SCHEMA_VERSION {
+        bail!("unsupported confirmation schema version");
+    }
+    let confirmed = ConfirmedDispatch {
+        record_path: path.to_path_buf(),
+        card_hash: record.card_hash,
+        identity: record.identity,
+    };
+    confirmed.validate()?;
+    let expected_name = format!(
+        "{}.json",
+        confirmed.card_hash().trim_start_matches("sha256:")
+    );
+    if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        bail!("confirmation record name does not match its card hash");
+    }
+    Ok(confirmed)
+}
+
 pub fn load_latest_confirmation(root: &Path) -> anyhow::Result<Option<ConfirmedDispatch>> {
     if !root.is_dir() {
         return Ok(None);
