@@ -383,6 +383,34 @@ fn reopened_run_is_closed_for_gui_sessions_and_repl_runs_list() {
             );
         }
 
+        // GUI verification uses the real gui_server binary and its loopback API.
+        let gui = GuiServer::start(
+            &workspace,
+            &repository_root,
+            &runs_root,
+            &bench_root,
+            &static_root,
+            &home,
+        );
+        let (list_status, list_body) = gui.get("/api/sessions");
+        assert_eq!(list_status, 200, "{list_body}");
+        let list = read_json(&list_body);
+        let sessions = list["sessions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("sessions list has no array: {list_body}"));
+        assert!(
+            sessions
+                .iter()
+                .any(|session| session["id"] == REOPEN_RUN_ID),
+            "run id not listed: {list_body}"
+        );
+        let (detail_status, detail_body) = gui.get(&format!("/api/sessions/{REOPEN_RUN_ID}"));
+        // C2 order: assert listed and detail 200 first, then assert not running.
+        assert_eq!(detail_status, 200, "{detail_body}");
+        let detail = read_json(&detail_body);
+        assert_ne!(detail["status"], "running", "detail status: {detail_body}");
+        let (runs_status, runs_body) = gui.get("/api/runs");
+        assert_eq!(runs_status, 200, "{runs_body}");
         let events_after = std::fs::read_to_string(&run_events).unwrap_or_default();
         let last_event = events_after
             .lines()
@@ -414,34 +442,6 @@ fn reopened_run_is_closed_for_gui_sessions_and_repl_runs_list() {
         );
         assert!(!summary.contains(&rotated_run_id), "{summary}");
 
-        // GUI verification uses the real gui_server binary and its loopback API.
-        let gui = GuiServer::start(
-            &workspace,
-            &repository_root,
-            &runs_root,
-            &bench_root,
-            &static_root,
-            &home,
-        );
-        let (list_status, list_body) = gui.get("/api/sessions");
-        assert_eq!(list_status, 200, "{list_body}");
-        let list = read_json(&list_body);
-        let sessions = list["sessions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("sessions list has no array: {list_body}"));
-        assert!(
-            sessions
-                .iter()
-                .any(|session| session["id"] == REOPEN_RUN_ID),
-            "run id not listed: {list_body}"
-        );
-        let (detail_status, detail_body) = gui.get(&format!("/api/sessions/{REOPEN_RUN_ID}"));
-        // C2 order: assert listed and detail 200 first, then assert not running.
-        assert_eq!(detail_status, 200, "{detail_body}");
-        let detail = read_json(&detail_body);
-        assert_ne!(detail["status"], "running", "detail status: {detail_body}");
-        let (runs_status, runs_body) = gui.get("/api/runs");
-        assert_eq!(runs_status, 200, "{runs_body}");
         Ok(())
     })();
     stop.store(true, Ordering::SeqCst);
