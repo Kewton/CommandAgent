@@ -34,8 +34,8 @@ gh workflow run pty-nightly.yml --ref <branch-or-tag-at-the-release-commit>
 gh run list --workflow pty-nightly.yml --commit <release-commit-sha>
 ```
 
-The job's PTY step runs `scripts/ci-pty.sh` (eleven cases by name); a missing
-TTY, a wrong case count, a timeout or any failed case makes the run fail. Do
+The job's PTY step runs `scripts/ci-pty.sh`, which selects the cases by name; a
+missing TTY, a wrong case count, a timeout or any failed case makes the run fail. Do
 not publish while the dispatched run on that commit is failing, cancelled, or
 not yet completed successfully.
 
