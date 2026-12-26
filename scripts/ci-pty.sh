@@ -12,6 +12,8 @@
 # (exit 1) are all non-zero; none is counted as a pass.
 set -euo pipefail
 
+unset COMMANDAGENT_PTY_SCENE
+
 expected=(
   tui_pty_smoke
   tui_pty_first_run_without_yes_shows_setup_question
