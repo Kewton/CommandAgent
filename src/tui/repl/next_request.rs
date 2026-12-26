@@ -847,7 +847,7 @@ mod tests {
         // A classified/refused route after rotation rolls everything back.
         crate::eval_events::emit(
             locals.config.eval_events_path.as_deref(),
-            json!({"event": "provider_turn", "provider": "ollama"}),
+            json!({"event": "provider_turn_duration", "provider": "ollama"}),
         );
         next.restore(locals.refs(), RestoreTarget::Rollback)
             .unwrap();
