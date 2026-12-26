@@ -29,6 +29,7 @@ mod csv_value_binding;
 mod csv_value_binding_tests;
 mod entry_cardinality;
 pub mod entry_identity;
+mod entrypoint_mode;
 pub(crate) mod failure_detail;
 pub mod help_binding;
 pub(crate) mod launch_form;
@@ -165,6 +166,22 @@ impl DomainProfile for PythonCliProfile {
                     .to_string(),
             ),
         }
+    }
+
+    fn deterministic_repair(
+        &self,
+        root: &Path,
+        goal: &str,
+        _report: &VerificationReport,
+    ) -> anyhow::Result<bool> {
+        if !compile_report(root).is_pass() {
+            return Ok(false);
+        }
+        make_entrypoint_executable(root, Some(goal))
+    }
+
+    fn deterministic_repair_preserves_content(&self) -> bool {
+        true
     }
 
     fn post_step_repair(&self, root: &Path, goal: &str) -> anyhow::Result<bool> {
@@ -510,7 +527,7 @@ pub fn complete_scaffold(root: &Path, missing_paths: &[String]) -> anyhow::Resul
         }
         if python_entrypoint_rel(rel) && write_absent(&root.join(rel), &canonical_main_py(package))?
         {
-            make_path_executable(&root.join(rel))?;
+            entrypoint_mode::make_entrypoint_executable(root, rel)?;
             created.push(rel.clone());
         }
     }
@@ -626,43 +643,18 @@ fn compile_report(root: &Path) -> VerificationReport {
 
 fn make_entrypoint_executable(root: &Path, goal: Option<&str>) -> anyhow::Result<bool> {
     match program_location::resolve(root, goal.unwrap_or("")) {
-        Ok(location) => {
-            let path = root.join(location.entrypoint);
-            if !path.is_file() {
-                return Ok(false);
-            }
-            make_path_executable(&path)
-        }
+        Ok(location) => entrypoint_mode::make_entrypoint_executable(root, &location.entrypoint),
         Err(issue) if issue.is_multiple_existing_entries() => {
             let mut changed = false;
             for package in program_location::existing_src_packages(root) {
-                let path = root.join("src").join(package).join("main.py");
-                changed |= make_path_executable(&path)?;
+                changed |= entrypoint_mode::make_entrypoint_executable(
+                    root,
+                    &format!("src/{package}/main.py"),
+                )?;
             }
             Ok(changed)
         }
         Err(_) => Ok(false),
-    }
-}
-
-fn make_path_executable(path: &Path) -> anyhow::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path)?;
-        let mut permissions = metadata.permissions();
-        let mode = permissions.mode();
-        if mode & 0o111 != 0 {
-            return Ok(false);
-        }
-        permissions.set_mode(mode | 0o755);
-        std::fs::set_permissions(path, permissions)?;
-        Ok(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(false)
     }
 }
 
