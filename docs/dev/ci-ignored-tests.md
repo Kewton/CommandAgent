@@ -48,7 +48,7 @@ Other factors, checked:
 | Category | Count | Reason / opt-in path |
 | --- | ---: | --- |
 | pseudo-terminal tests | 11 | Require a real PTY (`script(1)`); run nightly by `.github/workflows/pty-nightly.yml` through `scripts/ci-pty.sh`, or locally with `COMMANDAGENT_PTY_TESTS=1 bash scripts/ci-pty.sh`. |
-| subprocess child entry points | 35 | Names ending in `_child`; invoked by their parent harnesses with controlled environment variables. Running them directly would bypass the parent assertions. Adds `run_start_reports_host_env_contamination_once_child` (`src/lib.rs`) and `default_preset_env_reference_child`, `multiline_string_fake_default_preset_child`, `triple_quoted_default_preset_child` (`tests/issue1355_default_preset.rs`). |
+| subprocess child entry points | 35 | Names ending in `_child`; invoked by their parent harnesses with controlled environment variables. Running them directly would bypass the parent assertions. Adds `sigint_finalizer_records_a_held_wallet_as_unavailable_child` (`src/lib.rs`) and `default_preset_env_reference_child`, `multiline_string_fake_default_preset_child`, `triple_quoted_default_preset_child` (`tests/issue1355_default_preset.rs`). |
 | provider HTTP smoke tests | 10 | `tests/live_provider.rs`; require live provider endpoints and credentials. |
 | parent harnesses and moved cases | 6 | Browser-probe harnesses (2), behavioral reprobe cases (2), probe-unavailable partial case (1), promoted profile run (1); each is covered by another test or run by its owning harness. |
 | installed-toolchain checks | 5 | Need installed Node/TypeScript/Next.js or Chromium (issue457, issue465 x2, issue492, issue459). |
