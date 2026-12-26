@@ -168,10 +168,13 @@ fn tui_pty_readme_quickstart_without_yes_writes_file() {
     );
     let content = std::fs::read_to_string(&written).unwrap();
     assert!(content.contains("demo:"), "written content={content:?}");
-    assert!(
-        text.contains("bash:verify"),
-        "the Gate 1 card did not show the granted scope. output={text:?}"
-    );
+    let scope_line = text
+        .lines()
+        .find(|line| line.contains("- Writable scope: ") || line.contains("- 変更可能な範囲: "))
+        .unwrap_or_else(|| panic!("Gate 1 card did not show a scope line. output={text:?}"));
+    assert!(scope_line.contains("read"), "{scope_line}");
+    assert!(scope_line.contains("write"), "{scope_line}");
+    assert!(scope_line.contains("bash:verify"), "{scope_line}");
     assert!(
         !text.contains("approval required for Write"),
         "the confirmed Quickstart run was refused Write. output={text:?}"

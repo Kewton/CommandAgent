@@ -259,8 +259,9 @@ hexadecimal digits, such as `/confirm sha256:77cd5e23`. Set
 full hash. Prefixes are expanded to the frozen full hash before confirmation is
 persisted. Confirming a Gate 1 card grants the same tool scope as the GUI
 (`read,write,bash:verify`, intersected with a narrower `--allow`) for that
-confirmed run only; another run, `/directive` continuation, and recovery each
-follow their own confirmation. Other commands are still refused; `--yes`
+confirmed run only. Automatic recovery attempts counted on the card run within
+that same confirmation and the same scope; another run and `/directive`
+continuation follow their own confirmation. Other commands are still refused; `--yes`
 allows everything, and headless runs without `--yes` or `--allow` keep the
 refusal. Only the permission scope matches the GUI: the GUI requires the OS
 sandbox, while the REPL's default `--sandbox auto` continues with lexical
