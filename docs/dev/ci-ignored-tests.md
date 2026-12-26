@@ -18,7 +18,7 @@ tests through `cargo test --all-targets -- --list --ignored`. The
 `tui_pty_first_run_without_yes_shows_setup_question` case from #1603 and
 `tui_pty_restarts_after_a_confirmed_run_in_same_and_another_folder` add 2, so
 this tree has **73**. The `#[ignore]` attributes in `src/` and `tests/`
-number 77 (counted with `grep -rE '^[[:space:]]*#\[ignore' src tests`; no
+number 78 (counted with `grep -rE '^[[:space:]]*#\[ignore' src tests`; no
 `cfg_attr` ignore forms), and five of them are compiled out on macOS because
 they sit under `#[cfg(target_os = "linux")]`:
 
