@@ -8,6 +8,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-12-26
+
+### Changed
+
+- **`release_ready` and `next_action: "none"` now appear only when assurance is `full`.** Before, `--ultra-plan-run` could report them with `reduced` or `static` assurance, or after a declared verification had failed. A successful `partial` run now reports `partial`; successful `reduced`, `static` and other runs report `not_checked`; all of them set `next_action: "run_acceptance_or_review_changes"`. A failed or interrupted process lowers `release_ready` to `failed`, and `none` or `run_acceptance_or_review_changes` to `fix_command_failure`. Other values are kept. A force-stopped run with no final event reports `next_action: null`. JSON keys and event names are unchanged. Automation that waits for `next_action == "none"` should gate on `assurance == "full"`. (#1588)
+- python-cli: programs built with this profile are asked to include a usable `--help`. (#1587)
+
+### Fixed
+
+- python-cli: a working program that needs one input file and has no usable `--help` is no longer judged failed. It ends `partial`, as not checked, when two sample runs exit 0 with different, non-empty output. Such a run can now exit 0 where it exited 1 before, so gate on `assurance`, not only on the exit code. An unchecked result never becomes `full`. (#1587)
+- CI: the step that looks for key-shaped values in changed files had checked no file and still passed. It now reads every changed file, and fails when the file list cannot be computed or a finding is not on the reviewed list of test values. (#1580)
+- Tests: time limits in the stage wall-clock tests and waits in the GUI smokes are now much less likely to fail by chance on a busy machine. The session-index smoke records what is needed to find the cause of a remaining rare timeout. (#1536, #1589, #1537, part)
+
+### Known issues
+
+- python-cli: when a repair creates the entry file, it can lack the executable bit, and a working program is then judged failed. This was already so in 0.1.26.
+
 ## [0.1.26] - 2026-12-25
 
 ### Added
