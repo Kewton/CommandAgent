@@ -526,6 +526,11 @@ impl DomainProfile for ManifestDrivenProfile {
         }
     }
 
+    fn deterministic_repair_preserves_content(&self) -> bool {
+        self.base_domain()
+            .is_some_and(|base| base.deterministic_repair_preserves_content())
+    }
+
     fn post_step_repair(&self, root: &Path, goal: &str) -> anyhow::Result<bool> {
         match self.base_domain() {
             Some(base) => base.post_step_repair(root, goal),

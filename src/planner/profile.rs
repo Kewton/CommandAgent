@@ -323,6 +323,12 @@ pub trait DomainProfile: Sync {
         Ok(false)
     }
 
+    /// True only when `deterministic_repair` preserves file contents (for
+    /// example, it changes modes) and is safe to run again after a model repair.
+    fn deterministic_repair_preserves_content(&self) -> bool {
+        false
+    }
+
     fn post_step_repair(&self, _root: &Path, _goal: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
