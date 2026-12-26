@@ -184,10 +184,20 @@ identity を維持します。実行時の使用法と例は、グループ化�
 先に表示し、`/last` は直近の結果を再表示し、`/clear` は端末画面を消去します。
 
 `/confirm` は、最新の確認待ち Gate 1 カードに表示された完全な hash を常に受け付けます。
-既定では `/confirm sha256:77cd5e23` のように、8 桁以上の 16 進数を持つ canonical な
-`sha256:` 前方一致も受け付けます。CommandAgent の起動前に
-`COMMANDAGENT_STRICT_CONFIRM=1` を設定すると完全 hash を必須にできます。前方一致は、
-confirmation を保存する前に固定済みの完全 hash へ展開されます。
+対話プロンプトでは、概要カードの `[y]` キー（`y`）でも同じ確認待ちカードを確認でき、
+`n` や `/cancel` はカードを破棄します。既定では `/confirm sha256:77cd5e23` のように、
+8 桁以上の 16 進数を持つ canonical な `sha256:` 前方一致も受け付けます。
+CommandAgent の起動前に `COMMANDAGENT_STRICT_CONFIRM=1` を設定すると完全 hash を
+必須にできます。前方一致は、confirmation を保存する前に固定済みの完全 hash へ展開
+されます。Gate 1 カードを確認すると、GUI と同じツール許可範囲
+（`read,write,bash:verify`。より狭い `--allow` とは交差）がその確認済み実行に限り
+付与されます。次の実行、`/directive` の継続、復旧はそれぞれの確認に従います。その他の
+コマンドは引き続き拒否され、`--yes` はすべてを許可し、ヘッドレス実行は `--yes` も
+`--allow` も無ければ従来どおり拒否します。GUI と一致するのは許可範囲だけです: GUI は
+OS サンドボックスを必須にしますが、REPL の既定 `--sandbox auto` はサンドボックスの
+backend が使えないとき字句検査だけで続けます。検証コマンドはこの workspace 内の
+コードを実行します。許可された範囲外のツールが拒否されたときは、次の一手が
+`elevated_model` ではなく `approval_required` になります。
 
 `/provider` が切り替えられるのは組み込みの 5 名 `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`
 だけです。汎用 `openai-compatible` は base URL やキー変数を含めて起動前に
@@ -266,6 +276,8 @@ preset の `model` を案内します。詳細は
   上書きで生じた役割の衝突では、エラーが `--no-preset` を案内します。
 - `--allow` は `read`、`write`、`bash:verify` を反復またはカンマ区切りで受け付けます。
   指定した場合、省略したツールクラスは拒否されます。`--yes` は後方互換の全ツール許可です。
+  確認した REPL の Gate 1 カードは `read,write,bash:verify` をその実行に限り付与し、
+  明示 `--allow` とは交差します（広げません）。
 - `--yes` と `--allow` は、workspace の資格情報ファイル（`.env`、`.envrc`、`.npmrc`、
   `.pypirc`、`.netrc`、`.git-credentials`、`.ssh` 配下、`.aws/credentials`、
   `.docker/config.json`、`.config/gcloud/application_default_credentials.json`、

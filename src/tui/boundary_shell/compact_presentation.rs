@@ -38,7 +38,12 @@ pub(super) fn compact_card_body(
         format!("{}{}", copy.request_heading, identity.request),
         format!("{}{}", copy.work_heading, work_type(identity, locale)),
         compact_profile_line(identity, locale),
-        format!("{}{}", copy.scope_heading, identity.workspace),
+        format!(
+            "{}{} — {}",
+            copy.scope_heading,
+            locale.granted_scope_summary(&crate::tools::allow_policy::effective_confirmed_scope()),
+            identity.workspace
+        ),
         format!(
             "{}{} / {}",
             copy.planner_model_heading, identity.pins.planner_provider, identity.pins.planner_model

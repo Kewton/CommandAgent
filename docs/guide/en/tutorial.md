@@ -125,17 +125,29 @@ sections are always the same:
 | 実行する内容 / What will run | The request, the resolved intent/profile/family, and the contract it is bound to. |
 | 必須チェック / Required checks | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict. |
 | 類似実行の結果 / Similar run results | How many comparable recorded runs passed all checks, and the evidence path. |
-| ファイルへのアクセス / File access | The only directory the run may change. |
+| ファイルへのアクセス / File access | The only directory the run may change, and the scope granted for this confirmed run (such as `read,write,bash:verify`). |
 | モデルとプリセット / Models and presets | Planner/executor models, preset, and any pinned verification pack. |
 | 確認 / Confirmation | The card hash. Any change to the card changes this hash. |
 
 Nothing has been executed yet. If the card does not describe what you meant,
 do not confirm it; type a corrected request and a new card appears.
 
+The card states its granted scope in one line. Confirming the card — by its
+`[y]` key (`y` at the prompt) or with `/confirm <hash>` — grants that scope for
+this run only: with no flags, `read,write,bash:verify` (reading and writing
+inside the workspace, and verification commands). Other commands are still
+refused. A narrower `--allow` is never widened, `--yes` allows everything, and
+headless runs without `--yes` or `--allow` keep the refusal. Only the
+permission scope matches the GUI: the GUI requires the OS sandbox, while the
+REPL's default `--sandbox auto` continues with lexical checks only when no
+sandbox backend is available. Verification commands run code in this
+workspace.
+
 ### Confirm and watch the run
 
-The last line of the card tells you the exact command. Copy the hash from your
-screen — the value below is from the recording and will not match yours:
+The last line of the card tells you the exact command. You can also confirm
+the interactive card with `y` (`[y] run`), or copy the hash from your screen —
+the value below is from the recording and will not match yours:
 
 ```text
 commandagent> /confirm sha256:<card-hash>
@@ -169,7 +181,9 @@ The gate is derived from all three. This is why the recording ends with
 final acceptance was `full_success`: without the probe, the result cannot be
 called a full `Gate 3`. The sheet then lists the `Typed next actions` that are
 available — `retry`, `elevated_model`, `pack_change`, `human_directive`, or
-`close` — and never upgrades the verdict on its own.
+`close` — and never upgrades the verdict on its own. When a tool was refused
+outside the granted scope, the next action is `approval_required` instead of
+`elevated_model`.
 
 Type `/exit` to leave. The next section shows where all of this is persisted.
 

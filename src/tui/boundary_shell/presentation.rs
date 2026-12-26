@@ -221,6 +221,13 @@ fn render_gate_one_for_surface(
         copy.section_file_access.to_string(),
         String::new(),
         format!("{}{}", copy.scope_heading, identity.workspace),
+    ]);
+    if surface == GateOneSurface::Cli {
+        lines.push(
+            locale.granted_scope_line(&crate::tools::allow_policy::effective_confirmed_scope()),
+        );
+    }
+    lines.extend([
         String::new(),
         copy.section_models_and_presets.to_string(),
         String::new(),
@@ -662,6 +669,12 @@ fn recommended_gate_four_action(
     actions: &[(NextAction, bool, &str)],
     assurance_level: &str,
 ) -> NextAction {
+    if actions
+        .iter()
+        .any(|(action, enabled, _)| *action == NextAction::ApprovalRequired && *enabled)
+    {
+        return NextAction::ApprovalRequired;
+    }
     if assurance_level == "static"
         && actions
             .iter()
@@ -682,6 +695,9 @@ fn next_action_guidance(action: NextAction) -> &'static str {
             "`/resume <run-id|yaml-path>` で失敗証拠を引き継ぎ、Gate 1 を確認"
         }
         NextAction::ElevatedModel => "`/exit` 後に上位モデルを指定して再起動し、同じ依頼を再入力",
+        NextAction::ApprovalRequired => {
+            "承認が不足している: 確認カードの許可範囲外のツールが拒否されました。`/exit` 後に `--yes` または `--allow` で明示的に許可して再起動するか、確認したカードの範囲内で依頼し直してください（拒否メッセージの `--allow ...` は確認で付与された範囲を表します）"
+        }
         NextAction::PackChange => "`/pack <id@version>` で互換 pack を選び、Gate 1 を確認",
         NextAction::HumanDirective => "`/directive <instruction>` で追加指示を保存し、継続前に確認",
         NextAction::Close => "`/exit` で証拠を保存したまま終了",
@@ -696,6 +712,9 @@ fn next_action_operation(action: NextAction) -> &'static str {
         }
         NextAction::ElevatedModel => {
             "`/exit` で終了し、上位モデルを指定して再起動後、同じ依頼を入力する"
+        }
+        NextAction::ApprovalRequired => {
+            "`/exit` で終了し、`--yes` または `--allow` を付けて再起動するか、確認したカードの許可範囲内で再入力する"
         }
         NextAction::PackChange => "`/pack <id@version>` を入力し、新しい Gate 1 を確認する",
         NextAction::HumanDirective => {

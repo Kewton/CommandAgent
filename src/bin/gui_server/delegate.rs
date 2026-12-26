@@ -6,6 +6,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use commandagent::planner::pack::catalog::PackLocator;
+use commandagent::tools::allow_policy::CONFIRMED_RUN_POLICY;
 use commandagent::tui::boundary_shell::confirmation::{ConfirmationIdentity, PackSelection};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -45,7 +46,6 @@ const CONTINUATION_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before CL
 const RECOVERY_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before Recovery Run";
 pub(super) const CONFIRMED_ENDPOINT_STALE: &str =
     "openai-compatible endpoint changed since Gate 1 confirmation";
-pub(super) const DELEGATE_PERMISSION_POLICY: &str = "read,write,bash:verify";
 /// Fixed flags every delegated CLI invocation starts with. `--sandbox required`
 /// (issue #656, decision 4) makes a delegated run fail honestly with
 /// `bash_sandbox_unavailable` when the OS write sandbox cannot be applied, for
@@ -53,7 +53,7 @@ pub(super) const DELEGATE_PERMISSION_POLICY: &str = "read,write,bash:verify";
 /// checks only.
 const DELEGATE_FIXED_ARGS: &[&str] = &[
     "--allow",
-    DELEGATE_PERMISSION_POLICY,
+    CONFIRMED_RUN_POLICY,
     "--sandbox",
     "required",
     "--quiet",

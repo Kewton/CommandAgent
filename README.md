@@ -68,8 +68,9 @@ implements it:
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   The Run does not start before `/confirm`; the card fixes the request, write
-   boundary, models, and required checks. The
+   The Run does not start before `/confirm` (or `y` on the interactive card);
+   the card fixes the request, write boundary, models, required checks, and the
+   granted scope (`read,write,bash:verify` for that run only). The
    [CLI getting started guide](docs/user/getting-started-cli.md) walks through
    the same loop.
 2. **OS sandbox and readiness.** `commandagent --doctor` shows the sandbox
@@ -212,15 +213,24 @@ provider, and the default install path does not need a Rust toolchain.
    ```
 
    CommandAgent shows a Gate 1 card but does not execute yet. Review the request,
-   write boundary, models, and required checks. Then copy the card's exact hash
+   write boundary, granted scope, models, and required checks. Then confirm the
+   card with its `[y]` key (`y` at the prompt) or copy the card's exact hash
    into the command it shows:
 
    ```text
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   Replace `<card-hash>` with the value on your card. `/confirm` persists that
-   exact confirmation and starts the run.
+   Replace `<card-hash>` with the value on your card. `/confirm` (or `y`)
+   persists that exact confirmation and starts the run. Confirming grants the
+   same tool scope as the GUI for this run only: reading and writing inside the
+   workspace, and verification commands (`read,write,bash:verify`). Other
+   commands are still refused, a narrower `--allow` is never widened, and
+   `--yes` still allows everything. Headless runs without `--yes` or `--allow`
+   keep the refusal. Only the permission scope matches the GUI: the GUI
+   requires the OS sandbox, while the REPL's default `--sandbox auto` continues
+   with lexical checks only when no sandbox backend is available. Verification
+   commands run code in this workspace.
 
 `<your-model>` is a placeholder, not a literal model ID. Replace it with a
 model that actually exists in your local `ollama list` output.
@@ -417,9 +427,11 @@ commandagent --provider anthropic --model "<claude-model>" \
 ```
 
 Inside the REPL, a Run always goes through Pre-flight Approval (Gate 1): type
-the request as plain text, review the Gate 1 card, and enter `/confirm <hash>`
-with the printed hash. These commands work directly in the REPL to inspect
-state or control the TUI session:
+the request as plain text, review the Gate 1 card, and confirm it with its
+`[y]` key (`y` at the prompt) or enter `/confirm <hash>` with the printed hash.
+Confirming grants `read,write,bash:verify` for that run only, as described in
+the Quickstart; a narrower `--allow` is never widened. These commands work
+directly in the REPL to inspect state or control the TUI session:
 
 | Command | Purpose |
 | --- | --- |

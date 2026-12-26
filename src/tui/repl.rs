@@ -1,3 +1,5 @@
+#[path = "repl/confirmed_scope.rs"]
+mod confirmed_scope;
 #[path = "repl/model_switch.rs"]
 pub mod model_switch;
 #[path = "repl/pack_selection.rs"]
@@ -1405,6 +1407,8 @@ fn with_confirmed_pack_in<T>(
 ) -> anyhow::Result<T> {
     use crate::tui::boundary_shell::confirmation::PackSelection;
 
+    let _grant = crate::tools::allow_policy::install_confirmed_scope();
+    confirmed_scope::mark_dispatch_start(config.eval_events_path.as_deref());
     let PackSelection::Pinned {
         id,
         version,
@@ -1560,6 +1564,7 @@ fn render_terminal(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     terminal: &crate::tui::boundary_shell::acceptance::TerminalPresentation,
     pack_context: &pack_selection::ReplPackContext,
+    approval_refusal: bool,
 ) -> anyhow::Result<String> {
     if terminal.full {
         return crate::tui::boundary_shell::presentation::render_gate_three_with_locator(
@@ -1585,51 +1590,62 @@ fn render_terminal(
                     ..
                 } => candidate.id != *id || candidate.version != *version,
             });
+    let mut actions = vec![
+        (
+            crate::tui::boundary_shell::acceptance::NextAction::Retry,
+            true,
+            "human confirmation required",
+        ),
+        (
+            crate::tui::boundary_shell::acceptance::NextAction::RecoveryCircle,
+            false,
+            "availability must be earned by workflow evidence",
+        ),
+    ];
+    if approval_refusal {
+        actions.push((
+            crate::tui::boundary_shell::acceptance::NextAction::ApprovalRequired,
+            true,
+            "this run's confirmation grants read, write, and verification commands (bash:verify); the refusal message names that scope as --allow",
+        ));
+    } else {
+        actions.push((
+            crate::tui::boundary_shell::acceptance::NextAction::ElevatedModel,
+            true,
+            "returns to Gate 1 with a new model pin",
+        ));
+    }
+    actions.extend([
+        (
+            crate::tui::boundary_shell::acceptance::NextAction::PackChange,
+            pack_change_available,
+            if generic_profile {
+                "generic の profile には検証パックのカタログがない"
+            } else if pack_change_available {
+                "enter `/pack <id@version>`; returns to Gate 1"
+            } else {
+                "no alternative compatible admitted pack"
+            },
+        ),
+        (
+            crate::tui::boundary_shell::acceptance::NextAction::HumanDirective,
+            !generic_profile,
+            if generic_profile {
+                "generic の profile では追加指示の継続は対象外"
+            } else {
+                "enter `/directive <instruction>`; persisted confirmation is required"
+            },
+        ),
+        (
+            crate::tui::boundary_shell::acceptance::NextAction::Close,
+            true,
+            "records no further action",
+        ),
+    ]);
     crate::tui::boundary_shell::presentation::render_gate_four_with_locator_and_locale(
         identity,
         terminal,
-        &[
-            (
-                crate::tui::boundary_shell::acceptance::NextAction::Retry,
-                true,
-                "human confirmation required",
-            ),
-            (
-                crate::tui::boundary_shell::acceptance::NextAction::RecoveryCircle,
-                false,
-                "availability must be earned by workflow evidence",
-            ),
-            (
-                crate::tui::boundary_shell::acceptance::NextAction::ElevatedModel,
-                true,
-                "returns to Gate 1 with a new model pin",
-            ),
-            (
-                crate::tui::boundary_shell::acceptance::NextAction::PackChange,
-                pack_change_available,
-                if generic_profile {
-                    "generic の profile には検証パックのカタログがない"
-                } else if pack_change_available {
-                    "enter `/pack <id@version>`; returns to Gate 1"
-                } else {
-                    "no alternative compatible admitted pack"
-                },
-            ),
-            (
-                crate::tui::boundary_shell::acceptance::NextAction::HumanDirective,
-                !generic_profile,
-                if generic_profile {
-                    "generic の profile では追加指示の継続は対象外"
-                } else {
-                    "enter `/directive <instruction>`; persisted confirmation is required"
-                },
-            ),
-            (
-                crate::tui::boundary_shell::acceptance::NextAction::Close,
-                true,
-                "records no further action",
-            ),
-        ],
+        &actions,
         pack_context.locator(),
         pack_context.locale(),
     )
@@ -1643,6 +1659,8 @@ fn render_directive_proposal(
     target_run_id: &str,
     round: u32,
 ) -> String {
+    let scope_line = crate::tui::boundary_shell::locale::GateOneLocale::En
+        .granted_scope_line(&crate::tools::allow_policy::effective_confirmed_scope());
     let raw = format!(
         "# {gate_label} — Directive confirmation\n\n\
 - Directive: {raw}\n\
@@ -1650,6 +1668,7 @@ fn render_directive_proposal(
 - Target run ID: {target_run_id}\n\
 - Directive round: {round}\n\
 - Source: human_directive (bounded verbatim)\n\
+{scope_line}\n\
 - Contract floor: unchanged\n\n\
 Confirm with `/confirm-directive {directive_hash}` before continuation dispatch.",
     );
@@ -1701,7 +1720,9 @@ fn present_and_record_terminal(
     let context = crate::sensitive_data::registered_for(config.eval_events_path.as_deref())
         .or_else(|| crate::sensitive_data::registered_for(Some(&config.workspace_root)))
         .or_else(crate::sensitive_data::current);
-    let rendered = match render_terminal(identity, terminal, pack_context) {
+    let approval_refusal =
+        confirmed_scope::approval_refusal_after_dispatch(config.eval_events_path.as_deref());
+    let rendered = match render_terminal(identity, terminal, pack_context, approval_refusal) {
         Ok(rendered) => rendered,
         Err(error) => {
             render_terminal_after_pack_change(identity, terminal, &error, &|text| text.to_string())
@@ -3628,7 +3649,7 @@ mod tests {
                     unmeasured_complete,
                 )
                 .unwrap();
-            let rendered = render_terminal(&identity, terminal, &context).unwrap();
+            let rendered = render_terminal(&identity, terminal, &context, false).unwrap();
             if expected_complete {
                 assert!(
                     rendered.contains(
@@ -4916,7 +4937,7 @@ mod tests {
                 .is_err(),
             "the admitted-only renderer must refuse a local pack"
         );
-        let rendered = render_terminal(&identity, terminal, &context).unwrap();
+        let rendered = render_terminal(&identity, terminal, &context, false).unwrap();
         assert!(rendered.contains("# Gate 4"), "{rendered}");
         assert!(rendered.contains("canary-pack@1.0.0"), "{rendered}");
     }

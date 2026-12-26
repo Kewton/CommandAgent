@@ -2,6 +2,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use commandagent::tools::allow_policy::CONFIRMED_RUN_POLICY;
 use commandagent::tui::boundary_shell::recovery_run::{
     self, PersistedRecoveryRun, RecoveryRunBinding, RecoveryRunError, RecoveryRunProposal,
 };
@@ -9,9 +10,7 @@ use commandagent::tui::boundary_shell::{BoundaryShell, BoundaryState};
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use super::delegate::{
-    DELEGATE_PERMISSION_POLICY, require_confirmed_openai_compatible_endpoint, spawn_cli_recovery,
-};
+use super::delegate::{require_confirmed_openai_compatible_endpoint, spawn_cli_recovery};
 use super::error_response::GuiError;
 use super::session_paths::SessionPaths;
 use super::sessions::{
@@ -66,7 +65,7 @@ pub async fn propose(
         &events_path,
         &id,
         &identity.card_hash().map_err(internal)?,
-        DELEGATE_PERMISSION_POLICY,
+        CONFIRMED_RUN_POLICY,
         identity.recovery_plan_auto_runs,
     )
     .map_err(recovery_error)?;
@@ -217,7 +216,7 @@ fn load(
         RecoveryRunBinding {
             target_run_id: id,
             identity_hash,
-            permission_policy: DELEGATE_PERMISSION_POLICY,
+            permission_policy: CONFIRMED_RUN_POLICY,
             automatic_run_budget,
         },
     )
