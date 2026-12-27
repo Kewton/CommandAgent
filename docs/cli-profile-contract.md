@@ -53,9 +53,30 @@ quotes starts a comment to end of line (never an argument), fences include
 ```` ``` ```` and `~~~`, output blocks after `Output:`/`出力`/`This prints:`/
 `Result:` or an unlabelled next fence attach to the preceding command, line
 continuations are joined, and unreadable or ambiguous examples are recorded by
-line, never silently dropped or reported as passed. Only lines inside a fence
-that contain this project's invocation form are counted; other commands in the
-same fence (for example `pip install .`) are not counted.
+line, never silently dropped or reported as passed. Invocation detection splits
+lines on shell symbols (`$(`, `)`, `;`, `&`, `|`, `<`, `>`) and backticks, and
+matches paths by trailing components (`.../src/app/main.py`, `.../app`,
+`.exe`): the entry path may appear anywhere, package/console-script paths only
+at a command position (line start, after `$ `, or after a shell symbol), and
+plain name equality anywhere. Lines starting with `[` that touch the invocation
+are recorded, not excluded; forms that cannot be read are recorded as not
+verified and no new readable forms are guessed. Only lines inside a fence that
+contain this project's invocation form are counted; other commands in the same
+fence (for example `pip install .`) are not counted. The indentation of the
+line that opened a fence is stripped before reading (for example a fence inside
+a numbered list), while indentation inside output lines is kept.
+
+In a fence that contains `$ ` commands, lines without `$ ` are output only and
+are never checked as invocation commands (so wrong output such as `Hello from
+app` or `[INFO] app started` fails C3 instead of being read as another
+command). In a fence without `$ `, a line after a read command that touches the
+invocation is recorded as an unreadable line carrying an output example
+(partial, not full), and a line touching the invocation that prevents attaching
+a following fence as output makes the previous command not verified. For src
+layouts an unlabelled no-`$` command whose output does not match is not
+verified partial with its `file:line`; fences with `$ ` or a labelled output
+(line `Output:`/`出力` or an output label) stay failed on mismatch. Legacy
+`cli/main.py` keeps its old reader unchanged.
 
 For src layouts a comment right after a command is an output example when its
 body matches observed stdout; otherwise it is unverified partial
@@ -72,7 +93,16 @@ An unreadable line carrying an output example makes C3 partial
 is listed as `unverified examples: N (line numbers)` and does not stop full. An
 unreadable request output example is treated the same (partial with its line
 shown); prose examples in a request outside fenced blocks cannot be read
-(documented limit).
+(documented limit). A line where this project's path appears as an argument of
+another command (for example `$ time .venv/bin/app x`, `$ git clone
+https://github.com/me/app`, `$ ls src/app`, `mkdir -p src/app`, `cd src/app`,
+or a file-tree drawing `├── src/app`) does not stop full, but is never silently
+dropped: it is shown on the result screen and stored in evidence as `unverified
+line: README.md:<line>` (Japanese: 確かめていない行). Documented limits that
+stay partial: a `toml` fenced block containing `name = "app"`, and the `git
+clone` / `cd app` / `pip install .` sequence. The screen reason names the README
+line to change and how to reach full, for example ``README.md:5 `cd app`
+cannot be read; put the run command in its own fenced block with `$ ` ``.
 
 Gate 1 の GUI カードでは ID を変えず、次の説明を併記する。
 
@@ -104,26 +134,48 @@ from the required evidence. A static summary with no probe attempted keeps
 
 Frozen case bindings last only within one run, identified by the current run's
 `run_start` identity (ordinal/byte offset, not the event path alone because
-`COMMANDAGENT_EVAL_EVENTS` may be reused). A keyless run neither persists nor
+`COMMANDAGENT_EVAL_EVENTS` may be reused). A run without a run key is never
+full (reason names `cli_case_binding:run_key_missing`) and neither persists nor
 compares a binding. Auto-recovery is the same run with the same key and carries
 the frozen binding record into the treatment workspace; the carry outcome is
 recorded under `.commandagent/recovery-runtime/`. Whether a final check ran is
-decided only from events tied to that same run key:
+decided only from the dedicated `final_check_started` event tied to that same
+run key (started, failed, or interrupted counts as ran):
 
 - no final check yet in this run: the first recovery final check may freeze and
   full is allowed;
 - a final check started, failed or was interrupted counts as ran; if the frozen
-  record is missing or unreadable, or events are unreadable, truncated or only
-  belong to another run, the result is not full (reason names
-  `required_check_not_run:C1` with the binding failure).
+  record is missing or unreadable, the result is not full (reason names
+  `required_check_not_run:C1` with the binding failure);
+- building the run key skips unreadable event lines, but if any unreadable line
+  (including a half-written last line) appears after this run's `run_start`,
+  the "not run yet" answer is unknown: no new freeze is built from scratch and
+  full is never earned. If a frozen record already exists with the matching
+  key it is still compared, so a correct unchanged program is not failed. This
+  unknown rule also applies outside recovery when an events path is known.
 
-Rewriting, removing or loosening an output example after freezing is not
-allowed (adding examples/output claims is allowed). A README error cannot be
-fixed within that run, including recovery: the result screen shows the failing
-line and to start a new run. Before the first freeze, a change to README
-examples that existed before the run cannot be detected (documented limit).
-Control flow can be frozen explicitly with the declared binding. Request output
-examples are checked with or without a frozen record.
+All examples read from README/request text are frozen. A record with zero
+frozen examples counts as all present (so a first check that stopped before
+reading examples, or a README with no example yet, can later reach full), and a
+check that stops before reading writes a zero-example record for the run key.
+Examples added by a later check are stored in the freeze and, being add-only,
+cannot be removed afterwards; the first readable example added to a zero-example
+record becomes the normal case and fills entry, launch form and console script.
+Matching compares the source file name plus README text (command line, output
+lines, comments) and duplicate count; line numbers are display-only. An example
+that was unreadable when frozen stays present while its text is identical and,
+once it becomes readable, is executed and compared with its args/stdin/launch
+form added to the freeze and fixed from then on; a readable frozen example that
+becomes unreadable or whose stdin file content changes stays changed (never
+loosened). Rewriting, removing or loosening an output example after freezing is
+not allowed (adding examples/output claims is allowed). A once-matched unlabelled
+example that later fails stays failed (the matched-once mark is stored on the
+frozen case and carried to recovery). A README error cannot be fixed within
+that run, including recovery: the result screen shows the failing line and to
+start a new run. Before the first freeze, a change to README examples that
+existed before the run cannot be detected (documented limit). Control flow can
+be frozen explicitly with the declared binding. Request output examples are
+checked with or without a frozen record.
 
 Known limit (#1618): CLI kinds that the simpler behaviour probe cannot pass
 (for example CSV aggregates whose required columns are not declared, or

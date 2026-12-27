@@ -2145,9 +2145,8 @@ pub(super) fn verify_plan_final_contract(
     config: &Config,
     bound_contract: Option<&BoundCompletionContract>,
 ) -> anyhow::Result<()> {
-    crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
-        &config.workspace_root,
-    );
+    resolve_profile_runtime(&config.profile)
+        .before_final_check(&ProfileId::parse(&config.profile), config);
     let mut required_paths = required_final_artifacts.to_vec();
     let profile_id = ProfileId::parse(&config.profile);
     let runtime = ProfileRuntimeRegistry::resolve(&profile_id);

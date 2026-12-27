@@ -855,6 +855,12 @@ impl ProfileRuntime for ManifestDrivenProfile {
         }
     }
 
+    fn before_final_check(&self, profile_id: &ProfileId, config: &crate::config::Config) {
+        if let Some(base) = self.base_runtime() {
+            base.before_final_check(self.base_profile_id(profile_id), config);
+        }
+    }
+
     fn default_requested_port(&self) -> Option<u16> {
         self.base_runtime()?.default_requested_port()
     }

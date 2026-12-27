@@ -34,6 +34,29 @@ pub(crate) fn evidence_relative(root: &Path, name: &str) -> String {
     }
 }
 
+pub(crate) fn write_zero_binding_record(root: &Path, run_key: &str) -> anyhow::Result<()> {
+    let path = evidence_dir(root).join("cli-case-binding.json");
+    if path.exists()
+        && let Ok(bytes) = std::fs::read(&path)
+        && let Ok(existing) = serde_json::from_slice::<CaseBinding>(&bytes)
+        && existing.run_key.as_deref() == Some(run_key)
+    {
+        return Ok(());
+    }
+    let binding = CaseBinding {
+        entry: String::new(),
+        cases: Vec::new(),
+        launch_form: LaunchForm::DirectPath,
+        console_script: None,
+        run_key: Some(run_key.to_string()),
+    };
+    write_json(
+        root,
+        &evidence_relative(root, "cli-case-binding.json"),
+        &binding,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Invocation {
     pub(crate) entry: PathBuf,
@@ -75,7 +98,6 @@ pub struct Config {
     freeze_binding: bool,
     request_text: String,
     prior_check_ran: bool,
-    prior_matched_sources: Vec<String>,
 }
 
 impl Config {
@@ -92,7 +114,6 @@ impl Config {
             freeze_binding: false,
             request_text: String::new(),
             prior_check_ran: false,
-            prior_matched_sources: Vec::new(),
         }
     }
 
@@ -118,7 +139,6 @@ impl Config {
             freeze_binding,
             request_text,
             prior_check_ran: false,
-            prior_matched_sources: Vec::new(),
         }
     }
 
@@ -129,11 +149,6 @@ impl Config {
 
     pub(crate) fn with_prior_check_ran(mut self, prior_check_ran: bool) -> Self {
         self.prior_check_ran = prior_check_ran;
-        self
-    }
-
-    pub(crate) fn with_prior_matched_sources(mut self, sources: Vec<String>) -> Self {
-        self.prior_matched_sources = sources;
         self
     }
 }
@@ -156,6 +171,12 @@ pub struct BoundCase {
     pub unreadable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub matched_once: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +227,8 @@ pub struct Report {
     pub observations: Vec<Observation>,
     pub output_claims: Vec<OutputClaimBinding>,
     pub failure_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_lines: Vec<String>,
     #[serde(skip)]
     pub(crate) resolved_unverified_output_lines: Vec<String>,
     #[serde(skip)]
@@ -297,6 +320,7 @@ fn run_legacy(root: &Path, config: Config) -> anyhow::Result<Report> {
         observations,
         output_claims,
         failure_kinds,
+        unverified_lines: Vec::new(),
         resolved_unverified_output_lines: Vec::new(),
         resolved_unverified_usage_only_lines: Vec::new(),
         resolved_heading_lines: Vec::new(),
@@ -342,6 +366,7 @@ fn bind_cases(root: &Path, config: &Config) -> anyhow::Result<CaseBinding> {
                 console_script: None,
                 unreadable: None,
                 raw: None,
+                matched_once: false,
             },
         ],
         launch_form: LaunchForm::DirectPath,
@@ -409,6 +434,7 @@ fn extract_usage_case(
             console_script: None,
             unreadable: None,
             raw: None,
+            matched_once: false,
         }));
     }
     Ok(None)
@@ -695,6 +721,8 @@ struct ResolvedExample {
     has_output_example: bool,
     strict_expected: bool,
     labeled_output: bool,
+    unverified_line_only: bool,
+    not_verified: bool,
 }
 
 #[derive(Debug, Default)]
@@ -719,7 +747,6 @@ fn is_unreadable_invocation_attempt(
         || trimmed.starts_with('#')
         || is_output_label(trimmed)
         || trimmed.starts_with('{')
-        || trimmed.starts_with('[')
         || trimmed.starts_with('"')
         || is_resolved_command_candidate(trimmed, location, console_scripts)
         || !mentions_resolved_invocation(trimmed, location, console_scripts)
@@ -1077,22 +1104,148 @@ fn normalize_resolved_args(root: &Path, tokens: &[RTok]) -> Result<Vec<String>, 
     Ok(out)
 }
 
+fn normalized_invocation_token(token: &str) -> String {
+    token
+        .trim_matches(['\'', '"'])
+        .trim_start_matches("./")
+        .replace('\\', "/")
+}
+
+fn token_matches_entry(token: &str, entry: &str) -> bool {
+    let token = normalized_invocation_token(token);
+    token == entry || token.ends_with(&format!("/{entry}"))
+}
+
+fn token_is_path_like(token: &str) -> bool {
+    let raw = token.trim_matches(['\'', '"']).replace('\\', "/");
+    raw.contains('/') || raw.to_ascii_lowercase().ends_with(".exe")
+}
+
+fn token_basename(token: &str) -> String {
+    let token = normalized_invocation_token(token);
+    let basename = token.rsplit('/').next().unwrap_or(&token);
+    basename
+        .strip_suffix(".exe")
+        .unwrap_or(basename)
+        .to_string()
+}
+
+/// Tokens plus whether each token sits at a shell command position (line start
+/// after the optional `$ ` prompt, or after a shell symbol). Quotes are folded
+/// into their token; `$(` opens a command position.
+fn invocation_tokens(line: &str) -> Vec<(String, bool)> {
+    let clean = split_resolved_comment(line).0;
+    let clean = clean.trim();
+    let clean = clean.strip_prefix("$ ").unwrap_or(clean).trim();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut command_position = true;
+    let mut chars = clean.chars().peekable();
+    let flush =
+        |current: &mut String, command_position: &mut bool, tokens: &mut Vec<(String, bool)>| {
+            if !current.is_empty() {
+                tokens.push((std::mem::take(current), *command_position));
+                *command_position = false;
+            }
+        };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' => {
+                let quote = ch;
+                for inner in chars.by_ref() {
+                    if inner == quote {
+                        break;
+                    }
+                    current.push(inner);
+                }
+            }
+            c if c.is_whitespace() => flush(&mut current, &mut command_position, &mut tokens),
+            '$' => {
+                if chars.peek() == Some(&'(') {
+                    flush(&mut current, &mut command_position, &mut tokens);
+                    chars.next();
+                    command_position = true;
+                } else {
+                    current.push('$');
+                }
+            }
+            '(' | ')' | ';' | '&' | '|' | '<' | '>' | '`' => {
+                flush(&mut current, &mut command_position, &mut tokens);
+                command_position = true;
+            }
+            _ => current.push(ch),
+        }
+    }
+    flush(&mut current, &mut command_position, &mut tokens);
+    tokens
+}
+
 fn mentions_resolved_invocation(
     line: &str,
     location: &ProgramLocation,
     console_scripts: &[String],
 ) -> bool {
-    let clean = split_resolved_comment(line).0;
     let entry = location.entrypoint.trim_start_matches("./");
     let module = launch_form::module_of(&location.entrypoint);
     let package = location.package.as_str();
-    clean.split_whitespace().any(|word| {
-        let word = word.trim_matches(['\'', '"']).trim_start_matches("./");
-        word == entry
-            || word == module
-            || word == package
-            || console_scripts.iter().any(|script| script == word)
-    })
+    invocation_tokens(line)
+        .into_iter()
+        .any(|(token, command_position)| {
+            let normalized = normalized_invocation_token(&token);
+            if normalized == module
+                || (!token_is_path_like(&token)
+                    && (normalized == package
+                        || console_scripts.iter().any(|script| script == &normalized)))
+                || token_matches_entry(&token, entry)
+            {
+                return true;
+            }
+            if token_is_path_like(&token) {
+                let basename = token_basename(&token);
+                if command_position
+                    && (basename == package
+                        || console_scripts.iter().any(|script| script == &basename))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+}
+
+fn argument_path_touches_invocation(
+    line: &str,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+) -> bool {
+    let entry = location.entrypoint.trim_start_matches("./");
+    let package = location.package.as_str();
+    invocation_tokens(line)
+        .into_iter()
+        .any(|(token, command_position)| {
+            if command_position || !token_is_path_like(&token) {
+                return false;
+            }
+            token_matches_entry(&token, entry) || {
+                let basename = token_basename(&token);
+                basename == package || console_scripts.iter().any(|script| script == &basename)
+            }
+        })
+}
+
+fn line_starts_with_invocation_command(
+    line: &str,
+    _location: &ProgramLocation,
+    console_scripts: &[String],
+) -> bool {
+    invocation_tokens(line)
+        .into_iter()
+        .any(|(token, _command_position)| {
+            let normalized = normalized_invocation_token(&token);
+            normalized.starts_with("python")
+                || console_scripts.iter().any(|script| script == &normalized)
+                || normalized.contains("PYTHONPATH=")
+        })
 }
 
 fn looks_like_command_word(line: &str, console_scripts: &[String]) -> bool {
@@ -1294,8 +1447,10 @@ fn parse_resolved_command(
         comments: Vec::new(),
         unreadable: None,
         has_output_example: false,
-        strict_expected: true,
+        strict_expected: trimmed.starts_with("$ "),
         labeled_output: false,
+        unverified_line_only: false,
+        not_verified: false,
     };
     Ok((example, inline_comment))
 }
@@ -1319,6 +1474,15 @@ fn logical_resolved_lines(body: &[(usize, &str)]) -> Vec<(usize, String)> {
         index += 1;
     }
     out
+}
+
+fn is_argument_path_line(
+    line: &str,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+) -> bool {
+    argument_path_touches_invocation(line, location, console_scripts)
+        && !line_starts_with_invocation_command(line, location, console_scripts)
 }
 
 fn parse_resolved_text(
@@ -1351,10 +1515,19 @@ fn parse_resolved_text(
             }
             let closed = end < raw.len();
             let content_end = if closed { end } else { raw.len() };
+            let opening_indent = raw[index]
+                .chars()
+                .take_while(|ch| ch.is_whitespace())
+                .collect::<String>();
             let body = raw[index + 1..content_end]
                 .iter()
                 .enumerate()
-                .map(|(offset, line)| (index + 2 + offset, *line))
+                .map(|(offset, line)| {
+                    (
+                        index + 2 + offset,
+                        line.strip_prefix(&opening_indent).unwrap_or(line),
+                    )
+                })
                 .collect::<Vec<_>>();
             blocks.push((body, true, label_pending));
             label_pending = false;
@@ -1396,22 +1569,28 @@ fn parse_resolved_text(
     }
     let mut pending: Option<usize> = None;
     let mut pending_labeled = false;
+    let mut pending_strict = false;
     for (body, fenced, labeled_before) in blocks {
         let logical = logical_resolved_lines(&body);
+        let block_has_dollar = logical
+            .iter()
+            .any(|(_, line)| line.trim().starts_with("$ "));
         let contains_readable_command = logical
             .iter()
             .any(|(_, line)| is_resolved_command_candidate(line.trim(), location, console_scripts));
-        let contains_dollar_command = logical
-            .iter()
-            .any(|(_, line)| line.trim().starts_with("$ "));
+        let contains_dollar_command = block_has_dollar;
         let contains_other_command = logical.iter().any(|(_, line)| {
             let trimmed = line.trim();
             looks_like_command_word(trimmed, console_scripts)
                 && !mentions_resolved_invocation(trimmed, location, console_scripts)
         });
-        let contains_unreadable_attempt = logical
+        let contains_unreadable_attempt = logical.iter().any(|(_, line)| {
+            !line.trim().starts_with("$ ")
+                && is_unreadable_invocation_attempt(line, location, console_scripts)
+        });
+        let contains_argument_path = logical
             .iter()
-            .any(|(_, line)| is_unreadable_invocation_attempt(line, location, console_scripts));
+            .any(|(_, line)| is_argument_path_line(line, location, console_scripts));
         if let Some(pending_index) = pending {
             let pending_ready = out
                 .examples
@@ -1420,7 +1599,21 @@ fn parse_resolved_text(
             let can_attach_output = pending_ready
                 && !contains_readable_command
                 && !contains_dollar_command
-                && (labeled_before || (!contains_other_command && !contains_unreadable_attempt));
+                && (labeled_before
+                    || (!contains_other_command
+                        && !contains_unreadable_attempt
+                        && !contains_argument_path));
+            if !can_attach_output
+                && pending_ready
+                && !labeled_before
+                && !contains_readable_command
+                && !contains_dollar_command
+                && (contains_unreadable_attempt || contains_argument_path)
+                && let Some(example) = out.examples.get_mut(pending_index)
+                && example.unreadable.is_none()
+            {
+                example.not_verified = true;
+            }
             if can_attach_output {
                 let mut attached = false;
                 let mut saw_label = false;
@@ -1441,14 +1634,16 @@ fn parse_resolved_text(
                     if let Some(example) = out.examples.get_mut(pending_index) {
                         example.expected.extend(output_lines);
                         example.has_output_example = true;
-                        let strict = labeled_before || saw_label || pending_labeled;
+                        let strict =
+                            pending_strict || pending_labeled || labeled_before || saw_label;
                         example.strict_expected = strict;
-                        if strict {
+                        if labeled_before || saw_label || pending_labeled {
                             example.labeled_output = true;
                         }
                     }
                     pending = None;
                     pending_labeled = false;
+                    pending_strict = false;
                     continue;
                 }
             }
@@ -1490,7 +1685,7 @@ fn parse_resolved_text(
                                 line: *line_no,
                                 body: body_text,
                             });
-                            if example.unreadable.is_some() {
+                            if example.unreadable.is_some() && !example.unverified_line_only {
                                 example.has_output_example = true;
                             }
                         }
@@ -1511,6 +1706,41 @@ fn parse_resolved_text(
                 continue;
             }
             let dollar_command = trimmed.starts_with("$ ");
+            if block_has_dollar && !dollar_command {
+                if let Some(current_index) = current
+                    && let Some(example) = out.examples.get_mut(current_index)
+                {
+                    example.expected.push(line.trim_end().to_string());
+                    example.has_output_example = true;
+                }
+                last_was_blank = false;
+                continue;
+            }
+            if is_argument_path_line(trimmed, location, console_scripts) {
+                let example = ResolvedExample {
+                    line: *line_no,
+                    source: source_label.to_string(),
+                    raw: line.trim().to_string(),
+                    invocation: None,
+                    args: Vec::new(),
+                    stdin: None,
+                    expected: Vec::new(),
+                    comments: Vec::new(),
+                    unreadable: Some(
+                        "unverified line: project path appears as an argument of another command"
+                            .to_string(),
+                    ),
+                    has_output_example: false,
+                    strict_expected: true,
+                    labeled_output: false,
+                    unverified_line_only: true,
+                    not_verified: false,
+                };
+                out.examples.push(example);
+                current = None;
+                last_was_blank = false;
+                continue;
+            }
             if dollar_command || is_resolved_command_candidate(trimmed, location, console_scripts) {
                 if dollar_command
                     && !mentions_resolved_invocation(trimmed, location, console_scripts)
@@ -1555,8 +1785,10 @@ fn parse_resolved_text(
                                 comments: Vec::new(),
                                 unreadable: Some(reason),
                                 has_output_example: false,
-                                strict_expected: true,
+                                strict_expected: dollar_command,
                                 labeled_output: false,
+                                unverified_line_only: false,
+                                not_verified: false,
                             };
                             let (_, inline_comment) = split_resolved_comment(
                                 line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
@@ -1567,6 +1799,10 @@ fn parse_resolved_text(
                                     body: comment,
                                 });
                                 example.has_output_example = true;
+                            }
+                            if block_label_seen {
+                                example.labeled_output = true;
+                                example.strict_expected = true;
                             }
                             out.examples.push(example);
                             current = Some(out.examples.len() - 1);
@@ -1587,8 +1823,10 @@ fn parse_resolved_text(
                         comments: Vec::new(),
                         unreadable: Some("unsupported invocation form".to_string()),
                         has_output_example: false,
-                        strict_expected: true,
+                        strict_expected: dollar_command,
                         labeled_output: false,
+                        unverified_line_only: false,
+                        not_verified: false,
                     };
                     let (_, inline_comment) = split_resolved_comment(
                         line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
@@ -1599,6 +1837,10 @@ fn parse_resolved_text(
                             body: comment,
                         });
                         example.has_output_example = true;
+                    }
+                    if block_label_seen {
+                        example.labeled_output = true;
+                        example.strict_expected = true;
                     }
                     out.examples.push(example);
                     current = Some(out.examples.len() - 1);
@@ -1614,6 +1856,13 @@ fn parse_resolved_text(
                 && mentions_resolved_invocation(trimmed, location, console_scripts)
                 && is_unreadable_invocation_attempt(trimmed, location, console_scripts)
             {
+                let after_read_command = current
+                    .and_then(|index| out.examples.get(index))
+                    .is_some_and(|example| {
+                        example.unreadable.is_none()
+                            && example.invocation.is_some()
+                            && !example.unverified_line_only
+                    });
                 let mut example = ResolvedExample {
                     line: *line_no,
                     source: source_label.to_string(),
@@ -1624,9 +1873,11 @@ fn parse_resolved_text(
                     expected: Vec::new(),
                     comments: Vec::new(),
                     unreadable: Some("unreadable invocation form".to_string()),
-                    has_output_example: false,
-                    strict_expected: true,
+                    has_output_example: after_read_command,
+                    strict_expected: false,
                     labeled_output: false,
+                    unverified_line_only: false,
+                    not_verified: false,
                 };
                 let (_, inline_comment) = split_resolved_comment(trimmed);
                 if let Some(comment) = inline_comment {
@@ -1660,9 +1911,11 @@ fn parse_resolved_text(
         {
             pending = Some(current_index);
             pending_labeled = block_label_seen || example.labeled_output;
+            pending_strict = example.strict_expected || pending_labeled;
         } else {
             pending = None;
             pending_labeled = false;
+            pending_strict = false;
         }
     }
     out
@@ -1726,6 +1979,7 @@ fn bound_case_from_example(id: String, example: &ResolvedExample) -> BoundCase {
         console_script,
         unreadable: example.unreadable.clone(),
         raw: Some(example.raw.clone()),
+        matched_once: false,
     }
 }
 
@@ -1741,15 +1995,27 @@ fn invalid_bound_case() -> BoundCase {
         console_script: None,
         unreadable: None,
         raw: None,
+        matched_once: false,
     }
 }
 
-fn frozen_case_matches(
-    frozen: &BoundCase,
-    example: &ResolvedExample,
-    binding: &CaseBinding,
-) -> bool {
-    if resolved_location(&example.source, example.line) != frozen.source {
+#[derive(Debug, Clone)]
+struct FrozenBindingResolution {
+    binding: CaseBinding,
+    binding_intact: bool,
+    matched_once_by_example: Vec<bool>,
+    case_index_by_example: Vec<Option<usize>>,
+}
+
+fn source_file_name(source: &str) -> &str {
+    source
+        .rsplit_once(':')
+        .map(|(file, _)| file)
+        .unwrap_or(source)
+}
+
+fn frozen_text_matches(frozen: &BoundCase, example: &ResolvedExample) -> bool {
+    if source_file_name(&frozen.source) != source_file_name(&example.source) {
         return false;
     }
     if let Some(raw) = &frozen.raw
@@ -1757,68 +2023,79 @@ fn frozen_case_matches(
     {
         return false;
     }
-    if example.args != frozen.args
-        || example.stdin != frozen.stdin
-        || example.unreadable != frozen.unreadable
-    {
+    if frozen.expected_stdout != example.expected {
         return false;
     }
-    if !frozen
-        .expected_stdout
-        .iter()
-        .all(|line| example.expected.iter().any(|current| current == line))
-    {
-        return false;
-    }
-    if !frozen
+    let comments = example
         .comments
         .iter()
-        .all(|body| example.comments.iter().any(|comment| comment.body == *body))
+        .map(|comment| comment.body.clone())
+        .collect::<Vec<_>>();
+    frozen.comments == comments
+}
+
+fn frozen_case_matches(
+    frozen: &BoundCase,
+    example: &ResolvedExample,
+    binding: &CaseBinding,
+) -> bool {
+    if !frozen_text_matches(frozen, example) {
+        return false;
+    }
+    if frozen.unreadable.is_some() {
+        // Text-identical unreadable examples stay present; becoming readable
+        // adds invocation fields below (S2).
+        return true;
+    }
+    if example.unreadable.is_some() {
+        return false;
+    }
+    let Some(invocation) = example.invocation.as_ref() else {
+        return false;
+    };
+    if frozen.args != example.args || frozen.stdin != example.stdin {
+        return false;
+    }
+    if frozen.launch_form != Some(invocation.launch_form)
+        || frozen.console_script != invocation.console_script
     {
         return false;
     }
-    match example.invocation.as_ref() {
-        Some(invocation) => {
-            if frozen.id == "normal"
-                && !invocation_matches(
-                    invocation,
-                    &binding.entry,
-                    binding.launch_form,
-                    binding.console_script.as_deref(),
-                )
-            {
-                return false;
-            }
-            if let Some(form) = frozen.launch_form
-                && invocation.launch_form != form
-            {
-                return false;
-            }
-            if frozen.launch_form.is_some() && invocation.console_script != frozen.console_script {
-                return false;
-            }
-            true
-        }
-        None => frozen.launch_form.is_none(),
+    if frozen.id == "normal"
+        && !invocation_matches(
+            invocation,
+            &binding.entry,
+            binding.launch_form,
+            binding.console_script.as_deref(),
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn activate_frozen_case(frozen: &mut BoundCase, example: &ResolvedExample, location: &str) {
+    frozen.source = location.to_string();
+    if frozen.unreadable.is_some()
+        && example.unreadable.is_none()
+        && let Some(invocation) = example.invocation.as_ref()
+    {
+        frozen.args = example.args.clone();
+        frozen.stdin = example.stdin.clone();
+        frozen.launch_form = Some(invocation.launch_form);
+        frozen.console_script = invocation.console_script.clone();
+        frozen.unreadable = None;
     }
 }
 
-fn frozen_binding_present(readme: &ResolvedReadme, frozen: &CaseBinding) -> bool {
-    if frozen.cases.len() < REQUIRED_BOUND_CASES
-        || !frozen.cases.iter().any(|case| case.id == "invalid")
-    {
-        return false;
+fn unique_example_id(cases: &[BoundCase], counter: &mut usize) -> String {
+    loop {
+        let candidate = format!("example-{}", *counter);
+        *counter += 1;
+        if !cases.iter().any(|case| case.id == candidate) {
+            return candidate;
+        }
     }
-    frozen
-        .cases
-        .iter()
-        .filter(|case| case.id != "invalid")
-        .all(|frozen_case| {
-            readme
-                .examples
-                .iter()
-                .any(|example| frozen_case_matches(frozen_case, example, frozen))
-        })
 }
 
 fn freeze_resolved_binding(
@@ -1827,30 +2104,202 @@ fn freeze_resolved_binding(
     readme: &ResolvedReadme,
     run_key: Option<&str>,
     prior_check_ran: bool,
-) -> anyhow::Result<(CaseBinding, bool, bool)> {
+) -> anyhow::Result<FrozenBindingResolution> {
+    let example_count = readme.examples.len();
+    let none_matches = vec![false; example_count];
+    let none_cases = vec![None; example_count];
     let Some(current_key) = run_key.filter(|key| !key.is_empty()) else {
-        return Ok((candidate.clone(), false, false));
+        return Ok(FrozenBindingResolution {
+            binding: candidate.clone(),
+            binding_intact: false,
+            matched_once_by_example: none_matches,
+            case_index_by_example: none_cases,
+        });
     };
     let path = evidence_dir(root).join("cli-case-binding.json");
     let relative = evidence_relative(root, "cli-case-binding.json");
-    if path.exists()
-        && let Ok(bytes) = std::fs::read(&path)
-        && let Ok(frozen) = serde_json::from_slice::<CaseBinding>(&bytes)
-        && frozen.run_key.as_deref() == Some(current_key)
+    let existing = path
+        .exists()
+        .then(|| std::fs::read(&path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<CaseBinding>(&bytes).ok())
+        .filter(|frozen| frozen.run_key.as_deref() == Some(current_key));
+    if existing.is_none() && prior_check_ran {
+        return Ok(FrozenBindingResolution {
+            binding: candidate.clone(),
+            binding_intact: false,
+            matched_once_by_example: none_matches,
+            case_index_by_example: none_cases,
+        });
+    }
+
+    let mut matched_once_by_example = vec![false; example_count];
+    let mut used = vec![false; example_count];
+    let mut pre_pos_for_example: Vec<Option<usize>> = vec![None; example_count];
+    let mut cases: Vec<BoundCase> = Vec::new();
+    let mut entry = candidate.entry.clone();
+    let mut top_launch_form = candidate.launch_form;
+    let mut top_console_script = candidate.console_script.clone();
+    let mut has_normal = false;
+
+    if let Some(existing) = existing.as_ref() {
+        let mut existing_positions = Vec::new();
+        let mut frozen_cases = Vec::new();
+        for (position, case) in existing.cases.iter().enumerate() {
+            if case.id != "invalid" {
+                existing_positions.push(position);
+                frozen_cases.push(case.clone());
+            }
+        }
+        let mut matched = vec![None; frozen_cases.len()];
+        for (frozen_index, frozen_case) in frozen_cases.iter().enumerate() {
+            for (example_index, example) in readme.examples.iter().enumerate() {
+                if used[example_index] {
+                    continue;
+                }
+                if frozen_case_matches(frozen_case, example, existing) {
+                    used[example_index] = true;
+                    matched[frozen_index] = Some(example_index);
+                    break;
+                }
+            }
+        }
+        let intact = matched.iter().all(Option::is_some);
+        if !intact {
+            let mut case_index_by_example = vec![None; example_count];
+            for (frozen_index, example_index) in matched.iter().enumerate() {
+                if let Some(example_index) = *example_index {
+                    matched_once_by_example[example_index] =
+                        frozen_cases[frozen_index].matched_once;
+                    case_index_by_example[example_index] = Some(existing_positions[frozen_index]);
+                }
+            }
+            return Ok(FrozenBindingResolution {
+                binding: existing.clone(),
+                binding_intact: false,
+                matched_once_by_example,
+                case_index_by_example,
+            });
+        }
+        entry = existing.entry.clone();
+        top_launch_form = existing.launch_form;
+        top_console_script = existing.console_script.clone();
+        has_normal = existing.cases.iter().any(|case| case.id == "normal");
+        for (frozen_index, example_index_opt) in matched.iter().enumerate() {
+            let example_index = example_index_opt.expect("intact checked");
+            let example = &readme.examples[example_index];
+            let mut case = frozen_cases[frozen_index].clone();
+            matched_once_by_example[example_index] = case.matched_once;
+            activate_frozen_case(
+                &mut case,
+                example,
+                &resolved_location(&example.source, example.line),
+            );
+            let pre_pos = cases.len();
+            cases.push(case);
+            pre_pos_for_example[example_index] = Some(pre_pos);
+        }
+        if has_normal && entry.is_empty() {
+            entry = candidate.entry.clone();
+        }
+    }
+
+    let mut next_id = 1usize;
+    for (example_index, example) in readme.examples.iter().enumerate() {
+        if used[example_index] {
+            continue;
+        }
+        let id = unique_example_id(&cases, &mut next_id);
+        let case = bound_case_from_example(id, example);
+        let pre_pos = cases.len();
+        cases.push(case);
+        pre_pos_for_example[example_index] = Some(pre_pos);
+    }
+
+    if !has_normal
+        && let Some(example_index) =
+            readme
+                .examples
+                .iter()
+                .enumerate()
+                .find_map(|(index, example)| {
+                    (pre_pos_for_example[index].is_some()
+                        && example.unreadable.is_none()
+                        && example.invocation.is_some())
+                    .then_some(index)
+                })
     {
-        return Ok((
-            frozen.clone(),
-            frozen_binding_present(readme, &frozen),
-            true,
-        ));
+        let pre_pos = pre_pos_for_example[example_index].expect("checked present");
+        let invocation = readme.examples[example_index]
+            .invocation
+            .as_ref()
+            .expect("checked readable");
+        cases[pre_pos].id = "normal".to_string();
+        cases[pre_pos].launch_form = Some(invocation.launch_form);
+        cases[pre_pos].console_script = invocation.console_script.clone();
+        entry = candidate.entry.clone();
+        top_launch_form = invocation.launch_form;
+        top_console_script = invocation.console_script.clone();
+        has_normal = true;
     }
-    if prior_check_ran {
-        return Ok((candidate.clone(), false, true));
+
+    let normal_pre_pos = if has_normal {
+        readme
+            .examples
+            .iter()
+            .enumerate()
+            .find_map(|(index, _)| {
+                let pre_pos = pre_pos_for_example[index]?;
+                (cases[pre_pos].id == "normal").then_some(pre_pos)
+            })
+            .or_else(|| cases.iter().position(|case| case.id == "normal"))
+    } else {
+        None
+    };
+    let old_len = cases.len();
+    let mut new_pos_of_old = vec![0usize; old_len];
+    let mut ordered = Vec::with_capacity(old_len + 1);
+    if let Some(normal_pos) = normal_pre_pos {
+        new_pos_of_old[normal_pos] = ordered.len();
+        ordered.push(cases[normal_pos].clone());
     }
-    let mut stored = candidate.clone();
-    stored.run_key = Some(current_key.to_string());
-    write_json(root, &relative, &stored)?;
-    Ok((stored, true, false))
+    ordered.push(invalid_bound_case());
+    for old_pos in 0..old_len {
+        if Some(old_pos) == normal_pre_pos {
+            continue;
+        }
+        new_pos_of_old[old_pos] = ordered.len();
+        ordered.push(cases[old_pos].clone());
+    }
+    let mut case_index_by_example = vec![None; example_count];
+    for (example_index, pre_pos) in pre_pos_for_example.iter().enumerate() {
+        if let Some(pre_pos) = *pre_pos {
+            case_index_by_example[example_index] = Some(new_pos_of_old[pre_pos]);
+        }
+    }
+    let binding = CaseBinding {
+        entry,
+        cases: ordered,
+        launch_form: top_launch_form,
+        console_script: top_console_script,
+        run_key: Some(current_key.to_string()),
+    };
+    let changed = existing.as_ref().is_none_or(|existing| {
+        existing.entry != binding.entry
+            || existing.cases != binding.cases
+            || existing.launch_form != binding.launch_form
+            || existing.console_script != binding.console_script
+            || existing.run_key != binding.run_key
+    });
+    if changed {
+        write_json(root, &relative, &binding)?;
+    }
+    Ok(FrozenBindingResolution {
+        binding,
+        binding_intact: true,
+        matched_once_by_example,
+        case_index_by_example,
+    })
 }
 
 fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
@@ -1881,7 +2330,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
     let mut unverified_output_lines = Vec::new();
     let mut unverified_usage_only_lines = Vec::new();
     for example in &readme.examples {
-        if example.unreadable.is_none() {
+        if example.unreadable.is_none() || example.unverified_line_only {
             continue;
         }
         if example.has_output_example || !example.comments.is_empty() {
@@ -1896,6 +2345,16 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             unverified_usage_only_lines.push(resolved_location(&example.source, example.line));
         }
     }
+    let mut unverified_lines = Vec::new();
+    for example in &readme.examples {
+        if example.unverified_line_only {
+            unverified_lines.push(resolved_location(&example.source, example.line));
+        } else if example.not_verified && example.unreadable.is_none() {
+            unverified_output_lines.push(resolved_location(&example.source, example.line));
+        }
+    }
+    unverified_lines.sort_unstable();
+    unverified_lines.dedup();
     unverified_output_lines.sort_unstable();
     unverified_output_lines.dedup();
     unverified_usage_only_lines.sort_unstable();
@@ -1926,6 +2385,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             observations: Vec::new(),
             output_claims: Vec::new(),
             failure_kinds,
+            unverified_lines: unverified_lines.clone(),
             resolved_unverified_output_lines: unverified_output_lines,
             resolved_unverified_usage_only_lines: unverified_usage_only_lines,
             resolved_heading_lines: readme.headings.clone(),
@@ -1968,7 +2428,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             None
         },
     };
-    let (binding, binding_intact, _had_prior) = if config.freeze_binding {
+    let resolution = if config.freeze_binding {
         freeze_resolved_binding(
             root,
             &candidate,
@@ -1977,8 +2437,17 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             config.prior_check_ran,
         )?
     } else {
-        (candidate, true, false)
+        FrozenBindingResolution {
+            binding: candidate,
+            binding_intact: true,
+            matched_once_by_example: vec![false; readme.examples.len()],
+            case_index_by_example: vec![None; readme.examples.len()],
+        }
     };
+    let binding = resolution.binding;
+    let binding_intact = resolution.binding_intact;
+    let matched_once_by_example = resolution.matched_once_by_example;
+    let case_index_by_example = resolution.case_index_by_example;
     let Some(normal_index) = normal_index else {
         let mut failure_kinds = vec![
             "cli_case_binding:cases_missing".to_string(),
@@ -2001,6 +2470,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             observations: Vec::new(),
             output_claims: Vec::new(),
             failure_kinds,
+            unverified_lines: unverified_lines.clone(),
             resolved_unverified_output_lines: unverified_output_lines,
             resolved_unverified_usage_only_lines: unverified_usage_only_lines,
             resolved_heading_lines: readme.headings.clone(),
@@ -2060,6 +2530,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
         && observations[1].exit_code.is_some_and(|code| code != 0);
     let c4_ok = observations.len() == 3 && equivalent(&observations[0], &observations[2]);
     let mut output_claims = Vec::new();
+    let mut matched_examples = vec![false; readme.examples.len()];
     for (index, example) in readme.examples.iter().enumerate() {
         if example.unreadable.is_some() {
             continue;
@@ -2105,13 +2576,9 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
                 .all(|claim| stdout_lines.iter().any(|line| line == claim));
         let location = resolved_location(&example.source, example.line);
         if !matched && !example.strict_expected {
-            if config
-                .prior_matched_sources
-                .iter()
-                .any(|source| source == &location)
-            {
-                // An unlabeled example that matched earlier in this run no
-                // longer matches: keep it as a failed claim, not unverified.
+            if matched_once_by_example[index] {
+                // An example that matched earlier in this run no longer
+                // matches: keep it as a failed claim, not unverified.
                 output_claims.push(OutputClaimBinding {
                     claim: expected.join("\n"),
                     matched: false,
@@ -2123,6 +2590,9 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
                 unverified_output_lines.push(location);
             }
             continue;
+        }
+        if matched {
+            matched_examples[index] = true;
         }
         output_claims.push(OutputClaimBinding {
             claim: expected.join("\n"),
@@ -2136,6 +2606,29 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
     unverified_output_lines.dedup();
     unverified_usage_only_lines.sort_unstable();
     unverified_usage_only_lines.dedup();
+    let mut binding = binding;
+    if config.freeze_binding
+        && binding_intact
+        && config.run_key.as_deref().is_some_and(|key| !key.is_empty())
+    {
+        let mut changed = false;
+        for (index, matched) in matched_examples.iter().enumerate() {
+            if *matched
+                && let Some(case_index) = case_index_by_example[index]
+                && !binding.cases[case_index].matched_once
+            {
+                binding.cases[case_index].matched_once = true;
+                changed = true;
+            }
+        }
+        if changed {
+            write_json(
+                root,
+                &evidence_relative(root, "cli-case-binding.json"),
+                &binding,
+            )?;
+        }
+    }
     let mut failure_kinds = Vec::new();
     if !binding_intact {
         failure_kinds.push("cli_case_binding_changed".to_string());
@@ -2167,6 +2660,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
         observations,
         output_claims,
         failure_kinds,
+        unverified_lines: unverified_lines.clone(),
         resolved_unverified_output_lines: unverified_output_lines,
         resolved_unverified_usage_only_lines: unverified_usage_only_lines,
         resolved_heading_lines: readme.headings.clone(),
@@ -2870,11 +3364,18 @@ else:
             let dir = workspace(&readme, COUNT_SCRIPT);
             let report = run_report(dir.path());
             assert!(report.ok, "{shape}: {report:?}");
-            assert_eq!(
-                report.resolved_unverified_usage_only_lines,
-                vec!["README.md:9".to_string()],
-                "{shape}: {report:?}"
-            );
+            let recorded = report
+                .resolved_unverified_usage_only_lines
+                .contains(&"README.md:9".to_string())
+                || report.unverified_lines.contains(&"README.md:9".to_string());
+            assert!(recorded, "{shape}: {report:?}");
+            let case = report
+                .binding
+                .cases
+                .iter()
+                .find(|case| case.source == "README.md:9")
+                .unwrap_or_else(|| panic!("{shape}: missing case in {report:?}"));
+            assert!(case.unreadable.is_some(), "{shape}: {case:?}");
         }
         let dir = workspace(
             "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```console\nuv run app x\ncount=2\n```\n",
@@ -2908,15 +3409,26 @@ else:
     }
 
     #[test]
-    fn unreadable_attempt_inside_a_mixed_fence_is_recorded_not_dropped() {
+    fn dollar_fence_lines_are_output_and_no_dollar_unreadable_line_has_output_example() {
         let dir = workspace(
             "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\nuv run app x\n```\n",
             COUNT_SCRIPT,
         );
         let report = run_report(dir.path());
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(!report.output_claims[0].matched, "{report:?}");
+        assert_eq!(report.output_claims[0].claim, "count=2\nuv run app x");
+
+        let dir = workspace(
+            "# app\n\n```console\npython3 src/app/main.py a b\ncount=2\nuv run app x\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(report.output_claims[0].matched, "{report:?}");
         assert!(
             report
-                .resolved_unverified_usage_only_lines
+                .resolved_unverified_output_lines
                 .contains(&"README.md:6".to_string()),
             "{report:?}"
         );
@@ -3007,7 +3519,7 @@ else:
     #[test]
     fn unlabeled_output_fence_mismatch_is_unverified_but_labeled_mismatch_fails() {
         let dir = workspace(
-            "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```text\nwrong\n```\n",
+            "# app\n\n```console\npython3 src/app/main.py a b\n```\n\n```text\nwrong\n```\n",
             COUNT_SCRIPT,
         );
         let report = run_report(dir.path());
@@ -3025,6 +3537,15 @@ else:
         );
 
         let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```text\nwrong\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(!report.output_claims[0].matched, "{report:?}");
+        assert!(report.resolved_unverified_output_lines.is_empty());
+
+        let dir = workspace(
             "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\nOutput:\n\n```text\nwrong\n```\n",
             COUNT_SCRIPT,
         );
@@ -3034,18 +3555,29 @@ else:
         assert!(report.resolved_unverified_output_lines.is_empty());
 
         let dir = workspace(
-            "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```text\nwrong\n```\n",
+            "# app\n\n```console\npython3 src/app/main.py a b\n```\n\n```text\ncount=2\n```\n",
             COUNT_SCRIPT,
         );
-        let report = run(
-            dir.path(),
-            config(Some("run_start:1:0"), true, "")
-                .with_prior_matched_sources(vec!["README.md:4".to_string()]),
+        let first = run(dir.path(), config(Some("run_start:1:0"), true, "")).unwrap();
+        assert!(first.ok, "{first:?}");
+        std::fs::write(
+            dir.path().join("src/app/main.py"),
+            "import argparse\np=argparse.ArgumentParser()\np.add_argument('items', nargs='*')\np.parse_args()\nprint('count=3')\n",
         )
         .unwrap();
-        assert_eq!(report.output_claims.len(), 1, "{report:?}");
-        assert!(!report.output_claims[0].matched);
-        assert!(report.resolved_unverified_output_lines.is_empty());
+        for attempt in 0..2 {
+            let report = run(dir.path(), config(Some("run_start:1:0"), true, "")).unwrap();
+            assert_eq!(
+                report.output_claims.len(),
+                1,
+                "attempt {attempt}: {report:?}"
+            );
+            assert!(
+                !report.output_claims[0].matched,
+                "attempt {attempt}: {report:?}"
+            );
+            assert!(report.resolved_unverified_output_lines.is_empty());
+        }
     }
 
     #[test]
@@ -3123,5 +3655,204 @@ else:
         .unwrap();
         assert_eq!(observation.outcome, "timed_out", "{observation:?}");
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    const HELLO_SCRIPT: &str = r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser(prog="app")
+parser.add_argument("items", nargs="*")
+args = parser.parse_args()
+data = " ".join(args.items).strip() or sys.stdin.read().strip()
+print(f"Hello from app {data}")
+"#;
+
+    #[test]
+    fn wrong_inline_outputs_in_q_dollar_fence_fail() {
+        for wrong in [
+            "Hello from app",
+            "saved to out/app now WRONG",
+            "Hello (app) x",
+            "[INFO] app started",
+        ] {
+            let readme =
+                format!("# app\n\n```console\n$ python3 src/app/main.py hello\n{wrong}\n```\n");
+            let dir = workspace(&readme, HELLO_SCRIPT);
+            let report = run_report(dir.path());
+            assert!(!report.ok, "{wrong}: {report:?}");
+            assert_eq!(report.output_claims.len(), 1, "{wrong}: {report:?}");
+            assert!(!report.output_claims[0].matched, "{wrong}: {report:?}");
+            assert_eq!(report.output_claims[0].claim, wrong, "{report:?}");
+            assert!(report.resolved_unverified_output_lines.is_empty());
+        }
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n",
+            HELLO_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1);
+        assert!(report.output_claims[0].matched);
+    }
+
+    #[test]
+    fn c4_unreadable_forms_are_recorded_not_dropped() {
+        for shape in [
+            ".venv/bin/app x",
+            "app.exe x",
+            "python3 $PWD/src/app/main.py x",
+            "/tmp/work/src/app/main.py x",
+            "$(app x)",
+            "echo $(app x)",
+            "out=$(app x)",
+            "`app x`",
+            "(app x)",
+            "app&&app x",
+            "[ -f a ] && app x",
+        ] {
+            let readme = format!(
+                "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```console\n{shape}\n```\n"
+            );
+            let dir = workspace(&readme, COUNT_SCRIPT);
+            let report = run_report(dir.path());
+            let recorded = report
+                .resolved_unverified_usage_only_lines
+                .contains(&"README.md:9".to_string())
+                || report.unverified_lines.contains(&"README.md:9".to_string());
+            assert!(recorded, "{shape}: {report:?}");
+            let case = report
+                .binding
+                .cases
+                .iter()
+                .find(|case| case.source == "README.md:9")
+                .unwrap_or_else(|| panic!("{shape}: missing case: {report:?}"));
+            assert!(case.unreadable.is_some(), "{shape}: {case:?}");
+            assert!(report.ok, "{shape}: {report:?}");
+        }
+    }
+
+    #[test]
+    fn c4_argument_path_lines_are_unverified_lines_and_keep_full() {
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n\n```console\n$ git clone https://github.com/me/app\nCloning...\n```\n\n```console\n$ ls src/app\nsrc/app/main.py\n```\n\n```console\nmkdir -p src/app\ncd src/app\n```\n\n```text\n├── src/app\n```\n";
+        let dir = workspace(readme, HELLO_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1);
+        assert!(report.output_claims[0].matched);
+        assert!(
+            report
+                .unverified_lines
+                .contains(&"README.md:19".to_string()),
+            "{report:?}"
+        );
+        for line in [9, 14, 19, 20, 24] {
+            let loc = format!("README.md:{line}");
+            assert!(report.unverified_lines.contains(&loc), "{loc}: {report:?}");
+        }
+    }
+
+    #[test]
+    fn s1_no_dollar_ambiguous_lines_are_unverified_not_full() {
+        let dir = workspace(
+            "# app\n\n```console\npython3 src/app/main.py hello\nHello from app hello\nHello from app\n```\n",
+            HELLO_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_unverified_output_lines
+                .contains(&"README.md:5".to_string()),
+            "{report:?}"
+        );
+
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\nHello from app\n```\n",
+            HELLO_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_unverified_output_lines
+                .contains(&"README.md:4".to_string()),
+            "{report:?}"
+        );
+
+        let dir = workspace(
+            "# app\n\n```console\npip install .\npython3 src/app/main.py hello\npytest\n```\n",
+            HELLO_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(report.output_claims.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn numbered_list_fence_indentation_is_stripped_but_output_indent_kept() {
+        let readme = "# app\n\n1. Run:\n\n   ```console\n   $ python3 src/app/main.py hello\n   Hello from app hello\n   ```\n";
+        let dir = workspace(readme, HELLO_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1);
+        assert!(report.output_claims[0].matched);
+
+        let indented_script = HELLO_SCRIPT.replace(
+            "print(f\"Hello from app {data}\")",
+            "print(f\"  Hello from app {data}\")",
+        );
+        let readme = "# app\n\n1. Run:\n\n   ```console\n   $ python3 src/app/main.py hello\n     Hello from app hello\n   ```\n";
+        let dir = workspace(readme, &indented_script);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert!(report.output_claims[0].matched);
+    }
+
+    #[test]
+    fn p4_toml_and_clone_cd_pip_shapes_stay_partial() {
+        let dir = workspace("# app\n\n```toml\nname = \"app\"\n```\n", HELLO_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_unverified_usage_only_lines
+                .contains(&"README.md:4".to_string()),
+            "{report:?}"
+        );
+
+        let dir = workspace(
+            "# app\n\n```bash\ngit clone https://github.com/me/app\ncd app\npip install .\n```\n",
+            HELLO_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(
+            report.unverified_lines.contains(&"README.md:4".to_string()),
+            "{report:?}"
+        );
+        let cd_case = report
+            .binding
+            .cases
+            .iter()
+            .find(|case| case.raw.as_deref() == Some("cd app"))
+            .unwrap_or_else(|| panic!("missing cd app case: {report:?}"));
+        assert!(cd_case.unreadable.is_some(), "{cd_case:?}");
+        assert_eq!(cd_case.source, "README.md:5");
+    }
+
+    #[test]
+    fn s1_argument_path_output_after_unlabeled_command_marks_previous_not_verified() {
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n\n```console\npython3 src/app/main.py world\n```\n\n```text\nsaved to out/app now WRONG\n```\n";
+        let dir = workspace(readme, HELLO_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(report.output_claims[0].matched, "{report:?}");
+        assert!(
+            report
+                .resolved_unverified_output_lines
+                .contains(&"README.md:9".to_string()),
+            "{report:?}"
+        );
     }
 }

@@ -3,10 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::config::Config;
-use crate::eval_events::{
-    CompletionProjection, CompletionSnapshot, GENERIC_REDUCED_ASSURANCE_REASON,
-    GENERIC_STATIC_ASSURANCE_REASON,
-};
+use crate::eval_events::{CompletionProjection, CompletionSnapshot};
 use crate::planner::fix_runtime::FIX_CONTRACT_ORIGIN;
 #[cfg(test)]
 use crate::planner::profile::canonical_profile_name;
@@ -21,20 +18,6 @@ const CLI_ASSURANCE_FAILED: &str = "cli_assurance_failed";
 const CLI_REQUIRED_CHECK_NOT_RUN_C3: &str = "required_check_not_run:C3";
 #[cfg(test)]
 const FALLBACK_BEHAVIOR_EVIDENCE_PATH: &str = ".commandagent/evidence/python-cli-behavior.json";
-
-pub(crate) fn apply_generic_snapshot(snapshot: &mut CompletionSnapshot) {
-    if snapshot.assurance_level == "static" {
-        snapshot.assurance_reason = GENERIC_STATIC_ASSURANCE_REASON.to_string();
-    } else {
-        snapshot.assurance_level = "reduced".to_string();
-        snapshot.assurance_reason = GENERIC_REDUCED_ASSURANCE_REASON.to_string();
-    }
-}
-
-pub(crate) fn apply_full_snapshot(snapshot: &mut CompletionSnapshot) {
-    snapshot.assurance_level = "full".to_string();
-    snapshot.assurance_reason.clear();
-}
 
 pub(crate) fn apply_snapshot_runtime(root: &Path, snapshot: &mut CompletionSnapshot) {
     let verdicts_passed = snapshot_verdicts_passed(snapshot);
@@ -848,6 +831,283 @@ mod tests {
         assert_eq!(actual_projection.assurance_level, "full");
         assert_eq!(actual_projection.assurance_reason, "");
         assert_eq!(actual_projection.final_acceptance, "full_success");
+    }
+
+    #[test]
+    fn completion_hooks_and_intents_match_f17_values_for_all_profiles() {
+        use crate::planner::adjudication::contract::IntentId;
+        use crate::planner::fix_runtime::FIX_CONTRACT_ORIGIN;
+        use crate::planner::profile::{ProfileId, resolve_profile_runtime};
+
+        let profiles = [
+            "nextjs",
+            "community-mini-app",
+            "python-cli",
+            "data",
+            "ingest",
+            "generic",
+        ];
+        for profile in profiles {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("cli")).unwrap();
+            std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+            write_evidence(
+                root.path(),
+                checks_state(
+                    CheckStatus::Pass,
+                    CheckStatus::Pass,
+                    CheckStatus::Pass,
+                    CheckStatus::Pass,
+                ),
+            );
+            let events = root.path().join("events.jsonl");
+            std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+            let mut config = Config::from_cli(Cli::parse_from([
+                "commandagent",
+                "--cwd",
+                root.path().to_str().unwrap(),
+                "--profile",
+                profile,
+            ]))
+            .unwrap();
+            config.eval_events_path = Some(events);
+            config.profile_inference = None;
+            config.intent_override = Some(IntentId::Create);
+            let mut snapshot = CompletionSnapshot::empty();
+            snapshot.profile = profile.into();
+            snapshot.effective_profile = profile.into();
+            snapshot.prompt_layout = config.prompt_layout.as_str().to_string();
+            snapshot.assurance_level = "partial".into();
+            snapshot.assurance_reason = "existing_reason".into();
+            let profile_id = ProfileId::parse(profile);
+            let runtime = resolve_profile_runtime(profile);
+
+            let mut legacy_snapshot = snapshot.clone();
+            runtime.apply_completion_snapshot(
+                &profile_id,
+                &config.workspace_root,
+                &mut legacy_snapshot,
+            );
+            let mut actual_snapshot = snapshot.clone();
+            crate::completion_metadata::apply_config_completion_metadata(
+                &config,
+                &mut actual_snapshot,
+            );
+            assert_eq!(
+                actual_snapshot, legacy_snapshot,
+                "{profile} create snapshot"
+            );
+
+            let mut legacy_projection = project_completion(true, &snapshot);
+            runtime.apply_completion_projection(
+                &profile_id,
+                &config.workspace_root,
+                &mut legacy_projection,
+            );
+            let mut actual_projection = project_completion(true, &snapshot);
+            runtime.apply_config_completion_projection(
+                &profile_id,
+                &config,
+                &mut actual_projection,
+            );
+            assert_eq!(
+                actual_projection, legacy_projection,
+                "{profile} create projection"
+            );
+        }
+
+        // The one intended difference vs f17a6a5e: python-cli src-layout create
+        // is run-key/config guarded through the profile hook.
+        let root = tempfile::tempdir().unwrap();
+        write_src_entrypoint(root.path());
+        write_evidence(
+            root.path(),
+            checks_state(
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+            ),
+        );
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let mut config = Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--profile",
+            "python-cli",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events);
+        config.profile_inference = None;
+        config.intent_override = Some(IntentId::Create);
+        let mut snapshot = CompletionSnapshot::empty();
+        snapshot.profile = "python-cli".into();
+        snapshot.effective_profile = "python-cli".into();
+        snapshot.prompt_layout = config.prompt_layout.as_str().to_string();
+        snapshot.assurance_level = "partial".into();
+        snapshot.assurance_reason = "existing_reason".into();
+        snapshot.runtime_acceptance_status = "pass".into();
+        snapshot.final_acceptance_status = "full_success".into();
+        snapshot.release_gate_status = "pass".into();
+        snapshot.profile_behavior_probe_status = "pass".into();
+        let profile_id = ProfileId::parse("python-cli");
+        let runtime = resolve_profile_runtime("python-cli");
+        let mut legacy_snapshot = snapshot.clone();
+        runtime.apply_completion_snapshot(
+            &profile_id,
+            &config.workspace_root,
+            &mut legacy_snapshot,
+        );
+        let mut actual_snapshot = snapshot.clone();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut actual_snapshot);
+        assert_eq!(legacy_snapshot.assurance_level, "full");
+        assert_ne!(
+            actual_snapshot.assurance_level,
+            legacy_snapshot.assurance_level
+        );
+        assert_eq!(actual_snapshot.assurance_level, "static");
+
+        for profile in profiles {
+            let root = tempfile::tempdir().unwrap();
+            let events = root.path().join("events.jsonl");
+            std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+            let mut create_config = Config::from_cli(Cli::parse_from([
+                "commandagent",
+                "--cwd",
+                root.path().to_str().unwrap(),
+                "--profile",
+                profile,
+            ]))
+            .unwrap();
+            create_config.eval_events_path = Some(events.clone());
+            create_config.profile_inference = None;
+            create_config.intent_override = Some(IntentId::Create);
+            // Fix intent: contract-origin snapshots return early and keep values.
+            let mut fix_config = create_config.clone();
+            fix_config.intent_override = Some(IntentId::Fix);
+            let make_contract_snapshot = || {
+                let mut snapshot = CompletionSnapshot::empty();
+                snapshot.profile = profile.into();
+                snapshot.effective_profile = profile.into();
+                snapshot.prompt_layout = fix_config.prompt_layout.as_str().to_string();
+                snapshot.contract_origin = FIX_CONTRACT_ORIGIN.into();
+                snapshot.assurance_level = "partial".into();
+                snapshot.assurance_reason = "regression_inconclusive:profile_contract".into();
+                snapshot
+            };
+            let mut fix_snapshot = make_contract_snapshot();
+            crate::completion_metadata::apply_config_completion_metadata(
+                &fix_config,
+                &mut fix_snapshot,
+            );
+            assert_eq!(
+                fix_snapshot.assurance_level, "partial",
+                "{profile} fix assurance"
+            );
+            assert_eq!(
+                fix_snapshot.assurance_reason, "regression_inconclusive:profile_contract",
+                "{profile} fix reason"
+            );
+            assert_eq!(
+                fix_snapshot,
+                make_contract_snapshot(),
+                "{profile} fix snapshot"
+            );
+
+            // Recover intent: the resume of a fix contract keeps the same values.
+            let mut recover_config = create_config.clone();
+            recover_config.intent_override = None;
+            let mut recover_snapshot = make_contract_snapshot();
+            crate::completion_metadata::apply_config_completion_metadata(
+                &recover_config,
+                &mut recover_snapshot,
+            );
+            assert_eq!(
+                recover_snapshot,
+                make_contract_snapshot(),
+                "{profile} recover snapshot"
+            );
+
+            // Investigate intent: investigation assurance is not overwritten.
+            let mut investigate_config = create_config.clone();
+            investigate_config.intent_override = Some(IntentId::Investigate);
+            let mut investigate_snapshot = CompletionSnapshot::empty();
+            investigate_snapshot.profile = profile.into();
+            investigate_snapshot.effective_profile = profile.into();
+            investigate_snapshot.prompt_layout =
+                investigate_config.prompt_layout.as_str().to_string();
+            investigate_snapshot.assurance_level = "partial".into();
+            investigate_snapshot.assurance_reason = "existing_reason".into();
+            crate::completion_metadata::apply_config_completion_metadata(
+                &investigate_config,
+                &mut investigate_snapshot,
+            );
+            assert_eq!(
+                investigate_snapshot.assurance_level, "static",
+                "{profile} investigate snapshot"
+            );
+            assert_eq!(
+                investigate_snapshot.assurance_reason, "investigation_probe_not_run",
+                "{profile} investigate reason"
+            );
+            let mut investigate_projection = project_completion(false, &investigate_snapshot);
+            crate::completion_metadata::apply_config_completion_projection(
+                &investigate_config,
+                &mut investigate_projection,
+            );
+            assert_eq!(
+                investigate_projection.assurance_level, "static",
+                "{profile} investigate projection"
+            );
+            assert_eq!(
+                investigate_projection.assurance_reason, "investigation_probe_not_run",
+                "{profile} investigate projection reason"
+            );
+        }
+    }
+
+    #[test]
+    fn before_final_check_hook_clears_evidence_only_for_cli_profiles() {
+        use crate::planner::profile::{ProfileId, resolve_profile_runtime};
+
+        for (profile, expected_cleared) in [
+            ("nextjs", false),
+            ("community-mini-app", false),
+            ("python-cli", true),
+            ("data", false),
+            ("ingest", false),
+            ("generic", false),
+            ("cli", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let evidence = root.path().join(".commandagent/evidence");
+            std::fs::create_dir_all(&evidence).unwrap();
+            for name in ["cli-assurance.json", "python-cli-behavior.json"] {
+                std::fs::write(evidence.join(name), "{}").unwrap();
+            }
+            let config = Config::from_cli(Cli::parse_from([
+                "commandagent",
+                "--cwd",
+                root.path().to_str().unwrap(),
+                "--profile",
+                profile,
+            ]))
+            .unwrap();
+            resolve_profile_runtime(profile)
+                .before_final_check(&ProfileId::parse(profile), &config);
+            assert_eq!(
+                !evidence.join("cli-assurance.json").exists(),
+                expected_cleared,
+                "{profile} cli-assurance.json"
+            );
+            assert_eq!(
+                !evidence.join("python-cli-behavior.json").exists(),
+                expected_cleared,
+                "{profile} python-cli-behavior.json"
+            );
+        }
     }
 
     fn state(probe_attempted: bool, binding_intact: bool, status: CheckStatus) -> EvidenceState {

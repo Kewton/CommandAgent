@@ -212,6 +212,8 @@ pub trait ProfileRuntime: DomainProfile {
         self.apply_completion_projection(profile_id, &config.workspace_root, projection);
     }
 
+    fn before_final_check(&self, _profile_id: &ProfileId, _config: &crate::config::Config) {}
+
     fn default_requested_port(&self) -> Option<u16> {
         None
     }

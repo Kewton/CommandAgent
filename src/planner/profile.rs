@@ -813,6 +813,12 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         );
     }
 
+    fn before_final_check(&self, _profile_id: &ProfileId, config: &Config) {
+        crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
+            &config.workspace_root,
+        );
+    }
+
     fn canonicalize_create_plan(
         &self,
         plan: &mut StepPlan,
@@ -1137,6 +1143,14 @@ impl ProfileRuntime for GenericProfile {
         }
     }
 
+    fn before_final_check(&self, profile_id: &ProfileId, config: &Config) {
+        if profile_id == &ProfileId::Cli {
+            crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
+                &config.workspace_root,
+            );
+        }
+    }
+
     fn run_behavior_probe(
         &self,
         profile_id: &ProfileId,
@@ -1239,30 +1253,6 @@ pub fn release_gate_static_repair_lines(
 
 pub fn resolve_profile_runtime(profile: &str) -> &'static dyn ProfileRuntime {
     ProfileRuntimeRegistry::resolve(&ProfileId::parse(profile))
-}
-
-pub(crate) fn apply_config_completion_snapshot(
-    config: &Config,
-    snapshot: &mut crate::eval_events::CompletionSnapshot,
-) {
-    let profile_id = ProfileId::parse(&snapshot.effective_profile);
-    resolve_profile_runtime(&snapshot.effective_profile).apply_config_completion_snapshot(
-        &profile_id,
-        config,
-        snapshot,
-    );
-}
-
-pub(crate) fn apply_config_completion_projection(
-    config: &Config,
-    projection: &mut crate::eval_events::CompletionProjection,
-) {
-    let profile_id = ProfileId::parse(&projection.effective_profile);
-    resolve_profile_runtime(&projection.effective_profile).apply_config_completion_projection(
-        &profile_id,
-        config,
-        projection,
-    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -109,7 +109,6 @@ pub(crate) fn run_manifest_checks_with(
         return run_legacy_manifest_checks(root, goal, context, &probe_adapter, &usage, timeout);
     }
     let prior_check_ran = prior_check_ran(root, context);
-    let prior_matched_sources = prior_matched_sources(root, context.run_key.as_deref());
     clear_stale_probe_evidence(root);
     if context.freeze_binding && context.run_key.as_deref().is_none_or(str::is_empty) {
         return write_not_full_recovery_summary(
@@ -141,6 +140,7 @@ pub(crate) fn run_manifest_checks_with(
     let location = match program_location::resolve(root, goal) {
         Ok(location) => location,
         Err(error) => {
+            record_stopped_before_reading(root, context);
             return write_probe_error_summary(
                 root,
                 format!("cli_probe_error: {error}"),
@@ -160,11 +160,11 @@ pub(crate) fn run_manifest_checks_with(
             .unwrap_or(goal)
             .to_string(),
     )
-    .with_prior_check_ran(prior_check_ran)
-    .with_prior_matched_sources(prior_matched_sources);
+    .with_prior_check_ran(prior_check_ran);
     let probe = match argv_probe::run(root, config) {
         Ok(probe) => probe,
         Err(error) => {
+            record_stopped_before_reading(root, context);
             return write_probe_error_summary(
                 root,
                 format!("cli_probe_error: {error}"),
@@ -192,6 +192,21 @@ pub(crate) fn run_manifest_checks_with(
         );
         if let Some(source) = probe.binding.cases.first().map(|case| case.source.as_str()) {
             reasons.push(format_failing_source_line(root, source));
+        }
+    }
+    for line in &probe.unverified_lines {
+        reasons.push(format!("unverified line: {line}"));
+    }
+    for case in &probe.binding.cases {
+        if let Some(reason) = &case.unreadable
+            && !reason.starts_with("unverified line")
+            && let Some(raw) = case.raw.as_deref()
+            && !raw.is_empty()
+        {
+            reasons.push(format!(
+                "{} `{raw}` cannot be read; put the run command in its own fenced block with `$ `",
+                case.source
+            ));
         }
     }
     let c2 = if probe.binding.cases.len() >= argv_probe::REQUIRED_BOUND_CASES {
@@ -314,6 +329,16 @@ pub(crate) fn clear_final_check_evidence(root: &Path) {
     }
 }
 
+fn record_stopped_before_reading(root: &Path, context: &BehaviorProbeContext) {
+    if !context.freeze_binding {
+        return;
+    }
+    let Some(run_key) = context.run_key.as_deref().filter(|key| !key.is_empty()) else {
+        return;
+    };
+    let _ = argv_probe::write_zero_binding_record(root, run_key);
+}
+
 fn existing_binding_for_run(root: &Path, run_key: Option<&str>) -> bool {
     let Some(run_key) = run_key.filter(|key| !key.is_empty()) else {
         return false;
@@ -328,10 +353,11 @@ fn existing_binding_for_run(root: &Path, run_key: Option<&str>) -> bool {
 }
 
 fn prior_check_ran(root: &Path, context: &BehaviorProbeContext) -> bool {
-    if final_check_state(context.events_path.as_deref(), context.run_key.as_deref())
-        == FinalCheckState::Ran
-    {
-        return true;
+    if let Some(path) = context.events_path.as_deref() {
+        match final_check_state(Some(path), context.run_key.as_deref()) {
+            FinalCheckState::Unknown | FinalCheckState::Ran => return true,
+            FinalCheckState::NoFinalCheck | FinalCheckState::Started => {}
+        }
     }
     let Some(run_key) = context.run_key.as_deref().filter(|key| !key.is_empty()) else {
         return false;
@@ -349,39 +375,6 @@ fn prior_check_ran(root: &Path, context: &BehaviorProbeContext) -> bool {
                 .map(str::to_string)
         })
         .is_some_and(|recorded| recorded == run_key)
-}
-
-fn prior_matched_sources(root: &Path, run_key: Option<&str>) -> Vec<String> {
-    let Some(run_key) = run_key.filter(|key| !key.is_empty()) else {
-        return Vec::new();
-    };
-    let path = argv_probe::evidence_dir(root).join("cli-probe.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    if value
-        .pointer("/binding/run_key")
-        .and_then(serde_json::Value::as_str)
-        != Some(run_key)
-    {
-        return Vec::new();
-    }
-    value
-        .get("output_claims")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|claim| claim.get("matched").and_then(serde_json::Value::as_bool) == Some(true))
-        .filter_map(|claim| {
-            claim
-                .get("source")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .collect()
 }
 
 fn write_probe_error_summary(
@@ -801,7 +794,8 @@ fn final_check_state(path: Option<&Path>, run_key: Option<&str>) -> FinalCheckSt
     let mut offset = 0usize;
     let mut ordinal = 0usize;
     let mut current_key = None;
-    let mut events = Vec::new();
+    let mut starts = 0usize;
+    let mut malformed_after_run_start = false;
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
@@ -809,29 +803,31 @@ fn final_check_state(path: Option<&Path>, run_key: Option<&str>) -> FinalCheckSt
             offset += line.len();
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
-            return FinalCheckState::Unknown;
-        };
-        if value.get("event").and_then(serde_json::Value::as_str) == Some("run_start") {
-            ordinal += 1;
-            current_key = Some(format!("run_start:{ordinal}:{offset}"));
-            events.clear();
-            events.push(value);
-        } else if current_key.is_some() {
-            events.push(value);
+        match serde_json::from_slice::<serde_json::Value>(trimmed) {
+            Ok(value) => {
+                if value.get("event").and_then(serde_json::Value::as_str) == Some("run_start") {
+                    ordinal += 1;
+                    current_key = Some(format!("run_start:{ordinal}:{offset}"));
+                    starts = 0;
+                    malformed_after_run_start = false;
+                } else if current_key.is_some()
+                    && value.get("event").and_then(serde_json::Value::as_str)
+                        == Some(FINAL_CHECK_STARTED_EVENT)
+                {
+                    starts += 1;
+                }
+            }
+            Err(_) => {
+                if current_key.is_some() {
+                    malformed_after_run_start = true;
+                }
+            }
         }
         offset += line.len();
     }
-    if current_key.as_deref() != Some(run_key) {
+    if current_key.as_deref() != Some(run_key) || malformed_after_run_start {
         return FinalCheckState::Unknown;
     }
-    let starts = events
-        .iter()
-        .filter(|event| {
-            event.get("event").and_then(serde_json::Value::as_str)
-                == Some(FINAL_CHECK_STARTED_EVENT)
-        })
-        .count();
     if starts >= 2 {
         FinalCheckState::Ran
     } else if starts == 1 {
@@ -876,15 +872,7 @@ fn recovery_binding_decision(
 ) -> RecoveryBindingDecision {
     let existing = existing_binding_for_run(root, context.run_key.as_deref());
     if existing {
-        return match final_check_state(context.events_path.as_deref(), context.run_key.as_deref()) {
-            FinalCheckState::Unknown => RecoveryBindingDecision::NotFull(
-                "cli_case_binding: recovery events are unreadable or belong to another run"
-                    .to_string(),
-            ),
-            FinalCheckState::NoFinalCheck | FinalCheckState::Started | FinalCheckState::Ran => {
-                RecoveryBindingDecision::UseExisting
-            }
-        };
+        return RecoveryBindingDecision::UseExisting;
     }
     missing_recovery_binding_decision(
         root,
@@ -1334,10 +1322,6 @@ print(f"{args.name}:{data}")
             ("change-first-stdin", "printf 'omega\\n'"),
             ("change-comment-output", "# app:different"),
             ("change-second-launch-form", "python3 -m app.main beta"),
-            (
-                "shift-file-line",
-                "\n\n```console\n$ python3 src/app/main.py beta",
-            ),
         ] {
             let (dir, events, key) = failed_binding_workspace();
             let readme = std::fs::read_to_string(dir.path().join("README.md")).unwrap();
@@ -1352,10 +1336,6 @@ print(f"{args.name}:{data}")
                 "change-second-launch-form" => {
                     readme.replace("python3 src/app/main.py beta", change)
                 }
-                "shift-file-line" => readme.replace(
-                    "```console\n$ python3 src/app/main.py beta",
-                    &format!("{change}\n```console\n$ python3 src/app/main.py beta"),
-                ),
                 _ => unreachable!(),
             };
             assert_ne!(changed, readme, "{name}");
@@ -1473,7 +1453,8 @@ print(f"{args.name}:{data}")
 
     #[test]
     fn unlabeled_mismatch_is_partial_until_it_matched_once_then_fails() {
-        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\napp:WRONG\n```\n";
+        let readme =
+            "# app\n\n```console\npython3 src/app/main.py hello\n```\n\n```text\napp:WRONG\n```\n";
         let dir = src_workspace("app", FULL_SCRIPT, readme);
         let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
         let key = run_key_for_events_file(&events).unwrap();
@@ -1505,7 +1486,8 @@ print(f"{args.name}:{data}")
             );
         }
 
-        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\napp:hello\n```\n";
+        let readme =
+            "# app\n\n```console\npython3 src/app/main.py hello\n```\n\n```text\napp:hello\n```\n";
         let dir = src_workspace("app", FULL_SCRIPT, readme);
         let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
         let key = run_key_for_events_file(&events).unwrap();
@@ -1521,20 +1503,25 @@ print(f"{args.name}:{data}")
             "import argparse\np=argparse.ArgumentParser()\np.parse_args()\nprint('app:changed')\n",
         )
         .unwrap();
-        let second = run_manifest_checks_with(
-            dir.path(),
-            "create a CLI",
-            &context(Some(key), true, false, Some(events)),
-        )
-        .unwrap();
-        assert_eq!(second.assurance, CliAssurance::Failed, "{second:?}");
-        assert!(
-            second
-                .reasons
-                .iter()
-                .any(|reason| reason == "cli_output_claims:observed_stdout_mismatch"),
-            "{second:?}"
-        );
+        for attempt in 0..3 {
+            let next = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key.clone()), true, false, Some(events.clone())),
+            )
+            .unwrap();
+            assert_eq!(
+                next.assurance,
+                CliAssurance::Failed,
+                "attempt {attempt}: {next:?}"
+            );
+            assert!(
+                next.reasons
+                    .iter()
+                    .any(|reason| reason == "cli_output_claims:observed_stdout_mismatch"),
+                "attempt {attempt}: {next:?}"
+            );
+        }
     }
 
     #[test]
@@ -1672,6 +1659,495 @@ if __name__ == "__main__":
         assert!(
             probe.output_claims.iter().all(|claim| claim.matched),
             "{probe:?}"
+        );
+    }
+
+    #[test]
+    fn failed_first_check_with_zero_examples_or_location_error_can_reach_full() {
+        // README had no example, then a correct example is added.
+        let dir = src_workspace("app", FULL_SCRIPT, "# app\n\nNo examples yet.\n");
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(first.assurance, CliAssurance::Full, "{first:?}");
+        let binding: crate::planner::profiles::python_cli::argv_probe::CaseBinding =
+            serde_json::from_slice(
+                &std::fs::read(
+                    dir.path()
+                        .join(".commandagent/evidence/cli-case-binding.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            binding.cases.iter().all(|case| case.id == "invalid"),
+            "{binding:?}"
+        );
+        std::fs::write(dir.path().join("README.md"), FULL_README).unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+
+        // README was missing, then written.
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        std::fs::remove_file(dir.path().join("README.md")).unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(first.assurance, CliAssurance::Full, "{first:?}");
+        std::fs::write(dir.path().join("README.md"), FULL_README).unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+
+        // Two packages stopped before reading and wrote a zero-example record.
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        std::fs::create_dir_all(dir.path().join("src/other")).unwrap();
+        std::fs::write(dir.path().join("src/other/main.py"), "print('other')\n").unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(first.assurance, CliAssurance::Full, "{first:?}");
+        let binding: crate::planner::profiles::python_cli::argv_probe::CaseBinding =
+            serde_json::from_slice(
+                &std::fs::read(
+                    dir.path()
+                        .join(".commandagent/evidence/cli-case-binding.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(binding.cases.is_empty(), "{binding:?}");
+        std::fs::remove_dir_all(dir.path().join("src/other")).unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+
+        // One line added above an example is allowed when the program is fixed.
+        let wrong_script =
+            FULL_SCRIPT.replace("print(f\"{args.name}:{data}\")", "print('app:wrong')");
+        let dir = src_workspace("app", &wrong_script, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(first.assurance, CliAssurance::Full, "{first:?}");
+        std::fs::write(dir.path().join("src/app/main.py"), FULL_SCRIPT).unwrap();
+        std::fs::write(dir.path().join("README.md"), format!("\n\n{FULL_README}")).unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+    }
+
+    #[test]
+    fn examples_added_on_second_check_cannot_be_removed_later() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        let added =
+            format!("{FULL_README}\n```console\n$ python3 src/app/main.py world\napp:world\n```\n");
+        std::fs::write(dir.path().join("README.md"), &added).unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+        std::fs::write(dir.path().join("README.md"), FULL_README).unwrap();
+        let third = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_ne!(third.assurance, CliAssurance::Full, "{third:?}");
+        assert!(
+            third
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed")),
+            "{third:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_event_line_blocks_rebuild_but_compares_matching_record() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        let mut event_text = std::fs::read_to_string(&events).unwrap();
+        event_text.push_str("{not-json");
+        std::fs::write(&events, event_text).unwrap();
+        std::fs::remove_file(
+            dir.path()
+                .join(".commandagent/evidence/cli-case-binding.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            FULL_README.replace("app:hello", "app:loose"),
+        )
+        .unwrap();
+        let missing = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, true, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(missing.assurance, CliAssurance::Full, "{missing:?}");
+        assert!(
+            missing
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("missing_after_check")),
+            "{missing:?}"
+        );
+
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        let mut event_text = std::fs::read_to_string(&events).unwrap();
+        event_text.push_str("{not-json");
+        std::fs::write(&events, event_text).unwrap();
+        let matching = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, true, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(matching.assurance, CliAssurance::Full, "{matching:?}");
+
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}", "{not-json"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let outside_recovery = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_ne!(
+            outside_recovery.assurance,
+            CliAssurance::Full,
+            "{outside_recovery:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_example_that_becomes_readable_is_run_and_compared() {
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py < data.txt\napp:hello\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(first.assurance, CliAssurance::Full, "{first:?}");
+        std::fs::write(dir.path().join("data.txt"), "hello\n").unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+
+        // Readable example whose stdin file is rewritten is changed.
+        std::fs::write(dir.path().join("data.txt"), "world\n").unwrap();
+        let rewritten = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_ne!(rewritten.assurance, CliAssurance::Full, "{rewritten:?}");
+        assert!(
+            rewritten
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed")),
+            "{rewritten:?}"
+        );
+
+        // Console script example without [project.scripts] becomes readable.
+        let dir = src_workspace(
+            "app",
+            r#"import argparse
+import sys
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("items", nargs="*")
+    args = parser.parse_args()
+    data = " ".join(args.items).strip() or sys.stdin.read().strip()
+    print(f"app:{data}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#,
+            "# app\n\n```console\n$ app hello\napp:hello\n```\n",
+        );
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(first.assurance, CliAssurance::Full, "{first:?}");
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+        )
+        .unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+    }
+
+    #[test]
+    fn p3_unverified_line_is_shown_without_stopping_full() {
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\n$ time .venv/bin/app x\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert!(
+            summary
+                .reasons
+                .iter()
+                .any(|reason| reason == "unverified line: README.md:9"),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn p4_limit_shapes_stay_partial_with_line_guidance() {
+        let dir = src_workspace(
+            "app",
+            FULL_SCRIPT,
+            "# app\n\n```toml\n[project]\nname = \"app\"\n```\n\n```console\n$ python3 src/app/main.py hello\n```\n",
+        );
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let toml_summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(
+            toml_summary.assurance,
+            CliAssurance::Partial,
+            "{toml_summary:?}"
+        );
+        assert!(
+            toml_summary.reasons.iter().any(|reason| {
+                reason
+                    == "README.md:5 `name = \"app\"` cannot be read; put the run command in its own fenced block with `$ `"
+            }),
+            "{toml_summary:?}"
+        );
+
+        let readme = "# app\n\n```bash\ngit clone https://github.com/me/app\ncd app\npip install .\n```\n\n```console\n$ python3 src/app/main.py hello\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Partial, "{summary:?}");
+        assert!(
+            summary
+                .reasons
+                .iter()
+                .any(|reason| reason == "unverified line: README.md:4"),
+            "{summary:?}"
+        );
+        assert!(
+            summary.reasons.iter().any(|reason| {
+                reason
+                    == "README.md:5 `cd app` cannot be read; put the run command in its own fenced block with `$ `"
+            }),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn c4_unlabeled_extra_command_fence_is_partial_not_failed_mismatch() {
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\npip install .\npython3 src/app/main.py hello\npytest\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Partial, "{summary:?}");
+        assert!(
+            !summary
+                .reasons
+                .iter()
+                .any(|reason| reason == "cli_output_claims:observed_stdout_mismatch"),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn matched_once_mark_is_carried_to_recovery_copy() {
+        let readme =
+            "# app\n\n```console\npython3 src/app/main.py hello\n```\n\n```text\napp:hello\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        let binding_path = dir
+            .path()
+            .join(".commandagent/evidence/cli-case-binding.json");
+        let binding: crate::planner::profiles::python_cli::argv_probe::CaseBinding =
+            serde_json::from_slice(&std::fs::read(&binding_path).unwrap()).unwrap();
+        assert!(
+            binding
+                .cases
+                .iter()
+                .any(|case| case.id == "normal" && case.matched_once),
+            "{binding:?}"
+        );
+
+        // Copy the frozen record into a treatment workspace as recovery does.
+        let treatment = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(treatment.path().join("src/app")).unwrap();
+        std::fs::create_dir_all(treatment.path().join(".commandagent/evidence")).unwrap();
+        std::fs::copy(
+            binding_path,
+            treatment
+                .path()
+                .join(".commandagent/evidence/cli-case-binding.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            treatment.path().join("pyproject.toml"),
+            std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            treatment.path().join("README.md"),
+            std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            treatment.path().join("src/app/main.py"),
+            "import argparse\nimport sys\np = argparse.ArgumentParser()\np.add_argument('items', nargs='*')\nargs = p.parse_args()\nprint('app:changed')\n",
+        )
+        .unwrap();
+        let treatment_events = events_with(
+            treatment.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"final_check_started\"}",
+            ],
+        );
+        let recovered = run_manifest_checks_with(
+            treatment.path(),
+            "create a CLI",
+            &context(Some(key), true, true, Some(treatment_events)),
+        )
+        .unwrap();
+        assert_eq!(recovered.assurance, CliAssurance::Failed, "{recovered:?}");
+        assert!(
+            recovered
+                .reasons
+                .iter()
+                .any(|reason| reason == "cli_output_claims:observed_stdout_mismatch"),
+            "{recovered:?}"
         );
     }
 }
