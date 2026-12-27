@@ -149,6 +149,34 @@ fn unavailable_probe() -> FinalProbeValue {
 }
 
 #[test]
+fn canvas_goal_with_ok_true_and_canvas_found_false_fails_release_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let checks = RequiredChecks::new(["browser_route", "interaction_state"]);
+    let interaction = serde_json::json!({
+        "ok": true,
+        "interaction_performed": true,
+        "start_transition": true,
+        "input_state_change": true,
+        "state_changed": true,
+        "canvas_found": false
+    });
+    let probe = test_probe_value(Some(probe_pass()), None, Some(interaction), true);
+    let gate = browser_release_gate_from_value(&cfg, true, &checks, &probe);
+    assert_eq!(gate.status, "failed", "{gate:?}");
+    assert_eq!(
+        gate.interaction_evidence_status,
+        "failed:canvas_unavailable"
+    );
+    assert!(
+        gate.reasons
+            .iter()
+            .any(|reason| reason == "browser_interaction_failed:canvas_unavailable"),
+        "{gate:?}"
+    );
+}
+
+#[test]
 fn static_plain_screen_passes_with_screen_only_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());

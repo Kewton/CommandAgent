@@ -101,6 +101,9 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     let interaction_options =
         browser_interaction_probe_options(required_capabilities, required_evidence);
     let screen_only = checks.browser_route() && !checks.interaction_state();
+    // Test-only switch: unit tests that do not enable the browser-probe marker
+    // fall back to the dev-route probe when available, otherwise report the
+    // probe as unavailable. Production always takes the runtime branch below.
     if !ultra_browser_probe_runtime_enabled(config) {
         if !dev_server_probe_runtime_enabled(config) {
             return (

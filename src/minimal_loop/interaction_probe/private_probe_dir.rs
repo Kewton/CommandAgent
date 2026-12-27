@@ -97,7 +97,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             package.join("index.js"),
-            format!("module.exports = {{ marker: {marker:?} }};\n"),
+            format!("module.exports = {{ marker: {marker:?}, file: __filename }};\n"),
         )
         .unwrap();
     }
@@ -204,7 +204,7 @@ mod tests {
                 .unwrap();
                 std::fs::write(
                     &verified_index,
-                    "module.exports = { marker: 'verified' };\n",
+                    "module.exports = { marker: 'verified', file: __filename };\n",
                 )
                 .unwrap();
                 let workspace_modules = workspace.path().join("node_modules");
@@ -224,7 +224,7 @@ mod tests {
             let resolution = resolution_for_module(&module_path, None);
             let dir = create_private_probe_dir_at(Some(outer.path()), &resolution).unwrap();
             let output = Command::new("node")
-                .args(["-e", "process.stdout.write(require.resolve('playwright'))"])
+                .args(["-e", "process.stdout.write(require('playwright').file)"])
                 .current_dir(dir.path())
                 .env_remove("NODE_PATH")
                 .output()

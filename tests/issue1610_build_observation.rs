@@ -1410,12 +1410,25 @@ fn event_text(cfg: &Config) -> String {
 
 fn assert_never_full(text: &str, label: &str) {
     assert!(!text.is_empty(), "{label}: no events");
+    let mut saw_final_acceptance = false;
     for line in text.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         match event["event"].as_str().unwrap_or_default() {
-            "ultra_final_acceptance" | "plan_final_contract" | "tui_command_stop" | "run_stop" => {
+            "ultra_final_acceptance" | "plan_final_contract" => {
+                saw_final_acceptance = true;
+                let name = event["event"].as_str().unwrap_or_default();
+                assert_ne!(
+                    event["final_acceptance_status"], "full_success",
+                    "{label}: {name} reached full_success"
+                );
+                assert_ne!(
+                    event["assurance_level"], "full",
+                    "{label}: {name} reached full assurance: {event}"
+                );
+            }
+            "tui_command_stop" | "run_stop" => {
                 let name = event["event"].as_str().unwrap_or_default();
                 assert_ne!(
                     event["final_acceptance_status"], "full_success",
@@ -1429,6 +1442,10 @@ fn assert_never_full(text: &str, label: &str) {
             _ => {}
         }
     }
+    assert!(
+        saw_final_acceptance,
+        "{label}: no final-acceptance event was emitted"
+    );
 }
 
 #[test]
