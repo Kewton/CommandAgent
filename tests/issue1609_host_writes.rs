@@ -1196,7 +1196,7 @@ fn fs_mutation_call(code: &str) -> Option<String> {
             return Some(if code.contains(&format!("std::{needle}")) {
                 format!("std::{needle}").trim_end_matches('(').to_string()
             } else {
-                format!("{needle}").trim_end_matches('(').to_string()
+                needle.trim_end_matches('(').to_string()
             });
         }
     }
