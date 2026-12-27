@@ -87,31 +87,60 @@ fn refusal(
 }
 
 fn refusal_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
-    if parse_reason.contains("provider_response_limit") {
-        RouteRefusalReason::ResponseLimit
-    } else if parse_reason.contains("empty_length") {
-        RouteRefusalReason::EmptyLength
-    } else if parse_reason.contains("empty_output") {
-        RouteRefusalReason::Empty
-    } else if parse_reason.contains("aborted_by_user") || parse_reason == "cancelled" {
-        RouteRefusalReason::Cancelled
-    } else if parse_reason.contains("classifier_error") || parse_reason == "provider_error" {
-        RouteRefusalReason::ProviderError
-    } else if parse_reason.contains("unregistered_candidate") || parse_reason == "outside_list" {
-        RouteRefusalReason::OutsideList
-    } else if parse_reason == ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE
-        || parse_reason == "none"
-    {
-        RouteRefusalReason::None
-    } else if parse_reason.contains("invalid_output") || parse_reason == "invalid_shape" {
-        RouteRefusalReason::InvalidShape
-    } else if parse_reason.contains("contradictory_explicit_binding")
-        || parse_reason == "contradiction"
-    {
-        RouteRefusalReason::Contradiction
-    } else {
-        RouteRefusalReason::Unsettled
+    const PREFIX: &str = "typed_unknown:";
+    if parse_reason == ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE {
+        return RouteRefusalReason::None;
     }
+    let Some(rest) = parse_reason.strip_prefix(PREFIX) else {
+        return match parse_reason {
+            "cancelled" => RouteRefusalReason::Cancelled,
+            "provider_error" => RouteRefusalReason::ProviderError,
+            "outside_list" => RouteRefusalReason::OutsideList,
+            "none" => RouteRefusalReason::None,
+            "invalid_shape" => RouteRefusalReason::InvalidShape,
+            "contradiction" => RouteRefusalReason::Contradiction,
+            "unsupported_pair" => RouteRefusalReason::UnsupportedPair,
+            value
+                if value == "provider_response_limit"
+                    || value.starts_with("provider_response_limit:") =>
+            {
+                RouteRefusalReason::ResponseLimit
+            }
+            value if value == "aborted_by_user" || value.starts_with("aborted_by_user:") => {
+                RouteRefusalReason::Cancelled
+            }
+            _ => RouteRefusalReason::Unsettled,
+        };
+    };
+    match rest {
+        "empty_length" => return RouteRefusalReason::EmptyLength,
+        "empty_output" => return RouteRefusalReason::Empty,
+        "unregistered_candidate" => return RouteRefusalReason::OutsideList,
+        "contradictory_explicit_binding" => return RouteRefusalReason::Contradiction,
+        "invalid_output" => return RouteRefusalReason::InvalidShape,
+        "classifier_error" => return RouteRefusalReason::ProviderError,
+        "no_deterministic_candidate" => return RouteRefusalReason::Unsettled,
+        _ => {}
+    }
+    if let Some(error) = rest.strip_prefix("classifier_error:") {
+        if error == "provider_response_limit" || error.starts_with("provider_response_limit:") {
+            return RouteRefusalReason::ResponseLimit;
+        }
+        if error == "aborted_by_user" || error.starts_with("aborted_by_user:") {
+            return RouteRefusalReason::Cancelled;
+        }
+        return RouteRefusalReason::ProviderError;
+    }
+    if rest == "invalid_output" || rest.starts_with("invalid_output:") {
+        return RouteRefusalReason::InvalidShape;
+    }
+    if rest == "provider_response_limit" || rest.starts_with("provider_response_limit:") {
+        return RouteRefusalReason::ResponseLimit;
+    }
+    if rest == "aborted_by_user" || rest.starts_with("aborted_by_user:") {
+        return RouteRefusalReason::Cancelled;
+    }
+    RouteRefusalReason::Unsettled
 }
 
 fn pair_families(profile: &str, intent: IntentId) -> BTreeSet<super::family_catalog::TaskFamilyId> {
@@ -136,14 +165,14 @@ fn resolver_without_model(
     explicit_profile: Option<&ProfileId>,
     surface: GateOneSurface,
 ) -> GateOneRouteResolution {
-    if deterministic.resolution == DeterministicResolution::Unique {
-        if let Some(candidate) = deterministic.candidates.first().cloned() {
-            return GateOneRouteResolution::Selected {
-                candidate,
-                unmeasured: false,
-                classifier_length_retry: false,
-            };
-        }
+    if deterministic.resolution == DeterministicResolution::Unique
+        && let Some(candidate) = deterministic.candidates.first().cloned()
+    {
+        return GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured: false,
+            classifier_length_retry: false,
+        };
     }
     let profiles = route::profile_evidence_profiles(&deterministic.observations);
     if profiles.len() == 1
@@ -187,14 +216,15 @@ fn resolver_without_model(
                     .iter()
                     .all(|family| !belongs.contains(family));
             let multiple = observed_families.len() > 1;
-            if (foreign || multiple) && !observed_families.is_empty() {
-                if let Some(candidate) = selected_unmeasured(deterministic, profile, intent) {
-                    return GateOneRouteResolution::Selected {
-                        candidate,
-                        unmeasured: true,
-                        classifier_length_retry: false,
-                    };
-                }
+            if (foreign || multiple)
+                && !observed_families.is_empty()
+                && let Some(candidate) = selected_unmeasured(deterministic, profile, intent)
+            {
+                return GateOneRouteResolution::Selected {
+                    candidate,
+                    unmeasured: true,
+                    classifier_length_retry: false,
+                };
             }
         } else if explicit_profile.is_some_and(|profile| profile != &ProfileId::Generic) {
             return GateOneRouteResolution::Refused(refusal(
@@ -232,6 +262,13 @@ fn resolver_with_model(
 ) -> GateOneRouteResolution {
     let (base_reason, retried) =
         ambiguity::strip_length_retry_flag(&proposal.classifier.parse_reason);
+    if route::profile_evidence_profiles(&deterministic.observations).len() > 1 {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Contradiction,
+            retried,
+        ));
+    }
     if let Some(mut candidate) = proposal.selected.clone() {
         if explicit_profile.is_some_and(|profile| {
             route::canonical_profile_name(profile.as_str())
@@ -288,6 +325,14 @@ fn empty_answer_resolution(
             retried,
         ));
     }
+    let profiles = route::profile_evidence_profiles(&deterministic.observations);
+    if profiles.len() > 1 {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Contradiction,
+            retried,
+        ));
+    }
     let Some(intent) = route::settled_intent(&deterministic.observations) else {
         return GateOneRouteResolution::Refused(refusal(
             deterministic,
@@ -295,7 +340,6 @@ fn empty_answer_resolution(
             retried,
         ));
     };
-    let profiles = route::profile_evidence_profiles(&deterministic.observations);
     if profiles.len() == 1 {
         let profile_name = profiles.iter().next().expect("one profile").clone();
         let profile = ProfileId::parse(&profile_name);
@@ -669,15 +713,15 @@ mod tests {
     fn provider_error_never_leaks_request_or_secret_into_screen_or_event() {
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
-        let secret = "SECRET-1622-gate-error-abcdef";
+        const CANARY: &str = "SYNTHETIC_GATE_ERROR_1622";
         let request = "Create a private budget app";
         let mut catalog = crate::sensitive_data::SecretCatalog::new();
         catalog
-            .register_credential("SYNTHETIC_API_KEY", secret)
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
             .unwrap();
         let _scope = crate::sensitive_data::install_scope(catalog, Some(dir.path()), Some(&events));
         let result = deterministic("Create a toy", None, Some(IntentId::Create));
-        let raw = format!("typed_unknown:classifier_error:provider said {request} {secret}");
+        let raw = format!("typed_unknown:classifier_error:provider said {request} {CANARY}");
         let resolved = resolve_gate_one_route(
             &result,
             None,
@@ -693,11 +737,11 @@ mod tests {
             crate::tui::boundary_shell::locale::GateOneLocale::En,
             Some(&events),
         );
-        assert!(!screen.contains(secret), "{screen}");
+        assert!(!screen.contains(CANARY), "{screen}");
         assert!(!screen.contains(request), "{screen}");
         super::super::route_refusal::emit_route_refused(Some(&events), &refusal);
         let event_text = std::fs::read_to_string(&events).unwrap();
-        assert!(!event_text.contains(secret), "{event_text}");
+        assert!(!event_text.contains(CANARY), "{event_text}");
         assert!(!event_text.contains(request), "{event_text}");
     }
 
@@ -726,6 +770,137 @@ mod tests {
                 .bases
                 .iter()
                 .any(|basis| basis.rule == "model.profile" && basis.observation == "ingest")
+        );
+    }
+
+    #[test]
+    fn two_profile_evidence_refuses_contradiction_for_every_answer_kind() {
+        for request in [
+            "Create a Next.js app with a CLI",
+            "Fix the Next.js CLI",
+            "Create a snapshot csv viewer",
+        ] {
+            let result = deterministic(request, None, None);
+            assert_eq!(
+                route::profile_evidence_profiles(&result.observations).len(),
+                2,
+                "{request}: {:?}",
+                result.observations
+            );
+            for parse_reason in [
+                "typed_unknown:empty_output",
+                ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE,
+                "typed_unknown:invalid_output:malformed json",
+            ] {
+                let resolved = resolve_gate_one_route(
+                    &result,
+                    None,
+                    Some(&proposal(None, parse_reason)),
+                    GateOneSurface::Repl,
+                );
+                let GateOneRouteResolution::Refused(refusal) = resolved else {
+                    panic!(
+                        "{request} / {parse_reason}: expected contradiction refusal, got {resolved:?}"
+                    );
+                };
+                assert_eq!(
+                    refusal.reason,
+                    RouteRefusalReason::Contradiction,
+                    "{request} / {parse_reason}"
+                );
+                assert!(
+                    !refusal.words_read.is_empty(),
+                    "{request} / {parse_reason}: words read"
+                );
+                let screen = super::super::route_refusal::render_route_refusal(
+                    &refusal,
+                    crate::tui::boundary_shell::locale::GateOneLocale::En,
+                    None,
+                );
+                assert!(screen.contains("Reason:"), "{screen}");
+                assert!(screen.contains("Read:"), "{screen}");
+                assert!(screen.contains("Next step:"), "{screen}");
+            }
+            if let Some(candidate) = result.candidates.first().cloned() {
+                let resolved = resolve_gate_one_route(
+                    &result,
+                    None,
+                    Some(&proposal(Some(candidate), "closed_candidate_match")),
+                    GateOneSurface::Repl,
+                );
+                assert!(
+                    matches!(
+                        resolved,
+                        GateOneRouteResolution::Refused(RouteRefusal {
+                            reason: RouteRefusalReason::Contradiction,
+                            ..
+                        })
+                    ),
+                    "{request}: {resolved:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_reason_labels_use_prefix_not_substrings() {
+        assert_eq!(
+            fixed_reason_from_parse_reason(
+                "typed_unknown:invalid_output:unknown field `empty_output`"
+            ),
+            RouteRefusalReason::InvalidShape
+        );
+        assert_eq!(
+            fixed_reason_from_parse_reason(
+                "typed_unknown:classifier_error:provider said empty_length empty_output"
+            ),
+            RouteRefusalReason::ProviderError
+        );
+        assert_eq!(
+            fixed_reason_from_parse_reason(
+                "typed_unknown:classifier_error:provider_response_limit: response was too large"
+            ),
+            RouteRefusalReason::ResponseLimit
+        );
+
+        let result = deterministic("Create a toy", None, Some(IntentId::Create));
+        let malformed = resolve_gate_one_route(
+            &result,
+            None,
+            Some(&proposal(
+                None,
+                "typed_unknown:invalid_output:unknown field `empty_output`",
+            )),
+            GateOneSurface::Repl,
+        );
+        assert!(
+            matches!(
+                malformed,
+                GateOneRouteResolution::Refused(RouteRefusal {
+                    reason: RouteRefusalReason::InvalidShape,
+                    ..
+                })
+            ),
+            "{malformed:?}"
+        );
+        let provider_error = resolve_gate_one_route(
+            &result,
+            None,
+            Some(&proposal(
+                None,
+                "typed_unknown:classifier_error:provider said empty_length empty_output",
+            )),
+            GateOneSurface::Repl,
+        );
+        assert!(
+            matches!(
+                provider_error,
+                GateOneRouteResolution::Refused(RouteRefusal {
+                    reason: RouteRefusalReason::ProviderError,
+                    ..
+                })
+            ),
+            "{provider_error:?}"
         );
     }
 }

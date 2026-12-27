@@ -2224,7 +2224,7 @@ mod tests {
         )
         .unwrap();
         let reply = client
-            .chat(
+            .chat_completions(
                 "qwen/test",
                 &[ConversationMessage::user("hello")],
                 &[],
@@ -2261,7 +2261,7 @@ mod tests {
         )
         .unwrap();
         let reply = client
-            .chat(
+            .responses(
                 "qwen/test",
                 &[ConversationMessage::user("hello")],
                 &[],

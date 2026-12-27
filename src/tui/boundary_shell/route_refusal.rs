@@ -6,6 +6,8 @@
 
 use std::path::Path;
 
+use crate::config::{Config, OpenAiApi, ProviderRole};
+
 use super::locale::GateOneLocale;
 use super::route::RouteWord;
 
@@ -147,14 +149,38 @@ fn reason_text(reason: RouteRefusalReason, locale: GateOneLocale) -> &'static st
     }
 }
 
-fn next_step_text(reason: RouteRefusalReason, locale: GateOneLocale) -> String {
+pub fn classifier_disable_thinking_available(config: &Config) -> bool {
+    config.openai_api == OpenAiApi::ChatCompletions
+        && config
+            .openai_compatible
+            .as_ref()
+            .is_some_and(|compatible| compatible.applies_to(ProviderRole::Classifier))
+}
+
+fn next_step_text(
+    reason: RouteRefusalReason,
+    locale: GateOneLocale,
+    disable_thinking_available: bool,
+) -> String {
     match (reason, locale) {
+        (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
+            if disable_thinking_available =>
+        {
+            "If the answer is again empty, set classifier_disable_thinking = true in the selected preset, or choose a non-thinking model for the route/classifier role; otherwise rephrase the request or choose a profile and intent from the choices, then resend."
+                .to_string()
+        }
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En) => {
-            "If the answer is again empty, set classifier_disable_thinking = true in the selected preset, or choose a non-thinking model; otherwise rephrase the request or choose a profile and intent from the choices, then resend."
+            "If the answer is again empty, choose a non-thinking model for the route/classifier role; otherwise rephrase the request or choose a profile and intent from the choices, then resend."
+                .to_string()
+        }
+        (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::Ja)
+            if disable_thinking_available =>
+        {
+            "再び空になる場合は、選択した preset に classifier_disable_thinking = true を設定するか、ルート分類器の役割に思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
                 .to_string()
         }
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::Ja) => {
-            "再び空になる場合は、選択した preset に classifier_disable_thinking = true を設定するか、思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
+            "再び空になる場合は、ルート分類器の役割に思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
                 .to_string()
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
@@ -187,10 +213,10 @@ fn next_step_text(reason: RouteRefusalReason, locale: GateOneLocale) -> String {
 pub fn retry_notice(locale: GateOneLocale) -> &'static str {
     match locale {
         GateOneLocale::En => {
-            "The classifier answer was cut off before returning text; asking once more with a larger limit."
+            "The classifier answer was cut off before returning text; checked once more with a larger limit."
         }
         GateOneLocale::Ja => {
-            "分類器の応答が途中で切れて本文が空だったため、上限を広げてあと1回確認します。"
+            "分類器の応答が途中で切れて本文が空だったため、上限を広げてもう一度確認しました。"
         }
     }
 }
@@ -199,6 +225,15 @@ pub fn render_route_refusal(
     refusal: &RouteRefusal,
     locale: GateOneLocale,
     events_path: Option<&Path>,
+) -> String {
+    render_route_refusal_with_thinking_advice(refusal, locale, events_path, false)
+}
+
+pub fn render_route_refusal_with_thinking_advice(
+    refusal: &RouteRefusal,
+    locale: GateOneLocale,
+    events_path: Option<&Path>,
+    disable_thinking_available: bool,
 ) -> String {
     let mut lines = vec![match locale {
         GateOneLocale::En => "Route remains typed unknown before Gate 1.".to_string(),
@@ -254,7 +289,7 @@ pub fn render_route_refusal(
     };
     lines.push(format!(
         "{next_label}{}",
-        next_step_text(refusal.reason, locale)
+        next_step_text(refusal.reason, locale, disable_thinking_available)
     ));
     redact(events_path, &lines.join("\n"))
 }
@@ -320,7 +355,16 @@ mod tests {
     #[test]
     fn refusal_screen_is_localized_and_uses_only_fixed_reasons() {
         let body = refusal(RouteRefusalReason::EmptyLength);
-        let en = render_route_refusal(&body, GateOneLocale::En, None);
+        let en_default = render_route_refusal(&body, GateOneLocale::En, None);
+        assert!(
+            !en_default.contains("classifier_disable_thinking = true"),
+            "without a compatible classifier the setting must be omitted: {en_default}"
+        );
+        assert!(
+            en_default.contains("choose a non-thinking model for the route/classifier role"),
+            "{en_default}"
+        );
+        let en = render_route_refusal_with_thinking_advice(&body, GateOneLocale::En, None, true);
         assert!(
             en.contains("Route remains typed unknown before Gate 1."),
             "{en}"
@@ -330,33 +374,39 @@ mod tests {
         assert!(en.contains("Choices: python-cli × create × filter"), "{en}");
         assert!(en.contains("Next step:"), "{en}");
         assert!(en.contains("classifier_disable_thinking = true"), "{en}");
-        let ja = render_route_refusal(&body, GateOneLocale::Ja, None);
+        let ja = render_route_refusal_with_thinking_advice(&body, GateOneLocale::Ja, None, true);
         assert!(ja.contains("Route remains typed unknown"), "{ja}");
         assert!(ja.contains("理由:"), "{ja}");
         assert!(ja.contains("選択肢:"), "{ja}");
         assert!(ja.contains("次の手順:"), "{ja}");
         assert!(ja.contains("classifier_disable_thinking = true"), "{ja}");
+        let ja_default = render_route_refusal(&body, GateOneLocale::Ja, None);
+        assert!(
+            !ja_default.contains("classifier_disable_thinking = true"),
+            "{ja_default}"
+        );
+        assert!(ja_default.contains("思考しないモデル"), "{ja_default}");
     }
 
     #[test]
     fn refusal_redacts_secret_provider_text_from_screen_and_event() {
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
-        let secret = "SECRET-1622-provider-error-xyz";
+        const CANARY: &str = "SYNTHETIC_PROVIDER_ERROR_1622";
         let request_text = "private request text";
         let mut catalog = crate::sensitive_data::SecretCatalog::new();
         catalog
-            .register_credential("SYNTHETIC_API_KEY", secret)
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
             .unwrap();
         let _scope = crate::sensitive_data::install_scope(catalog, Some(dir.path()), Some(&events));
         let body = refusal(RouteRefusalReason::ProviderError);
         let screen = render_route_refusal(&body, GateOneLocale::En, Some(&events));
-        assert!(!screen.contains(secret), "{screen}");
+        assert!(!screen.contains(CANARY), "{screen}");
         assert!(!screen.contains(request_text), "{screen}");
         assert!(screen.contains("classifier provider error"), "{screen}");
         emit_route_refused(Some(&events), &body);
         let events_text = std::fs::read_to_string(&events).unwrap();
-        assert!(!events_text.contains(secret), "{events_text}");
+        assert!(!events_text.contains(CANARY), "{events_text}");
         assert!(!events_text.contains(request_text), "{events_text}");
         let event: serde_json::Value =
             serde_json::from_str(events_text.lines().last().unwrap()).unwrap();
@@ -370,19 +420,19 @@ mod tests {
     fn retry_line_is_localized_and_only_present_when_retried() {
         let mut body = refusal(RouteRefusalReason::EmptyLength);
         let plain = render_route_refusal(&body, GateOneLocale::En, None);
-        assert!(!plain.contains("asking once more"), "{plain}");
+        assert!(!plain.contains("checked once more"), "{plain}");
         body.classifier_length_retry = true;
         let en = render_route_refusal(&body, GateOneLocale::En, None);
         assert!(
             en.contains(
-                "The classifier answer was cut off before returning text; asking once more with a larger limit."
+                "The classifier answer was cut off before returning text; checked once more with a larger limit."
             ),
             "{en}"
         );
         let ja = render_route_refusal(&body, GateOneLocale::Ja, None);
         assert!(
             ja.contains(
-                "分類器の応答が途中で切れて本文が空だったため、上限を広げてあと1回確認します。"
+                "分類器の応答が途中で切れて本文が空だったため、上限を広げてもう一度確認しました。"
             ),
             "{ja}"
         );

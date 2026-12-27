@@ -192,6 +192,9 @@ pub fn supported_profile_suggestion(
     observations: &[RouteBasis],
     intent: IntentId,
 ) -> Option<&'static str> {
+    if super::route::has_profile_evidence(observations) {
+        return None;
+    }
     let families = super::route::observed_families(observations);
     let profile = if families.is_empty() {
         match intent {
@@ -1580,5 +1583,31 @@ mod tests {
             super::supported_profile_suggestion(&[], IntentId::Investigate),
             Some("data")
         );
+    }
+
+    #[test]
+    fn profile_evidence_prevents_profile_suggestion() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, intent) in [
+            ("Fix the CLI", IntentId::Fix),
+            ("Fix the csv parser", IntentId::Fix),
+            ("Investigate the CLI", IntentId::Investigate),
+        ] {
+            let deterministic = deterministic_route(RouteRequest {
+                request,
+                workspace: dir.path(),
+                explicit: ExplicitRouteBinding::default(),
+            });
+            assert!(
+                super::super::route::has_profile_evidence(&deterministic.observations),
+                "{request}: {:?}",
+                deterministic.observations
+            );
+            assert_eq!(
+                super::supported_profile_suggestion(&deterministic.observations, intent),
+                None,
+                "{request}"
+            );
+        }
     }
 }

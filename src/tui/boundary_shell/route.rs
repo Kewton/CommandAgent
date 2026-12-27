@@ -475,83 +475,97 @@ fn observe_request(
     let lower = request.to_ascii_lowercase();
     let compact = lower.split_whitespace().collect::<String>();
     if infer_intent {
-        insert_on_tokens(
-            &compact,
-            &["作成", "作って", "生成", "build", "create", "make"],
-            "create",
-            "request.intent.create",
-            "intent",
-            intents,
-            observations,
-            words_read,
-        );
-        insert_on_tokens(
-            &compact,
-            &["修正", "直して", "repair", "fix"],
-            "fix",
-            "request.intent.fix",
-            "intent",
-            intents,
-            observations,
-            words_read,
-        );
-        insert_on_tokens(
-            &compact,
-            &[
-                "調査",
-                "診断",
-                "原因",
-                "investigate",
-                "diagnose",
-                "reproduce",
-            ],
-            "investigate",
-            "request.intent.investigate",
-            "intent",
-            intents,
-            observations,
-            words_read,
-        );
+        observe_intent_tokens(&compact, intents, observations, words_read);
     }
+    observe_profile_tokens(&lower, profiles, observations, words_read);
+}
+
+fn observe_intent_tokens(
+    text: &str,
+    output: &mut BTreeSet<String>,
+    observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
+) {
+    let mut sink = TokenEvidenceSink {
+        output,
+        observations,
+        words_read,
+    };
+    insert_on_tokens(
+        text,
+        &["作成", "作って", "生成", "build", "create", "make"],
+        "create",
+        "request.intent.create",
+        "intent",
+        &mut sink,
+    );
+    insert_on_tokens(
+        text,
+        &["修正", "直して", "repair", "fix"],
+        "fix",
+        "request.intent.fix",
+        "intent",
+        &mut sink,
+    );
+    insert_on_tokens(
+        text,
+        &[
+            "調査",
+            "診断",
+            "原因",
+            "investigate",
+            "diagnose",
+            "reproduce",
+        ],
+        "investigate",
+        "request.intent.investigate",
+        "intent",
+        &mut sink,
+    );
+}
+
+fn observe_profile_tokens(
+    text: &str,
+    output: &mut BTreeSet<String>,
+    observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
+) {
+    let mut sink = TokenEvidenceSink {
+        output,
+        observations,
+        words_read,
+    };
     insert_on_profile_tokens(
-        &lower,
+        text,
         &["snapshot", "スナップショット", "htmlから", "イベント一覧"],
         INGEST_PROFILE_ID,
         "request.profile.ingest",
         "profile",
-        profiles,
-        observations,
-        words_read,
+        &mut sink,
     );
     insert_on_profile_tokens(
-        &lower,
+        text,
         &["cli", "コマンドライン", "--help"],
         PYTHON_CLI_PROFILE_ID,
         "request.profile.cli",
         "profile",
-        profiles,
-        observations,
-        words_read,
+        &mut sink,
     );
     insert_on_profile_tokens(
-        &lower,
+        text,
         &["next.js", "nextjs", "webアプリ", "クイズ", "ゲーム"],
         NEXTJS_PROFILE_ID,
         "request.profile.nextjs",
         "profile",
-        profiles,
-        observations,
-        words_read,
+        &mut sink,
     );
     insert_on_profile_tokens(
-        &lower,
+        text,
         &["csv", "tsv", "集計", "移動平均", "前月比"],
         DATA_PROFILE_ID,
         "request.profile.data",
         "profile",
-        profiles,
-        observations,
-        words_read,
+        &mut sink,
     );
 }
 
@@ -698,30 +712,34 @@ fn profile_token_matches(text: &str, token: &str) -> bool {
     false
 }
 
+struct TokenEvidenceSink<'a> {
+    output: &'a mut BTreeSet<String>,
+    observations: &'a mut Vec<RouteBasis>,
+    words_read: &'a mut Vec<RouteWord>,
+}
+
 fn insert_on_profile_tokens(
     text: &str,
     tokens: &[&str],
     value: &str,
     rule: &'static str,
     as_kind: &str,
-    output: &mut BTreeSet<String>,
-    observations: &mut Vec<RouteBasis>,
-    words_read: &mut Vec<RouteWord>,
+    sink: &mut TokenEvidenceSink<'_>,
 ) {
     let mut any = false;
     for token in tokens
         .iter()
-        .filter(|token| profile_token_matches(text, **token))
+        .filter(|token| profile_token_matches(text, token))
     {
         any = true;
-        words_read.push(RouteWord {
+        sink.words_read.push(RouteWord {
             word: (*token).to_string(),
             as_binding: format!("{as_kind}:{value}"),
         });
     }
     if any {
-        output.insert(value.to_string());
-        observations.push(RouteBasis {
+        sink.output.insert(value.to_string());
+        sink.observations.push(RouteBasis {
             rule,
             observation: value.to_string(),
         });
@@ -734,21 +752,19 @@ fn insert_on_tokens(
     value: &str,
     rule: &'static str,
     as_kind: &str,
-    output: &mut BTreeSet<String>,
-    observations: &mut Vec<RouteBasis>,
-    words_read: &mut Vec<RouteWord>,
+    sink: &mut TokenEvidenceSink<'_>,
 ) {
     let mut any = false;
     for token in tokens.iter().filter(|token| text.contains(**token)) {
         any = true;
-        words_read.push(RouteWord {
+        sink.words_read.push(RouteWord {
             word: (*token).to_string(),
             as_binding: format!("{as_kind}:{value}"),
         });
     }
     if any {
-        output.insert(value.to_string());
-        observations.push(RouteBasis {
+        sink.output.insert(value.to_string());
+        sink.observations.push(RouteBasis {
             rule,
             observation: value.to_string(),
         });

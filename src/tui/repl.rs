@@ -997,10 +997,11 @@ fn route_gate_one_with_profile_and_note(
                 &refusal,
             );
             return Err(
-                crate::tui::boundary_shell::route_refusal::render_route_refusal(
+                crate::tui::boundary_shell::route_refusal::render_route_refusal_with_thinking_advice(
                     &refusal,
                     pack_context.locale(),
                     config.eval_events_path.as_deref(),
+                    crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
                 ),
             );
         }
@@ -1084,10 +1085,11 @@ fn route_gate_one_with_profile_and_note(
                         &refusal,
                     );
                     return Err(
-                        crate::tui::boundary_shell::route_refusal::render_route_refusal(
+                        crate::tui::boundary_shell::route_refusal::render_route_refusal_with_thinking_advice(
                             &refusal,
                             pack_context.locale(),
                             config.eval_events_path.as_deref(),
+                            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
                         ),
                     );
                 }
@@ -1108,10 +1110,11 @@ fn route_gate_one_with_profile_and_note(
                         &refusal,
                     );
                     return Err(
-                        crate::tui::boundary_shell::route_refusal::render_route_refusal(
+                        crate::tui::boundary_shell::route_refusal::render_route_refusal_with_thinking_advice(
                             &refusal,
                             pack_context.locale(),
                             config.eval_events_path.as_deref(),
+                            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
                         ),
                     );
                 }
@@ -1127,49 +1130,55 @@ fn route_gate_one_with_profile_and_note(
     Ok((proposal, pack, None, note))
 }
 
-fn selected_preset_name(config: &Config) -> String {
+fn selected_preset_name(config: &Config) -> Option<String> {
     let sources = [
         &config.field_sources.model,
         &config.field_sources.provider,
         &config.field_sources.planner_model,
         &config.field_sources.planner_provider,
+        &config.field_sources.planner_think,
         &config.field_sources.classifier_model,
         &config.field_sources.classifier_provider,
         &config.field_sources.context_budget,
         &config.field_sources.chat_timeout_secs,
         &config.field_sources.num_predict,
         &config.field_sources.prompt_layout,
+        &config.field_sources.plan_preset,
         &config.field_sources.profile,
+        &config.field_sources.narration,
+        &config.field_sources.footer,
+        &config.field_sources.stream,
     ];
-    for source in sources {
-        if let Some(name) = source.strip_prefix("preset:") {
-            return name.to_string();
-        }
-    }
-    crate::config::default_preset::resolve_effective_preset_name(
-        &config.workspace_root,
-        None,
-        false,
-    )
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| "default".to_string())
+    sources.into_iter().find_map(|source| {
+        source
+            .strip_prefix("preset:")
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    })
 }
 
-fn config_file_hint(config: &Config) -> String {
-    for candidate in [
-        config.workspace_root.join(".commandagent/config.toml"),
-        config.workspace_root.join(".anvil/config.toml"),
-    ] {
-        if candidate.is_file() {
-            return candidate.display().to_string();
-        }
-    }
-    config
-        .workspace_root
-        .join(".commandagent/config.toml")
-        .display()
-        .to_string()
+fn preset_file_contains(path: &std::path::Path, preset: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = text.parse::<toml::Value>() else {
+        return false;
+    };
+    value
+        .get("preset")
+        .and_then(|presets| presets.get(preset))
+        .is_some_and(toml::Value::is_table)
+}
+
+fn preset_source_in_paths(
+    config: &Config,
+    paths: &[std::path::PathBuf],
+) -> Option<(String, String)> {
+    let name = selected_preset_name(config)?;
+    paths
+        .iter()
+        .find(|path| preset_file_contains(path, &name))
+        .map(|path| (name.clone(), path.display().to_string()))
 }
 
 fn generic_card_note(
@@ -1178,6 +1187,24 @@ fn generic_card_note(
     deterministic: &crate::tui::boundary_shell::route::DeterministicRouteResult,
     intent: crate::planner::adjudication::contract::IntentId,
     empty_model: bool,
+) -> Option<String> {
+    generic_card_note_with_paths(
+        config,
+        locale,
+        deterministic,
+        intent,
+        empty_model,
+        &crate::config::config_paths(&config.workspace_root),
+    )
+}
+
+fn generic_card_note_with_paths(
+    config: &Config,
+    locale: crate::tui::boundary_shell::locale::GateOneLocale,
+    deterministic: &crate::tui::boundary_shell::route::DeterministicRouteResult,
+    intent: crate::planner::adjudication::contract::IntentId,
+    empty_model: bool,
+    config_paths: &[std::path::PathBuf],
 ) -> Option<String> {
     let suggestion = crate::tui::boundary_shell::generic_route::supported_profile_suggestion(
         &deterministic.observations,
@@ -1205,16 +1232,40 @@ fn generic_card_note(
         });
     }
     if empty_model {
-        let preset = selected_preset_name(config);
-        let path = config_file_hint(config);
-        parts.push(match locale {
-            crate::tui::boundary_shell::locale::GateOneLocale::En => format!(
-                "To disable thinking for the route classifier, set classifier_disable_thinking = true in preset \"{preset}\" of {path}."
-            ),
-            crate::tui::boundary_shell::locale::GateOneLocale::Ja => format!(
-                "ルート分類器の thinking を無効にするには、{path} の preset \"{preset}\" に classifier_disable_thinking = true を設定してください。"
-            ),
-        });
+        let disable_thinking_available =
+            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(
+                config,
+            );
+        let advice = if disable_thinking_available {
+            match preset_source_in_paths(config, config_paths) {
+                Some((preset, path)) => match locale {
+                    crate::tui::boundary_shell::locale::GateOneLocale::En => format!(
+                        "To disable thinking for the route classifier, set classifier_disable_thinking = true in preset \"{preset}\" of {path}."
+                    ),
+                    crate::tui::boundary_shell::locale::GateOneLocale::Ja => format!(
+                        "ルート分類器の thinking を無効にするには、{path} の preset \"{preset}\" に classifier_disable_thinking = true を設定してください。"
+                    ),
+                },
+                None => match locale {
+                    crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                        "To disable thinking for the route classifier, set classifier_disable_thinking = true in the selected preset.".to_string()
+                    }
+                    crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                        "ルート分類器の thinking を無効にするには、選択した preset に classifier_disable_thinking = true を設定してください。".to_string()
+                    }
+                },
+            }
+        } else {
+            match locale {
+                crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                    "Choose a non-thinking model for the route/classifier role.".to_string()
+                }
+                crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                    "ルート分類器の役割には、思考しないモデルを選んでください。".to_string()
+                }
+            }
+        };
+        parts.push(advice);
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -3588,6 +3639,28 @@ mod tests {
         let mut args = vec!["commandagent", "--cwd", cwd, "--provider", "ollama"];
         args.extend_from_slice(extra);
         let mut config = Config::from_cli(crate::cli::Cli::parse_from(args)).unwrap();
+        config.eval_events_path = Some(root.join("events.jsonl"));
+        config.state_dir = root.join("state");
+        config
+    }
+
+    fn openai_compatible_config_without_preset(root: &std::path::Path) -> Config {
+        let cwd = root.to_str().unwrap();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            cwd,
+            "--no-preset",
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "m",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ])
+        .unwrap();
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
         config.eval_events_path = Some(root.join("events.jsonl"));
         config.state_dir = root.join("state");
         config
@@ -8056,12 +8129,13 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("--profile nextjs"), "{note}");
-        assert!(note.contains("preset \"default\""), "{note}");
         assert!(
-            note.contains("classifier_disable_thinking = true"),
+            note.contains("non-thinking model") || note.contains("思考しないモデル"),
             "{note}"
         );
-        assert!(note.contains("config.toml"), "{note}");
+        assert!(!note.contains("classifier_disable_thinking"), "{note}");
+        assert!(!note.contains("config.toml"), "{note}");
+        assert!(!note.contains("preset \""), "{note}");
     }
 
     #[test]
@@ -8162,11 +8236,11 @@ mod tests {
         for (locale, expected) in [
             (
                 GateOneLocale::En,
-                "The classifier answer was cut off before returning text; asking once more with a larger limit.",
+                "The classifier answer was cut off before returning text; checked once more with a larger limit.",
             ),
             (
                 GateOneLocale::Ja,
-                "分類器の応答が途中で切れて本文が空だったため、上限を広げてあと1回確認します。",
+                "分類器の応答が途中で切れて本文が空だったため、上限を広げてもう一度確認しました。",
             ),
         ] {
             let context = context.clone().with_locale(locale);
@@ -8275,6 +8349,280 @@ mod tests {
             "{:?}",
             selected.bases
         );
+    }
+
+    #[test]
+    fn ollama_only_preset_gets_no_classifier_disable_thinking_advice() {
+        let root = general_repository();
+        std::fs::create_dir_all(root.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            root.path().join(".commandagent/config.toml"),
+            "default_preset = \"ollama_only\"\n[preset.ollama_only]\nprovider = \"ollama\"\nplanner_provider = \"ollama\"\nmodel = \"m\"\nplanner_model = \"m\"\n",
+        )
+        .unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(
+            config.openai_compatible.is_none(),
+            "{:?}",
+            config.openai_compatible
+        );
+        assert!(
+            !crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(
+                &config
+            )
+        );
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create something unusual").unwrap();
+        let empty = FixedPlanner::responding("");
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("empty model note");
+        assert!(!note.contains("classifier_disable_thinking"), "{note}");
+        assert!(note.contains("non-thinking model"), "{note}");
+        assert!(!note.contains("preset \""), "{note}");
+        assert!(!note.contains("config.toml"), "{note}");
+
+        let request = crate::tui::slash::parse_inline_request("Tidy up").unwrap();
+        let empty = FixedPlanner::responding("");
+        let refused = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("choose a non-thinking model for the route/classifier role"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("classifier_disable_thinking"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn openai_compatible_preset_guidance_names_the_workspace_preset_and_file() {
+        let root = general_repository();
+        std::fs::create_dir_all(root.path().join(".commandagent")).unwrap();
+        let config_path = root.path().join(".commandagent/config.toml");
+        std::fs::write(
+            &config_path,
+            "default_preset = \"compat\"\n[preset.compat]\nprovider = \"openai-compatible\"\nplanner_provider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nplanner_model = \"m\"\n",
+        )
+        .unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(
+            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(
+                &config
+            )
+        );
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create something unusual").unwrap();
+        let empty = FixedPlanner::responding("");
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("empty model note");
+        assert!(
+            note.contains("classifier_disable_thinking = true"),
+            "{note}"
+        );
+        assert!(note.contains("preset \"compat\""), "{note}");
+        assert!(note.contains(&config_path.display().to_string()), "{note}");
+
+        let request = crate::tui::slash::parse_inline_request("Tidy up").unwrap();
+        let empty = FixedPlanner::responding("");
+        let refused = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("classifier_disable_thinking = true"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn home_only_config_uses_home_file_and_no_preset_omits_name_and_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".commandagent")).unwrap();
+        let workspace_config = workspace.path().join(".commandagent/config.toml");
+        std::fs::write(&workspace_config, "[preset.other]\nmodel = \"m\"\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home_config = home.path().join(".commandagent/config.toml");
+        std::fs::create_dir_all(home_config.parent().unwrap()).unwrap();
+        std::fs::write(&home_config, "[preset.homeonly]\nmodel = \"m\"\n").unwrap();
+        let paths = vec![
+            workspace_config.clone(),
+            workspace.path().join(".anvil/config.toml"),
+            home_config.clone(),
+            home.path().join(".anvil/config.toml"),
+        ];
+        let mut config = openai_compatible_config_without_preset(workspace.path());
+        config.field_sources.model = "preset:homeonly".to_string();
+        assert_eq!(selected_preset_name(&config).as_deref(), Some("homeonly"));
+        let request = crate::tui::slash::parse_inline_request("Create a README").unwrap();
+        let deterministic = crate::tui::boundary_shell::route::deterministic_route(
+            crate::tui::boundary_shell::route::RouteRequest {
+                request: &request.request,
+                workspace: &config.workspace_root,
+                explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding::default(),
+            },
+        );
+        let note = generic_card_note_with_paths(
+            &config,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            true,
+            &paths,
+        )
+        .expect("home guidance note");
+        assert!(
+            note.contains("classifier_disable_thinking = true"),
+            "{note}"
+        );
+        assert!(note.contains("preset \"homeonly\""), "{note}");
+        assert!(note.contains(&home_config.display().to_string()), "{note}");
+        assert!(
+            !note.contains(&workspace_config.display().to_string()),
+            "{note}"
+        );
+
+        let config_without_preset = openai_compatible_config_without_preset(workspace.path());
+        assert_eq!(selected_preset_name(&config_without_preset), None);
+        let note = generic_card_note_with_paths(
+            &config_without_preset,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            true,
+            &paths,
+        )
+        .expect("no-preset guidance note");
+        assert!(
+            note.contains("classifier_disable_thinking = true"),
+            "{note}"
+        );
+        assert!(note.contains("in the selected preset"), "{note}");
+        assert!(!note.contains("config.toml"), "{note}");
+        assert!(!note.contains("preset \""), "{note}");
+        let production_note = generic_card_note(
+            &config_without_preset,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            true,
+        )
+        .expect("production no-preset note");
+        assert!(
+            !production_note.contains("config.toml"),
+            "{production_note}"
+        );
+        assert!(!production_note.contains("preset \""), "{production_note}");
+    }
+
+    #[test]
+    fn two_profile_evidence_refuses_contradiction_for_three_requests_and_answer_kinds() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        for request_text in [
+            "Create a Next.js app with a CLI",
+            "Fix the Next.js CLI",
+            "Create a snapshot csv viewer",
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            for reply in ["", r#"{"none": true}"#, "not json"] {
+                let planner = FixedPlanner::responding(reply);
+                let refused =
+                    route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                        .expect_err("contradicting profile evidence must refuse");
+                assert_eq!(planner.calls(), 1, "{request_text} / {reply:?}");
+                assert!(
+                    refused.contains("contradicts"),
+                    "{request_text} / {reply:?}: {refused}"
+                );
+                assert!(
+                    refused.contains("Read:"),
+                    "{request_text} / {reply:?}: {refused}"
+                );
+                assert!(
+                    refused.contains("Next step:"),
+                    "{request_text} / {reply:?}: {refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_answer_naming_empty_output_is_refused_as_invalid_shape() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        let planner = FixedPlanner::responding(r#"{"empty_output": 1}"#);
+        let refused = route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+            .expect_err("a malformed answer naming empty_output must be refused");
+        assert_eq!(planner.calls(), 1);
+        assert!(refused.contains("invalid shape"), "{refused}");
+        assert!(!refused.contains("model answer was empty"), "{refused}");
+    }
+
+    #[test]
+    fn provider_error_text_with_empty_words_is_refused_as_provider_error() {
+        #[derive(Clone)]
+        struct ErrorPlanner {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::providers::ChatClient for ErrorPlanner {
+            fn label(&self) -> &str {
+                "error-planner"
+            }
+            fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+                Box::new(self.clone())
+            }
+            fn chat(
+                &mut self,
+                _model: &str,
+                _messages: &[crate::state::ConversationMessage],
+                _tools: &[crate::tools::registry::ToolSpec],
+                _native_tools_enabled: bool,
+            ) -> anyhow::Result<crate::providers::AssistantReply> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("provider said empty_length empty_output")
+            }
+        }
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        let planner = ErrorPlanner {
+            calls: Default::default(),
+        };
+        let refused = route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+            .expect_err("provider error text containing empty words must be refused");
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(refused.contains("classifier provider error"), "{refused}");
+        assert!(!refused.contains("model answer was empty"), "{refused}");
+        assert!(!refused.contains("cut off"), "{refused}");
     }
 }
 
