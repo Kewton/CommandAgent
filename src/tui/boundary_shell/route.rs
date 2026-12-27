@@ -559,6 +559,29 @@ fn observe_intent_tokens(
     );
 }
 
+const PROFILE_TOKEN_GROUPS: &[(&[&str], &str, &str)] = &[
+    (
+        &["snapshot", "スナップショット", "htmlから", "イベント一覧"],
+        INGEST_PROFILE_ID,
+        "request.profile.ingest",
+    ),
+    (
+        &["cli", "コマンドライン", "--help"],
+        PYTHON_CLI_PROFILE_ID,
+        "request.profile.cli",
+    ),
+    (
+        &["next.js", "nextjs", "webアプリ", "クイズ", "ゲーム"],
+        NEXTJS_PROFILE_ID,
+        "request.profile.nextjs",
+    ),
+    (
+        &["csv", "tsv", "集計", "移動平均", "前月比"],
+        DATA_PROFILE_ID,
+        "request.profile.data",
+    ),
+];
+
 fn observe_profile_tokens(
     text: &str,
     output: &mut BTreeSet<String>,
@@ -570,38 +593,28 @@ fn observe_profile_tokens(
         observations,
         words_read,
     };
-    insert_on_profile_tokens(
-        text,
-        &["snapshot", "スナップショット", "htmlから", "イベント一覧"],
-        INGEST_PROFILE_ID,
-        "request.profile.ingest",
-        "profile",
-        &mut sink,
-    );
-    insert_on_profile_tokens(
-        text,
-        &["cli", "コマンドライン", "--help"],
-        PYTHON_CLI_PROFILE_ID,
-        "request.profile.cli",
-        "profile",
-        &mut sink,
-    );
-    insert_on_profile_tokens(
-        text,
-        &["next.js", "nextjs", "webアプリ", "クイズ", "ゲーム"],
-        NEXTJS_PROFILE_ID,
-        "request.profile.nextjs",
-        "profile",
-        &mut sink,
-    );
-    insert_on_profile_tokens(
-        text,
-        &["csv", "tsv", "集計", "移動平均", "前月比"],
-        DATA_PROFILE_ID,
-        "request.profile.data",
-        "profile",
-        &mut sink,
-    );
+    for &(tokens, value, rule) in PROFILE_TOKEN_GROUPS {
+        insert_on_profile_tokens(text, tokens, value, rule, "profile", &mut sink);
+    }
+}
+
+/// Profile tokens actually matched in `request`, using the same matching rule and order as
+/// `observe_request`. Used by the card note so it names words read, not rule names.
+pub(super) fn request_profile_words(request: &str) -> Vec<String> {
+    let lower = request.to_ascii_lowercase();
+    let mut words = Vec::new();
+    for &(tokens, _, _) in PROFILE_TOKEN_GROUPS {
+        for token in tokens
+            .iter()
+            .filter(|token| profile_token_matches(&lower, token))
+        {
+            let word = (*token).to_string();
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words
 }
 
 fn observe_families(

@@ -397,14 +397,12 @@ pub(super) fn request_profile_mismatch_guidance(
     locale: GateOneLocale,
 ) -> Option<String> {
     let mut request_profiles = BTreeSet::new();
-    let mut request_words = BTreeSet::new();
     for basis in &identity.route_bases {
         let Some((rule, observation)) = basis.split_once('=') else {
             continue;
         };
-        if let Some(kind) = rule.strip_prefix("request.profile.") {
+        if rule.starts_with("request.profile.") {
             request_profiles.insert(super::route::canonical_profile_name(observation));
-            request_words.insert(kind.to_string());
         }
     }
     if request_profiles.is_empty() {
@@ -415,13 +413,20 @@ pub(super) fn request_profile_mismatch_guidance(
         return None;
     }
     let request_profiles = request_profiles.into_iter().collect::<Vec<_>>().join(", ");
-    let request_words = request_words.into_iter().collect::<Vec<_>>().join(", ");
-    Some(match locale {
-        GateOneLocale::En => format!(
-            "- Note: The request words ({request_words}) point to {request_profiles}; the chosen profile is {chosen}."
+    let request_words = super::route::request_profile_words(&identity.request);
+    let request_words = (!request_words.is_empty()).then(|| request_words.join(", "));
+    Some(match (locale, request_words) {
+        (GateOneLocale::En, Some(words)) => format!(
+            "- Note: The request words ({words}) point to {request_profiles}; the chosen profile is {chosen}."
         ),
-        GateOneLocale::Ja => format!(
-            "- 注: 依頼の語（{request_words}）は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
+        (GateOneLocale::En, None) => format!(
+            "- Note: The request words point to {request_profiles}; the chosen profile is {chosen}."
+        ),
+        (GateOneLocale::Ja, Some(words)) => format!(
+            "- 注: 依頼の語（{words}）は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
+        ),
+        (GateOneLocale::Ja, None) => format!(
+            "- 注: 依頼の語は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
         ),
     })
 }
@@ -430,17 +435,20 @@ pub(super) fn model_profile_guidance(
     identity: &ConfirmationIdentity,
     locale: GateOneLocale,
 ) -> Option<String> {
-    let profile = identity
+    if !identity
         .route_bases
         .iter()
-        .find_map(|basis| basis.strip_prefix("model.profile="))?;
+        .any(|basis| basis.starts_with("model.profile="))
+    {
+        return None;
+    }
     Some(match locale {
-        GateOneLocale::En => format!(
-            "- Note: the profile was chosen by the model; use --profile {profile} or rephrase the request if this is wrong. You can change it with /profile <name> or --profile <name>."
-        ),
-        GateOneLocale::Ja => format!(
-            "- 注: プロファイルはモデルが選びました。違う場合は --profile {profile} を指定するか、依頼を言い直してください。/profile <name> または --profile <name> で変更できます。"
-        ),
+        GateOneLocale::En => {
+            "- Note: If this is wrong, change it with `/profile <name>` or `--profile <name>`, or rephrase the request.".to_string()
+        }
+        GateOneLocale::Ja => {
+            "- 注: 誤っている場合は、`/profile <name>` または `--profile <name>` で変更するか、依頼を言い直してください。".to_string()
+        }
     })
 }
 
@@ -1611,15 +1619,17 @@ inject:
         for (locale, expected) in [
             (
                 GateOneLocale::En,
-                "- Note: the profile was chosen by the model; use --profile python-cli or rephrase the request if this is wrong.",
+                "- Note: If this is wrong, change it with `/profile <name>` or `--profile <name>`, or rephrase the request.",
             ),
             (
                 GateOneLocale::Ja,
-                "- 注: プロファイルはモデルが選びました。違う場合は --profile python-cli を指定するか、依頼を言い直してください。",
+                "- 注: 誤っている場合は、`/profile <name>` または `--profile <name>` で変更するか、依頼を言い直してください。",
             ),
         ] {
             let full = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
             assert!(full.contains(expected), "{locale:?}: {full}");
+            assert!(!full.contains("/profile python-cli"), "{locale:?}: {full}");
+            assert!(!full.contains("--profile python-cli"), "{locale:?}: {full}");
             let compact =
                 crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
                     &identity, &locator, None, locale,
@@ -1627,8 +1637,16 @@ inject:
                 .unwrap();
             assert!(compact.contains(expected), "{locale:?}: {compact}");
             assert!(
+                !compact.contains("/profile python-cli"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                !compact.contains("--profile python-cli"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
                 compact.lines().count() <= 15,
-                "{locale:?}: {} lines:\\n{compact}",
+                "{locale:?}: {} lines: {compact}",
                 compact.lines().count()
             );
         }
@@ -1671,6 +1689,34 @@ inject:
                 compact.lines().count()
             );
         }
+    }
+
+    #[test]
+    fn csv_request_mismatch_line_uses_the_read_word_not_the_rule_name() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut identity = identity(PackSelection::None);
+        identity.request = "Create a csv export button".to_string();
+        identity.profile = "nextjs".to_string();
+        identity.route_bases = vec![
+            "request.profile.data=data".to_string(),
+            "explicit.profile=nextjs".to_string(),
+        ];
+        let en = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+        assert!(
+            en.contains(
+                "- Note: The request words (csv) point to data; the chosen profile is nextjs."
+            ),
+            "{en}"
+        );
+        assert!(!en.contains("(data)"), "{en}");
+        let ja = render_gate_one_with_locale(&identity, &locator, GateOneLocale::Ja).unwrap();
+        assert!(
+            ja.contains(
+                "- 注: 依頼の語（csv）は data を示していますが、選ばれたプロファイルは nextjs です。"
+            ),
+            "{ja}"
+        );
     }
 
     /// Issue #1455 fix3: the note-taking entry with `None` is byte-identical to

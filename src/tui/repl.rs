@@ -858,6 +858,72 @@ fn route_gate_one_with_profile(
     .map(|(proposal, pack, suppressed, _)| (proposal, pack, suppressed))
 }
 
+fn restart_step_reaches_card(
+    config: &Config,
+    request_text: &str,
+    profile: &str,
+    intent: Option<crate::planner::adjudication::contract::IntentId>,
+) -> bool {
+    let profile_id = crate::planner::profile::ProfileId::parse(profile);
+    let deterministic = crate::tui::boundary_shell::route::deterministic_route(
+        crate::tui::boundary_shell::route::RouteRequest {
+            request: request_text,
+            workspace: &config.workspace_root,
+            explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding {
+                profile: Some(profile_id.clone()),
+                intent,
+                family: None,
+            },
+        },
+    );
+    let resolved = crate::tui::boundary_shell::gate_one_route::resolve_gate_one_route(
+        &deterministic,
+        Some(&profile_id),
+        None,
+        crate::tui::boundary_shell::gate_one_route::GateOneSurface::Repl,
+    );
+    matches!(
+        resolved,
+        crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::Selected { .. }
+            | crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::GenericFallback { .. }
+    )
+}
+
+fn working_restart_steps(
+    config: &Config,
+    request_text: &str,
+) -> crate::tui::boundary_shell::route_refusal::WorkingRestartSteps {
+    let mut profiles = Vec::new();
+    for (profile, _) in crate::tui::boundary_shell::generic_route::supported_profile_catalog() {
+        if restart_step_reaches_card(config, request_text, profile, config.intent_override) {
+            profiles.push(profile.to_string());
+        }
+    }
+    let mut pairs = Vec::new();
+    for &(profile, intent) in crate::tui::boundary_shell::unmeasured_route::UNMEASURED_PAIRS {
+        if restart_step_reaches_card(config, request_text, profile, Some(intent)) {
+            pairs.push((profile.to_string(), intent));
+        }
+    }
+    crate::tui::boundary_shell::route_refusal::WorkingRestartSteps { profiles, pairs }
+}
+
+fn render_repl_route_refusal(
+    config: &Config,
+    pack_context: &pack_selection::ReplPackContext,
+    request_text: &str,
+    refusal: &crate::tui::boundary_shell::route_refusal::RouteRefusal,
+) -> String {
+    let working = working_restart_steps(config, request_text);
+    crate::tui::boundary_shell::route_refusal::render_route_refusal_with_working_restart_steps(
+        refusal,
+        pack_context.locale(),
+        config.eval_events_path.as_deref(),
+        crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
+        &working,
+    )
+}
+
 fn route_gate_one_with_profile_and_note(
     config: &Config,
     pack_context: &pack_selection::ReplPackContext,
@@ -996,14 +1062,12 @@ fn route_gate_one_with_profile_and_note(
                 config.eval_events_path.as_deref(),
                 &refusal,
             );
-            return Err(
-                crate::tui::boundary_shell::route_refusal::render_route_refusal_with_thinking_advice(
-                    &refusal,
-                    pack_context.locale(),
-                    config.eval_events_path.as_deref(),
-                    crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
-                ),
-            );
+            return Err(render_repl_route_refusal(
+                config,
+                pack_context,
+                &parsed_request.request,
+                &refusal,
+            ));
         }
         crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::NeedsClassifier => {
             let mut proposal = crate::tui::boundary_shell::ambiguity::propose_route(
@@ -1084,14 +1148,12 @@ fn route_gate_one_with_profile_and_note(
                         config.eval_events_path.as_deref(),
                         &refusal,
                     );
-                    return Err(
-                        crate::tui::boundary_shell::route_refusal::render_route_refusal_with_thinking_advice(
-                            &refusal,
-                            pack_context.locale(),
-                            config.eval_events_path.as_deref(),
-                            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
-                        ),
-                    );
+                    return Err(render_repl_route_refusal(
+                config,
+                pack_context,
+                &parsed_request.request,
+                &refusal,
+            ));
                 }
                 crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::NeedsClassifier => {
                     let refusal = crate::tui::boundary_shell::route_refusal::RouteRefusal {
@@ -1109,14 +1171,12 @@ fn route_gate_one_with_profile_and_note(
                         config.eval_events_path.as_deref(),
                         &refusal,
                     );
-                    return Err(
-                        crate::tui::boundary_shell::route_refusal::render_route_refusal_with_thinking_advice(
-                            &refusal,
-                            pack_context.locale(),
-                            config.eval_events_path.as_deref(),
-                            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
-                        ),
-                    );
+                    return Err(render_repl_route_refusal(
+                config,
+                pack_context,
+                &parsed_request.request,
+                &refusal,
+            ));
                 }
             }
         }
@@ -9564,8 +9624,14 @@ mod tests {
             .unwrap()
             .clone();
         for (locale, expected) in [
-            (GateOneLocale::En, "the profile was chosen by the model"),
-            (GateOneLocale::Ja, "プロファイルはモデルが選びました"),
+            (
+                GateOneLocale::En,
+                "- Note: If this is wrong, change it with `/profile <name>` or `--profile <name>`, or rephrase the request.",
+            ),
+            (
+                GateOneLocale::Ja,
+                "- 注: 誤っている場合は、`/profile <name>` または `--profile <name>` で変更するか、依頼を言い直してください。",
+            ),
         ] {
             let full = crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
                 &identity,
@@ -9579,6 +9645,7 @@ mod tests {
             assert!(full.contains("/profile <name>"), "{locale:?}: {full}");
             assert!(full.contains("--profile <name>"), "{locale:?}: {full}");
             assert!(!full.contains("/profile nextjs"), "{locale:?}: {full}");
+            assert!(!full.contains("--profile nextjs"), "{locale:?}: {full}");
             let compact =
                 crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
                     &identity,
@@ -9595,6 +9662,10 @@ mod tests {
             );
             assert!(
                 !compact.contains("/profile nextjs"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                !compact.contains("--profile nextjs"),
                 "{locale:?}: {compact}"
             );
             assert!(
@@ -9838,6 +9909,302 @@ mod tests {
             assert_eq!(selected.profile, ProfileId::parse(profile));
             assert_eq!(selected.intent.as_str(), intent.as_str());
         }
+    }
+
+    #[test]
+    fn explicit_profile_without_workspace_contradicting_request_offers_working_request_profile_steps()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &["--profile", "data"]);
+        let request = crate::tui::slash::parse_inline_request("Next.js").unwrap();
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let context = workspace_context(root.path()).with_locale(locale);
+            let planner = FixedPlanner::responding("");
+            let screen = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("explicit data contradicts the Next.js request words");
+            assert_eq!(
+                printed_restart_steps(&screen),
+                vec![
+                    ("nextjs".to_string(), "create".to_string()),
+                    ("nextjs".to_string(), "fix".to_string())
+                ],
+                "{screen}"
+            );
+            assert!(!screen.contains("--profile data --intent"), "{screen}");
+            for (profile, intent) in printed_restart_steps(&screen) {
+                let startup = general_repository_config(
+                    root.path(),
+                    &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                );
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) =
+                    route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                        false
+                    })
+                    .unwrap_or_else(|refused| panic!("{profile} {intent}: {refused}\n{screen}"));
+                assert_eq!(
+                    planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "{profile} {intent}"
+                );
+                let selected = proposal.selected.expect("restart card");
+                assert_eq!(selected.profile, ProfileId::parse(&profile));
+                assert_eq!(selected.intent.as_str(), intent.as_str());
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PrintedRestartStep {
+        SlashProfile(String),
+        StartupProfile(String),
+        StartupPair(String, String),
+    }
+
+    fn all_printed_restart_steps(screen: &str) -> Vec<PrintedRestartStep> {
+        let mut steps = Vec::new();
+        let name_chars = |rest: &str| {
+            rest.chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect::<String>()
+        };
+        let mut rest = screen;
+        while let Some(index) = rest.find("/profile ") {
+            let after = &rest[index + "/profile ".len()..];
+            let profile = name_chars(after);
+            if profile.is_empty() {
+                rest = if after.is_empty() { after } else { &after[1..] };
+                continue;
+            }
+            let step = PrintedRestartStep::SlashProfile(profile.clone());
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+            rest = &after[profile.len()..];
+        }
+        let mut rest = screen;
+        while let Some(index) = rest.find("--profile ") {
+            let after = &rest[index + "--profile ".len()..];
+            let profile = name_chars(after);
+            if profile.is_empty() {
+                rest = if after.is_empty() { after } else { &after[1..] };
+                continue;
+            }
+            let after_profile = &after[profile.len()..];
+            if let Some(after_intent) = after_profile.strip_prefix(" --intent ") {
+                let intent = name_chars(after_intent);
+                if intent.is_empty() {
+                    rest = after_profile;
+                    continue;
+                }
+                let step = PrintedRestartStep::StartupPair(profile, intent.clone());
+                if !steps.contains(&step) {
+                    steps.push(step);
+                }
+                rest = &after_intent[intent.len()..];
+            } else {
+                let step = PrintedRestartStep::StartupProfile(profile);
+                if !steps.contains(&step) {
+                    steps.push(step);
+                }
+                rest = after_profile;
+            }
+        }
+        steps
+    }
+
+    #[test]
+    fn printed_restart_steps_reach_cards_in_every_route_combination() {
+        let request_kinds = [
+            ("none", "something useful"),
+            ("one", "csv export"),
+            ("two", "Next.js csv export"),
+            ("contradicting", "CLI export"),
+        ];
+        let explicit_profiles = [
+            None,
+            Some("nextjs"),
+            Some("python-cli"),
+            Some("data"),
+            Some("ingest"),
+        ];
+        let mut total_cases = 0usize;
+        let mut refusal_cases = 0usize;
+        let mut applied_steps = 0usize;
+        for workspace_kind in ["empty", "nextjs", "cli", "snapshot", "data"] {
+            let root = tempfile::tempdir().unwrap();
+            match workspace_kind {
+                "empty" => {}
+                "nextjs" => {
+                    std::fs::create_dir_all(root.path().join("app")).unwrap();
+                    std::fs::write(root.path().join("package.json"), "{}").unwrap();
+                    std::fs::write(
+                        root.path().join("app/page.tsx"),
+                        "export default function Page() { return null; }\n",
+                    )
+                    .unwrap();
+                }
+                "cli" => {
+                    std::fs::create_dir_all(root.path().join("cli")).unwrap();
+                    std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+                }
+                "snapshot" => {
+                    std::fs::create_dir_all(root.path().join("data/snapshots")).unwrap();
+                    std::fs::write(
+                        root.path().join("data/snapshots/events-list.html"),
+                        "<html></html>",
+                    )
+                    .unwrap();
+                }
+                "data" => {
+                    std::fs::create_dir_all(root.path().join("pipeline")).unwrap();
+                    std::fs::write(root.path().join("pipeline/main.py"), "print('ok')\n").unwrap();
+                    std::fs::write(root.path().join("input.csv"), "a,b\n1,2\n").unwrap();
+                }
+                other => panic!("unknown workspace {other}"),
+            }
+            for explicit in explicit_profiles {
+                let args = explicit
+                    .map(|profile| vec!["--profile", profile])
+                    .unwrap_or_default();
+                let config = general_repository_config(root.path(), &args);
+                for (request_kind, base_request) in request_kinds {
+                    for intent_present in [false, true] {
+                        let request_text = if intent_present {
+                            format!("Create {base_request}")
+                        } else {
+                            base_request.to_string()
+                        };
+                        let request =
+                            crate::tui::slash::parse_inline_request(&request_text).unwrap();
+                        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+                            total_cases += 1;
+                            let context = workspace_context(root.path()).with_locale(locale);
+                            let planner = FixedPlanner::responding("");
+                            let result = route_gate_one_with_profile_and_note(
+                                &config,
+                                &context,
+                                &request,
+                                &mut planner.clone(),
+                                &|| false,
+                            );
+                            let Err(screen) = result else {
+                                continue;
+                            };
+                            refusal_cases += 1;
+                            let case = format!(
+                                "{workspace_kind}/{explicit:?}/{request_kind}/intent={intent_present}/{locale:?}"
+                            );
+                            assert!(
+                                screen.contains("Gate 1")
+                                    || screen.contains("Route remains typed unknown"),
+                                "{case}: {screen}"
+                            );
+                            let steps = all_printed_restart_steps(&screen);
+                            for step in steps {
+                                applied_steps += 1;
+                                match &step {
+                                    PrintedRestartStep::SlashProfile(profile) => {
+                                        let switched = update_profile(
+                                            &config,
+                                            &["/profile".to_string(), profile.clone()],
+                                        )
+                                        .unwrap_or_else(|error| {
+                                            panic!("{case} {step:?}: {error}\n{screen}")
+                                        });
+                                        let planner = CountingPlanner {
+                                            calls: Default::default(),
+                                        };
+                                        let outcome = route_gate_one(
+                                            &switched,
+                                            &context,
+                                            &request,
+                                            &mut planner.clone(),
+                                            &|| false,
+                                        );
+                                        assert!(
+                                            outcome.is_ok(),
+                                            "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                        );
+                                        assert_eq!(
+                                            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                                            0,
+                                            "{case} {step:?}"
+                                        );
+                                    }
+                                    PrintedRestartStep::StartupProfile(profile) => {
+                                        let startup = general_repository_config(
+                                            root.path(),
+                                            &["--profile", profile.as_str()],
+                                        );
+                                        let planner = CountingPlanner {
+                                            calls: Default::default(),
+                                        };
+                                        let outcome = route_gate_one(
+                                            &startup,
+                                            &context,
+                                            &request,
+                                            &mut planner.clone(),
+                                            &|| false,
+                                        );
+                                        assert!(
+                                            outcome.is_ok(),
+                                            "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                        );
+                                        assert_eq!(
+                                            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                                            0,
+                                            "{case} {step:?}"
+                                        );
+                                    }
+                                    PrintedRestartStep::StartupPair(profile, intent) => {
+                                        let startup = general_repository_config(
+                                            root.path(),
+                                            &[
+                                                "--profile",
+                                                profile.as_str(),
+                                                "--intent",
+                                                intent.as_str(),
+                                            ],
+                                        );
+                                        let planner = CountingPlanner {
+                                            calls: Default::default(),
+                                        };
+                                        let outcome = route_gate_one(
+                                            &startup,
+                                            &context,
+                                            &request,
+                                            &mut planner.clone(),
+                                            &|| false,
+                                        );
+                                        assert!(
+                                            outcome.is_ok(),
+                                            "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                        );
+                                        assert_eq!(
+                                            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                                            0,
+                                            "{case} {step:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total_cases > 0);
+        assert!(refusal_cases > 0, "table never produced a refusal");
+        assert!(applied_steps > 0, "table never printed a restart step");
     }
 
     #[test]

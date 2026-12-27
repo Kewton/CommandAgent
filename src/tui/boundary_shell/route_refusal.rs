@@ -83,6 +83,12 @@ impl RouteRefusalReason {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkingRestartSteps {
+    pub profiles: Vec<String>,
+    pub pairs: Vec<(String, IntentId)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRefusal {
     pub reason: RouteRefusalReason,
@@ -353,46 +359,6 @@ fn start_another_work_folder(
     }
 }
 
-enum RestartProfileScope {
-    All,
-    Only(BTreeSet<String>),
-}
-
-fn supported_restart_pairs(refusal: &RouteRefusal) -> Vec<(String, IntentId)> {
-    let profiles = refusal_profile_evidence(refusal);
-    let scope = if let Some(explicit) = &profiles.explicit {
-        let workspace_contradicts = profiles.workspace.iter().any(|profile| profile != explicit);
-        if workspace_contradicts {
-            RestartProfileScope::Only(BTreeSet::new())
-        } else {
-            RestartProfileScope::Only(BTreeSet::from([explicit.clone()]))
-        }
-    } else if !profiles.workspace.is_empty() {
-        if profiles.workspace.len() == 1 {
-            RestartProfileScope::Only(profiles.workspace.clone())
-        } else {
-            RestartProfileScope::Only(BTreeSet::new())
-        }
-    } else if !profiles.request.is_empty() {
-        RestartProfileScope::Only(profiles.request.clone())
-    } else {
-        RestartProfileScope::All
-    };
-    let mut pairs = Vec::new();
-    for &(profile, intent) in super::unmeasured_route::UNMEASURED_PAIRS {
-        if let RestartProfileScope::Only(allowed) = &scope
-            && !allowed.contains(profile)
-        {
-            continue;
-        }
-        let pair = (profile.to_string(), intent);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    pairs
-}
-
 fn restart_pair_label(pair: &(String, IntentId)) -> String {
     format!("`--profile {} --intent {}`", pair.0, pair.1.as_str())
 }
@@ -618,14 +584,46 @@ pub fn render_route_refusal(
     locale: GateOneLocale,
     events_path: Option<&Path>,
 ) -> String {
-    render_route_refusal_with_thinking_advice(refusal, locale, events_path, false)
+    render_route_refusal_inner(refusal, locale, events_path, false, None)
 }
 
 pub fn render_route_refusal_with_thinking_advice(
     refusal: &RouteRefusal,
     locale: GateOneLocale,
+    events_path: Option<&Path>,
+    disable_thinking_available: bool,
+) -> String {
+    render_route_refusal_inner(
+        refusal,
+        locale,
+        events_path,
+        disable_thinking_available,
+        None,
+    )
+}
+
+pub fn render_route_refusal_with_working_restart_steps(
+    refusal: &RouteRefusal,
+    locale: GateOneLocale,
+    events_path: Option<&Path>,
+    disable_thinking_available: bool,
+    working: &WorkingRestartSteps,
+) -> String {
+    render_route_refusal_inner(
+        refusal,
+        locale,
+        events_path,
+        disable_thinking_available,
+        Some(working),
+    )
+}
+
+fn render_route_refusal_inner(
+    refusal: &RouteRefusal,
+    locale: GateOneLocale,
     _events_path: Option<&Path>,
     disable_thinking_available: bool,
+    working_restart: Option<&WorkingRestartSteps>,
 ) -> String {
     let mut lines = vec![match locale {
         GateOneLocale::En => "Route remains typed unknown before Gate 1.".to_string(),
@@ -680,10 +678,26 @@ pub fn render_route_refusal_with_thinking_advice(
     };
     let profiles = refusal_profile_evidence(refusal);
     let supported = supported_candidate_profiles(refusal);
-    let workspace_match = workspace_matching_profile(refusal, &profiles);
-    let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
+    let legacy_workspace_match = workspace_matching_profile(refusal, &profiles);
+    let (workspace_match, examples, restart_pairs): (
+        Option<String>,
+        Vec<String>,
+        Vec<(String, IntentId)>,
+    ) = if let Some(working) = working_restart {
+        let workspace_match = legacy_workspace_match
+            .filter(|profile| working.profiles.iter().any(|known| known == profile));
+        let examples = if refusal.reason == RouteRefusalReason::Contradiction {
+            working.profiles.clone()
+        } else {
+            Vec::new()
+        };
+        (workspace_match, examples, working.pairs.clone())
+    } else {
+        let workspace_match = legacy_workspace_match;
+        let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
+        (workspace_match, examples, Vec::new())
+    };
     let start_another_folder = start_another_work_folder(refusal, &profiles, &supported);
-    let restart_pairs = supported_restart_pairs(refusal);
     let intent_settled = refusal_intent(refusal).is_some();
     lines.push(format!(
         "{next_label}{}",
