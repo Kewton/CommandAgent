@@ -181,10 +181,19 @@ pub fn restore_first_missing_with_runtime(
         return Ok(None);
     }
     let destination = config.workspace_root.join(&rel);
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
+    let copied = crate::tools::host_write::copy_file_with_status(
+        &config.workspace_root,
+        &source,
+        &destination,
+        "hook_snapshot_restore",
+        |source, destination| {
+            std::fs::copy(source, destination)?;
+            Ok(())
+        },
+    )?;
+    if copied != crate::tools::host_write::MutationOutcome::Applied {
+        return Ok(None);
     }
-    std::fs::copy(&source, &destination)?;
     let restored = HookSnapshotRestore {
         restored_path: rel,
         snapshot_path: diagnostic.snapshot_path,
@@ -705,6 +714,43 @@ mod tests {
         assert!(restored_source.contains(r#"data-anvil-action="primary""#));
         assert!(events.contains(r#""event":"hook_snapshot_restored""#));
         assert!(events.contains(r#""snapshot_phase":"phase-one""#));
+    }
+
+    #[test]
+    fn read_only_refuses_hook_restore_without_recording_restore() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        write_nextjs_app(dir.path(), good_page());
+        let cfg = config(dir.path());
+        save_phase_snapshots(&cfg, "nextjs", "game", "phase-one");
+        let modified = good_page().replace(r#" data-anvil-action="primary""#, "");
+        std::fs::write(dir.path().join("src/app/page.tsx"), &modified).unwrap();
+        let events_path = cfg.eval_events_path.clone().unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+
+        let restored = restore_first_missing(&cfg, "nextjs", "game").unwrap();
+        assert!(restored.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/app/page.tsx")).unwrap(),
+            modified
+        );
+        let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+        assert!(
+            !events.contains(r#""event":"hook_snapshot_restored""#),
+            "{events}"
+        );
+        assert!(
+            events.contains(r#""event":"host_write_suppressed""#),
+            "{events}"
+        );
+        assert!(
+            events.contains(r#""trigger":"hook_snapshot_restore""#),
+            "{events}"
+        );
     }
 
     #[test]

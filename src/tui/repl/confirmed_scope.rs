@@ -24,7 +24,7 @@ pub(super) fn mark_dispatch_start(events_path: Option<&Path>) {
 }
 
 /// Whether the current confirmed dispatch failed because a tool was refused for
-/// missing approval or for being outside the confirmed grant.
+/// missing approval or because a refused host write is linked to the failure.
 pub(super) fn approval_refusal_after_dispatch(events_path: Option<&Path>) -> bool {
     let Some(path) = events_path else {
         return false;
@@ -42,7 +42,29 @@ pub(super) fn approval_refusal_after_dispatch(events_path: Option<&Path>) -> boo
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect::<Vec<_>>();
-    approval_refusal_in_events(&events)
+    if approval_refusal_in_events(&events) {
+        return true;
+    }
+    let root = crate::tools::host_write::workspace_root_for_events(Some(path))
+        .or_else(|| workspace_root_from_events(&events));
+    root.is_some_and(|root| {
+        crate::tools::host_write::failure_names_host_write_refusal(&root, &events)
+    })
+}
+
+fn workspace_root_from_events(events: &[Value]) -> Option<PathBuf> {
+    events.iter().rev().find_map(|event| {
+        (event_name(event) == Some("run_start"))
+            .then(|| event.get("workspace_root").and_then(Value::as_str))
+            .flatten()
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn host_write_refusal_in_events(events: &[Value], workspace_root: &Path) -> bool {
+    crate::tools::host_write::failure_names_host_write_refusal(workspace_root, events)
 }
 
 fn event_name(event: &Value) -> Option<&str> {
@@ -1013,5 +1035,274 @@ mod tests {
             super::super::render_terminal(&identity, &terminal, &context, false).unwrap();
         assert!(!ordinary.contains("approval_required"), "{ordinary}");
         assert!(ordinary.contains("elevated_model: available"), "{ordinary}");
+    }
+
+    #[test]
+    fn issue1609_host_write_refusal_with_read_success_names_scope_when_path_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let events = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/app/page.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({
+                "event": "loop_stop",
+                "reason": "scaffold_artifact_follow_through_exhausted",
+                "missing_paths": ["src/app/page.tsx"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "scaffold_artifact_follow_through_exhausted: missing scaffold paths: src/app/page.tsx",
+            }),
+        ];
+        assert!(super::host_write_refusal_in_events(&events, &root));
+        assert!(
+            crate::tools::host_write::failure_names_host_write_refusal(&root, &events),
+            "Read success must not discard a linked host-write refusal"
+        );
+    }
+
+    #[test]
+    fn issue1609_host_write_refusal_does_not_blame_another_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let other_cause = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/app/page.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({
+                "event": "loop_stop",
+                "missing_paths": ["src/app/other.tsx"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "compile error in src/app/other.tsx",
+            }),
+        ];
+        assert!(!super::host_write_refusal_in_events(&other_cause, &root));
+
+        let suffix_only = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "main.py",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({"event": "loop_stop", "missing_paths": ["src/x/main.py"]}),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "missing expected paths: src/x/main.py",
+            }),
+        ];
+        assert!(!super::host_write_refusal_in_events(&suffix_only, &root));
+
+        let existing = root.join("package.json");
+        std::fs::write(&existing, b"{}\n").unwrap();
+        let repair_existing = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "package.json",
+                "trigger": "manifest_repair",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({"event": "loop_stop", "missing_paths": ["package.json"]}),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "final acceptance failed: package.json invalid",
+            }),
+        ];
+        assert!(!super::host_write_refusal_in_events(
+            &repair_existing,
+            &root
+        ));
+    }
+
+    #[test]
+    fn issue1609_host_write_refusal_without_later_success_still_links_install_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let events = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "install",
+                "path": "node_modules",
+                "trigger": "dependency_setup",
+                "allow_scope": "read",
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "dependency_setup_blocked: host write refused by --allow read: write is not granted",
+            }),
+        ];
+        assert!(super::host_write_refusal_in_events(&events, &root));
+    }
+
+    #[derive(Clone)]
+    struct Issue1609PlanRunPlanner;
+
+    impl ChatClient for Issue1609PlanRunPlanner {
+        fn label(&self) -> &str {
+            "issue1609-plan-run-planner"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            let plan = json!({
+                "goal": "Scaffold a Python CLI",
+                "steps": [{
+                    "id": "scaffold",
+                    "kind": "setup",
+                    "expected_result": "pass",
+                    "instruction": "Create pyproject.toml and src/app/main.py for a Python CLI",
+                    "expected_paths": ["pyproject.toml", "src/app/main.py"],
+                    "verify": [],
+                }],
+            });
+            Ok(AssistantReply::text(plan.to_string()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct Issue1609NoWriteExecutor;
+
+    impl ChatClient for Issue1609NoWriteExecutor {
+        fn label(&self) -> &str {
+            "issue1609-no-write-executor"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            Ok(AssistantReply::text(
+                "I cannot create files while writes are refused.",
+            ))
+        }
+    }
+
+    #[test]
+    fn issue1609_confirmed_read_only_dispatch_leaves_no_writes_and_recommends_scope() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config = test_config(&root);
+        config.profile = "python-cli".to_string();
+        config.profile_explicit = true;
+        config.max_iterations = 1;
+        config.offline = true;
+        let events_path = config.eval_events_path.clone().unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let context = super::super::pack_selection::ReplPackContext::from_config(&config);
+        let (_shell, identity) = generic_shell(&config);
+        let _startup = install(false, &[AllowTarget::Read]);
+        let mut planner = Issue1609PlanRunPlanner;
+        let mut execution = Issue1609NoWriteExecutor;
+
+        let result = super::super::with_confirmed_pack_in(&context, &config, &identity, || {
+            crate::tui::slash::handle_command(
+                "/plan-run Create a small Python CLI",
+                &config,
+                &mut planner,
+                &mut execution,
+                &crate::tui::NOOP_UI,
+            )
+        });
+        assert!(result.is_err(), "read-only dispatch must fail: {result:?}");
+        assert!(
+            !root.join("pyproject.toml").exists(),
+            "confirmed read-only dispatch scaffolded pyproject.toml"
+        );
+        assert!(!root.join("src/app/main.py").exists());
+        let events_text = std::fs::read_to_string(&events_path).unwrap_or_default();
+        assert!(
+            events_text.contains(r#""event":"host_write_suppressed""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""path":"pyproject.toml""#),
+            "{events_text}"
+        );
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "missing-path refusal must recommend approval_required:\n{events_text}"
+        );
+
+        let terminal = crate::tui::boundary_shell::acceptance::TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\nfailed"
+                .to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+        let rendered = super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+        let action_line = rendered
+            .lines()
+            .find(|line| line.starts_with("- approval_required:"))
+            .unwrap_or_else(|| panic!("missing approval_required line:\n{rendered}"));
+        assert!(action_line.contains("read"), "{action_line}");
+        assert!(action_line.contains("--allow"), "{action_line}");
+        assert!(
+            rendered.contains("approval_required: available"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("elevated_model"), "{rendered}");
+        assert!(super::approval_required_reason().contains("--allow"));
     }
 }

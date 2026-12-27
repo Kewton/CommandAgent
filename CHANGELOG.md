@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `--allow` without `write` now also stops CommandAgent's own workspace writes: scaffold, manifest/config repair, entrypoint chmod, dependency setup, hook restore, compile rollback and recovery source synchronization are refused, emit `host_write_suppressed` once per path and trigger, and leave required files missing or invalid so the run ends non-full instead of looping. `.commandagent/`, `.anvil/` and run records stay writable; files left by verification commands and probes remain outside the boundary; headless runs with neither `--allow` nor `--yes` keep the legacy permissive host-write behaviour (known limit). (#1609)
+
 ## [0.1.27] - 2026-12-26
 
 ### Changed

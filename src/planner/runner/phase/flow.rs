@@ -860,7 +860,12 @@ pub fn run_ultra_plan_with_ui(
                 let regeneration = match regeneration {
                     Ok(regeneration) => regeneration,
                     Err(err) => {
-                        let _ = std::fs::write(&target_abs, &before_content);
+                        let _ = crate::tools::host_write::write_file(
+                            &config.workspace_root,
+                            &target_abs,
+                            &before_content,
+                            "compile_regeneration_restore",
+                        );
                         emit_evidence_regeneration_event(
                             config,
                             true,
@@ -934,7 +939,12 @@ pub fn run_ultra_plan_with_ui(
                     }
                     continue;
                 }
-                let _ = std::fs::write(&target_abs, &before_content);
+                let _ = crate::tools::host_write::write_file(
+                    &config.workspace_root,
+                    &target_abs,
+                    &before_content,
+                    "compile_regeneration_restore",
+                );
                 exhausted_reason = "evidence_repair_no_source_change".to_string();
                 break;
             }

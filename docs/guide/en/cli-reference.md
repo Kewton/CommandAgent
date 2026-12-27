@@ -371,6 +371,17 @@ instead of asking you to pull the tag you never chose. See
   `--yes` is the backward-compatible all-tools alias. A confirmed REPL Gate 1
   card grants `read,write,bash:verify` for that run only and intersects with
   (never widens) an explicit `--allow`.
+- Host-owned workspace changes follow the same `--allow` scope. Without
+  `write`, CommandAgent refuses its own scaffold, manifest/config repair,
+  entrypoint chmod, dependency setup and manifest writes, hook restore,
+  compile rollback and recovery source synchronization, and emits one
+  `host_write_suppressed` event per path and trigger. Required files stay
+  missing or invalid, so the run ends honestly non-full; a workspace whose
+  required files and dependencies already exist can still finish `full`.
+  `.commandagent/`, `.anvil/` and the state directory remain writable; files
+  left by verification commands and probes are not covered. Headless runs
+  with neither `--allow` nor `--yes` keep the legacy permissive host-write
+  behaviour; this is a known limit.
 - Clap rejects some combinations while parsing: `--workflow` conflicts with
   `--intent`; `--origin` requires `--workflow`; the `--doctor`/`--extensions`/
   `--runs`/`--operator-check` JSON group and the pack direct-action group accept only one member

@@ -1946,7 +1946,12 @@ pub(super) fn run_step(
                         let regeneration = match regeneration {
                             Ok(regeneration) => regeneration,
                             Err(err) => {
-                                let _ = std::fs::write(&target_abs, &before_content);
+                                let _ = crate::tools::host_write::write_file(
+                                    &config.workspace_root,
+                                    &target_abs,
+                                    &before_content,
+                                    "compile_regeneration_restore",
+                                );
                                 emit_compile_regeneration_event(
                                     config,
                                     Some(&step.id),
@@ -2088,7 +2093,12 @@ pub(super) fn run_step(
                             current_report = regenerated_report;
                             continue;
                         }
-                        let _ = std::fs::write(&target_abs, &before_content);
+                        let _ = crate::tools::host_write::write_file(
+                            &config.workspace_root,
+                            &target_abs,
+                            &before_content,
+                            "compile_regeneration_restore",
+                        );
                         emit_compile_regeneration_event(
                             config,
                             Some(&step.id),

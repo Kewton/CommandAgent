@@ -10,6 +10,9 @@ mod compile_rollback_verification;
 mod issue1541_program_location_tests;
 #[path = "final_acceptance/issue1551_tests.rs"]
 mod issue1551_tests;
+#[cfg(test)]
+#[path = "final_acceptance/issue1609_tests.rs"]
+mod issue1609_tests;
 #[path = "runner/recovery_probe_context.rs"]
 mod recovery_probe_context;
 #[path = "final_acceptance/repair_workspace_snapshot.rs"]
@@ -768,7 +771,12 @@ pub(super) fn try_final_acceptance_compile_regeneration(
     let regeneration = match regeneration {
         Ok(outcome) => outcome,
         Err(err) => {
-            let _ = std::fs::write(&target_abs, &before_content);
+            let _ = crate::tools::host_write::write_file(
+                &config.workspace_root,
+                &target_abs,
+                &before_content,
+                "compile_regeneration_restore",
+            );
             emit_compile_regeneration_event(
                 config,
                 None,
@@ -833,7 +841,12 @@ pub(super) fn try_final_acceptance_compile_regeneration(
         *acceptance_report = regenerated_report;
         return Ok(true);
     }
-    let _ = std::fs::write(&target_abs, &before_content);
+    let _ = crate::tools::host_write::write_file(
+        &config.workspace_root,
+        &target_abs,
+        &before_content,
+        "compile_regeneration_restore",
+    );
     emit_compile_regeneration_event(
         config,
         None,
@@ -964,8 +977,8 @@ pub(super) fn try_compile_rollback_after_repair_exhaustion(
         }
         snapshot_paths.push(snapshot);
     }
-    let mut restored_paths = Vec::new();
-    let mut origins = Vec::new();
+    let mut pending = Vec::new();
+    let mut any_refused = false;
     for (rel, snapshot) in failing_paths.iter().zip(snapshot_paths.iter()) {
         let Some(destination) = writable_workspace_source_path(&config.workspace_root, rel) else {
             emit_compile_rollback_skipped(
@@ -977,7 +990,35 @@ pub(super) fn try_compile_rollback_after_repair_exhaustion(
             return Ok(None);
         };
         let content = std::fs::read(snapshot)?;
-        std::fs::write(&destination, content)?;
+        let already_satisfied = std::fs::read(&destination)
+            .ok()
+            .is_some_and(|existing| existing == content);
+        if !crate::tools::host_write::permit_unless(
+            &config.workspace_root,
+            &destination,
+            crate::tools::host_write::Operation::Write,
+            "compile_rollback",
+            already_satisfied,
+        ) {
+            any_refused = true;
+        }
+        pending.push((rel, destination, content, snapshot));
+    }
+    if any_refused {
+        return Ok(None);
+    }
+    let mut restored_paths = Vec::new();
+    let mut origins = Vec::new();
+    for (rel, destination, content, snapshot) in pending {
+        let outcome = crate::tools::host_write::write_file_status(
+            &config.workspace_root,
+            &destination,
+            &content,
+            "compile_rollback",
+        )?;
+        if outcome != crate::tools::host_write::MutationOutcome::Applied {
+            return Ok(None);
+        }
         restored_paths.push(rel.clone());
         origins.push(workspace_relative_handoff_path(snapshot));
     }

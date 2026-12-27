@@ -143,6 +143,16 @@ REPL's default `--sandbox auto` continues with lexical checks only when no
 sandbox backend is available. Verification commands run code in this
 workspace.
 
+`--allow` also covers CommandAgent's own workspace changes, not only model
+tools: without `write`, scaffolding, manifest and config repair, entrypoint
+chmod, dependency setup, hook restore, compile rollback and recovery source
+synchronization are refused. Run records under `.commandagent/` and `.anvil/`
+stay writable; files left by verification commands and probes are outside the
+boundary. A refused required write leaves the run non-full and names the
+effective `--allow` scope. A workspace whose required files already exist can
+still finish `full`. Headless runs without `--allow` or `--yes` keep the legacy
+permissive host-write behaviour as a known limit.
+
 ### Confirm and watch the run
 
 The last line of the card tells you the exact command. You can also confirm

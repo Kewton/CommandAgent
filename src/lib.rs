@@ -286,6 +286,11 @@ fn run_resolved_config_with_summary(
 }
 
 pub(crate) fn run_resolved_config_for_workflow(config: Config) -> anyhow::Result<()> {
+    // A child node gets its own session scope: its protected streams and run
+    // records belong to the child, and the parent's records come back when the
+    // child ends. SESSION is also the panic record target in
+    // `cli_panic_boundary`.
+    let _session_scope = crate::tui::repl::run_exit::SessionScope::enter(&config);
     // This runs *inside* the outer CLI panic boundary:
     // run_resolved_config_with_summary already wrapped the workflow invocation in
     // catch_cli_run, which holds the process-wide, non-reentrant PANIC_HOOK_LOCK for
@@ -658,7 +663,7 @@ fn emit_direct_command_stop_with_status(
     let terminal_status = effective_direct_status(requested_status, &completion);
     let ok = terminal_status.ok();
     let failure_kind = terminal_status.failure_kind();
-    let stop_reason = direct_stop_reason_for_result(result, terminal_status);
+    let stop_reason = direct_stop_reason_for_result(config, result, terminal_status);
     let event_projection = direct_event_projection_for_status(&completion, terminal_status);
     // Issue #1015: the wallet and the stages as they stand now, before the stop and the summary
     // that read them. Both the normal end and the SIGINT finalizer come through here.
@@ -737,13 +742,20 @@ fn emit_direct_command_stop_with_status(
 }
 
 fn direct_stop_reason_for_result(
+    config: &Config,
     result: &anyhow::Result<()>,
     terminal_status: DirectCommandStatus,
 ) -> String {
     match result {
         Ok(()) => "completed".to_string(),
         Err(err) => {
-            let reason = eval_events::render_stop_reason_text(&err.to_string());
+            let raw = err.to_string();
+            let prefixed = tools::host_write::prefix_scope_refusal(
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+                &raw,
+            );
+            let reason = eval_events::render_stop_reason_text(&prefixed);
             if terminal_status == DirectCommandStatus::Interrupted && reason.trim().is_empty() {
                 "interrupted by user".to_string()
             } else {
@@ -961,9 +973,14 @@ fn write_run_stop_record_body(config: &Config, result: &anyhow::Result<()>) {
             } else {
                 "process_failure"
             };
+            let prefixed = tools::host_write::prefix_scope_refusal(
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+                &text,
+            );
             (
                 false,
-                eval_events::render_stop_reason_text(&text),
+                eval_events::render_stop_reason_text(&prefixed),
                 failure_kind,
             )
         }

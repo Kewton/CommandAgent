@@ -71,7 +71,11 @@ impl DomainProfile for PythonCliProfile {
     fn before_phase(&self, root: &Path) -> anyhow::Result<ProfileSnapshot> {
         let packages = program_location::existing_src_packages(root);
         if let [package] = packages.as_slice() {
-            let _ = write_absent(&root.join("pyproject.toml"), &canonical_pyproject(package))?;
+            let _ = write_absent(
+                root,
+                &root.join("pyproject.toml"),
+                &canonical_pyproject(package),
+            )?;
         }
         Ok(ProfileSnapshot::None)
     }
@@ -449,7 +453,6 @@ fn run_csv_file_behavior_probe(
 
 fn write_csv_probe_fixtures(root: &Path) -> anyhow::Result<Vec<CsvProbeFixture>> {
     let dir = crate::runtime_paths::evidence_dir(root).join("python-cli-fixtures");
-    std::fs::create_dir_all(&dir)?;
     let specs = [
         (
             "input-a.csv",
@@ -469,7 +472,12 @@ fn write_csv_probe_fixtures(root: &Path) -> anyhow::Result<Vec<CsvProbeFixture>>
     let mut fixtures = Vec::with_capacity(specs.len());
     for (file_name, content, expected_tokens) in specs {
         let path = dir.join(file_name);
-        std::fs::write(&path, content)?;
+        let _ = crate::tools::host_write::write_file(
+            root,
+            &path,
+            content.as_bytes(),
+            "probe_evidence",
+        )?;
         fixtures.push(CsvProbeFixture {
             display_path: display_path(root, &path),
             content,
@@ -520,12 +528,13 @@ pub fn complete_scaffold(root: &Path, missing_paths: &[String]) -> anyhow::Resul
 
     for rel in missing_paths {
         if rel == "pyproject.toml" {
-            if write_absent(&root.join(rel), &canonical_pyproject(package))? {
+            if write_absent(root, &root.join(rel), &canonical_pyproject(package))? {
                 created.push(rel.clone());
             }
             continue;
         }
-        if python_entrypoint_rel(rel) && write_absent(&root.join(rel), &canonical_main_py(package))?
+        if python_entrypoint_rel(rel)
+            && write_absent(root, &root.join(rel), &canonical_main_py(package))?
         {
             entrypoint_mode::make_entrypoint_executable(root, rel)?;
             created.push(rel.clone());
@@ -548,15 +557,11 @@ fn safe_python_package_name(name: &str) -> bool {
     program_location::safe_python_package_name(name)
 }
 
-fn write_absent(path: &Path, content: &str) -> anyhow::Result<bool> {
+fn write_absent(root: &Path, path: &Path, content: &str) -> anyhow::Result<bool> {
     if path.exists() {
         return Ok(false);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)?;
-    Ok(true)
+    crate::tools::host_write::write_file(root, path, content.as_bytes(), "scaffold")
 }
 
 fn canonical_pyproject(package: &str) -> String {
@@ -835,7 +840,6 @@ fn write_behavior_report(
     details: Option<serde_json::Value>,
 ) -> anyhow::Result<ProfileBehaviorProbeReport> {
     let dir = crate::runtime_paths::evidence_dir(root);
-    std::fs::create_dir_all(&dir)?;
     let path = dir.join("python-cli-behavior.json");
     let value = json!({
         "profile": "python-cli",
@@ -844,10 +848,9 @@ fn write_behavior_report(
         "reasons": reasons,
         "details": details.unwrap_or_else(|| json!({})),
     });
-    std::fs::write(
-        &path,
-        format!("{}\n", serde_json::to_string_pretty(&value)?),
-    )?;
+    let content = format!("{}\n", serde_json::to_string_pretty(&value)?);
+    let _ =
+        crate::tools::host_write::write_file(root, &path, content.as_bytes(), "probe_evidence")?;
     Ok(ProfileBehaviorProbeReport {
         status,
         reasons: value
@@ -1413,5 +1416,85 @@ SyntaxError: invalid syntax
             );
             assert!(dropped.stderr.contains("diag"));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_only_refuses_entrypoint_chmod_and_allowed_sets_exec_bit() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let relative = "src/app/main.py";
+        let entrypoint = dir.path().join(relative);
+        std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+        crate::exec_fixture::stage(&entrypoint, Some("print('ok')\n"), "644");
+        let events = dir.path().join(".commandagent/events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _read_only = install(false, &[AllowTarget::Read]);
+
+        assert!(!entrypoint_mode::make_entrypoint_executable(dir.path(), relative).unwrap());
+        let mode = std::fs::metadata(&entrypoint).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0, "read-only must leave the entrypoint mode");
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            text.contains(r#""event":"host_write_suppressed""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""operation":"chmod""#), "{text}");
+        assert!(text.contains(r#""path":"src/app/main.py""#), "{text}");
+        assert!(text.contains(r#""trigger":"entrypoint_chmod""#), "{text}");
+        drop(_read_only);
+
+        let _write = install(false, &[AllowTarget::Read, AllowTarget::Write]);
+        assert!(entrypoint_mode::make_entrypoint_executable(dir.path(), relative).unwrap());
+        let mode = std::fs::metadata(&entrypoint).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "allowed write must set the exec bit");
+    }
+
+    #[test]
+    fn read_only_refuses_named_package_scaffold_and_allowed_scaffold_creates_it() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join(".commandagent/events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let missing = [
+            "pyproject.toml".to_string(),
+            "src/notes_cli/main.py".to_string(),
+        ];
+        let _read_only = install(false, &[AllowTarget::Read]);
+        let created = complete_scaffold(dir.path(), &missing).unwrap();
+        assert!(created.is_empty());
+        assert!(!dir.path().join("pyproject.toml").exists());
+        assert!(!dir.path().join("src/notes_cli/main.py").exists());
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        for path in ["pyproject.toml", "src/notes_cli/main.py"] {
+            assert!(
+                text.contains(&format!(r#""path":"{path}""#)),
+                "{path}: {text}"
+            );
+        }
+        assert!(text.contains(r#""trigger":"scaffold""#), "{text}");
+        drop(_read_only);
+
+        let _ = std::fs::remove_file(&events);
+        reset_for_tests();
+        let _write = install(false, &[AllowTarget::Read, AllowTarget::Write]);
+        let created = complete_scaffold(dir.path(), &missing).unwrap();
+        assert_eq!(created, missing);
+        let pyproject = std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap();
+        assert!(pyproject.contains("name = \"notes-cli\""), "{pyproject}");
+        assert!(
+            pyproject.contains("notes-cli = \"notes_cli.main:main\""),
+            "{pyproject}"
+        );
+        assert!(dir.path().join("src/notes_cli/main.py").is_file());
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(!text.contains("host_write_suppressed"), "{text}");
     }
 }
