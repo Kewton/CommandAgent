@@ -157,7 +157,10 @@ fn run_python_cli_scenario_with_replies(
     cfg.profile_explicit = true;
     emit_conformance_run_start(&cfg);
 
-    let mut planner = FakeClient::new("planner", scenario_planner_replies(MatrixScenario::PythonCli));
+    let mut planner = FakeClient::new(
+        "planner",
+        scenario_planner_replies(MatrixScenario::PythonCli),
+    );
     let mut execution = FakeClient::new("execution", execution_replies);
     let ui = FakeUi::default();
     let result = commandagent::tui::slash::handle_command(
@@ -2829,7 +2832,10 @@ fn render_events(events: &[Value]) -> String {
 }
 
 fn latest_event_named<'a>(events: &'a [Value], name: &str) -> Option<&'a Value> {
-    events.iter().rev().find(|event| event.get("event").and_then(Value::as_str) == Some(name))
+    events
+        .iter()
+        .rev()
+        .find(|event| event.get("event").and_then(Value::as_str) == Some(name))
 }
 
 fn events_named_count(events: &[Value], name: &str) -> usize {
@@ -2850,18 +2856,27 @@ fn conformance_python_cli_repair_adding_readme_usage_reaches_full() {
         python_cli_workspace_reply(true, None),
     ];
     let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
-    let output = result.unwrap_or_else(|err| panic!("repair adding README should reach full: {err}"));
+    let output =
+        result.unwrap_or_else(|err| panic!("repair adding README should reach full: {err}"));
     assert!(output.contains("ultra-plan-run complete"), "{output}");
-    assert!(output.contains("Final acceptance: full_success"), "{output}");
+    assert!(
+        output.contains("Final acceptance: full_success"),
+        "{output}"
+    );
     assert!(output.contains("Assurance: full"), "{output}");
     let probes: Vec<_> = events
         .iter()
-        .filter(|event| event.get("event").and_then(Value::as_str) == Some("profile_behavior_probe"))
+        .filter(|event| {
+            event.get("event").and_then(Value::as_str) == Some("profile_behavior_probe")
+        })
         .collect();
     assert_eq!(probes.len(), 2, "{events:?}");
     assert_eq!(probes[0]["status"], "partial");
     assert_eq!(probes[1]["status"], "pass");
-    assert_eq!(events_named_count(&events, "final_acceptance_repair_start"), 1);
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_start"),
+        1
+    );
     let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
     assert_eq!(acceptance["final_acceptance_status"], "full_success");
     assert_eq!(acceptance["assurance_level"], "full");
@@ -2889,7 +2904,10 @@ fn conformance_python_cli_without_readme_never_reaches_full_and_ends_partial() {
     let output = result.unwrap_or_else(|err| panic!("missing README should end partial: {err}"));
     assert!(output.contains("Final acceptance: partial"), "{output}");
     assert!(!output.contains("Assurance: full"), "{output}");
-    assert!(output.contains("add a `$ ` example and its output to README"), "{output}");
+    assert!(
+        output.contains("add a `$ ` example and its output to README"),
+        "{output}"
+    );
     let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
     assert_eq!(acceptance["final_acceptance_status"], "partial");
     assert_eq!(acceptance["assurance_level"], "partial");
@@ -2900,7 +2918,10 @@ fn conformance_python_cli_without_readme_never_reaches_full_and_ends_partial() {
         reason.contains("add a `$ ` example and its output to README"),
         "{reason}"
     );
-    assert_eq!(events_named_count(&events, "final_acceptance_repair_start"), 1);
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_start"),
+        1
+    );
     let stop = latest_event_named(&events, "tui_command_stop").unwrap();
     assert_eq!(stop["ok"], true, "{stop}");
     assert_eq!(stop["final_acceptance_status"], "partial", "{stop}");
@@ -2914,7 +2935,8 @@ fn conformance_python_cli_unreadable_example_ends_partial_without_repair() {
         python_cli_workspace_reply(true, Some(README_UNREADABLE_ONLY)),
     ];
     let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
-    let output = result.unwrap_or_else(|err| panic!("unreadable example should end partial: {err}"));
+    let output =
+        result.unwrap_or_else(|err| panic!("unreadable example should end partial: {err}"));
     assert!(output.contains("Final acceptance: partial"), "{output}");
     assert!(!output.contains("Assurance: full"), "{output}");
     assert_eq!(
