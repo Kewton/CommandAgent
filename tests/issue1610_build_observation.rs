@@ -1057,7 +1057,7 @@ fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
 fn ultra_plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
     let _port_guard = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let port = 3011;
+    let port = free_local_port();
     let mut cfg = config(dir.path().to_path_buf());
     install_fake_npm_for_steps(dir.path(), false, 2);
     install_fake_playwright(dir.path());
@@ -1079,7 +1079,22 @@ fn ultra_plan_run_static_shape_with_interaction_contract_adds_interaction_state(
     let step_plan = single_step_plan(goal, Vec::new());
     let step_json = serde_json::to_string(&step_plan).unwrap();
     let finish_json = serde_json::to_string(&finish_step_plan(goal)).unwrap();
-    let plan = ultra_plan(goal);
+    let plan = UltraPlan {
+        goal: goal.to_string(),
+        profile: "nextjs".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![
+            UltraPhase {
+                id: "implement".to_string(),
+                prompt: format!("Implement the static page on port {port}"),
+            },
+            UltraPhase {
+                id: "finish".to_string(),
+                prompt: format!("Finish the static page on port {port}"),
+            },
+        ],
+    };
     let mut planner = ScriptedClient::new(
         "planner",
         vec![

@@ -141,7 +141,9 @@ fn nextjs_dev_route_probe_disabled_records_lifecycle_stages() {
 #[cfg(unix)]
 const GRANDCHILD_READY_MARKER: &str = "grandchild-ready";
 #[cfg(unix)]
-const GRANDCHILD_PIPE_RELATIVE: &str = ".anvil/evidence/dev-server-grandchild.pipe";
+const GRANDCHILD_PIPE_RELATIVE: &str = ".commandagent/evidence/dev-server-grandchild.pipe";
+#[cfg(unix)]
+const GRANDCHILD_PIPE_FILE: &str = "dev-server-grandchild.pipe";
 
 #[cfg(unix)]
 fn create_grandchild_pipe(path: &Path) {
@@ -189,7 +191,7 @@ fn measured_cleanup_after_grandchild_ready(
         .stdout
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(GRANDCHILD_PIPE_RELATIVE);
+        .join(GRANDCHILD_PIPE_FILE);
     let ready = poll_grandchild_pipe(&pipe, true);
     let started = Instant::now();
     let cleanup = cleanup_dev_server_child(child, logs);
@@ -211,6 +213,7 @@ fn dev_server_cleanup_kills_grandchild_process_group_without_pipe_deadlock() {
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let evidence_path = nextjs_dev_route_evidence_path(&cfg);
     let pipe = dir.path().join(GRANDCHILD_PIPE_RELATIVE);
+    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
     create_grandchild_pipe(&pipe);
     let _pipe_reader = open_grandchild_pipe_reader(&pipe).expect("open grandchild pipe reader");
 
@@ -224,9 +227,13 @@ fn dev_server_cleanup_kills_grandchild_process_group_without_pipe_deadlock() {
     );
 
     assert_eq!(evidence.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(evidence_path, dir.path().join(".commandagent/evidence/browser-readiness.json"));
     assert!(evidence_path.is_file(), "browser readiness evidence");
     assert!(evidence_path.with_file_name("dev-server.out").is_file());
     assert!(evidence_path.with_file_name("dev-server.err").is_file());
+    for root_file in ["browser-readiness.json", "browser-interaction.json", "dev-server.out", "dev-server.err"] {
+        assert!(!dir.path().join(root_file).exists(), "unexpected workspace-root record {root_file}");
+    }
     let events_json = read_jsonl_events(&events);
     assert_eq!(
         dev_server_stage_names(&events_json),

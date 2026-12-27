@@ -576,11 +576,13 @@ if __name__ == "__main__":
             event_text.contains("browser_readiness_or_interaction_evidence_required"),
             "{event_text}"
         );
-        let readiness_text = std::fs::read_to_string(
-            dir.path()
-                .join(".commandagent/evidence/browser-readiness.json"),
-        )
-        .expect("generated browser readiness evidence");
+        let readiness = nextjs_dev_route_evidence_path(&cfg);
+        let readiness_text = std::fs::read_to_string(&readiness).expect("readiness evidence");
+        for root_file in ["browser-readiness.json", "browser-interaction.json"] {
+            assert!(!dir.path().join(root_file).exists(), "{root_file}");
+        }
+        assert!(!dir.path().join("dev-server.out").exists());
+        assert!(!dir.path().join("dev-server.err").exists());
         assert!(readiness_text.contains("\"lifecycle_stages\""));
         assert!(readiness_text.contains("\"probe_environment\""));
         assert!(readiness_text.contains("\"NODE_ENV\""));
