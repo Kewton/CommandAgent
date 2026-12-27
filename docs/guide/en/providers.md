@@ -500,6 +500,15 @@ timeout:
   warming-up server) never fails the run: it warns once with the host kind only
   and keeps the configured model and context budget. `--doctor` reports the
   host kind (`loopback` or `remote`), never the URL.
+- Only a role whose whole inheritance chain ends at the built-in default model
+  may follow the automatic first served model from the probe. A model chosen by
+  the preset or a CLI flag, and any role that inherits it (for example a planner
+  or classifier inheriting the preset `model`), is never replaced by the first
+  served model.
+- In the REPL, `/model <id>` also updates the planner and the classifier when
+  they inherit their model from their parent, including roles whose model was
+  automatically negotiated; a role pinned by a preset or flag keeps its own
+  model.
 - Existing `openai-compatible` presets using `${VLLM_BASE_URL}` and
   `${VLLM_CONTEXT_BUDGET}` keep working unchanged.
 

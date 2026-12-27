@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::bail;
 
 use crate::config::save_check::{self, SaveOutcome, SettingKey};
-use crate::config::{Config, Provider, ProviderRole};
+use crate::config::{Config, Provider, ProviderRole, model_origin};
 use crate::onboarding::detect::{self, Detection, LocalProbeKind, PROBE_DEADLINE};
 use crate::providers::ChatClient;
 use crate::tui::repl::pack_selection::ReplPackContext;
@@ -137,18 +137,9 @@ fn transition_model(config: &Config, value: &str) -> anyhow::Result<Transition> 
         bail!("/model requires one model ID without whitespace");
     }
     let mut candidate = config.clone();
-    let planner_changed = matches!(
-        candidate.field_sources.planner_model.as_str(),
-        "default" | "repl:inherited"
-    ) && candidate.provider_label(ProviderRole::Planner)
-        == candidate.provider_label(ProviderRole::Executor);
-    let classifier_changed = planner_changed
-        && matches!(
-            candidate.field_sources.classifier_model.as_str(),
-            "default:planner" | "repl:inherited"
-        )
-        && (candidate.provider_label(ProviderRole::Classifier)
-            == candidate.provider_label(ProviderRole::Planner));
+    let planner_changed = model_origin::planner_inherits_from_executor(&candidate);
+    let classifier_changed =
+        planner_changed && model_origin::classifier_inherits_from_planner(&candidate);
     candidate.model = value.to_string();
     candidate.field_sources.model = "repl".to_string();
     if planner_changed {
@@ -1093,5 +1084,82 @@ mod tests {
             wrote: true,
         };
         assert_eq!(save_refusal_line(&interrupted), "Save interrupted: reason");
+    }
+
+    #[test]
+    fn model_propagation_covers_automatically_negotiated_inherited_roles() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = compat_config(workspace.path());
+        config.field_sources.model = "commandinfer:negotiated".to_string();
+        config.field_sources.planner_model = "commandinfer:negotiated".to_string();
+        config.field_sources.classifier_model = "commandinfer:negotiated".to_string();
+        assert_eq!(config.model, "m1");
+        assert_eq!(config.planner_model, "m1");
+        assert_eq!(config.classifier_model, "m1");
+
+        let switched = apply_model(&config, "m2").unwrap();
+
+        assert_eq!(switched.model, "m2");
+        assert_eq!(switched.planner_model, "m2");
+        assert_eq!(switched.classifier_model, "m2");
+        assert_eq!(switched.field_sources.model, "repl");
+        assert_eq!(switched.field_sources.planner_model, "repl:inherited");
+        assert_eq!(switched.field_sources.classifier_model, "repl:inherited");
+    }
+
+    #[test]
+    fn model_propagation_keeps_a_preset_pinned_classifier_while_the_planner_extends() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = compat_config(workspace.path());
+        config.field_sources.classifier_model = "preset:ci".to_string();
+
+        let switched = apply_model(&config, "m2").unwrap();
+
+        assert_eq!(switched.model, "m2");
+        assert_eq!(switched.planner_model, "m2");
+        assert_eq!(switched.classifier_model, "m1");
+        assert_eq!(switched.field_sources.classifier_model, "preset:ci");
+    }
+
+    #[test]
+    fn model_propagation_compares_provider_labels_not_the_shared_transport_enum() {
+        let workspace = tempfile::tempdir().unwrap();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+            "--no-preset",
+            "--provider",
+            "lm-studio",
+            "--model",
+            "m1",
+            "--planner-provider",
+            "openai-compatible",
+            "--planner-model",
+            "m1",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ])
+        .unwrap();
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+        // An inherited planner marker (as when the planner took the executor
+        // model) while the planner is pinned to a different compatible provider.
+        config.field_sources.planner_model = "default".to_string();
+        assert_eq!(config.provider, Provider::LmStudio);
+        assert_eq!(config.planner_provider, Provider::LmStudio);
+        assert_eq!(config.provider_label(ProviderRole::Executor), "lm-studio");
+        assert_eq!(
+            config.provider_label(ProviderRole::Planner),
+            "openai-compatible"
+        );
+
+        let switched = apply_model(&config, "m2").unwrap();
+
+        assert_eq!(switched.model, "m2");
+        assert_eq!(switched.planner_model, "m1");
+        assert_eq!(switched.classifier_model, "m1");
+        assert_eq!(switched.field_sources.planner_model, "default");
+        assert_eq!(switched.field_sources.classifier_model, "default:planner");
     }
 }

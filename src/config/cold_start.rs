@@ -400,22 +400,110 @@ pub fn retry_after_secs(value: Option<&str>) -> Option<u64> {
     value?.trim().parse::<u64>().ok()
 }
 
-/// Whether a resolved model source means the built-in default, not an explicit
-/// preset or flag choice.
-pub fn is_default_model_source(source: &str) -> bool {
-    matches!(source, "default" | "default:planner")
-}
-
 /// Whether this role's client should re-read `/v1/models` before its first
 /// chat request: cold-start enabled, declared CommandInfer, default model only.
+/// The model origin is derived from structure, so a model chosen by the user
+/// (or inherited from a chosen one) is never treated as the built-in default.
 pub fn renegotiate_default_model(config: &Config, role: ProviderRole) -> bool {
     if !config.field_sources.cold_start.enabled || !commandinfer::is_commandinfer(config) {
         return false;
     }
-    let source = match role {
-        ProviderRole::Executor => &config.field_sources.model,
-        ProviderRole::Planner => &config.field_sources.planner_model,
-        ProviderRole::Classifier => &config.field_sources.classifier_model,
-    };
-    is_default_model_source(source)
+    super::model_origin::role_is_builtin_default(config, role)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::commandinfer::Status;
+    use crate::config::{DEFAULT_MODEL, OpenAiCompatibleConfig};
+    use crate::tools::profile_tools::effects::config_for_test;
+
+    fn commandinfer_config() -> Config {
+        let mut config = config_for_test(Path::new("."));
+        config.openai_compatible = Some(OpenAiCompatibleConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key_env: None,
+            executor: true,
+            planner: true,
+            classifier: true,
+            openrouter_provider: None,
+            classifier_disable_thinking: false,
+            commandinfer: Status {
+                declared: true,
+                ..Status::default()
+            },
+        });
+        config.field_sources.cold_start = Resolved {
+            enabled: true,
+            timeout_secs: 5,
+            source: "preset:test".to_string(),
+            stage_deadline: StageDeadlineSlot::default(),
+        };
+        config
+    }
+
+    fn set_inherited_models(config: &mut Config, model: &str) {
+        config.model = model.to_string();
+        config.planner_model = model.to_string();
+        config.classifier_model = model.to_string();
+        config.field_sources.model = "default".to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.field_sources.classifier_model = "default:planner".to_string();
+    }
+
+    #[test]
+    fn default_chain_alone_may_renegotiate() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, DEFAULT_MODEL);
+        for role in [
+            ProviderRole::Executor,
+            ProviderRole::Planner,
+            ProviderRole::Classifier,
+        ] {
+            assert!(renegotiate_default_model(&config, role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_chosen_by_preset_or_flag_is_not_renegotiated_even_when_inherited() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, "chosen");
+        config.field_sources.model = "preset:ci".to_string();
+        for role in [
+            ProviderRole::Executor,
+            ProviderRole::Planner,
+            ProviderRole::Classifier,
+        ] {
+            assert!(!renegotiate_default_model(&config, role), "{role:?}");
+        }
+
+        let mut flagged = commandinfer_config();
+        set_inherited_models(&mut flagged, DEFAULT_MODEL);
+        flagged.field_sources.model = "flag".to_string();
+        for role in [
+            ProviderRole::Executor,
+            ProviderRole::Planner,
+            ProviderRole::Classifier,
+        ] {
+            assert!(!renegotiate_default_model(&flagged, role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn cold_start_must_be_enabled_and_commandinfer_declared() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, DEFAULT_MODEL);
+        config.field_sources.cold_start = Resolved::default();
+        assert!(!renegotiate_default_model(&config, ProviderRole::Executor));
+
+        let mut undeclared = commandinfer_config();
+        set_inherited_models(&mut undeclared, DEFAULT_MODEL);
+        undeclared.openai_compatible.as_mut().unwrap().commandinfer = Status::default();
+        assert!(!renegotiate_default_model(
+            &undeclared,
+            ProviderRole::Executor
+        ));
+    }
 }

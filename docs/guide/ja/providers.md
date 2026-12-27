@@ -426,6 +426,13 @@ URL の形や model 名からは判定しません。CommandInfer の宣言は�
 - probe の失敗（接続拒否、timeout、非 2xx、解釈できない JSON、起動中の server）は run を
   失敗させません。host 種別だけの警告を 1 回出し、設定した model と context budget を
   維持します。`--doctor` は URL ではなく host 種別（`loopback` または `remote`）を報告します。
+- 継承元をたどった先が組み込み既定の model である role だけが、probe が返す自動の最初の
+  model を使えます。preset や CLI flag で指定した model と、それを継承した role（たとえば
+  preset `model` を継承する planner や classifier）は、最初に提供された model に置き換え
+  られません。
+- REPL の `/model <id>` は、親から model を継承している planner と classifier にも適用され
+  ます。自動交渉された model を継承している role も対象です。preset や flag で固定した
+  role は自身の model を維持します。
 - `${VLLM_BASE_URL}` と `${VLLM_CONTEXT_BUDGET}` を使う既存の `openai-compatible` preset は
   変更なく動きます。
 
