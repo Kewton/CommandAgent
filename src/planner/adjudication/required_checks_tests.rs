@@ -693,15 +693,9 @@ echo \"unexpected fake npm args: $*\" >&2\n\
 exit 2\n"
     );
     let npm = bin.join("npm");
-    std::fs::write(&npm, script).unwrap();
     let next = bin.join("next");
-    std::fs::write(&next, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::exec_fixture::stage(&npm, Some(&script), "755");
+    crate::exec_fixture::stage(&next, Some("#!/bin/sh\nexit 0\n"), "755");
 }
 
 #[test]

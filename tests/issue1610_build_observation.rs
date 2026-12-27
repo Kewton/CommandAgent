@@ -3,9 +3,11 @@
 //! Issue #1610 round 3: build, browser, and interaction checks are decided
 //! from real execution records at each of the three entry points.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
 
 use commandagent::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OpenAiApi, PlanPreset, PromptLayout,
@@ -245,10 +247,7 @@ impl ChatClient for ScriptedClient {
 }
 
 fn write_executable(path: &Path, content: &str) {
-    std::fs::write(path, content).unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    exec_fixture::stage(path, Some(content), "755");
 }
 
 fn install_fake_npm(root: &Path, blocked_build: bool) {
