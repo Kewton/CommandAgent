@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -43,6 +43,29 @@ fn disable_retry_for_session(key: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(key.to_string());
+}
+
+fn retry_timeout_counts() -> &'static Mutex<HashMap<String, u8>> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record one timeout during a re-ask. Returns true only at the second
+/// timeout in the session, which is when re-asking stops.
+fn record_retry_timeout(key: &str) -> bool {
+    let mut counts = retry_timeout_counts()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = counts.entry(key.to_string()).or_insert(0);
+    *count = count.saturating_add(1);
+    *count >= 2
+}
+
+fn is_timeout_error_text(error: &str) -> bool {
+    crate::provider_call::is_scoped_timeout(ProviderCallScope::PlannerStep, error) || {
+        let lower = error.to_ascii_lowercase();
+        lower.contains("timed out") || lower.contains("timeout")
+    }
 }
 
 pub fn strip_length_retry_flag(reason: &str) -> (&str, bool) {
@@ -259,7 +282,12 @@ fn classify_closed_candidates(
                 ),
             );
             let retry_timed_out = retry.timed_out
-                || retry.elapsed >= Duration::from_secs(retry_config.chat_timeout_secs);
+                || retry.elapsed >= Duration::from_secs(retry_config.chat_timeout_secs)
+                || retry
+                    .result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| is_timeout_error_text(&error.to_string()));
             let wallet_refused = retry
                 .result
                 .as_ref()
@@ -281,7 +309,9 @@ fn classify_closed_candidates(
                     return None;
                 }
                 Err(_) if retry_timed_out => {
-                    disable_retry_for_session(&session_key);
+                    if record_retry_timeout(&session_key) {
+                        disable_retry_for_session(&session_key);
+                    }
                     provenance.parse_reason =
                         with_retry_flag("typed_unknown:empty_length".to_string(), true);
                     return None;
@@ -329,7 +359,7 @@ fn classify_closed_candidates(
         Some(candidate) => {
             let mut selected = candidate.clone();
             selected.family = TaskFamilyId::Unknown;
-            if !route::has_profile_evidence(&deterministic.observations) {
+            if route::profile_evidence_profiles(&deterministic.observations).len() != 1 {
                 selected.bases.push(RouteBasis {
                     rule: "model.profile",
                     observation: route::canonical_profile_name(candidate.profile.as_str()),
@@ -1163,6 +1193,112 @@ mod tests {
                 .starts_with(LENGTH_RETRY_PREFIX)
         );
         assert!(proposal.classifier.parse_reason.contains("empty_length"));
+    }
+
+    #[test]
+    fn retry_timeout_stops_reasks_only_after_the_second_timeout_in_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = calls.clone();
+        #[derive(Clone)]
+        struct TimeoutRetryClassifier {
+            calls: Arc<AtomicUsize>,
+            current_cutoff: bool,
+        }
+        impl ChatClient for TimeoutRetryClassifier {
+            fn label(&self) -> &str {
+                "stub"
+            }
+            fn boxed_clone(&self) -> Box<dyn ChatClient> {
+                Box::new(self.clone())
+            }
+            fn take_length_cutoff(&mut self) -> bool {
+                std::mem::take(&mut self.current_cutoff)
+            }
+            fn chat(
+                &mut self,
+                _model: &str,
+                _messages: &[ConversationMessage],
+                _tools: &[ToolSpec],
+                _native_tools_enabled: bool,
+            ) -> anyhow::Result<AssistantReply> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call % 2 == 1 {
+                    self.current_cutoff = true;
+                    Ok(AssistantReply::text(String::new()))
+                } else {
+                    anyhow::bail!(
+                        "phase_step_planner_timeout: provider call exceeded configured deadline of 20s"
+                    )
+                }
+            }
+        }
+        let run_request = |calls: &Arc<AtomicUsize>| {
+            let mut classifier = TimeoutRetryClassifier {
+                calls: calls.clone(),
+                current_cutoff: false,
+            };
+            propose_route(
+                result(
+                    DeterministicResolution::Ambiguous,
+                    vec![
+                        candidate(TaskFamilyId::List),
+                        candidate(TaskFamilyId::Table),
+                    ],
+                ),
+                "request",
+                "stub",
+                "stub-model",
+                &mut classifier,
+                &config,
+                &|| false,
+            )
+        };
+
+        let first = run_request(&call_count);
+        assert!(first.selected.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "first timeout keeps retry enabled"
+        );
+        assert!(
+            first
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(first.classifier.parse_reason.contains("empty_length"));
+
+        let second = run_request(&call_count);
+        assert!(second.selected.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "second timeout still retries before it disables the session"
+        );
+        assert!(
+            second
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+
+        let third = run_request(&call_count);
+        assert!(third.selected.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            5,
+            "after the second timeout no re-ask is sent for the session"
+        );
+        assert!(
+            !third
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(third.classifier.parse_reason.contains("empty_length"));
     }
 
     #[test]

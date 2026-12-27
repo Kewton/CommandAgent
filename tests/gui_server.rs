@@ -7320,6 +7320,44 @@ fn gate_one_explicit_profile_among_two_profile_evidences_proceeds_in_gui() {
 
 #[cfg(unix)]
 #[test]
+fn gate_one_request_profile_mismatch_note_appears_in_gui_card() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("mismatch-note-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let accepted = serde_json::json!({
+        "goal": "Create a Python CLI that converts temperatures between Celsius and Fahrenheit",
+        "profile": "nextjs",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&accepted));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let proposal = response.json();
+    assert_eq!(proposal["identity"]["profile"], "nextjs");
+    let card = proposal["card_markdown"].as_str().unwrap();
+    assert!(
+        card.contains(
+            "依頼の語は python-cli を示していますが、選ばれたプロファイルは nextjs です。"
+        ),
+        "{card}"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn gate_one_shared_entry_keeps_gui_refusal_text_and_unmeasured_family() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");

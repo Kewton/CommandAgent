@@ -185,6 +185,36 @@ fn profile_for_family(family: TaskFamilyId) -> Option<&'static str> {
     profiles.all(|profile| profile == first).then_some(first)
 }
 
+/// Selectable profiles that form a supported pair with `intent`, in catalog order.
+pub fn no_word_evidence_profile_choices(
+    observations: &[RouteBasis],
+    intent: IntentId,
+) -> Option<Vec<&'static str>> {
+    if super::route::has_profile_evidence(observations)
+        || !super::route::observed_families(observations).is_empty()
+    {
+        return None;
+    }
+    let profiles = supported_profile_catalog()
+        .into_iter()
+        .filter_map(|(profile, intents)| intents.contains(&intent.as_str()).then_some(profile))
+        .collect::<Vec<_>>();
+    (!profiles.is_empty()).then_some(profiles)
+}
+
+/// Every profile named in the supported pair catalog with the intents it supports.
+pub fn supported_profile_catalog() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut catalog: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for &(profile, _) in super::unmeasured_route::UNMEASURED_PAIRS {
+        if catalog.iter().any(|(known, _)| *known == profile) {
+            continue;
+        }
+        let intents = super::unmeasured_route::supported_intents_for(profile);
+        catalog.push((profile, intents));
+    }
+    catalog
+}
+
 /// Conditional `--profile` suggestion for a generic card (Issue #1622 R3): only a single profile
 /// derived from family words (or the intent's supported pair when no family word exists), and
 /// only when that profile forms a supported pair with the current intent.

@@ -86,6 +86,16 @@ fn refusal(
     }
 }
 
+fn classifier_error_timed_out(error: &str) -> bool {
+    crate::provider_call::is_scoped_timeout(
+        crate::provider_call::ProviderCallScope::PlannerStep,
+        error,
+    ) || {
+        let lower = error.to_ascii_lowercase();
+        lower.contains("timed out") || lower.contains("timeout")
+    }
+}
+
 fn refusal_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
     const PREFIX: &str = "typed_unknown:";
     if parse_reason == ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE {
@@ -128,6 +138,9 @@ fn refusal_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
         }
         if error == "aborted_by_user" || error.starts_with("aborted_by_user:") {
             return RouteRefusalReason::Cancelled;
+        }
+        if classifier_error_timed_out(error) {
+            return RouteRefusalReason::ProviderTimeout;
         }
         return RouteRefusalReason::ProviderError;
     }
@@ -1311,6 +1324,26 @@ mod tests {
             );
         };
         assert_eq!(candidate.profile, ProfileId::Data);
+    }
+
+    #[test]
+    fn classifier_timeout_parse_reason_maps_to_timeout_refusal() {
+        for raw in [
+            "typed_unknown:classifier_error:phase_step_planner_timeout: provider call exceeded configured deadline of 30s",
+            "typed_unknown:classifier_error:operation timed out",
+        ] {
+            assert_eq!(
+                fixed_reason_from_parse_reason(raw),
+                RouteRefusalReason::ProviderTimeout,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            fixed_reason_from_parse_reason(
+                "typed_unknown:classifier_error:provider said empty_length empty_output"
+            ),
+            RouteRefusalReason::ProviderError
+        );
     }
 
     #[test]

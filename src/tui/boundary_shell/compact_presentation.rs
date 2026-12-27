@@ -4,7 +4,8 @@ use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::locale::GateOneLocale;
 use super::pack_catalog;
 use super::presentation::{
-    contract_check_description, declaration_lines, model_profile_guidance, work_type,
+    contract_check_description, declaration_lines, model_profile_guidance,
+    request_profile_mismatch_guidance, work_type,
 };
 
 pub fn render_gate_one_compact(
@@ -74,6 +75,9 @@ pub(super) fn compact_card_body(
             compact_openai_compatible_suffix(identity, copy)
         ),
     ];
+    if let Some(guidance) = request_profile_mismatch_guidance(identity, locale) {
+        lines.push(guidance);
+    }
     if let Some(guidance) = model_profile_guidance(identity, locale) {
         lines.push(guidance);
     }

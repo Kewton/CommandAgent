@@ -21,6 +21,7 @@ pub enum RouteRefusalReason {
     None,
     InvalidShape,
     ProviderError,
+    ProviderTimeout,
     ResponseLimit,
     Cancelled,
     Contradiction,
@@ -36,7 +37,7 @@ impl RouteRefusalReason {
             Self::OutsideList => "outside_list",
             Self::None => "none",
             Self::InvalidShape => "invalid_shape",
-            Self::ProviderError => "provider_error",
+            Self::ProviderError | Self::ProviderTimeout => "provider_error",
             Self::ResponseLimit => "response_limit",
             Self::Cancelled => "cancelled",
             Self::Contradiction => "contradiction",
@@ -72,7 +73,7 @@ impl RouteRefusalReason {
             Self::OutsideList | Self::None | Self::InvalidShape => {
                 "rephrase_or_choose_profile_and_intent"
             }
-            Self::ProviderError | Self::ResponseLimit | Self::Cancelled => {
+            Self::ProviderError | Self::ProviderTimeout | Self::ResponseLimit | Self::Cancelled => {
                 "retry_or_choose_profile"
             }
             Self::Contradiction => "correct_conflicting_wording_or_profile",
@@ -93,12 +94,8 @@ pub struct RouteRefusal {
     pub classifier_length_retry: bool,
 }
 
-fn redact(events_path: Option<&Path>, value: &str) -> String {
-    crate::sensitive_data::active_for(events_path)
-        .map_or_else(|| value.to_string(), |context| context.scrub_text(value))
-}
-
-fn reason_text(reason: RouteRefusalReason, locale: GateOneLocale) -> &'static str {
+fn reason_text(refusal: &RouteRefusal, locale: GateOneLocale) -> &'static str {
+    let reason = refusal.reason;
     match (reason, locale) {
         (RouteRefusalReason::Empty, GateOneLocale::En) => "model answer was empty",
         (RouteRefusalReason::Empty, GateOneLocale::Ja) => "モデルの応答が空でした",
@@ -122,6 +119,8 @@ fn reason_text(reason: RouteRefusalReason, locale: GateOneLocale) -> &'static st
         (RouteRefusalReason::InvalidShape, GateOneLocale::Ja) => "モデルの応答の形が不正でした",
         (RouteRefusalReason::ProviderError, GateOneLocale::En) => "classifier provider error",
         (RouteRefusalReason::ProviderError, GateOneLocale::Ja) => "分類器のプロバイダーエラー",
+        (RouteRefusalReason::ProviderTimeout, GateOneLocale::En) => "classifier timed out",
+        (RouteRefusalReason::ProviderTimeout, GateOneLocale::Ja) => "分類器がタイムアウトしました",
         (RouteRefusalReason::ResponseLimit, GateOneLocale::En) => {
             "model answer exceeded the response limit"
         }
@@ -130,8 +129,18 @@ fn reason_text(reason: RouteRefusalReason, locale: GateOneLocale) -> &'static st
         }
         (RouteRefusalReason::Cancelled, GateOneLocale::En) => "classification was cancelled",
         (RouteRefusalReason::Cancelled, GateOneLocale::Ja) => "分類がキャンセルされました",
+        (RouteRefusalReason::Contradiction, GateOneLocale::En)
+            if two_request_profiles_without_explicit(refusal) =>
+        {
+            "the request words point to two profiles; the request wording contradicts itself"
+        }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
             "explicit profile or intent contradicts the request or workspace"
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::Ja)
+            if two_request_profiles_without_explicit(refusal) =>
+        {
+            "依頼の語が2つの profile を示しており、依頼の表現が矛盾しています"
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::Ja) => {
             "明示した profile / intent が依頼または作業フォルダと矛盾しています"
@@ -190,6 +199,11 @@ fn refusal_profile_evidence(refusal: &RouteRefusal) -> RefusalProfiles {
         }
     }
     profiles
+}
+
+fn two_request_profiles_without_explicit(refusal: &RouteRefusal) -> bool {
+    let profiles = refusal_profile_evidence(refusal);
+    profiles.explicit.is_none() && profiles.request.len() > 1
 }
 
 fn supported_candidate_profiles(refusal: &RouteRefusal) -> Vec<String> {
@@ -285,6 +299,85 @@ fn start_another_work_folder(
     }
 }
 
+fn supported_restart_pairs(refusal: &RouteRefusal) -> Vec<(String, IntentId)> {
+    let profiles = refusal_profile_evidence(refusal);
+    let allowed: Option<std::collections::BTreeSet<String>> = if let Some(explicit) =
+        &profiles.explicit
+    {
+        let workspace_ok = profiles.workspace.is_empty()
+            || profiles.workspace.iter().all(|profile| profile == explicit);
+        let request_ok = profiles.request.is_empty() || profiles.request.contains(explicit);
+        (workspace_ok && request_ok).then(|| std::collections::BTreeSet::from([explicit.clone()]))
+    } else if !profiles.workspace.is_empty() {
+        if profiles.workspace.len() == 1 {
+            Some(profiles.workspace.clone())
+        } else {
+            None
+        }
+    } else if !profiles.request.is_empty() {
+        Some(profiles.request.clone())
+    } else {
+        None
+    };
+    let mut pairs = Vec::new();
+    for &(profile, intent) in super::unmeasured_route::UNMEASURED_PAIRS {
+        if allowed
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(profile))
+        {
+            continue;
+        }
+        let pair = (profile.to_string(), intent);
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
+
+fn restart_pair_label(pair: &(String, IntentId)) -> String {
+    format!("`--profile {} --intent {}`", pair.0, pair.1.as_str())
+}
+
+fn join_restart_pairs_en(pairs: &[(String, IntentId)]) -> String {
+    let labels = pairs.iter().map(restart_pair_label).collect::<Vec<_>>();
+    match labels.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+fn join_restart_pairs_ja(pairs: &[(String, IntentId)]) -> String {
+    pairs
+        .iter()
+        .map(restart_pair_label)
+        .collect::<Vec<_>>()
+        .join("、または ")
+}
+
+fn rephrase_or_restart_en(pairs: &[(String, IntentId)]) -> String {
+    if pairs.is_empty() {
+        "Rephrase the request, then resend.".to_string()
+    } else {
+        format!(
+            "Rephrase the request, or restart with {} and resend.",
+            join_restart_pairs_en(pairs)
+        )
+    }
+}
+
+fn rephrase_or_restart_ja(pairs: &[(String, IntentId)]) -> String {
+    if pairs.is_empty() {
+        "依頼を言い直して再送してください。".to_string()
+    } else {
+        format!(
+            "依頼を言い直すか、起動時に {} を指定して再送してください。",
+            join_restart_pairs_ja(pairs)
+        )
+    }
+}
+
 fn next_step_text(
     reason: RouteRefusalReason,
     locale: GateOneLocale,
@@ -292,27 +385,64 @@ fn next_step_text(
     profile_examples: &[String],
     workspace_match: Option<&str>,
     start_another_folder: bool,
+    restart_pairs: &[(String, IntentId)],
 ) -> String {
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
             if disable_thinking_available =>
         {
-            "If the answer is again empty, set classifier_disable_thinking = true in the selected preset, or choose a non-thinking model for the route/classifier role; otherwise rephrase the request or choose a profile and intent from the choices, then resend."
-                .to_string()
+            let next = if restart_pairs.is_empty() {
+                "rephrase the request, then resend.".to_string()
+            } else {
+                format!(
+                    "rephrase the request, or restart with {} and resend.",
+                    join_restart_pairs_en(restart_pairs)
+                )
+            };
+            format!(
+                "If the answer is again empty, set classifier_disable_thinking = true in the selected preset, or choose a non-thinking model for the route/classifier role; otherwise {next}"
+            )
         }
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En) => {
-            "If the answer is again empty, choose a non-thinking model for the route/classifier role; otherwise rephrase the request or choose a profile and intent from the choices, then resend."
-                .to_string()
+            let next = if restart_pairs.is_empty() {
+                "rephrase the request, then resend.".to_string()
+            } else {
+                format!(
+                    "rephrase the request, or restart with {} and resend.",
+                    join_restart_pairs_en(restart_pairs)
+                )
+            };
+            format!(
+                "If the answer is again empty, choose a non-thinking model for the route/classifier role; otherwise {next}"
+            )
         }
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::Ja)
             if disable_thinking_available =>
         {
-            "再び空になる場合は、選択した preset に classifier_disable_thinking = true を設定するか、ルート分類器の役割に思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
-                .to_string()
+            let next = if restart_pairs.is_empty() {
+                "依頼を言い直して再送してください。".to_string()
+            } else {
+                format!(
+                    "依頼を言い直すか、起動時に {} を指定して再送してください。",
+                    join_restart_pairs_ja(restart_pairs)
+                )
+            };
+            format!(
+                "再び空になる場合は、選択した preset に classifier_disable_thinking = true を設定するか、ルート分類器の役割に思考しないモデルを選んでください。{next}"
+            )
         }
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::Ja) => {
-            "再び空になる場合は、ルート分類器の役割に思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
-                .to_string()
+            let next = if restart_pairs.is_empty() {
+                "依頼を言い直して再送してください。".to_string()
+            } else {
+                format!(
+                    "依頼を言い直すか、起動時に {} を指定して再送してください。",
+                    join_restart_pairs_ja(restart_pairs)
+                )
+            };
+            format!(
+                "再び空になる場合は、ルート分類器の役割に思考しないモデルを選んでください。{next}"
+            )
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En)
             if workspace_match.is_some() && !profile_examples.is_empty() =>
@@ -375,23 +505,25 @@ fn next_step_text(
             "矛盾する語を除くか、依頼・作業フォルダに合う --profile/--intent に直して再送してください。".to_string()
         }
         (RouteRefusalReason::UnsupportedPair, GateOneLocale::En) => {
-            "Choose a supported profile × intent pair, then resend.".to_string()
+            format!(
+                "This profile and intent pair has no route. {}",
+                rephrase_or_restart_en(restart_pairs)
+            )
         }
         (RouteRefusalReason::UnsupportedPair, GateOneLocale::Ja) => {
-            "対応する profile × intent の組を選んで再送してください。".to_string()
+            format!(
+                "この profile × intent にはルートがありません。{}",
+                rephrase_or_restart_ja(restart_pairs)
+            )
         }
         (RouteRefusalReason::Unsettled, GateOneLocale::En) => {
-            "Choose a profile and intent from the choices, or rephrase the request, then resend.".to_string()
+            rephrase_or_restart_en(restart_pairs)
         }
         (RouteRefusalReason::Unsettled, GateOneLocale::Ja) => {
-            "選択肢から profile と intent を選ぶか、依頼を言い直して再送してください。".to_string()
+            rephrase_or_restart_ja(restart_pairs)
         }
-        (_, GateOneLocale::En) => {
-            "Rephrase the request or choose one of the choices, then resend.".to_string()
-        }
-        (_, GateOneLocale::Ja) => {
-            "依頼を言い直すか、選択肢から選んで再送してください。".to_string()
-        }
+        (_, GateOneLocale::En) => rephrase_or_restart_en(restart_pairs),
+        (_, GateOneLocale::Ja) => rephrase_or_restart_ja(restart_pairs),
     }
 }
 
@@ -417,7 +549,7 @@ pub fn render_route_refusal(
 pub fn render_route_refusal_with_thinking_advice(
     refusal: &RouteRefusal,
     locale: GateOneLocale,
-    events_path: Option<&Path>,
+    _events_path: Option<&Path>,
     disable_thinking_available: bool,
 ) -> String {
     let mut lines = vec![match locale {
@@ -430,10 +562,7 @@ pub fn render_route_refusal_with_thinking_advice(
         GateOneLocale::En => "Reason: ",
         GateOneLocale::Ja => "理由: ",
     };
-    lines.push(format!(
-        "{reason_label}{}",
-        reason_text(refusal.reason, locale)
-    ));
+    lines.push(format!("{reason_label}{}", reason_text(refusal, locale)));
     if refusal.classifier_length_retry {
         lines.push(retry_notice(locale).to_string());
     }
@@ -477,6 +606,7 @@ pub fn render_route_refusal_with_thinking_advice(
     let workspace_match = workspace_matching_profile(refusal, &profiles);
     let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
     let start_another_folder = start_another_work_folder(refusal, &profiles, &supported);
+    let restart_pairs = supported_restart_pairs(refusal);
     lines.push(format!(
         "{next_label}{}",
         next_step_text(
@@ -485,10 +615,11 @@ pub fn render_route_refusal_with_thinking_advice(
             disable_thinking_available,
             &examples,
             workspace_match.as_deref(),
-            start_another_folder
+            start_another_folder,
+            &restart_pairs
         )
     ));
-    redact(events_path, &lines.join("\n"))
+    lines.join("\n")
 }
 
 pub fn emit_route_refused(events_path: Option<&Path>, refusal: &RouteRefusal) {
@@ -497,16 +628,12 @@ pub fn emit_route_refused(events_path: Option<&Path>, refusal: &RouteRefusal) {
         .iter()
         .map(|word| {
             serde_json::json!({
-                "word": redact(events_path, &word.word),
-                "as": redact(events_path, &word.as_binding),
+                "word": word.word,
+                "as": word.as_binding,
             })
         })
         .collect::<Vec<_>>();
-    let choices = refusal
-        .choices
-        .iter()
-        .map(|choice| redact(events_path, choice))
-        .collect::<Vec<_>>();
+    let choices = refusal.choices.clone();
     let mut event = serde_json::json!({
         "event": "route_refused",
         "reason": refusal.reason.as_str(),
@@ -515,13 +642,13 @@ pub fn emit_route_refused(events_path: Option<&Path>, refusal: &RouteRefusal) {
         "next_step": refusal.reason.next_step_code(),
     });
     if let Some(profile) = &refusal.profile {
-        event["profile"] = serde_json::json!(redact(events_path, profile));
+        event["profile"] = serde_json::json!(profile);
     }
     if let Some(intent) = &refusal.intent {
-        event["intent"] = serde_json::json!(redact(events_path, intent));
+        event["intent"] = serde_json::json!(intent);
     }
     if let Some(family) = &refusal.task_family {
-        event["task_family"] = serde_json::json!(redact(events_path, family));
+        event["task_family"] = serde_json::json!(family);
     }
     if refusal.classifier_length_retry {
         event["classifier_length_retry"] = serde_json::json!(true);
@@ -639,6 +766,64 @@ mod tests {
         let event: serde_json::Value =
             serde_json::from_str(std::fs::read_to_string(&events).unwrap().trim()).unwrap();
         assert_eq!(event["classifier_length_retry"], true);
+    }
+
+    #[test]
+    fn provider_timeout_screen_is_localized_and_keeps_provider_error_event_code() {
+        let body = refusal(RouteRefusalReason::ProviderTimeout);
+        let en = render_route_refusal(&body, GateOneLocale::En, None);
+        assert!(en.contains("classifier timed out"), "{en}");
+        assert!(!en.contains("classifier provider error"), "{en}");
+        let ja = render_route_refusal(&body, GateOneLocale::Ja, None);
+        assert!(ja.contains("タイムアウト"), "{ja}");
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        emit_route_refused(Some(&events), &body);
+        let event: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&events).unwrap().trim()).unwrap();
+        assert_eq!(event["reason"], "provider_error");
+        assert_eq!(event["next_step"], "retry_or_choose_profile");
+    }
+
+    #[test]
+    fn two_profile_request_screen_states_the_fact_and_keeps_contradiction_event_code() {
+        let body = RouteRefusal {
+            reason: RouteRefusalReason::Contradiction,
+            words_read: vec![
+                RouteWord {
+                    word: "nextjs".to_string(),
+                    as_binding: "profile:nextjs".to_string(),
+                },
+                RouteWord {
+                    word: "cli".to_string(),
+                    as_binding: "profile:python-cli".to_string(),
+                },
+            ],
+            choices: vec!["nextjs × create × Quiz".to_string()],
+            profile: None,
+            intent: Some("create".to_string()),
+            task_family: Some("unknown".to_string()),
+            classifier_length_retry: false,
+        };
+        let en = render_route_refusal(&body, GateOneLocale::En, None);
+        assert!(
+            en.contains("the request words point to two profiles"),
+            "{en}"
+        );
+        assert!(
+            !en.contains("explicit profile or intent contradicts"),
+            "{en}"
+        );
+        assert!(en.contains("contradicts"), "{en}");
+        let ja = render_route_refusal(&body, GateOneLocale::Ja, None);
+        assert!(ja.contains("依頼の語が2つの profile を示して"), "{ja}");
+        assert!(!ja.contains("明示した profile"), "{ja}");
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        emit_route_refused(Some(&events), &body);
+        let event: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&events).unwrap().trim()).unwrap();
+        assert_eq!(event["reason"], "contradiction");
     }
 
     #[test]

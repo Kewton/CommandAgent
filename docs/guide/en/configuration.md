@@ -251,7 +251,10 @@ it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
 non-retryable provider error, and CommandAgent does not resend without the field.
 When a classifier reply is empty and cut off by the output limit, the route
 classifier asks once more with a larger limit (up to 20 s); that retry can add
-one request's cost on any provider. For thinking-type route models, set
+one request's cost on any provider. Re-asking stays available while each re-ask
+returns a usable non-empty answer; an empty re-ask stops re-asking for the rest
+of the REPL session, and a timeout during a re-ask stops it only after the
+second timeout in the session. For thinking-type route models, set
 `classifier_disable_thinking = true` in the selected preset only when the
 route/classifier role uses the generic `openai-compatible` provider on Chat
 Completions; otherwise choose a non-thinking model for the route/classifier role.

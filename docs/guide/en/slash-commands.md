@@ -61,6 +61,15 @@ continuation or recovery as `--run-ultra-plan`; it does not open a user-chosen Y
 the preflight runs only for the first run (`--ultra-plan-run`), not continuation or recovery
 (`--run-ultra-plan`). Planning command failures are reported without leaving the REPL.
 
+When the route classifier reply is empty and was cut off by the output limit, the
+REPL asks once more with a larger limit (up to 20 s). Re-asking stays available
+while each re-ask returns a usable non-empty answer; once a re-ask returns an
+empty answer (including one still cut off by the length limit), later requests
+stop re-asking for the rest of that REPL session instead of repeating useless
+waits. A timeout during a re-ask is tolerated once: only the second timeout in
+the session stops later re-asks. An empty first reply that was not cut off by
+the output limit is not re-asked.
+
 `/plan` follows the terminal glyph rules of the other TUI displays. The locale
 comes from `LC_ALL`, then `LANG`. In a UTF-8 locale the plan card and current
 activity show `✓`, `▶`, `○`, `→`, and `·`. In an ASCII locale such as

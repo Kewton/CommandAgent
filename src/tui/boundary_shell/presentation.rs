@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use anyhow::{Context, bail};
 
 use crate::planner::pack::catalog::PackLocator;
@@ -176,8 +178,15 @@ fn render_gate_one_for_surface(
         copy.section_required_checks.to_string(),
         String::new(),
     ];
+    let mut guidance_lines = Vec::new();
+    if let Some(guidance) = request_profile_mismatch_guidance(identity, locale) {
+        guidance_lines.push(guidance);
+    }
     if let Some(guidance) = model_profile_guidance(identity, locale) {
-        lines.insert(6, guidance);
+        guidance_lines.push(guidance);
+    }
+    for (offset, guidance) in guidance_lines.into_iter().enumerate() {
+        lines.insert(6 + offset, guidance);
     }
     if let Some(manifest) = identity.draft_manifest.as_ref() {
         let mut profile_lines = vec![
@@ -383,6 +392,37 @@ pub(super) fn work_type(identity: &ConfirmationIdentity, locale: GateOneLocale) 
     )
 }
 
+pub(super) fn request_profile_mismatch_guidance(
+    identity: &ConfirmationIdentity,
+    locale: GateOneLocale,
+) -> Option<String> {
+    let mut request_profiles = BTreeSet::new();
+    for basis in &identity.route_bases {
+        let Some((rule, observation)) = basis.split_once('=') else {
+            continue;
+        };
+        if rule.starts_with("request.profile.") {
+            request_profiles.insert(super::route::canonical_profile_name(observation));
+        }
+    }
+    if request_profiles.is_empty() {
+        return None;
+    }
+    let chosen = super::route::canonical_profile_name(&identity.profile);
+    if request_profiles.contains(&chosen) {
+        return None;
+    }
+    let request_profiles = request_profiles.into_iter().collect::<Vec<_>>().join(", ");
+    Some(match locale {
+        GateOneLocale::En => format!(
+            "- Note: The request words point to {request_profiles}; the chosen profile is {chosen}."
+        ),
+        GateOneLocale::Ja => format!(
+            "- 注: 依頼の語は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
+        ),
+    })
+}
+
 pub(super) fn model_profile_guidance(
     identity: &ConfirmationIdentity,
     locale: GateOneLocale,
@@ -393,10 +433,10 @@ pub(super) fn model_profile_guidance(
         .find_map(|basis| basis.strip_prefix("model.profile="))?;
     Some(match locale {
         GateOneLocale::En => format!(
-            "- Note: the profile was chosen by the model; use --profile {profile} or rephrase the request if this is wrong."
+            "- Note: the profile was chosen by the model; use --profile {profile} or rephrase the request if this is wrong. You can change it with /profile {profile} or --profile {profile}."
         ),
         GateOneLocale::Ja => format!(
-            "- 注: プロファイルはモデルが選びました。違う場合は --profile {profile} を指定するか、依頼を言い直してください。"
+            "- 注: プロファイルはモデルが選びました。違う場合は --profile {profile} を指定するか、依頼を言い直してください。/profile {profile} または --profile {profile} で変更できます。"
         ),
     })
 }
@@ -1586,6 +1626,46 @@ inject:
             assert!(
                 compact.lines().count() <= 15,
                 "{locale:?}: {} lines:\\n{compact}",
+                compact.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn request_profile_mismatch_line_appears_in_full_compact_and_gui_cards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut identity = identity(PackSelection::None);
+        identity.profile = "nextjs".to_string();
+        identity.route_bases = vec![
+            "request.profile.cli=python-cli".to_string(),
+            "explicit.profile=nextjs".to_string(),
+        ];
+        let en_line =
+            "- Note: The request words point to python-cli; the chosen profile is nextjs.";
+        let ja_line =
+            "- 注: 依頼の語は python-cli を示していますが、選ばれたプロファイルは nextjs です。";
+        let en = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+        assert!(en.contains(en_line), "{en}");
+        let ja = render_gate_one_with_locale(&identity, &locator, GateOneLocale::Ja).unwrap();
+        assert!(ja.contains(ja_line), "{ja}");
+        let gui = render_gate_one_for_gui(&identity, &locator).unwrap();
+        assert!(gui.contains(ja_line), "{gui}");
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let compact =
+                crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                    &identity, &locator, None, locale,
+                )
+                .unwrap();
+            let expected = if locale == GateOneLocale::En {
+                en_line
+            } else {
+                ja_line
+            };
+            assert!(compact.contains(expected), "{locale:?}: {compact}");
+            assert!(
+                compact.lines().count() <= 15,
+                "{locale:?}: {} lines:\n{compact}",
                 compact.lines().count()
             );
         }
