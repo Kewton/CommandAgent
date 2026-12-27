@@ -345,6 +345,13 @@ fn decode_diagnostics(value: &Value) -> Diagnostics {
 /// Success needs a literal `ok: true` and every taxonomy check satisfied.
 fn decide(value: &Value, flow: &Flow, diagnostics: &Diagnostics, output_excerpt: &str) -> Verdict {
     let raw_ok = bool_field(value, "ok");
+    if raw_ok && super::screen_only::active() && bool_field(value, "screen_rendered") {
+        return Verdict {
+            ok: true,
+            failure_kind: String::new(),
+            remediation: String::new(),
+        };
+    }
     let raw_failure_kind = value
         .get("failure_kind")
         .or_else(|| value.get("browser_failure_kind"))

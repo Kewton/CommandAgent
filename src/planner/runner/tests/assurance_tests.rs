@@ -1077,9 +1077,21 @@ if __name__ == "__main__":
             true,
         );
 
-        assert_eq!(gate.status, "pass");
-        assert_eq!(gate.browser_readiness_status, "not_applicable");
-        assert_eq!(gate.interaction_evidence_status, "not_applicable");
+        assert_eq!(gate.status, "partial", "{gate:?}");
+        assert!(
+            gate.reasons
+                .iter()
+                .any(|reason| reason == "required_check_not_run:browser_route"),
+            "{gate:?}"
+        );
+        assert!(
+            gate.reasons
+                .iter()
+                .any(|reason| reason == "required_check_not_run:interaction_state"),
+            "{gate:?}"
+        );
+        assert_ne!(gate.browser_readiness_status, "not_applicable");
+        assert_ne!(gate.interaction_evidence_status, "not_applicable");
     }
 
     #[test]
@@ -1106,6 +1118,8 @@ if __name__ == "__main__":
                 .any(|reason| ViolationId::is_testimony_binding(reason)),
             "{gate:?}"
         );
+        assert_eq!(gate.browser_readiness_status, "passed", "{gate:?}");
+        assert_eq!(gate.interaction_evidence_status, "passed", "{gate:?}");
         assert!(dir.path().join(testimony::EVIDENCE_RELATIVE_PATH).is_file());
     }
 
@@ -1340,5 +1354,62 @@ if __name__ == "__main__":
         assert!(
             event_text.contains("\"interaction_evidence_status\":\"failed:canvas_unavailable\"")
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nextjs_claims_absent_with_passing_browser_evidence_stays_full() {
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+        let port = free_local_port();
+        let events = dir.path().join(".anvil/runs/claims-absent/events.jsonl");
+        write_probe_nextjs_workspace(dir.path(), port, &contract_interactive_game_page_source());
+        let run_dir = events.parent().unwrap();
+        std::fs::create_dir_all(run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("browser-readiness.json"),
+            r#"{"ok":true,"status":"passed","http_status":200,"route_rendered":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            run_dir.join("browser-interaction.json"),
+            contract_interaction_pass_json(),
+        )
+        .unwrap();
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.profile = "nextjs".to_string();
+        cfg.eval_events_path = Some(events.clone());
+        let plan = UltraPlan {
+            goal: explicit_port_goal("Create an interactive browser game with restart flow", port),
+            profile: "nextjs".to_string(),
+            style: "default".to_string(),
+            intent: "create".to_string(),
+            phases: vec![UltraPhase {
+                id: "final".to_string(),
+                prompt: "Final acceptance".to_string(),
+            }],
+        };
+
+        let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
+
+        assert!(report.is_pass(), "{report:?}");
+        let event = latest_event(&events, "ultra_final_acceptance");
+        assert_eq!(
+            event.get("final_acceptance_status").and_then(Value::as_str),
+            Some("full_success"),
+            "{event}"
+        );
+        assert_eq!(
+            event.get("assurance_level").and_then(Value::as_str),
+            Some("full"),
+            "{event}"
+        );
+        assert_eq!(
+            event.get("release_gate_status").and_then(Value::as_str),
+            Some("pass"),
+            "{event}"
+        );
+        let testimony = std::fs::read_to_string(dir.path().join(testimony::EVIDENCE_RELATIVE_PATH))
+            .expect("T1 testimony evidence");
+        assert!(testimony.contains("\"claims_absent\": true"), "{testimony}");
     }
 }

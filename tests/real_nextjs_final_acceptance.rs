@@ -189,7 +189,7 @@ fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
     cfg.eval_events_path = Some(events_path.clone());
 
     let package = package_json();
-    let goal = "Create a static Next.js page";
+    let goal = "Create a Next.js static page";
     let mut planner = ScriptedClient::new(
         "planner",
         vec![

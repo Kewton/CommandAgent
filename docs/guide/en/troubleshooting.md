@@ -136,6 +136,33 @@ finish, then retry. The managed files remain under
 `.anvil/tools/interaction-probe`. An explicit module search directory can be
 set with `COMMANDAGENT_PLAYWRIGHT_DIR` or legacy `ANVIL_PLAYWRIGHT_DIR`.
 
+## Next.js required browser checks stay partial
+
+A Next.js create requires the checks on its Gate 1 card by default, including
+`browser_route`, `interaction_state`, and `T1_testimony`. A required check that
+did not run cannot produce `full`: the run reports `partial` and names
+`required_check_not_run:browser_route` or
+`required_check_not_run:interaction_state` (and
+`required_check_not_run:T1_testimony` when the T1 check did not run). Follow
+the card and the `/setup-interaction-probe` line when Playwright is missing.
+
+Only an exact final closed static shape request drops `interaction_state` from
+the card and verdict. The card shows the English/Japanese drop reason and its
+`full` meaning says interaction is not required. The opened screen is checked
+with the shared interactive-element selector; any interactive element found
+keeps the run `partial` naming `required_check_not_run:interaction_state`.
+Links alone do not count, and an element that only has a click handler with no
+semantic role or listed attribute cannot be detected. Screen-only evidence is
+stored in the separate `browser-screen.json` file and is never read as
+interaction evidence. A static shape whose screen evidence is missing is
+`partial` naming `required_check_not_run:browser_route`.
+
+Recovery uses the recorded original intent (`create` or `fix`) when available;
+if the record is missing or invalid it uses `create` and records
+`recovery_original_intent_unavailable:missing` or
+`recovery_original_intent_unavailable:invalid_record` in the release-gate
+reasons. Overlay profiles keep their base profile's required checks.
+
 ## Footer rendering problems
 
 If the fixed footer overlaps output, leaves cursor artifacts, or behaves badly

@@ -28,18 +28,42 @@ The manifest is currently admitted and its create plan has four phases:
 project setup, core implementation, contract wiring, and build verification.
 The final phase is verification-only.
 
-## 2. Existing meaning of `full`
+## 2. Meaning of `full` and the shared required-checks decision
 
 `full` means that the production build boundary and route-bound implementation
-are established and, for a browser-interactive contract, a real browser probe
-has rendered the route, performed the required interaction, and recorded an
-observable application-state change, with every bound path, capability,
-evidence item, obligation, external completion contract, and release gate
-passing.
+are established and, for a Next.js create request, the required checks on the
+Gate 1 card and in the verdict are the same set. One shared profile decision,
+`required_checks(intent, request)`, is called by both the Gate 1 card and final
+acceptance; the verdict reads that table from the profile rather than choosing
+from goal words or an independent profile branch.
 
-The browser clauses are activated by the existing goal/capability inference.
-A non-interactive static goal does not currently make browser interaction
-applicable. This conditional is existing behavior, not a proposed relaxation.
+For Next.js create the default required checks are `build`, `browser_route`,
+`interaction_state`, and `T1_testimony`. The real browser route probe and the
+interaction state check are required by default in English and Japanese,
+including wordless requests such as a quiz, calculator, counter, dashboard,
+todo, form, or timer, and requests that do not name an interactive element.
+Plan or phase model text never lowers the required checks.
+
+### Final closed static shapes
+
+`interaction_state` is dropped only when the whole request is exactly one of
+these final accepted shapes (ASCII case-insensitive for English; only one
+optional terminal `.` / `!` for English, `。` / `!` for Japanese; nothing before
+or after, and no extra word, clause, punctuation, or whitespace):
+
+- English: `[Create|Build|Make] [a|an|the] [Next.js|nextjs] static (page|site|website)`
+- Japanese: `[Next.js で|Next.jsで] 静的な(ページ|サイト)を(作って|作成して)(ください)`
+
+This list is final and must not grow later. Any other request keeps both
+`browser_route` and `interaction_state`, including negations, contrasts,
+trailing clauses or text, extra words, requests such as `Create a static about
+page`, `about page` without `static`, and static words used with another
+meaning (`static typing`, `static analysis`, `static assets`). An accepted
+shape with an inferred capability also keeps both checks.
+
+After the route is opened, the screen check counts interactive elements. If any
+exists, the static shape does not drop interaction in the verdict: the gate is
+`partial` and names `required_check_not_run:interaction_state`.
 
 ## 3. Existing checks and required evidence
 
@@ -89,6 +113,34 @@ For an applicable interactive contract, the release gate consumes actual
 their supported historical filenames). Readiness passes only when the route
 was rendered, rather than from HTTP success alone.
 
+For a Next.js create whose required checks omit `interaction_state` (an
+accepted final closed static shape on a screen with no interactive element),
+the gate runs a screen-only Playwright probe. It opens the route without
+requiring an interactive surface or state change, and writes a separate
+internal evidence file `browser-screen.json` with fields `ok`, `status`,
+`screen_rendered`, `interactive_elements`, `steps`, `failure_kind`, and
+`remediation`. It never writes or mirrors `browser-interaction.json` or the
+interaction evidence filenames. Interaction evidence readers continue to read
+only the interaction filenames and always classify or read screen-only evidence
+as `Unavailable`.
+
+The screen check shares one interactive-element selector with the existing
+interaction probe:
+`canvas, button, [role=button], input, select, textarea, [contenteditable],
+[data-anvil-action], [data-anvil-state], summary, [role=checkbox],
+[role=switch], [role=tab]`. Links do not count as interactive elements. A
+`div` (or other element) that only has a click handler and no semantic role or
+listed attribute cannot be detected by this selector; this is a known limit of
+the mechanical screen check.
+
+A plain static screen passes with `browser_route` only and
+`interaction_evidence_status: not_applicable`. If the screen contains any
+interactive element, the gate stays `partial` and adds
+`required_check_not_run:interaction_state`. Missing Playwright or screen
+evidence gives `partial` naming `required_check_not_run:browser_route` and the
+`/setup-interaction-probe` remediation. A failed start, HTTP status 400 or
+higher, or a screen that did not render still fails the gate.
+
 Interaction passes only when the probe performed an input and observed state
 change after a start transition, or observed an input-driven state change on
 a visible surface that has no start control. The evidence records such fields
@@ -131,6 +183,28 @@ missing visible state transition.
 
 ## 4. Existing assurance and honest failure
 
+The Gate 1 card lists the checks returned by the same profile
+`required_checks(intent, request)` decision. For an accepted final closed static
+shape the Next.js create card omits `interaction_state`, its `full` meaning says
+interaction is not required, and it shows the English/Japanese reason that the
+request is one of the final closed static shapes and that an opened screen with
+any interactive element keeps the run partial. Other profiles keep their own
+create and intent check lists; overlay profiles delegate `required_checks` to
+their base runtime, so a Next.js overlay keeps the same browser route gate.
+
+Required checks feed the shared `unmet(required, observations)` decision, which
+returns `required_check_not_run:<card id>` for every required id without an
+applicable performed observation. For Next.js create the wired observations are
+`build`, `browser_route`, `interaction_state`, and `T1_testimony`; T1
+`claims_absent` counts as a performed check, so a run with no claims can still
+be `full`. A required check that could not run cannot earn `full`: the result is
+`partial`, names the missing check, and includes the existing setup remediation
+when the interaction probe could not run. Recovery intent (`recover`) uses the
+recorded original intent when it is `create` or `fix`; a missing or invalid
+record falls back to `create` with a fixed recorded reason code in the existing
+release-gate reasons. No new event names or event JSON keys are added;
+`browser-screen.json` is a new internal evidence artifact.
+
 The runtime begins from the admitted Next.js profile's `full` base, but does
 not award it directly. Final assurance is earned only after:
 
@@ -138,15 +212,15 @@ not award it directly. Final assurance is earned only after:
 2. profile invariant and final verification pass;
 3. the generated or supplied completion contract is bound and passes;
 4. runtime capability, evidence, and implementation obligations pass; and
-5. every applicable browser readiness and interaction gate is connected and
-   passes.
+5. every required browser readiness, interaction, and T1 check has an
+   applicable performed observation and passes.
 
-Disconnected, skipped, or `not_applicable` browser gates on an interactive
-contract cannot produce `full`; the `acceptance_gates_disconnected` guard
-makes that mismatch loud. Failed build, route, runtime, browser, interaction,
-or profile-behavior evidence fails final acceptance. Unavailable or
-unexercised evidence remains partial/static according to the existing release
-projection and cannot be promoted by prose or by scaffold presence.
+Disconnected, skipped, or `not_applicable` browser gates on a required contract
+cannot produce `full`; the `acceptance_gates_disconnected` guard makes that
+mismatch loud. Failed build, route, runtime, browser, interaction, or
+profile-behavior evidence fails final acceptance. Unavailable or unexercised
+evidence remains partial/static according to the existing release projection
+and cannot be promoted by prose or by scaffold presence.
 
 ## 5. Existing machine assistance and permanent exclusions
 

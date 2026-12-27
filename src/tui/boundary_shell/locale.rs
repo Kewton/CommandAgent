@@ -57,6 +57,7 @@ pub enum FullMeaningKey {
     DataCreate,
     IngestCreate,
     NextjsCreate,
+    NextjsStaticPage,
     Fix,
     Investigate,
 }
@@ -754,8 +755,12 @@ impl GateOneLocale {
                 "All five checks above pass, including values tied to the input source and a complete candidate accounting",
             ),
             FullMeaningKey::NextjsCreate => (
-                "ビルド、実ブラウザ表示、操作、状態変化、記述の各チェックがすべて合格すること",
-                "Build, real-browser display, interaction, state change, and description checks all pass",
+                "ビルド、実ブラウザ表示、操作状態変化、記述の各チェックがすべて合格すること",
+                "Build, real-browser route display, interaction state change, and description checks all pass",
+            ),
+            FullMeaningKey::NextjsStaticPage => (
+                "ビルド、実ブラウザ表示、記述の各チェックがすべて合格すること（この静的な依頼では操作状態チェックは不要。開いた画面に操作要素があれば不合格）",
+                "Build, real-browser display, and description checks all pass; interaction state is not required for this static request (an opened screen with interactive elements stays partial)",
             ),
             FullMeaningKey::Fix => (
                 "修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと",
@@ -794,6 +799,17 @@ impl GateOneLocale {
         match self {
             Self::En => "the declared command passed on the final tree",
             Self::Ja => "宣言したコマンドが最終ツリーで合格していること",
+        }
+    }
+
+    pub fn static_interaction_omitted_line(self) -> &'static str {
+        match self {
+            Self::En => {
+                "interaction_state omitted: the request is exactly one of the final closed static shapes; an opened screen with any interactive element keeps it required (partial)"
+            }
+            Self::Ja => {
+                "interaction_state を省略: 依頼が最終的な閉じた静的形のいずれかと完全一致しています。開いた画面に操作要素があれば interaction_state は必須のまま（partial）です"
+            }
         }
     }
 

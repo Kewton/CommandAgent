@@ -206,6 +206,17 @@ fn render_gate_one_for_surface(
             contract_check_description(&identity.profile, check, &identity.contract_ref, locale)
         )
     }));
+    if identity
+        .contract_checks
+        .iter()
+        .any(|check| check == "browser_route")
+        && !identity
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    {
+        lines.push(format!("- {}", locale.static_interaction_omitted_line()));
+    }
     if surface != GateOneSurface::Gui {
         lines.extend(declaration_lines(identity, locale));
     }
@@ -433,7 +444,17 @@ fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str 
         ("python-cli", "create") => locale.full_meaning_text(FullMeaningKey::PythonCliCreate),
         ("data", "create") => locale.full_meaning_text(FullMeaningKey::DataCreate),
         ("ingest", "create") => locale.full_meaning_text(FullMeaningKey::IngestCreate),
-        ("nextjs", "create") => locale.full_meaning_text(FullMeaningKey::NextjsCreate),
+        ("nextjs", "create") => {
+            if identity
+                .contract_checks
+                .iter()
+                .any(|check| check == "interaction_state")
+            {
+                locale.full_meaning_text(FullMeaningKey::NextjsCreate)
+            } else {
+                locale.full_meaning_text(FullMeaningKey::NextjsStaticPage)
+            }
+        }
         ("generic", _) => locale.generic_full_meaning(),
         (_, "fix") => locale.full_meaning_text(FullMeaningKey::Fix),
         (_, "investigate") => locale.full_meaning_text(FullMeaningKey::Investigate),

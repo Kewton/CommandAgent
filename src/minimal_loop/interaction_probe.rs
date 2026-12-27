@@ -19,6 +19,7 @@ mod persistence_attribution_tests;
 mod persistence_commit_tests;
 #[cfg(test)]
 mod recovery_attribution_tests;
+pub(crate) mod screen_only;
 #[cfg(test)]
 mod start_attribution_tests;
 
@@ -666,13 +667,15 @@ pub fn probe_browser_interaction_against_running_server_with_options(
         };
         return InteractionProbeOutcome::Unavailable(reason);
     };
+    let screen_only = screen_only::active();
+    let effective_evidence_path = screen_only::effective_evidence_path(screen_only, evidence_path);
     #[cfg(test)]
     if let Some(value) = load_test_result_override(root) {
         let observation = observation_from_value(
-            evidence_path,
+            &effective_evidence_path,
             &run_dir.join(PROBE_SCRIPT_NAME),
             &format!("http://127.0.0.1:{port}/"),
-            value,
+            value.clone(),
             Instant::now(),
             String::new(),
             String::new(),
@@ -682,11 +685,7 @@ pub fn probe_browser_interaction_against_running_server_with_options(
             true,
             Some(resolution.clone()),
         );
-        write_interaction_value(
-            root,
-            evidence_path,
-            &interaction_observation_json(&observation),
-        );
+        screen_only::write_probe_result(root, screen_only, evidence_path, &value, &observation);
         return InteractionProbeOutcome::Observation(Box::new(observation));
     }
 
@@ -742,15 +741,13 @@ pub fn probe_browser_interaction_against_running_server_with_options(
 
     let url = format!("http://127.0.0.1:{port}/");
     let node_program = node_program_for_root(root);
+    let probe_options = screen_only::probe_options(screen_only, options);
     let mut command = verifier_env::normalized_command_at_root(&node_program, root);
     command
         .arg(&script_path)
         .arg(&url)
-        .arg(evidence_path)
-        .arg(
-            serde_json::to_string(&options)
-                .unwrap_or_else(|_| "{\"persistence_required\":false}".to_string()),
-        )
+        .arg(&effective_evidence_path)
+        .arg(probe_options.to_string())
         .current_dir(root)
         .envs(node_path_env(
             resolution.node_path.as_deref().map(Path::new),
@@ -788,19 +785,20 @@ pub fn probe_browser_interaction_against_running_server_with_options(
                 let reaped = child.wait().is_ok();
                 let logs = interaction_stdio_logs(run_dir);
                 if status.success() {
-                    let value = read_interaction_value(evidence_path).unwrap_or_else(|| {
-                        interaction_failure_json(
-                            &url,
-                            "probe_evidence_missing",
-                            &logs.output_excerpt,
-                            started.elapsed().as_millis(),
-                        )
-                    });
+                    let value =
+                        read_interaction_value(&effective_evidence_path).unwrap_or_else(|| {
+                            interaction_failure_json(
+                                &url,
+                                "probe_evidence_missing",
+                                &logs.output_excerpt,
+                                started.elapsed().as_millis(),
+                            )
+                        });
                     let observation = observation_from_value(
-                        evidence_path,
+                        &effective_evidence_path,
                         &script_path,
                         &url,
-                        value,
+                        value.clone(),
                         started,
                         logs.output_excerpt,
                         logs.stdout_excerpt,
@@ -810,17 +808,23 @@ pub fn probe_browser_interaction_against_running_server_with_options(
                         reaped,
                         Some(resolution.clone()),
                     );
-                    mirror_interaction_observation(root, evidence_path, &observation);
+                    screen_only::after_probe_result(
+                        root,
+                        screen_only,
+                        evidence_path,
+                        &value,
+                        &observation,
+                    );
                     return InteractionProbeOutcome::Observation(Box::new(observation));
                 }
-                if let Some(value) = read_interaction_value(evidence_path) {
+                if let Some(value) = read_interaction_value(&effective_evidence_path) {
                     let value = merge_script_stdout_failure_value(value, &logs);
                     let value = fail_ok_evidence_after_nonzero_exit(value, status.code());
                     let observation = observation_from_value(
-                        evidence_path,
+                        &effective_evidence_path,
                         &script_path,
                         &url,
-                        value,
+                        value.clone(),
                         started,
                         logs.output_excerpt,
                         logs.stdout_excerpt,
@@ -830,7 +834,13 @@ pub fn probe_browser_interaction_against_running_server_with_options(
                         reaped,
                         Some(resolution.clone()),
                     );
-                    mirror_interaction_observation(root, evidence_path, &observation);
+                    screen_only::after_probe_result(
+                        root,
+                        screen_only,
+                        evidence_path,
+                        &value,
+                        &observation,
+                    );
                     return InteractionProbeOutcome::Observation(Box::new(observation));
                 }
                 let observation = failure_observation(
@@ -1841,6 +1851,10 @@ fn mirror_interaction_observation(
 }
 
 pub fn write_interaction_value(root: &Path, evidence_path: &Path, value: &Value) {
+    if screen_only::active() {
+        screen_only::write_value(root, evidence_path, value);
+        return;
+    }
     let mut value = value.clone();
     if let Some(context) = crate::sensitive_data::active_for(Some(root)) {
         context.scrub_value_lenient(&mut value);

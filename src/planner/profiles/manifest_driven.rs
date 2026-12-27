@@ -30,6 +30,7 @@ use crate::planner::profile_manifest::overlay::LoadedOverlay;
 use crate::planner::profile_manifest::{
     ArtifactCardinality, GuidanceTriggerCondition, ManifestV1, ResolvedCheck,
 };
+use crate::planner::required_checks::{RequiredChecks, default_required_checks};
 use crate::planner::ultra_plan::{UltraPhase, UltraPlan};
 use crate::planner::verify::VerificationReport;
 use crate::verification::report::artifact_diagnostics::ArtifactDiagnostics;
@@ -720,6 +721,13 @@ impl DomainProfile for ManifestDrivenProfile {
 impl ProfileRuntime for ManifestDrivenProfile {
     fn profile_id(&self) -> ProfileId {
         ProfileId::parse(self.id)
+    }
+
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        match self.base_runtime() {
+            Some(base) => base.required_checks(intent, request),
+            None => default_required_checks(self.id, intent, request),
+        }
     }
 
     fn required_capabilities(&self, goal: &str) -> Vec<String> {

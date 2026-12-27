@@ -209,6 +209,31 @@ Goal evidence takes precedence over workspace evidence. An inline
 when the explicit value is `generic`. The `data` profile is not inferred by
 this routine and must be selected explicitly.
 
+## Gate 1 required checks
+
+The Gate 1 card and the run verdict read the same profile-level required-checks
+decision. For a Next.js create, the card lists `build`, `browser_route`,
+`interaction_state`, and `T1_testimony` by default; wordless requests such as a
+quiz, calculator, counter, or dashboard still require the browser route and
+interaction checks. Model-written plan text does not lower these checks.
+
+Only a request whose whole text exactly matches one of the final closed static
+shapes drops `interaction_state`: English
+`[Create|Build|Make] [a|an|the] [Next.js|nextjs] static (page|site|website)`
+and Japanese
+`[Next.js で|Next.jsで] 静的な(ページ|サイト)を(作って|作成して)(ください)`,
+with at most one terminal `.`/`!` or `。`/`!`. Any trailing clause, extra word,
+negation, `about [...] page` request, or inferred capability keeps
+`interaction_state`. That list is final and does not grow.
+
+When a static shape drops interaction, the card shows the English/Japanese
+reason and its `full` meaning says interaction is not required. The screen is
+still opened in a real browser: a plain screen passes with `browser_route`
+only, while any interactive element on the opened screen keeps the run
+`partial` naming `required_check_not_run:interaction_state`. Missing Playwright
+or screen evidence is also `partial` naming `required_check_not_run:browser_route`
+and the `/setup-interaction-probe` remediation.
+
 ## TUI notes
 
 - `/model`, `/provider`, and `/profile` persist only for the current REPL

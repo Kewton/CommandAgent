@@ -23,13 +23,11 @@ pub(crate) fn accepted_static_shape(request: &str) -> bool {
 }
 
 fn accepted_english_static_shape(request: &str) -> bool {
-    let text = request.trim();
-    let text = text
+    let text = request
         .strip_suffix('.')
-        .or_else(|| text.strip_suffix('!'))
-        .unwrap_or(text)
-        .trim();
-    let tokens = text.split_whitespace().collect::<Vec<_>>();
+        .or_else(|| request.strip_suffix('!'))
+        .unwrap_or(request);
+    let tokens = text.split(' ').collect::<Vec<_>>();
     let mut index = 0;
     let Some(verb) = tokens.get(index) else {
         return false;
@@ -41,30 +39,25 @@ fn accepted_english_static_shape(request: &str) -> bool {
         return false;
     }
     index += 1;
-    if tokens.get(index).is_some_and(|token| {
-        matches!(
-            token.to_ascii_lowercase().as_str(),
-            "a" | "an" | "the"
-        )
-    }) {
+    if tokens
+        .get(index)
+        .is_some_and(|token| matches!(token.to_ascii_lowercase().as_str(), "a" | "an" | "the"))
+    {
         index += 1;
     }
-    if tokens.get(index).is_some_and(|token| {
-        matches!(
-            token.to_ascii_lowercase().as_str(),
-            "next.js" | "nextjs"
-        )
-    }) {
+    if tokens
+        .get(index)
+        .is_some_and(|token| matches!(token.to_ascii_lowercase().as_str(), "next.js" | "nextjs"))
+    {
         index += 1;
     }
     let Some(static_token) = tokens.get(index) else {
         return false;
     };
-    if static_token.eq_ignore_ascii_case("static") {
-        index += 1;
-    } else {
+    if !static_token.eq_ignore_ascii_case("static") {
         return false;
     }
+    index += 1;
     let Some(deliverable) = tokens.get(index) else {
         return false;
     };
@@ -78,12 +71,10 @@ fn accepted_english_static_shape(request: &str) -> bool {
 }
 
 fn accepted_japanese_static_shape(request: &str) -> bool {
-    let text = request.trim();
-    let text = text
+    let text = request
         .strip_suffix('。')
-        .or_else(|| text.strip_suffix('!'))
-        .unwrap_or(text)
-        .trim();
+        .or_else(|| request.strip_suffix('!'))
+        .unwrap_or(request);
     let rest = text
         .strip_prefix("Next.js で")
         .or_else(|| text.strip_prefix("Next.jsで"))

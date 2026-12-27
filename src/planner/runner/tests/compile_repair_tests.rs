@@ -771,10 +771,7 @@ fn step_verify_compile_repair_exhaustion_rolls_back_snapshot_and_continues() {
         event_text.contains("\"event\":\"compile_rollback_context_carried\""),
         "{event_text}"
     );
-    assert!(
-        !event_text.contains("\"event\":\"recovery_prompt_saved\""),
-        "{event_text}"
-    );
+    assert!(event_text.contains("\"event\":\"recovery_prompt_saved\""), "{event_text}");
     assert!(
         event_text.contains("\"phase_id\":\"phase-two\""),
         "{event_text}"

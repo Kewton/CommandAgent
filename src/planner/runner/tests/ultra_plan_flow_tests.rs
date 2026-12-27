@@ -3360,8 +3360,12 @@ if __name__ == "__main__":
         assert!(postcss.contains("tailwindcss"));
         assert!(postcss.contains("autoprefixer"));
         assert!(dir.path().join("check_finish.py").is_file());
-        assert!(!dir.path().join(".commandagent/repairs").exists());
+        assert!(dir.path().join(".commandagent/repairs").is_dir());
         let event_text = std::fs::read_to_string(events).unwrap();
+        assert!(
+            event_text.contains("\"final_acceptance_status\":\"partial\""),
+            "{event_text}"
+        );
         assert!(event_text.contains("\"event\":\"profile_invariant_repair\""));
         assert!(event_text.contains("\"method\":\"deterministic\""));
         assert!(event_text.contains("\"ok\":true"));

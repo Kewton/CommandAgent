@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::config::OllamaThink;
 use crate::planner::pack::catalog::PackLocator;
 use crate::planner::pack::catalog::PackSource;
+use crate::planner::profile::ProfileRuntimeRegistry;
 
 use super::band_catalog::BandValue;
 use super::route::RouteCandidate;
@@ -133,6 +134,7 @@ impl ConfirmationIdentity {
         let workspace = workspace
             .canonicalize()
             .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+        let contract_checks = contract_checks(route, &request);
         Ok(Self {
             request,
             workspace: workspace.to_string_lossy().into_owned(),
@@ -145,7 +147,7 @@ impl ConfirmationIdentity {
                 .map(|basis| format!("{}={}", basis.rule, basis.observation))
                 .collect(),
             contract_ref: route.contract_ref.to_string(),
-            contract_checks: contract_checks(route),
+            contract_checks,
             band_full: band.full,
             band_denominator: band.denominator,
             band_rate: band.display_rate.to_string(),
@@ -334,36 +336,10 @@ struct LegacyConfirmationIdentity<'a> {
     pack: LegacyPackSelection<'a>,
 }
 
-fn contract_checks(route: &RouteCandidate) -> Vec<String> {
-    if route.intent == crate::planner::adjudication::contract::IntentId::Create {
-        return match route.profile.as_str() {
-            "nextjs" => vec![
-                "build".to_string(),
-                "browser_route".to_string(),
-                "interaction_state".to_string(),
-                "T1_testimony".to_string(),
-            ],
-            "data" => vec!["E1".into(), "E2".into(), "E3".into(), "E4".into()],
-            "python-cli" => vec!["C1".into(), "C2".into(), "C3".into(), "C4".into()],
-            "ingest" => vec![
-                "N1".into(),
-                "N2".into(),
-                "N3".into(),
-                "N4".into(),
-                "N5".into(),
-            ],
-            _ => vec!["create_acceptance".to_string()],
-        };
-    }
-    crate::planner::adjudication::contract::intent_contract(route.intent.as_str())
-        .map(|contract| {
-            contract
-                .requirements
-                .iter()
-                .map(|requirement| requirement.id.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+fn contract_checks(route: &RouteCandidate, request: &str) -> Vec<String> {
+    ProfileRuntimeRegistry::resolve(&route.profile)
+        .required_checks(route.intent.as_str(), request)
+        .into_ids()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

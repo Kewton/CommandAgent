@@ -122,8 +122,19 @@ fn reached_route_leaves_the_gate_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     reached_workspace(dir.path());
     let result = gate(dir.path(), ABOUT_GOAL, &[]);
-    assert_eq!(result.status, "pass", "{result:?}");
-    assert!(result.reasons.is_empty(), "{result:?}");
+    assert_eq!(result.status, "partial", "{result:?}");
+    assert!(
+        has_reason(&result, "required_check_not_run:browser_route"),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:interaction_state"),
+        "{result:?}"
+    );
+    assert!(
+        result.browser_readiness_status.starts_with("unavailable:"),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -252,9 +263,27 @@ fn release_gate_for_a_failed_runtime_is_the_same_with_an_unreachable_page() {
     for dir in [&reachable_free, &unreachable] {
         let gate = failed_runtime_gate(dir.path());
         assert_eq!(gate.status, "failed", "{gate:?}");
-        assert_eq!(gate.reasons, vec![RUNTIME_FAILURE.to_string()], "{gate:?}");
-        assert_eq!(gate.browser_readiness_status, "not_checked", "{gate:?}");
-        assert_eq!(gate.interaction_evidence_status, "not_checked", "{gate:?}");
+        assert_eq!(
+            gate.reasons.first(),
+            Some(&RUNTIME_FAILURE.to_string()),
+            "{gate:?}"
+        );
+        assert!(
+            has_reason(&gate, "required_check_not_run:browser_route"),
+            "{gate:?}"
+        );
+        assert!(
+            has_reason(&gate, "required_check_not_run:interaction_state"),
+            "{gate:?}"
+        );
+        assert!(
+            gate.browser_readiness_status.starts_with("unavailable:"),
+            "{gate:?}"
+        );
+        assert!(
+            gate.interaction_evidence_status.starts_with("unavailable:"),
+            "{gate:?}"
+        );
     }
 }
 
@@ -341,16 +370,26 @@ fn failed_gate_report(root: &Path, gate: &ReleaseGateSummary) -> VerificationRep
 fn passed_runtime_release_gate_with_an_unreachable_page_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     unreachable_workspace(dir.path());
-    assert_eq!(
-        gate(dir.path(), ABOUT_GOAL, &[]),
-        ReleaseGateSummary {
-            status: "failed".to_string(),
-            reasons: vec![FAILED_REASON.to_string()],
-            browser_readiness_status: "not_applicable".to_string(),
-            browser_readiness_evidence_path: String::new(),
-            interaction_evidence_status: "not_applicable".to_string(),
-            interaction_evidence_path: String::new(),
-        }
+    let result = gate(dir.path(), ABOUT_GOAL, &[]);
+    assert_eq!(result.status, "failed", "{result:?}");
+    assert!(has_reason(&result, FAILED_REASON), "{result:?}");
+    assert!(
+        has_reason(&result, "required_check_not_run:browser_route"),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:interaction_state"),
+        "{result:?}"
+    );
+    assert!(
+        result.browser_readiness_status.starts_with("unavailable:"),
+        "{result:?}"
+    );
+    assert!(
+        result
+            .interaction_evidence_status
+            .starts_with("unavailable:"),
+        "{result:?}"
     );
 }
 
@@ -361,15 +400,29 @@ fn passed_runtime_unreachable_round_gets_one_guidance_line_after_the_gate_line()
     let result = gate(dir.path(), ABOUT_GOAL, &[]);
     let report = failed_gate_report(dir.path(), &result);
     assert_eq!(
-        report.profile_failures,
-        vec![
-            format!("release gate failed: {FAILED_REASON}"),
-            GUIDANCE_LINE.to_string(),
-        ]
+        report.profile_failures.len(),
+        2,
+        "{:?}",
+        report.profile_failures
     );
+    let gate_line = &report.profile_failures[0];
+    assert!(
+        gate_line.starts_with("release gate failed: "),
+        "{gate_line}"
+    );
+    assert!(gate_line.contains(FAILED_REASON), "{gate_line}");
+    assert!(
+        gate_line.contains("required_check_not_run:browser_route"),
+        "{gate_line}"
+    );
+    assert!(
+        gate_line.contains("required_check_not_run:interaction_state"),
+        "{gate_line}"
+    );
+    assert_eq!(report.profile_failures[1], GUIDANCE_LINE);
     assert_eq!(
         classify_repair_target(&report),
-        RepairTarget::Implementation
+        RepairTarget::RequiredEvidenceMissing
     );
     assert_eq!(
         final_acceptance_model_fixable_profile_failures(&report),
@@ -389,9 +442,19 @@ fn passed_runtime_guidance_names_only_the_unreachable_page() {
     write(dir.path(), "src/app/orphan/page.tsx", HOOKED_PAGE);
     let result = gate(dir.path(), ABOUT_GOAL, &[]);
     assert_eq!(result.status, "failed", "{result:?}");
-    assert_eq!(
-        result.reasons,
-        vec!["route_unreachable_from_entry:/orphan".to_string()]
+    assert!(
+        result
+            .reasons
+            .contains(&"route_unreachable_from_entry:/orphan".to_string()),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:browser_route"),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:interaction_state"),
+        "{result:?}"
     );
     assert_eq!(
         passed_runtime_lines(dir.path(), &result),
@@ -412,7 +475,19 @@ fn passed_runtime_guidance_is_empty_for_reached_unverified_and_unnamed_routes() 
     let unverified = tempfile::tempdir().unwrap();
     unverified_workspace(unverified.path());
     let unverified_gate = gate(unverified.path(), ABOUT_GOAL, &[]);
-    assert_eq!(unverified_gate.reasons, vec![PARTIAL_REASON.to_string()]);
+    assert!(
+        unverified_gate
+            .reasons
+            .contains(&PARTIAL_REASON.to_string())
+    );
+    assert!(has_reason(
+        &unverified_gate,
+        "required_check_not_run:browser_route"
+    ));
+    assert!(
+        has_reason(&unverified_gate, "required_check_not_run:interaction_state"),
+        "{unverified_gate:?}"
+    );
     assert!(passed_runtime_lines(unverified.path(), &unverified_gate).is_empty());
 
     let unnamed = tempfile::tempdir().unwrap();
@@ -461,3 +536,6 @@ fn failed_runtime_round_keeps_only_the_early_guidance_line() {
     ));
     assert_eq!(lines, vec![GUIDANCE_LINE.to_string()]);
 }
+
+#[path = "required_checks_tests.rs"]
+mod required_checks_tests;

@@ -13,14 +13,13 @@ use super::{
     build_verifier, compile_error_repair_guidance, current_final_acceptance_cycle_index,
     dedup_strings, depth_profile, effective_requested_port, emit_depth_profile, eval_events,
     evidence_hint_tokens_for_goal, external_contract_ok_after_runtime_arbitration,
-    final_acceptance_evidence_arbitration, final_acceptance_release_gate_with_runtime,
-    html_surface_markers_json, interaction_action_hooks_from_path,
-    interaction_candidate_prompt_lines, interaction_probe, interaction_root_cause_repair_guidance,
-    interaction_state_dimensions_changed_from_path, interaction_surface_fit_from_path,
-    interaction_text_telemetry_from_path, json, merge_unique_strings, missing_final_artifacts,
-    raw_bool_field_deep, raw_contract_hook_bool, raw_string_array_field_deep, raw_text_field_deep,
-    raw_u64_field_deep, raw_value_scopes, recovery_scope_token, release_evidence_extra_dirs,
-    release_gate_final_acceptance_status,
+    final_acceptance_evidence_arbitration, html_surface_markers_json,
+    interaction_action_hooks_from_path, interaction_candidate_prompt_lines, interaction_probe,
+    interaction_root_cause_repair_guidance, interaction_state_dimensions_changed_from_path,
+    interaction_surface_fit_from_path, interaction_text_telemetry_from_path, json,
+    merge_unique_strings, missing_final_artifacts, raw_bool_field_deep, raw_contract_hook_bool,
+    raw_string_array_field_deep, raw_text_field_deep, raw_u64_field_deep, raw_value_scopes,
+    recovery_scope_token, release_evidence_extra_dirs, release_gate_final_acceptance_status,
     release_gate_has_interaction_probe_infrastructure_failure, release_gate_next_action,
     release_quality_completion_status, release_recovery_acceptance_layer, release_recovery_needed,
     resolve_profile_runtime, route_bound_unattached_ref_diagnostics, runtime_acceptance_status,
@@ -2257,7 +2256,7 @@ pub(super) fn verify_plan_final_contract(
             &required_obligations,
         )
     });
-    let mut release_gate = final_acceptance_release_gate_with_runtime(
+    let (mut release_gate, required_state) = super::final_acceptance_gate_with_checks(
         config,
         runtime,
         &plan.goal,
@@ -2311,6 +2310,7 @@ pub(super) fn verify_plan_final_contract(
         && runtime_ok
         && pack_checks_ok
         && !release_gate_failed;
+    let required_unmet = required_state.apply(config, &plan.goal, &mut release_gate, ok);
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),
         ok,
@@ -2327,8 +2327,9 @@ pub(super) fn verify_plan_final_contract(
     } else {
         (base_assurance_level, base_assurance_reason)
     };
-    let (assurance_level, assurance_reason) =
+    let (mut assurance_level, mut assurance_reason) =
         profile_behavior_probe.assurance(&config.workspace_root, base_assurance);
+    super::cap_required(&mut assurance_level, &mut assurance_reason, &required_unmet);
     let release_quality_completion =
         release_quality_completion_status(&release_gate, final_acceptance_status);
     let next_action = release_gate_next_action(&release_gate, final_acceptance_status);

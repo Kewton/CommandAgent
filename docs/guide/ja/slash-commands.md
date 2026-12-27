@@ -190,6 +190,30 @@ CLI と選択した preset のどちらでも profile を明示していない�
 preset の `profile` のいずれかがあれば、明示値が `generic` でも推論を無効にします。
 この処理は `data` profile を推論しないため、明示的に選択する必要があります。
 
+## Gate 1 の必須チェック
+
+Gate 1 カードと実行 verdict は、同じ profile 単位の必須チェック決定を読みます。
+Next.js create では既定で `build`、`browser_route`、`interaction_state`、
+`T1_testimony` を一覧表示します。クイズ、電卓、カウンター、ダッシュボードなどの
+単語を含まない依頼でも、ブラウザ経路と操作状態のチェックは必要です。
+モデルが書いた plan のテキストで必須チェックを減らすことはありません。
+
+`interaction_state` を省略できるのは、依頼全体が最終的な閉じた静的形のいずれかと
+完全一致する場合だけです。英語は
+`[Create|Build|Make] [a|an|the] [Next.js|nextjs] static (page|site|website)`、
+日本語は
+`[Next.js で|Next.jsで] 静的な(ページ|サイト)を(作って|作成して)(ください)`で、
+末尾に `.`/`!` または `。`/`!` を最大 1 文字だけ付けられます。後ろに節や語が続く場合、
+否定、`about [...] page` の依頼、推論された capability がある場合は
+`interaction_state` を残します。この形の一覧は最終版で、増やしません。
+
+静的形で interaction を省略する場合、カードには理由を英語／日本語で表示し、
+`full` の意味にも interaction は不要と表示します。画面は実ブラウザで開き、操作要素の
+ない単純な画面なら `browser_route` だけで合格します。開いた画面に操作要素があれば
+`partial` のまま `required_check_not_run:interaction_state` を名指しします。
+Playwright や画面の証跡がない場合も `partial` で
+`required_check_not_run:browser_route` と `/setup-interaction-probe` の案内を表示します。
+
 ## TUI の注意点
 
 - `/model`、`/provider`、`/profile` は現在の REPL process 内だけで維持され、新しい Gate 1

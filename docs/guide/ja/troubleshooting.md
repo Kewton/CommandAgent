@@ -121,6 +121,33 @@ partial になることがあります。ワークスペースから setup コ�
 明示的な module 探索ディレクトリは `COMMANDAGENT_PLAYWRIGHT_DIR` または旧名の
 `ANVIL_PLAYWRIGHT_DIR` で指定できます。
 
+## Next.js の必須ブラウザチェックで partial になる
+
+Next.js create は Gate 1 カードに表示されるチェックを既定で必須にします。
+`browser_route`、`interaction_state`、`T1_testimony` などです。必須チェックが
+実行されていない run は `full` にならず、`partial` として
+`required_check_not_run:browser_route` や
+`required_check_not_run:interaction_state`（T1 が実行されていなければ
+`required_check_not_run:T1_testimony`）を名指しします。Playwright がない場合は
+カードと `/setup-interaction-probe` の案内に従ってください。
+
+カードと verdict から `interaction_state` を省略できるのは、依頼全体が最終的な
+閉じた静的形のいずれかと完全一致する場合だけです。カードは省略理由を英語／日本語で
+表示し、`full` の意味にも interaction が不要であることを表示します。開いた画面は
+共通の操作要素 selector で検査し、操作要素があれば
+`required_check_not_run:interaction_state` を名指しして `partial` のままにします。
+リンクだけでは数えません。semantic role や列挙された属性がなく click handler だけを
+持つ要素は検出できないという制限があります。画面専用の証跡は別ファイル
+`browser-screen.json` に保存され、interaction 証跡として読まれることはありません。
+静的形で画面証跡がない場合は `partial` となり
+`required_check_not_run:browser_route` を名指しします。
+
+recovery では記録された元の intent（`create` または `fix`）を使います。記録が
+ないか壊れている場合は `create` を使い、release-gate reasons に
+`recovery_original_intent_unavailable:missing` または
+`recovery_original_intent_unavailable:invalid_record` を記録します。overlay profile は
+base profile の必須チェックを引き継ぎます。
+
 ## フッター描画の問題
 
 固定 footer が出力に重なる、cursor の跡が残る、terminal multiplexer 内で乱れる場合は、今回の

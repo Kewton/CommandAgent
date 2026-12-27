@@ -93,22 +93,38 @@ pub fn unmet(required: &RequiredChecks, observations: &[RequiredCheckObservation
         .ids()
         .iter()
         .filter(|id| {
-            !observations
-                .iter()
-                .any(|observation| observation.check_id == **id && observation.applicable && observation.performed)
+            !observations.iter().any(|observation| {
+                observation.check_id == **id && observation.applicable && observation.performed
+            })
         })
         .map(|id| format!("required_check_not_run:{id}"))
         .collect()
 }
 
 pub fn testimony_performed(status: &str) -> bool {
-    matches!(status, "passed" | "claims_absent" | "partial" | "failed")
+    matches!(
+        status,
+        "pass" | "passed" | "claims_absent" | "partial" | "failed"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRequiredIntent {
     pub intent: String,
     pub reason: Option<String>,
+}
+
+pub fn required_checks_for(profile: &str, intent: &str, request: &str) -> Vec<String> {
+    let profile_id = crate::planner::profile::ProfileId::parse(profile);
+    crate::planner::profile::ProfileRuntimeRegistry::resolve(&profile_id)
+        .required_checks(intent, request)
+        .into_ids()
+}
+
+pub fn profile_requires_browser_route(profile: &str) -> bool {
+    let profile_id = crate::planner::profile::ProfileId::parse(profile);
+    crate::planner::profile::ProfileRuntimeRegistry::resolve(&profile_id)
+        .browser_release_gate_profile()
 }
 
 pub fn resolve_required_intent(config: &Config, intent: &str) -> ResolvedRequiredIntent {
