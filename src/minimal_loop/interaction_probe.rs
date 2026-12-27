@@ -13,6 +13,7 @@ use crate::eval_events;
 use crate::minimal_loop::verifier_env;
 
 mod observation_decode;
+mod private_probe_dir;
 #[cfg(test)]
 mod persistence_attribution_tests;
 #[cfg(test)]
@@ -720,10 +721,7 @@ pub fn probe_browser_interaction_against_running_server_with_options(
     } else {
         timeout.min(INTERACTION_TIMEOUT)
     };
-    let private_dir = match tempfile::Builder::new()
-        .prefix("commandagent-interaction-probe-")
-        .tempdir()
-    {
+    let private_dir = match private_probe_dir::create_private_probe_dir(root, &resolution) {
         Ok(dir) => dir,
         Err(_) => {
             let observation = failure_observation(
