@@ -13,11 +13,11 @@ use crate::eval_events;
 use crate::minimal_loop::verifier_env;
 
 mod observation_decode;
-mod private_probe_dir;
 #[cfg(test)]
 mod persistence_attribution_tests;
 #[cfg(test)]
 mod persistence_commit_tests;
+mod private_probe_dir;
 #[cfg(test)]
 mod recovery_attribution_tests;
 pub(crate) mod screen_only;
@@ -611,30 +611,6 @@ fn node_path_env(node_path: Option<&Path>) -> Vec<(&'static str, OsString)> {
         .unwrap_or_default()
 }
 
-fn probe_node_path_env(
-    root: &Path,
-    resolution: &PlaywrightResolution,
-) -> Vec<(&'static str, OsString)> {
-    if let Some(node_path) = resolution.node_path.as_deref() {
-        return node_path_env(Some(Path::new(node_path)));
-    }
-    let module_path = Path::new(&resolution.module_path);
-    let package_dir = module_path.parent().unwrap_or(module_path);
-    let node_modules = package_dir
-        .ancestors()
-        .find(|ancestor| {
-            ancestor
-                .file_name()
-                .is_some_and(|name| name == "node_modules")
-        })
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            let local = root.join("node_modules");
-            local.is_dir().then_some(local)
-        });
-    node_path_env(node_modules.as_deref())
-}
-
 /// Forward the parent's `PLAYWRIGHT_BROWSERS_PATH` (a directory, not a secret)
 /// so Playwright looks where the user installed the browsers.
 pub(crate) fn playwright_browsers_path_env() -> Vec<(&'static str, OsString)> {
@@ -721,7 +697,7 @@ pub fn probe_browser_interaction_against_running_server_with_options(
     } else {
         timeout.min(INTERACTION_TIMEOUT)
     };
-    let private_dir = match private_probe_dir::create_private_probe_dir(root, &resolution) {
+    let private_dir = match private_probe_dir::create_private_probe_dir(&resolution) {
         Ok(dir) => dir,
         Err(_) => {
             let observation = failure_observation(
@@ -775,7 +751,9 @@ pub fn probe_browser_interaction_against_running_server_with_options(
         .arg(&output_path)
         .arg(probe_options.to_string())
         .current_dir(root)
-        .envs(probe_node_path_env(root, &resolution))
+        .envs(node_path_env(
+            resolution.node_path.as_deref().map(Path::new),
+        ))
         .envs(playwright_browsers_path_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
