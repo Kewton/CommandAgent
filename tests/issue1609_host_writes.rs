@@ -283,8 +283,7 @@ fn headless_plan_run_read_only_names_scope_and_blocks_python_scaffold() {
     );
     let stop = events_of(&run, "tui_command_stop")
         .into_iter()
-        .rev()
-        .next()
+        .last()
         .unwrap_or_else(|| panic!("no tui_command_stop: {:#?}", run.events));
     let stop_reason = stop["stop_reason"].as_str().unwrap_or_default();
     assert!(
@@ -678,9 +677,7 @@ fn direct_write_hits(path: &Path) -> Vec<String> {
         if let Some((start_depth, opened)) = skip_item {
             let now_open = opened || code.contains('{');
             depth += brace_delta;
-            if !now_open && trimmed.ends_with(';') {
-                skip_item = None;
-            } else if now_open && depth <= start_depth {
+            if (!now_open && trimmed.ends_with(';')) || (now_open && depth <= start_depth) {
                 skip_item = None;
             } else {
                 skip_item = Some((start_depth, now_open));
@@ -705,9 +702,7 @@ fn direct_write_hits(path: &Path) -> Vec<String> {
             let start_depth = depth;
             let now_open = code.contains('{');
             depth += brace_delta;
-            if trimmed.ends_with(';') && !now_open {
-                skip_item = None;
-            } else if now_open && depth <= start_depth {
+            if (trimmed.ends_with(';') && !now_open) || (now_open && depth <= start_depth) {
                 skip_item = None;
             } else {
                 skip_item = Some((start_depth, now_open));
