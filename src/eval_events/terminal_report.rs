@@ -141,18 +141,29 @@ pub(crate) fn project(
     // refuses it and the display can keep it as-is: the acceptance-unverified
     // decision compares exactly what the report shows.
     let next_action = mask_projected(context.as_ref(), next_action, CLOSED_NEXT_ACTION);
-    let (changed_files, changed_files_truncated) = match workspace.as_deref() {
-        Some(workspace) => match git_changed_files(workspace) {
-            Some(paths) => (Some(paths), false),
+    let protected =
+        events_path.is_some_and(|path| crate::tui::repl::run_exit::is_protected_path(Some(path)));
+    let (changed_files, changed_files_truncated) = if protected {
+        match changed_paths_from_events(events) {
+            Some(collected) if !collected.paths.is_empty() || collected.truncated => {
+                (Some(collected.paths), collected.truncated)
+            }
+            _ => (None, false),
+        }
+    } else {
+        match workspace.as_deref() {
+            Some(workspace) => match git_changed_files(workspace) {
+                Some(paths) => (Some(paths), false),
+                None => match changed_paths_from_events(events) {
+                    Some(collected) => (Some(collected.paths), collected.truncated),
+                    None => (None, false),
+                },
+            },
             None => match changed_paths_from_events(events) {
                 Some(collected) => (Some(collected.paths), collected.truncated),
-                None => (None, false),
+                None => (Some(Vec::new()), false),
             },
-        },
-        None => match changed_paths_from_events(events) {
-            Some(collected) => (Some(collected.paths), collected.truncated),
-            None => (Some(Vec::new()), false),
-        },
+        }
     };
     let changed_files_recorded = changed_files.is_some();
     let changed_files = changed_files

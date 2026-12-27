@@ -455,6 +455,14 @@ OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプ
 | `COMMANDAGENT_BUDGET_CLOSING` | 実験用です。`once` で、generic の direct run の反復上限の 3 回前に締めを一度だけ案内し、失敗した確認や書込みが未解決のままの final を通常の final として終わらせません。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` | 実験用です。`once` で、generic の direct run が残り 8 回でまだ tracked file を変えていないとき、script の改良ではなく最も確からしい変更を一度だけ促します。案内だけで、gate は変えません。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 
+`COMMANDAGENT_EVAL_EVENTS` / `ANVIL_EVAL_EVENTS` は REPL セッションの最初の run の event
+ファイルを指定します。現在の stream に `route_confirmed` が既にある場合、次の依頼は既定の
+`.commandagent/runs/<new id>/events.jsonl` に回転し、回転した Gate 1 カードは確認前に新しいパスの
+1 行通知を表示します。そのファイルに以前のセッションの確認済み run が残っているときは、開き直し
+てからの最初の依頼がこのように回転します。同じ環境変数のまま REPL を開き直すと、そのファイル
+から最初の run が復元されます。回転した run は sandbox status がある場合
+`bash_sandbox_status` を 1 件だけ記録し、`run_start` は持ちません。
+
 `COMMANDAGENT_*` 項目では現在名が優先されます。現在名がない場合だけ対応する `ANVIL_*` 名を使い、
 1 回だけ非推奨警告を出します。それでも表中の旧名は、現在サポートされている正確な綴りです。
 

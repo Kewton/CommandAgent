@@ -269,6 +269,21 @@ checks only when no sandbox backend is available. Verification commands run
 code in this workspace. When a tool is refused outside the granted scope, the
 next action is `approval_required` instead of `elevated_model`.
 
+After any finished run in the same REPL session, a new plain-text request shows a
+new Gate 1 card that requires its own confirmation; nothing from the previous
+card, including its confirmed-run tool scope, carries over. Cancelling the new
+card with `n` returns to the finished run's actions (or Collecting when there
+was no finished run). When the current stream has any `route_confirmed`, the
+next request rotates to a default `.commandagent/runs/<new id>/events.jsonl`
+stream (including after `UnmeasuredComplete`, even when
+`COMMANDAGENT_EVAL_EVENTS` is set) and the card shows a one-line notice of the
+new path before confirmation. A bare `y` or `n` typed after a run is an ordinary
+request. `/pack` runs still share the finished run's stream as a known limit.
+Rotated/protected runs list only runner-recorded changed paths in their summary
+(`not recorded` when absent), omit run/evidence directories, and reopening a
+finished run with `COMMANDAGENT_EVAL_EVENTS` keeps its existing startup
+`run_start`/summary rewrite while closing the open segment when the session ends.
+
 `/provider` switches only among the five built-in providers `ollama`,
 `lm-studio`, `openai`, `gemini`, and `anthropic`. The generic `openai-compatible` provider,
 including its base URL and key variable, is configured before startup with

@@ -27,6 +27,22 @@ pub fn render_gate_one_compact_with_locale(
     )
 }
 
+pub fn render_gate_one_compact_with_locale_and_note(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+    note: Option<&str>,
+) -> anyhow::Result<String> {
+    super::presentation::render_gate_one_compact_for_events_with_locale_and_note(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+        note,
+    )
+}
+
 pub(super) fn compact_card_body(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
