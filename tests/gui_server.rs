@@ -7261,6 +7261,64 @@ fn gate_one_admits_only_the_supported_unmeasured_pairs_and_explains_rejections()
 
 #[cfg(unix)]
 #[test]
+fn gate_one_explicit_profile_among_two_profile_evidences_proceeds_in_gui() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("explicit-among-two-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let accepted = serde_json::json!({
+        "goal": "Create a csv export button",
+        "profile": "nextjs",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&accepted));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let proposal = response.json();
+    assert_eq!(proposal["identity"]["profile"], "nextjs");
+    assert_eq!(proposal["identity"]["intent"], "create");
+    assert_eq!(proposal["identity"]["task_family"], "unknown");
+
+    let refused = serde_json::json!({
+        "goal": "Create a csv export button",
+        "profile": "data",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&refused));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["identity"]["profile"], "data");
+
+    let unrelated = serde_json::json!({
+        "goal": "Create a csv export button",
+        "profile": "ingest",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&unrelated));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let message = response.json()["error"].as_str().unwrap().to_string();
+    assert!(message.contains("work folder"), "{message}");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn gate_one_shared_entry_keeps_gui_refusal_text_and_unmeasured_family() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
@@ -7405,7 +7463,7 @@ fn gate_one_workspace_profile_conflict_names_the_work_folder() {
     let mut server = Server::start(&workspace, &cli);
 
     let spec = serde_json::json!({
-        "goal": "Create a CLI tool",
+        "goal": "Create a helper tool",
         "profile": "python-cli",
         "provider": "ollama",
         "model": "fixture-executor",

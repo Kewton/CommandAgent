@@ -8701,6 +8701,94 @@ mod tests {
             assert_eq!(selected.family, TaskFamilyId::Unknown, "{request_text}");
         }
     }
+
+    #[test]
+    fn two_profile_contradiction_guidance_applies_via_profile_command_and_startup_flag() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request =
+            crate::tui::slash::parse_inline_request("Create a Next.js app with a CLI").unwrap();
+        let empty = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .expect_err("two profiles with an empty answer refuse");
+        let examples = screen
+            .split("type `/profile ")
+            .skip(1)
+            .map(|rest| rest.split('`').next().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(examples, vec!["nextjs", "python-cli"], "{screen}");
+        for profile in &examples {
+            assert!(screen.contains(&format!("--profile {profile}")), "{screen}");
+            let switched = update_profile(&config, &["/profile".to_string(), profile.clone()])
+                .unwrap_or_else(|error| panic!("apply /profile {profile}: {error}"));
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, pack) =
+                route_gate_one(&switched, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("after /profile {profile}: expected a card, got {refused}")
+                });
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "/profile {profile} resolves without the model"
+            );
+            let selected = proposal.selected.as_ref().expect("profile card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.family, TaskFamilyId::Unknown);
+            let mut shell = boundary_shell_for(&switched);
+            let identity = shell
+                .begin_gate_one_with_locator_and_recovery(
+                    proposal,
+                    &request.request,
+                    &switched.workspace_root,
+                    pins(),
+                    pack.selection.clone(),
+                    crate::tui::boundary_shell::GateOneOptions {
+                        locator: Some(context.locator()),
+                        recovery_plan_auto_runs: 0,
+                    },
+                )
+                .unwrap()
+                .clone();
+            let card = crate::tui::boundary_shell::presentation::render_gate_one(
+                &identity,
+                context.locator(),
+            )
+            .unwrap();
+            assert!(card.contains("Gate 1"), "{card}");
+
+            let startup = general_repository_config(root.path(), &["--profile", profile]);
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("startup --profile {profile}: expected a card, got {refused}")
+                });
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "startup --profile {profile} resolves without the model"
+            );
+            let selected = proposal.selected.expect("startup profile card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.family, TaskFamilyId::Unknown);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -189,9 +189,9 @@ fn profile_examples(refusal: &RouteRefusal) -> Vec<String> {
             continue;
         };
         if super::unmeasured_route::is_supported_unmeasured_pair(profile, intent) {
-            let example = format!("--profile {profile}");
-            if !examples.contains(&example) {
-                examples.push(example);
+            let profile = profile.to_string();
+            if !examples.contains(&profile) {
+                examples.push(profile);
             }
         }
     }
@@ -226,16 +226,28 @@ fn next_step_text(
                 .to_string()
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) if !profile_examples.is_empty() => {
-            format!(
-                "Remove the conflicting wording, or resend with one profile to proceed in one step: {}. Correcting --profile/--intent to match the request or workspace also works.",
-                profile_examples.join("; ")
-            )
+            let items = profile_examples
+                .iter()
+                .map(|profile| {
+                    format!(
+                        "type `/profile {profile}` and resend the request, or restart with `--profile {profile}`"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("Remove the conflicting wording, or proceed with one profile: {items}.")
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if !profile_examples.is_empty() => {
-            format!(
-                "矛盾する語を除くか、{} のいずれかを付けて再送すると、その profile で進めます。依頼・作業フォルダに合う --profile/--intent に直して再送しても進めます。",
-                profile_examples.join(" または ")
-            )
+            let items = profile_examples
+                .iter()
+                .map(|profile| {
+                    format!(
+                        "`/profile {profile}` を入力して依頼を再送するか、起動時に `--profile {profile}` を指定する"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("、または ");
+            format!("矛盾する語を除くか、プロファイルを1つ選んで進めてください（{items}）。")
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
             "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace, then resend.".to_string()

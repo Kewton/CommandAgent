@@ -1002,6 +1002,8 @@ mod tests {
                 vec![
                     "--profile nextjs",
                     "--profile python-cli",
+                    "/profile nextjs",
+                    "/profile python-cli",
                     "nextjs × create",
                     "python-cli × create",
                 ],
@@ -1009,14 +1011,16 @@ mod tests {
             ),
             (
                 "Fix the Next.js CLI",
-                vec!["--profile nextjs", "nextjs × fix"],
-                vec!["--profile python-cli"],
+                vec!["--profile nextjs", "/profile nextjs", "nextjs × fix"],
+                vec!["--profile python-cli", "/profile python-cli"],
             ),
             (
                 "Create a snapshot csv viewer",
                 vec![
                     "--profile data",
                     "--profile ingest",
+                    "/profile data",
+                    "/profile ingest",
                     "data × create",
                     "ingest × create",
                 ],
@@ -1051,8 +1055,176 @@ mod tests {
                     screen.contains(read_label),
                     "{request} {locale:?}: {screen}"
                 );
+                if locale == GateOneLocale::Ja {
+                    assert!(!screen.contains("いずれか"), "{request}: {screen}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn explicit_profile_among_two_profile_evidences_resolves_to_that_profile() {
+        let nextjs_workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs_workspace.path().join("app")).unwrap();
+        std::fs::write(nextjs_workspace.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs_workspace.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let empty_workspace = tempfile::tempdir().unwrap();
+        for (workspace, request, explicit, expected_profile) in [
+            (
+                nextjs_workspace.path(),
+                "Create a csv export button",
+                "nextjs",
+                "nextjs",
+            ),
+            (
+                nextjs_workspace.path(),
+                "Fix the csv export",
+                "nextjs",
+                "nextjs",
+            ),
+            (
+                nextjs_workspace.path(),
+                "Fix the cli flag",
+                "nextjs",
+                "nextjs",
+            ),
+            (
+                empty_workspace.path(),
+                "Create a CLI that converts csv to json",
+                "python-cli",
+                "python-cli",
+            ),
+            (
+                empty_workspace.path(),
+                "CSVを集計するコマンドラインツールを作って",
+                "python-cli",
+                "python-cli",
+            ),
+            (
+                empty_workspace.path(),
+                "Create a Next.js app that shows a csv file",
+                "nextjs",
+                "nextjs",
+            ),
+            (
+                empty_workspace.path(),
+                "Create a Next.js app with a CLI",
+                "nextjs",
+                "nextjs",
+            ),
+            (
+                empty_workspace.path(),
+                "Create a Next.js app with a CLI",
+                "python-cli",
+                "python-cli",
+            ),
+            (
+                empty_workspace.path(),
+                "Fix the Next.js CLI",
+                "nextjs",
+                "nextjs",
+            ),
+        ] {
+            let result = deterministic_in_workspace(workspace, request, Some(explicit), None);
+            assert_ne!(
+                result.resolution,
+                DeterministicResolution::ContradictoryExplicitBinding,
+                "{request} / --profile {explicit}: {:?}",
+                result.observations
+            );
+            let profile = ProfileId::parse(explicit);
+            assert!(
+                result
+                    .candidates
+                    .iter()
+                    .all(|candidate| candidate.profile == profile),
+                "{request} / --profile {explicit}: {:?}",
+                result.candidates
+            );
+            let resolved =
+                resolve_gate_one_route(&result, Some(&profile), None, GateOneSurface::Repl);
+            let GateOneRouteResolution::Selected {
+                candidate,
+                unmeasured: true,
+                ..
+            } = resolved
+            else {
+                panic!("{request} / --profile {explicit}: {resolved:?}");
+            };
+            assert_eq!(candidate.profile, ProfileId::parse(expected_profile));
+            assert_eq!(
+                candidate.family,
+                super::super::family_catalog::TaskFamilyId::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_profile_not_matching_the_candidates_still_contradicts() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, explicit) in [
+            ("Create a CLI", "nextjs"),
+            ("Create a Next.js app with a CLI", "data"),
+            ("Fix the Next.js CLI", "data"),
+            ("Create a snapshot csv viewer", "nextjs"),
+        ] {
+            let result = deterministic_in_workspace(dir.path(), request, Some(explicit), None);
+            assert_eq!(
+                result.resolution,
+                DeterministicResolution::ContradictoryExplicitBinding,
+                "{request} / --profile {explicit}: {:?}",
+                result.observations
+            );
+            let resolved = resolve_gate_one_route(
+                &result,
+                Some(&ProfileId::parse(explicit)),
+                None,
+                GateOneSurface::Repl,
+            );
+            assert!(
+                matches!(
+                    resolved,
+                    GateOneRouteResolution::Refused(RouteRefusal {
+                        reason: RouteRefusalReason::Contradiction,
+                        ..
+                    })
+                ),
+                "{request} / --profile {explicit}: {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_unsupported_pair_among_two_evidences_refuses_unsupported_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let result =
+            deterministic_in_workspace(dir.path(), "Fix the Next.js CLI", Some("python-cli"), None);
+        assert_ne!(
+            result.resolution,
+            DeterministicResolution::ContradictoryExplicitBinding,
+            "{:?}",
+            result.observations
+        );
+        let resolved = resolve_gate_one_route(
+            &result,
+            Some(&ProfileId::PythonCli),
+            None,
+            GateOneSurface::Repl,
+        );
+        assert!(
+            matches!(
+                resolved,
+                GateOneRouteResolution::Refused(RouteRefusal {
+                    reason: RouteRefusalReason::UnsupportedPair,
+                    ..
+                })
+            ),
+            "{resolved:?}"
+        );
     }
 
     #[test]

@@ -160,6 +160,11 @@ fn deterministic_route_with_top_level_exclusions(
     let mut intents = BTreeSet::new();
     let mut families = BTreeSet::new();
 
+    let explicit_profile = request
+        .explicit
+        .profile
+        .as_ref()
+        .map(|profile| route_profile_name(profile).to_string());
     if let Some(profile) = request.explicit.profile.clone() {
         let canonical = route_profile_name(&profile).to_string();
         observations.push(RouteBasis {
@@ -170,7 +175,6 @@ fn deterministic_route_with_top_level_exclusions(
             word: "explicit.profile".to_string(),
             as_binding: format!("profile:{canonical}"),
         });
-        profiles.insert(canonical);
     }
     if let Some(intent) = request.explicit.intent {
         observations.push(RouteBasis {
@@ -223,8 +227,11 @@ fn deterministic_route_with_top_level_exclusions(
         .collect::<BTreeSet<_>>();
     profiles.retain(|profile| admitted.contains(profile));
 
-    let explicit_conflict =
-        explicit_binding_conflicts(&request.explicit, &profiles, &intents, &families);
+    let explicit_profile_conflict = explicit_profile.as_ref().is_some_and(|explicit| {
+        admitted.contains(explicit) && !profiles.is_empty() && !profiles.contains(explicit)
+    });
+    let explicit_conflict = explicit_profile_conflict
+        || explicit_binding_conflicts(&request.explicit, &intents, &families);
     if explicit_conflict {
         return DeterministicRouteResult {
             resolution: DeterministicResolution::ContradictoryExplicitBinding,
@@ -233,6 +240,16 @@ fn deterministic_route_with_top_level_exclusions(
             inventory_omitted: inventory.omitted,
             words_read,
         };
+    }
+    if let Some(explicit) = &explicit_profile {
+        if admitted.contains(explicit) {
+            if profiles.is_empty() {
+                profiles.insert(explicit.clone());
+            } else if profiles.len() > 1 && profiles.contains(explicit) {
+                profiles.clear();
+                profiles.insert(explicit.clone());
+            }
+        }
     }
 
     let mut candidates = TASK_FAMILY_CATALOG
@@ -306,33 +323,43 @@ pub(super) fn has_profile_evidence(observations: &[RouteBasis]) -> bool {
 }
 
 pub(super) fn profile_evidence_profiles(observations: &[RouteBasis]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    let mut explicit = None;
+    let mut observed = BTreeSet::new();
     for basis in observations {
         match basis.rule {
-            "explicit.profile"
-            | "request.profile.ingest"
+            "explicit.profile" => {
+                explicit = Some(canonical_profile_name(&basis.observation));
+            }
+            "request.profile.ingest"
             | "request.profile.snapshot"
             | "request.profile.cli"
             | "request.profile.nextjs"
             | "request.profile.data" => {
-                out.insert(canonical_profile_name(&basis.observation));
+                observed.insert(canonical_profile_name(&basis.observation));
             }
             "workspace.snapshots" => {
-                out.insert(INGEST_PROFILE_ID.to_string());
+                observed.insert(INGEST_PROFILE_ID.to_string());
             }
             "workspace.cli_main" => {
-                out.insert(PYTHON_CLI_PROFILE_ID.to_string());
+                observed.insert(PYTHON_CLI_PROFILE_ID.to_string());
             }
             "workspace.nextjs_app_router" => {
-                out.insert(NEXTJS_PROFILE_ID.to_string());
+                observed.insert(NEXTJS_PROFILE_ID.to_string());
             }
             "workspace.tabular_pipeline" => {
-                out.insert(DATA_PROFILE_ID.to_string());
+                observed.insert(DATA_PROFILE_ID.to_string());
             }
             _ => {}
         }
     }
-    out
+    if let Some(explicit) = explicit {
+        if observed.is_empty() || observed.contains(&explicit) {
+            return BTreeSet::from([explicit]);
+        }
+        observed.insert(explicit);
+        return observed;
+    }
+    observed
 }
 
 pub(super) fn has_intent_evidence(observations: &[RouteBasis]) -> bool {
@@ -390,20 +417,16 @@ pub(super) fn observed_families(observations: &[RouteBasis]) -> BTreeSet<TaskFam
 
 fn explicit_binding_conflicts(
     explicit: &ExplicitRouteBinding,
-    observed_profiles: &BTreeSet<String>,
     observed_intents: &BTreeSet<String>,
     observed_families: &BTreeSet<TaskFamilyId>,
 ) -> bool {
-    let profile_conflict = explicit.profile.as_ref().is_some_and(|profile| {
-        observed_profiles.len() > 1 && observed_profiles.contains(route_profile_name(profile))
-    });
     let intent_conflict = explicit.intent.is_some_and(|intent| {
         observed_intents.len() > 1 && observed_intents.contains(intent.as_str())
     });
     let family_conflict = explicit
         .family
         .is_some_and(|family| observed_families.len() > 1 && observed_families.contains(&family));
-    profile_conflict || intent_conflict || family_conflict
+    intent_conflict || family_conflict
 }
 
 fn observe_workspace(
