@@ -1121,6 +1121,7 @@ SyntaxError: invalid syntax
             }],
         };
         let mut client = TestClient;
+        std::fs::write(root.join("events.jsonl"), "{\"event\":\"run_start\"}\n").unwrap();
 
         let result = run_step_plan(&mut client, &plan, &test_config(root)).unwrap();
 

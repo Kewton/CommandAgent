@@ -67,6 +67,12 @@ const INTERMEDIATE_REPAIR_MARKER: &str =
 const FINAL_REPAIR_MARKER: &str = "Repair the final acceptance failure";
 
 fn config(root: PathBuf, events: PathBuf) -> Config {
+    if !events.exists() {
+        if let Some(parent) = events.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+    }
     Config {
         workspace_root: root.clone(),
         state_dir: root.join("state"),

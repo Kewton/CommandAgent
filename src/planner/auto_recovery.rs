@@ -260,10 +260,11 @@ impl RecoveryDriver for RunnerRecoveryDriver<'_> {
         );
         emit_boundary_snapshot(self.config, used, &snapshot);
         let snapshot = snapshot.map_err(|_| CandidateStop::BoundaryCaptureFailed)?;
-        let treatment = crate::planner::recovery_snapshot::prepare_treatment(
+        let treatment = crate::planner::recovery_snapshot::prepare_treatment_with_events(
             &self.config.workspace_root,
             &snapshot,
             used,
+            self.config.eval_events_path.as_deref(),
         )
         .map_err(|_| CandidateStop::TreatmentPrepareFailed)?;
         let treatment_config =
@@ -888,18 +889,20 @@ fn recovery_preflight_observation(
     capability_commands: Vec<String>,
     nextjs_observer_required: bool,
 ) -> RecoveryPreflight {
-    let observation = match crate::planner::recovery_snapshot::prepare_preflight_observation(
-        &config.workspace_root,
-        checkpoint,
-        checkpoint_attempt,
-    ) {
-        Ok(observation) => observation,
-        Err(error) => {
-            return RecoveryPreflight::Unavailable {
-                reason: format!("preflight_observation_prepare_failed:{error}"),
-            };
-        }
-    };
+    let observation =
+        match crate::planner::recovery_snapshot::prepare_preflight_observation_with_events(
+            &config.workspace_root,
+            checkpoint,
+            checkpoint_attempt,
+            config.eval_events_path.as_deref(),
+        ) {
+            Ok(observation) => observation,
+            Err(error) => {
+                return RecoveryPreflight::Unavailable {
+                    reason: format!("preflight_observation_prepare_failed:{error}"),
+                };
+            }
+        };
     let mut observation_config =
         match crate::planner::recovery_contract_binding::bind_config(config, &observation) {
             Ok(config) => config,

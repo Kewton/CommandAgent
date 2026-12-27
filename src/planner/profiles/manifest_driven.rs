@@ -813,6 +813,22 @@ impl ProfileRuntime for ManifestDrivenProfile {
         }
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        match self.base_runtime() {
+            Some(base) => base.apply_config_completion_snapshot(
+                self.base_profile_id(profile_id),
+                config,
+                snapshot,
+            ),
+            None => crate::completion_metadata::apply_full_snapshot(snapshot),
+        }
+    }
+
     fn apply_completion_projection(
         &self,
         profile_id: &ProfileId,
@@ -821,6 +837,21 @@ impl ProfileRuntime for ManifestDrivenProfile {
     ) {
         if let Some(base) = self.base_runtime() {
             base.apply_completion_projection(self.base_profile_id(profile_id), root, projection);
+        }
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        if let Some(base) = self.base_runtime() {
+            base.apply_config_completion_projection(
+                self.base_profile_id(profile_id),
+                config,
+                projection,
+            );
         }
     }
 

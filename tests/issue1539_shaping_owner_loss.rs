@@ -101,6 +101,9 @@ fn python_cli_config(root: PathBuf) -> Config {
     let state_dir = root.join("state");
     let eval_events_path = root.join(".commandagent/runs/issue1539/events.jsonl");
     std::fs::create_dir_all(eval_events_path.parent().unwrap()).unwrap();
+    if !eval_events_path.exists() {
+        std::fs::write(&eval_events_path, "{\"event\":\"run_start\"}\n").unwrap();
+    }
     Config {
         workspace_root: root,
         state_dir,

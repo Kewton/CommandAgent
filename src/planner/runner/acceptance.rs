@@ -29,8 +29,7 @@ use super::{
 };
 use super::{DEV_SERVER_LIFECYCLE_STAGES, ReleaseRecoveryHandoffSummary};
 use crate::planner::adjudication::final_outcome::final_acceptance_status_for_outcome;
-use crate::planner::profile_behavior::BehaviorProbeContext;
-use crate::planner::profile_contract_observations::{non_recovery_failure_kind, registered_probe};
+use crate::planner::profile_contract_observations::non_recovery_failure_kind;
 use std::io::{Read, Write};
 
 #[path = "acceptance/plan_final_probe.rs"]
@@ -252,76 +251,7 @@ pub(super) fn runtime_required_evidence(
     runtime.required_evidence(goal, required_capabilities)
 }
 
-pub(super) fn run_profile_behavior_probe(
-    config: &Config,
-    profile: &str,
-    goal: &str,
-    required_capabilities: &[String],
-    profile_report: &VerificationReport,
-) -> ProfileBehaviorProbeReport {
-    if !profile_report.is_pass() {
-        return ProfileBehaviorProbeReport::pass();
-    }
-    let profile_id = ProfileId::parse(profile);
-    let is_cli_profile = matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli);
-    let registered = registered_probe(config, &profile_id);
-    if let Some(report) = registered.as_ref()
-        && !is_cli_profile
-    {
-        emit_probe_event(config, profile, report);
-        return report.clone();
-    }
-    let recovery = crate::planner::recovery_inspection::has_origin(config).unwrap_or(false)
-        || config
-            .completion_contract_path
-            .as_ref()
-            .is_some_and(|path| path.to_string_lossy().contains("recovery-runtime"));
-    let context = BehaviorProbeContext {
-        run_key: crate::planner::profiles::python_cli::runtime::run_key_for_config(config),
-        freeze_binding: true,
-        recovery,
-        events_path: config.eval_events_path.clone(),
-    };
-    let runtime_report = match resolve_profile_runtime(profile).run_behavior_probe(
-        &profile_id,
-        &config.workspace_root,
-        goal,
-        required_capabilities,
-        config.offline,
-        &context,
-    ) {
-        Ok(report) => report,
-        Err(err) => ProfileBehaviorProbeReport {
-            status: "failed",
-            reasons: vec![format!("profile_behavior_probe_error: {err}")],
-            evidence_path: None,
-        },
-    };
-    let report = if let Some(registered) = registered {
-        let mut reasons = registered.reasons.clone();
-        reasons.extend(runtime_report.reasons.clone());
-        reasons.sort();
-        reasons.dedup();
-        let status = if registered.status == "failed" || runtime_report.status == "failed" {
-            "failed"
-        } else if registered.status == "pass" && runtime_report.status == "pass" {
-            "pass"
-        } else if registered.status == "partial" || runtime_report.status == "partial" {
-            "partial"
-        } else {
-            "static"
-        };
-        ProfileBehaviorProbeReport {
-            status,
-            reasons,
-            evidence_path: runtime_report.evidence_path.or(registered.evidence_path),
-        }
-    } else {
-        runtime_report
-    };
-    emit_probe_event(config, profile, &report);
-    report
-}
+pub(super) use plan_final_probe::run_profile_behavior_probe;
 
 pub(super) fn runtime_acceptance_repair_guidance(
     profile: &str,
@@ -2215,6 +2145,9 @@ pub(super) fn verify_plan_final_contract(
     config: &Config,
     bound_contract: Option<&BoundCompletionContract>,
 ) -> anyhow::Result<()> {
+    crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
+        &config.workspace_root,
+    );
     let mut required_paths = required_final_artifacts.to_vec();
     let profile_id = ProfileId::parse(&config.profile);
     let runtime = ProfileRuntimeRegistry::resolve(&profile_id);
@@ -2361,8 +2294,12 @@ pub(super) fn verify_plan_final_contract(
     } else {
         (base_assurance_level, base_assurance_reason)
     };
+    let verdicts_passed = release_gate.status == "pass"
+        && final_acceptance_status == "full_success"
+        && runtime_acceptance_status == "pass"
+        && profile_behavior_probe.event_status() == "pass";
     let (assurance_level, assurance_reason) =
-        profile_behavior_probe.assurance(&config.workspace_root, base_assurance);
+        profile_behavior_probe.assurance(&config.workspace_root, base_assurance, verdicts_passed);
     let release_quality_completion =
         release_quality_completion_status(&release_gate, final_acceptance_status);
     let next_action = release_gate_next_action(&release_gate, final_acceptance_status);

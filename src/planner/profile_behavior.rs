@@ -186,12 +186,30 @@ pub trait ProfileRuntime: DomainProfile {
         crate::completion_metadata::apply_full_snapshot(snapshot);
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        self.apply_completion_snapshot(profile_id, &config.workspace_root, snapshot);
+    }
+
     fn apply_completion_projection(
         &self,
         _profile_id: &ProfileId,
         _root: &Path,
         _projection: &mut crate::eval_events::CompletionProjection,
     ) {
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        self.apply_completion_projection(profile_id, &config.workspace_root, projection);
     }
 
     fn default_requested_port(&self) -> Option<u16> {

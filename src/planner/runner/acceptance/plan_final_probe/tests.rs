@@ -217,7 +217,11 @@ fn cli_config(root: &Path) -> Config {
         "python-cli",
     ]))
     .unwrap();
-    config.eval_events_path = Some(root.join("events.jsonl"));
+    let events = root.join("events.jsonl");
+    if !events.exists() {
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+    }
+    config.eval_events_path = Some(events);
     config
 }
 

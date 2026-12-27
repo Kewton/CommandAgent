@@ -30,6 +30,7 @@ use crate::planner::adjudication::{
     execution_status_from_observed, final_outcome::final_acceptance_status_for_outcome,
     profile_behavior_failure_reasons,
 };
+use crate::planner::profiles::python_cli::runtime as cli_runtime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReleaseGateSummary {
@@ -470,6 +471,7 @@ pub(super) fn ultra_final_acceptance_report_with_deterministic_remedies(
         );
         clear_final_acceptance_browser_probe_evidence(config);
     }
+    cli_runtime::clear_final_check_evidence(&config.workspace_root);
     let mut report = ultra_final_acceptance_report_with_cycle(plan, config, cycle_index)?;
     if acceptance_dependency_deterministic_reconcile_needed(config, &report) {
         setup_authority.grant("declared_dependencies_not_ready");
@@ -486,6 +488,7 @@ pub(super) fn ultra_final_acceptance_report_with_deterministic_remedies(
                 "declared_dependencies_not_ready_install",
             );
             clear_final_acceptance_browser_probe_evidence(config);
+            cli_runtime::clear_final_check_evidence(&config.workspace_root);
             report = ultra_final_acceptance_report_with_cycle(plan, config, cycle_index)?;
         }
     }

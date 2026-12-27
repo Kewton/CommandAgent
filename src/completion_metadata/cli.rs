@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::eval_events::{CompletionProjection, CompletionSnapshot};
+use crate::config::Config;
+use crate::eval_events::{
+    CompletionProjection, CompletionSnapshot, GENERIC_REDUCED_ASSURANCE_REASON,
+    GENERIC_STATIC_ASSURANCE_REASON,
+};
 use crate::planner::fix_runtime::FIX_CONTRACT_ORIGIN;
 #[cfg(test)]
 use crate::planner::profile::canonical_profile_name;
@@ -18,8 +22,34 @@ const CLI_REQUIRED_CHECK_NOT_RUN_C3: &str = "required_check_not_run:C3";
 #[cfg(test)]
 const FALLBACK_BEHAVIOR_EVIDENCE_PATH: &str = ".commandagent/evidence/python-cli-behavior.json";
 
+pub(crate) fn apply_generic_snapshot(snapshot: &mut CompletionSnapshot) {
+    if snapshot.assurance_level == "static" {
+        snapshot.assurance_reason = GENERIC_STATIC_ASSURANCE_REASON.to_string();
+    } else {
+        snapshot.assurance_level = "reduced".to_string();
+        snapshot.assurance_reason = GENERIC_REDUCED_ASSURANCE_REASON.to_string();
+    }
+}
+
+pub(crate) fn apply_full_snapshot(snapshot: &mut CompletionSnapshot) {
+    snapshot.assurance_level = "full".to_string();
+    snapshot.assurance_reason.clear();
+}
+
 pub(crate) fn apply_snapshot_runtime(root: &Path, snapshot: &mut CompletionSnapshot) {
-    let (assurance, reason) = terminal_completion_assurance(root);
+    let verdicts_passed = snapshot_verdicts_passed(snapshot);
+    let (assurance, reason) = terminal_completion_assurance(root, verdicts_passed);
+    snapshot.assurance_level = assurance.as_str().to_string();
+    snapshot.assurance_reason = reason.to_string();
+}
+
+pub(crate) fn apply_snapshot_runtime_for_config(
+    config: &Config,
+    snapshot: &mut CompletionSnapshot,
+) {
+    let verdicts_passed = snapshot_verdicts_passed(snapshot);
+    let (assurance, reason) =
+        completion_assurance_for_config(&config.workspace_root, config, verdicts_passed);
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
 }
@@ -31,9 +61,44 @@ pub(crate) fn apply_terminal_projection_runtime(
     if projection.contract_origin == FIX_CONTRACT_ORIGIN {
         return;
     }
-    let (assurance, reason) = terminal_completion_assurance(root);
+    let verdicts_passed = projection_verdicts_passed(projection);
+    let (assurance, reason) = terminal_completion_assurance(root, verdicts_passed);
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
+}
+
+pub(crate) fn apply_terminal_projection_runtime_for_config(
+    config: &Config,
+    projection: &mut CompletionProjection,
+) {
+    if projection.contract_origin == FIX_CONTRACT_ORIGIN {
+        return;
+    }
+    let verdicts_passed = projection_verdicts_passed(projection);
+    let (assurance, reason) =
+        completion_assurance_for_config(&config.workspace_root, config, verdicts_passed);
+    projection.assurance_level = assurance.as_str().to_string();
+    projection.assurance_reason = reason.to_string();
+}
+
+fn snapshot_verdicts_passed(snapshot: &CompletionSnapshot) -> bool {
+    snapshot.release_gate_status == "pass"
+        && matches!(
+            snapshot.final_acceptance_status.as_str(),
+            "full" | "full_success" | "completed"
+        )
+        && snapshot.runtime_acceptance_status == "pass"
+        && snapshot.profile_behavior_probe_status == "pass"
+}
+
+fn projection_verdicts_passed(projection: &CompletionProjection) -> bool {
+    projection.release_gate == "pass"
+        && matches!(
+            projection.final_acceptance.as_str(),
+            "full" | "full_success" | "completed"
+        )
+        && projection.runtime_acceptance == "pass"
+        && projection.profile_behavior_probe_status == "pass"
 }
 
 #[cfg(test)]
@@ -116,6 +181,7 @@ pub(crate) fn completion_assurance(root: &Path) -> (CliAssurance, &'static str) 
     };
     let assurance = classify(&summary.evidence);
     if assurance == CliAssurance::Full
+        && !root.join("cli/main.py").is_file()
         && let Some(simpler) = simple_behavior_result(root)
         && simpler != CliAssurance::Full
     {
@@ -151,8 +217,38 @@ pub(crate) fn completion_assurance(root: &Path) -> (CliAssurance, &'static str) 
     (assurance, reason)
 }
 
-fn terminal_completion_assurance(root: &Path) -> (CliAssurance, &'static str) {
-    completion_assurance(root)
+pub(crate) fn completion_assurance_for_config(
+    root: &Path,
+    config: &Config,
+    verdicts_passed: bool,
+) -> (CliAssurance, &'static str) {
+    let legacy = root.join("cli/main.py").is_file();
+    if legacy {
+        return completion_assurance(root);
+    }
+    let Some(summary) = read_summary(root) else {
+        return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
+    };
+    let expected_key = crate::planner::profiles::python_cli::runtime::run_key_for_config(config);
+    if expected_key.is_none() || summary.run_key != expected_key {
+        return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
+    }
+    let (assurance, reason) = completion_assurance(root);
+    if assurance == CliAssurance::Full && !verdicts_passed {
+        return (CliAssurance::Failed, CLI_ASSURANCE_FAILED);
+    }
+    (assurance, reason)
+}
+
+fn terminal_completion_assurance(
+    root: &Path,
+    verdicts_passed: bool,
+) -> (CliAssurance, &'static str) {
+    let (assurance, reason) = completion_assurance(root);
+    if assurance == CliAssurance::Full && !root.join("cli/main.py").is_file() && !verdicts_passed {
+        return (CliAssurance::Failed, CLI_ASSURANCE_FAILED);
+    }
+    (assurance, reason)
 }
 
 #[cfg(test)]
@@ -427,6 +523,7 @@ mod tests {
             assurance,
             evidence: full,
             reasons: Vec::new(),
+            run_key: None,
         };
         let directory = root.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&directory).unwrap();
@@ -451,6 +548,7 @@ mod tests {
             assurance,
             evidence: missing_c4,
             reasons: vec!["required_check_not_run:C4".to_string()],
+            run_key: None,
         };
         std::fs::write(
             directory.join("cli-assurance.json"),
@@ -475,8 +573,9 @@ mod tests {
             evidence: partial,
             reasons: vec![
                 "required_check_not_run:C3".to_string(),
-                "unverified examples: 1 (12)".to_string(),
+                "unverified examples: 1 (README.md:12)".to_string(),
             ],
+            run_key: None,
         };
         std::fs::write(
             directory.join("cli-assurance.json"),
@@ -504,6 +603,251 @@ mod tests {
         let mut snapshot = cli_snapshot();
         apply_snapshot(root.path(), &mut snapshot);
         assert_eq!(snapshot.assurance_level, "full");
+    }
+
+    #[test]
+    fn stale_full_evidence_never_shows_full_when_gate_or_final_verdict_failed() {
+        let root = tempfile::tempdir().unwrap();
+        write_evidence(
+            root.path(),
+            checks_state(
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+            ),
+        );
+        let mut snapshot = cli_snapshot();
+        snapshot.release_gate_status = "failed".into();
+        snapshot.final_acceptance_status = "incomplete".into();
+        apply_snapshot(root.path(), &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "failed");
+        assert_eq!(snapshot.assurance_reason, CLI_ASSURANCE_FAILED);
+        let mut projection = project_completion(false, &snapshot);
+        apply_terminal_projection(root.path(), &mut projection);
+        assert_eq!(projection.assurance_level, "failed");
+        assert_eq!(projection.assurance_reason, CLI_ASSURANCE_FAILED);
+    }
+
+    #[test]
+    fn evidence_is_used_only_for_the_current_run_key_from_config() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(root.path(), events);
+        let directory = root.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&directory).unwrap();
+        let full = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&full);
+        let mismatched = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence: full.clone(),
+            reasons: Vec::new(),
+            run_key: Some("run_start:2:99".to_string()),
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&mismatched).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "static");
+        assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
+
+        let matching = CliCheckSummary {
+            run_key: Some("run_start:1:0".to_string()),
+            ..mismatched
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&matching).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "full");
+        assert_eq!(snapshot.assurance_reason, "");
+    }
+
+    #[test]
+    fn legacy_cli_main_ignores_stale_simpler_behavior_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("cli")).unwrap();
+        std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+        write_evidence(
+            root.path(),
+            checks_state(
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+            ),
+        );
+        let behavior = root
+            .path()
+            .join(".commandagent/evidence/python-cli-behavior.json");
+        std::fs::create_dir_all(behavior.parent().unwrap()).unwrap();
+        std::fs::write(
+            &behavior,
+            serde_json::to_vec_pretty(&json!({
+                "profile": "python-cli",
+                "status": "failed",
+                "ok": false,
+                "reasons": ["stale failure"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        apply_snapshot(root.path(), &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "full");
+        assert_eq!(snapshot.assurance_reason, "");
+    }
+
+    #[test]
+    fn non_cli_profiles_displayed_result_and_assurance_are_unchanged() {
+        for profile in ["nextjs", "data", "ingest", "generic"] {
+            let root = tempfile::tempdir().unwrap();
+            let events = root.path().join("events.jsonl");
+            std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+            let mut config = Config::from_cli(Cli::parse_from([
+                "commandagent",
+                "--cwd",
+                root.path().to_str().unwrap(),
+                "--profile",
+                profile,
+            ]))
+            .unwrap();
+            config.eval_events_path = Some(events);
+            config.profile_inference = None;
+            let mut snapshot = CompletionSnapshot::empty();
+            snapshot.profile = profile.into();
+            snapshot.effective_profile = profile.into();
+            snapshot.prompt_layout = config.prompt_layout.as_str().to_string();
+            snapshot.assurance_level = "partial".into();
+            snapshot.assurance_reason = "existing_reason".into();
+            snapshot.runtime_acceptance_status = "failed".into();
+            snapshot.final_acceptance_status = "incomplete".into();
+            snapshot.release_gate_status = "failed".into();
+            snapshot.profile_behavior_probe_status = "pass".into();
+
+            let mut expected = snapshot.clone();
+            crate::completion_metadata::declared::apply_snapshot(&config, &mut expected);
+            let mut actual = snapshot.clone();
+            crate::completion_metadata::apply_config_completion_metadata(&config, &mut actual);
+            assert_eq!(actual, expected, "{profile} snapshot");
+            assert_eq!(
+                actual.assurance_level, expected.assurance_level,
+                "{profile}"
+            );
+            assert_eq!(
+                actual.assurance_reason, expected.assurance_reason,
+                "{profile}"
+            );
+
+            let mut expected_projection = project_completion(false, &snapshot);
+            crate::completion_metadata::declared::apply_terminal_projection(
+                &config,
+                &mut expected_projection,
+            );
+            let (level, reason) = (
+                &mut expected_projection.assurance_level,
+                &mut expected_projection.assurance_reason,
+            );
+            crate::planner::profile_admission::cap_assurance(
+                &expected_projection.effective_profile,
+                level,
+                reason,
+            );
+            crate::planner::adjudication::lower_release_completion(
+                matches!(
+                    expected_projection.command_completion.as_str(),
+                    "completed" | "partial"
+                ),
+                &expected_projection.assurance_level,
+                &mut expected_projection.release_quality_completion,
+                &mut expected_projection.next_action,
+            );
+            let mut actual_projection = project_completion(false, &snapshot);
+            crate::completion_metadata::apply_config_completion_projection(
+                &config,
+                &mut actual_projection,
+            );
+            assert_eq!(
+                actual_projection, expected_projection,
+                "{profile} projection"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_cli_main_layout_values_are_unchanged_through_the_profile_hook() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("cli")).unwrap();
+        std::fs::write(root.path().join("cli/main.py"), "print('legacy: ok')\n").unwrap();
+        write_evidence(
+            root.path(),
+            checks_state(
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+            ),
+        );
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let mut config = cli_config(root.path(), events);
+        config.profile_inference = None;
+        let mut snapshot = cli_snapshot();
+        snapshot.prompt_layout = config.prompt_layout.as_str().to_string();
+
+        let mut expected = snapshot.clone();
+        apply_snapshot(root.path(), &mut expected);
+        let mut actual = snapshot.clone();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.assurance_level, "full");
+        assert_eq!(actual.assurance_reason, "");
+
+        let mut expected_projection = project_completion(true, &snapshot);
+        crate::completion_metadata::declared::apply_terminal_projection(
+            &config,
+            &mut expected_projection,
+        );
+        let (level, reason) = (
+            &mut expected_projection.assurance_level,
+            &mut expected_projection.assurance_reason,
+        );
+        crate::planner::profile_admission::cap_assurance(
+            &expected_projection.effective_profile,
+            level,
+            reason,
+        );
+        crate::planner::adjudication::lower_release_completion(
+            matches!(
+                expected_projection.command_completion.as_str(),
+                "completed" | "partial"
+            ),
+            &expected_projection.assurance_level,
+            &mut expected_projection.release_quality_completion,
+            &mut expected_projection.next_action,
+        );
+        let mut actual_projection = project_completion(true, &actual);
+        crate::completion_metadata::apply_config_completion_projection(
+            &config,
+            &mut actual_projection,
+        );
+        assert_eq!(actual_projection, expected_projection);
+        assert_eq!(actual_projection.assurance_level, "full");
+        assert_eq!(actual_projection.assurance_reason, "");
+        assert_eq!(actual_projection.final_acceptance, "full_success");
     }
 
     fn state(probe_attempted: bool, binding_intact: bool, status: CheckStatus) -> EvidenceState {
@@ -554,6 +898,7 @@ mod tests {
             assurance,
             evidence,
             reasons: Vec::new(),
+            run_key: None,
         };
         std::fs::write(
             root.join(EVIDENCE_PATH),

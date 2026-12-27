@@ -64,6 +64,12 @@ const README: &str = "# app\n\n## Usage\n\n```console\n$ printf 'hello\\n' | pyt
 const HELPER_FIX_COMMAND: &str = "cp fix/valid.txt src/app/helper.py";
 
 fn config(root: PathBuf, events: PathBuf) -> Config {
+    if !events.exists() {
+        if let Some(parent) = events.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+    }
     Config {
         workspace_root: root.clone(),
         state_dir: root.join("state"),

@@ -155,6 +155,7 @@ pub(crate) fn restore_transaction(
     sync_source_tree(&root, &snapshot_root)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_treatment(
     root: &Path,
     snapshot: &RecoveryBoundarySnapshot,
@@ -171,12 +172,49 @@ pub(crate) fn prepare_treatment(
     )
 }
 
+pub(crate) fn prepare_treatment_with_events(
+    root: &Path,
+    snapshot: &RecoveryBoundarySnapshot,
+    recovery_attempt: u8,
+    events_path: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let run_key = events_path
+        .and_then(crate::planner::profiles::python_cli::runtime::run_key_for_events_file);
+    prepare_runtime_workspace(
+        root,
+        snapshot,
+        PathBuf::from(format!(
+            ".commandagent/recovery-treatments/attempt-{recovery_attempt}/workspace"
+        )),
+        run_key.as_deref(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn prepare_preflight_observation(
     root: &Path,
     snapshot: &RecoveryBoundarySnapshot,
     observation_attempt: u8,
 ) -> anyhow::Result<PathBuf> {
     let run_key = recovery_run_key(root);
+    prepare_runtime_workspace(
+        root,
+        snapshot,
+        PathBuf::from(format!(
+            ".commandagent/recovery-observations/attempt-{observation_attempt}/workspace"
+        )),
+        run_key.as_deref(),
+    )
+}
+
+pub(crate) fn prepare_preflight_observation_with_events(
+    root: &Path,
+    snapshot: &RecoveryBoundarySnapshot,
+    observation_attempt: u8,
+    events_path: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let run_key = events_path
+        .and_then(crate::planner::profiles::python_cli::runtime::run_key_for_events_file);
     prepare_runtime_workspace(
         root,
         snapshot,
@@ -642,6 +680,7 @@ fn excluded(relative: &Path) -> bool {
 
 const RECOVERY_CARRY_EVIDENCE: &str = ".commandagent/recovery-runtime/cli-case-binding-carry.json";
 
+#[cfg(test)]
 fn recovery_run_key(root: &Path) -> Option<String> {
     let mut candidates = Vec::new();
     collect_event_files(root, 0, &mut candidates);
@@ -662,6 +701,7 @@ fn recovery_run_key(root: &Path) -> Option<String> {
     crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
 }
 
+#[cfg(test)]
 fn collect_event_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 5 {
         return;

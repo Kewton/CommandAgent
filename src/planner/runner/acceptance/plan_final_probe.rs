@@ -1,5 +1,84 @@
 use super::*;
 use crate::minimal_loop::evidence::RuntimeAcceptanceReport;
+use crate::planner::profile_behavior::BehaviorProbeContext;
+use crate::planner::profile_contract_observations::registered_probe;
+
+pub(in crate::planner::runner) fn run_profile_behavior_probe(
+    config: &Config,
+    profile: &str,
+    goal: &str,
+    required_capabilities: &[String],
+    profile_report: &VerificationReport,
+) -> ProfileBehaviorProbeReport {
+    if !profile_report.is_pass() {
+        return ProfileBehaviorProbeReport::pass();
+    }
+    let profile_id = ProfileId::parse(profile);
+    let is_cli_profile = matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli);
+    let registered = registered_probe(config, &profile_id);
+    if let Some(report) = registered.as_ref()
+        && !is_cli_profile
+    {
+        emit_probe_event(config, profile, report);
+        return report.clone();
+    }
+    eval_events::emit(
+        config.eval_events_path.as_deref(),
+        json!({
+            "event": crate::planner::profiles::python_cli::runtime::FINAL_CHECK_STARTED_EVENT,
+        }),
+    );
+    let recovery = crate::planner::recovery_inspection::has_origin(config).unwrap_or(false)
+        || config
+            .completion_contract_path
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().contains("recovery-runtime"));
+    let context = BehaviorProbeContext {
+        run_key: crate::planner::profiles::python_cli::runtime::run_key_for_config(config),
+        freeze_binding: true,
+        recovery,
+        events_path: config.eval_events_path.clone(),
+    };
+    let runtime_report = match resolve_profile_runtime(profile).run_behavior_probe(
+        &profile_id,
+        &config.workspace_root,
+        goal,
+        required_capabilities,
+        config.offline,
+        &context,
+    ) {
+        Ok(report) => report,
+        Err(err) => ProfileBehaviorProbeReport {
+            status: "failed",
+            reasons: vec![format!("profile_behavior_probe_error: {err}")],
+            evidence_path: None,
+        },
+    };
+    let report = if let Some(registered) = registered {
+        let mut reasons = registered.reasons.clone();
+        reasons.extend(runtime_report.reasons.clone());
+        reasons.sort();
+        reasons.dedup();
+        let status = if registered.status == "failed" || runtime_report.status == "failed" {
+            "failed"
+        } else if registered.status == "pass" && runtime_report.status == "pass" {
+            "pass"
+        } else if registered.status == "partial" || runtime_report.status == "partial" {
+            "partial"
+        } else {
+            "static"
+        };
+        ProfileBehaviorProbeReport {
+            status,
+            reasons,
+            evidence_path: runtime_report.evidence_path.or(registered.evidence_path),
+        }
+    } else {
+        runtime_report
+    };
+    emit_probe_event(config, profile, &report);
+    report
+}
 
 pub(super) struct PlanFinalProbe {
     report: Option<ProfileBehaviorProbeReport>,
@@ -19,21 +98,31 @@ impl PlanFinalProbe {
             config.resolved_intent(goal),
         );
         let intent_is_create = resolved_intent.intent == "create";
-        let _intent_reason = resolved_intent.reason;
+        let intent_reason = resolved_intent.reason;
         let report = (intent_is_create && runtime.plan_final_behavior_probe_required(profile_id))
             .then(|| {
-                run_profile_behavior_probe(
+                let mut report = run_profile_behavior_probe(
                     config,
                     profile_id.as_str(),
                     goal,
                     required_capabilities,
                     &VerificationReport::pass(),
-                )
+                );
+                if let Some(reason) = &intent_reason
+                    && !report.reasons.contains(reason)
+                {
+                    report.reasons.push(reason.clone());
+                }
+                report
             });
         let cli_assurance =
             matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli).then(|| {
                 let (assurance, reason) =
-                    crate::completion_metadata::cli::completion_assurance(&config.workspace_root);
+                    crate::completion_metadata::cli::completion_assurance_for_config(
+                        &config.workspace_root,
+                        config,
+                        true,
+                    );
                 (assurance.as_str().to_string(), reason.to_string())
             });
         Self {
@@ -94,8 +183,12 @@ impl PlanFinalProbe {
         &self,
         root: &Path,
         base: (&'static str, &'static str),
+        verdicts_passed: bool,
     ) -> (String, String) {
         if let Some((assurance, reason)) = &self.cli_assurance {
+            if assurance == "full" && !root.join("cli/main.py").is_file() && !verdicts_passed {
+                return ("failed".to_string(), "cli_assurance_failed".to_string());
+            }
             return (assurance.clone(), reason.clone());
         }
         match self.report.as_ref() {

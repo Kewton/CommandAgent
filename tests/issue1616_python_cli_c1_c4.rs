@@ -46,6 +46,12 @@ fn config(root: &Path, events: &Path) -> Config {
     ]))
     .unwrap();
     config.eval_events_path = Some(events.to_path_buf());
+    if !events.exists() {
+        if let Some(parent) = events.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(events, "{\"event\":\"run_start\"}\n").unwrap();
+    }
     config
 }
 
@@ -265,7 +271,7 @@ fn unreadable_output_example_headings_and_comments_surface_line_reasons() {
     assert!(
         reasons
             .iter()
-            .any(|reason| reason == "lines read as headings: 7"),
+            .any(|reason| reason == "lines read as headings: README.md:7"),
         "{reasons:?}"
     );
     let plan_final = latest_event(&events, "plan_final_contract");
@@ -343,4 +349,415 @@ fn runtime_required_checks_are_shared_for_create_and_delegate_other_intents() {
             .iter()
             .all(|id| !matches!(id.as_str(), "C1" | "C2" | "C3" | "C4"))
     );
+}
+
+use commandagent::planner::auto_recovery;
+use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan};
+use commandagent::state::ToolCall;
+use serde_json::json;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct PromptClient {
+    label: &'static str,
+    replies: Arc<Mutex<VecDeque<AssistantReply>>>,
+    fallback: Arc<dyn Fn(&str) -> AssistantReply + Send + Sync>,
+}
+
+impl PromptClient {
+    fn new(
+        label: &'static str,
+        replies: Vec<AssistantReply>,
+        fallback: impl Fn(&str) -> AssistantReply + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            label,
+            replies: Arc::new(Mutex::new(replies.into())),
+            fallback: Arc::new(fallback),
+        }
+    }
+}
+
+impl ChatClient for PromptClient {
+    fn label(&self) -> &str {
+        self.label
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        let prompt = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        let mut replies = self.replies.lock().unwrap();
+        if let Some(reply) = replies.pop_front() {
+            return Ok(reply);
+        }
+        drop(replies);
+        Ok((self.fallback)(&prompt))
+    }
+}
+
+fn tool_reply(calls: Vec<ToolCall>) -> AssistantReply {
+    AssistantReply {
+        content: String::new(),
+        tool_calls: calls,
+        prompt_tokens: None,
+        completion_tokens: None,
+    }
+}
+
+fn write_call(path: &str, content: &str) -> ToolCall {
+    ToolCall::new("Write", json!({"path": path, "content": content}))
+}
+
+fn write_recovery_contract(root: &Path, verify_commands: &[&str]) {
+    write_file(
+        root,
+        "completion-contract.json",
+        &json!({
+            "goal": "Create a deterministic command line tool",
+            "profile": "python-cli",
+            "required_paths": ["pyproject.toml", "src/app/main.py", "README.md"],
+            "verify_commands": verify_commands,
+        })
+        .to_string(),
+    );
+}
+
+const RECOVERY_SCRIPT: &str = r#"#!/usr/bin/env python3
+import argparse
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("--name", default="app")
+    parser.add_argument("items", nargs="*")
+    args = parser.parse_args()
+    data = " ".join(args.items).strip() or sys.stdin.read().strip()
+    print(f"{args.name}:{data}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+
+const RECOVERY_BROKEN_SCRIPT: &str = r#"#!/usr/bin/env python3
+import argparse
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("--name", default="app")
+    parser.add_argument("items", nargs="*")
+    args = parser.parse_args()
+    data = " ".join(args.items).strip() or )
+    print(f"{args.name}:{data}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+
+fn recovery_plan() -> StepPlan {
+    StepPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        steps: vec![PlanStep {
+            id: "recovery-marker".to_string(),
+            kind: "implement".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Recovery marker step".to_string(),
+            expected_paths: vec!["src/app/main.py".to_string()],
+            verify: vec!["python3 -m compileall -q src".to_string()],
+        }],
+    }
+}
+
+fn recovery_planner_reply() -> AssistantReply {
+    AssistantReply::text(serde_json::to_string(&recovery_plan()).unwrap())
+}
+
+fn recovery_executor_fallback(prompt: &str) -> AssistantReply {
+    if prompt.contains("Recovery marker step") {
+        tool_reply(vec![
+            write_call("src/app/main.py", RECOVERY_SCRIPT),
+            ToolCall::new("Bash", json!({"command": "chmod +x src/app/main.py"})),
+        ])
+    } else if prompt.contains("Current step kind:\ninspect") {
+        tool_reply(vec![ToolCall::new("Read", json!({"path": "README.md"}))])
+    } else {
+        AssistantReply::text("no change")
+    }
+}
+
+#[test]
+fn real_run_mid_run_failure_recovers_and_reaches_full() {
+    let dir = tempfile::tempdir().unwrap();
+    write_recovery_contract(dir.path(), &["python3 -m compileall -q src"]);
+    let events = dir
+        .path()
+        .join(".commandagent/runs/issue1616-recovery/events.jsonl");
+    let mut cfg = config(dir.path(), &events);
+    cfg.recovery_plan_auto_runs = 1;
+    cfg.yes = true;
+    cfg.completion_contract_path = Some(dir.path().join("completion-contract.json"));
+
+    let initial_plan = StepPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        steps: vec![PlanStep {
+            id: "implement".to_string(),
+            kind: "implement".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Implement the Python CLI".to_string(),
+            expected_paths: vec![
+                "pyproject.toml".to_string(),
+                "src/app/main.py".to_string(),
+                "README.md".to_string(),
+            ],
+            verify: vec!["python3 -m compileall -q src".to_string()],
+        }],
+    };
+    let initial_reply = AssistantReply::text(serde_json::to_string(&initial_plan).unwrap());
+    let mut planner = PromptClient::new("recovery-planner", Vec::new(), move |prompt| {
+        if prompt.contains("Implement the Python CLI") {
+            initial_reply.clone()
+        } else {
+            recovery_planner_reply()
+        }
+    });
+    let mut execution = PromptClient::new(
+        "recovery-execution",
+        vec![tool_reply(vec![
+            write_call(
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+            ),
+            write_call("src/app/main.py", RECOVERY_BROKEN_SCRIPT),
+            write_call("README.md", SRC_README),
+            ToolCall::new("Bash", json!({"command": "chmod +x src/app/main.py"})),
+        ])],
+        recovery_executor_fallback,
+    );
+    let plan = UltraPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        profile: "python-cli".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![
+            UltraPhase {
+                id: "implement".to_string(),
+                prompt: "Implement the Python CLI".to_string(),
+            },
+            UltraPhase {
+                id: "verify".to_string(),
+                prompt: "Verify the Python CLI".to_string(),
+            },
+        ],
+    };
+
+    let result = auto_recovery::run_plan_with_ui(
+        &mut planner,
+        &mut execution,
+        &plan,
+        &cfg,
+        &commandagent::tui::NOOP_UI,
+    );
+    assert!(
+        result.is_ok(),
+        "{result:?}\n{}",
+        std::fs::read_to_string(&events).unwrap_or_default()
+    );
+    let text = std::fs::read_to_string(&events).unwrap();
+    let event_values = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>();
+    assert!(
+        event_values
+            .iter()
+            .any(|event| event["event"] == "recovery_plan_auto_run_start"),
+        "{text}"
+    );
+    let final_acceptance = event_values
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "ultra_final_acceptance")
+        .expect("ultra final acceptance");
+    assert_eq!(
+        final_acceptance["assurance_level"], "full",
+        "{final_acceptance}"
+    );
+}
+
+#[test]
+fn real_run_recovery_that_loosens_frozen_readme_is_not_full() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "completion-contract.json",
+        &json!({
+            "goal": "Create a deterministic command line tool",
+            "profile": "python-cli",
+            "required_paths": ["notes.txt", "pyproject.toml", "src/app/main.py", "README.md"],
+            "verify_commands": ["python3 -m compileall -q src"],
+        })
+        .to_string(),
+    );
+    let events = dir
+        .path()
+        .join(".commandagent/runs/issue1616-loosen/events.jsonl");
+    let mut cfg = config(dir.path(), &events);
+    cfg.recovery_plan_auto_runs = 1;
+    cfg.yes = true;
+    cfg.max_iterations = 2;
+    cfg.completion_contract_path = Some(dir.path().join("completion-contract.json"));
+
+    let implement_plan = StepPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        steps: vec![PlanStep {
+            id: "implement".to_string(),
+            kind: "implement".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Implement the Python CLI".to_string(),
+            expected_paths: vec![
+                "pyproject.toml".to_string(),
+                "src/app/main.py".to_string(),
+                "README.md".to_string(),
+            ],
+            verify: Vec::new(),
+        }],
+    };
+    let verify_plan = StepPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        steps: vec![PlanStep {
+            id: "verify".to_string(),
+            kind: "verify".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Verify the Python CLI".to_string(),
+            expected_paths: vec![
+                "pyproject.toml".to_string(),
+                "src/app/main.py".to_string(),
+                "README.md".to_string(),
+            ],
+            verify: vec!["python3 -m compileall -q src".to_string()],
+        }],
+    };
+    let implement_reply = AssistantReply::text(serde_json::to_string(&implement_plan).unwrap());
+    let verify_reply = AssistantReply::text(serde_json::to_string(&verify_plan).unwrap());
+    let recovery_plan_reply = recovery_planner_reply();
+    let mut planner = PromptClient::new("loosen-planner", Vec::new(), move |prompt| {
+        if prompt.contains("Implement the Python CLI") {
+            implement_reply.clone()
+        } else if prompt.contains("Verify the Python CLI") {
+            verify_reply.clone()
+        } else {
+            recovery_plan_reply.clone()
+        }
+    });
+    let mut execution = PromptClient::new("loosen-execution", Vec::new(), |prompt| {
+        if prompt.contains("Recovery marker step") {
+            tool_reply(vec![
+                write_call("notes.txt", "ready\n"),
+                write_call(
+                    "README.md",
+                    &SRC_README.replace("app:hello", "app:loosened"),
+                ),
+            ])
+        } else if prompt.contains("Current step kind:\ninspect")
+            || prompt.contains("Current step kind:\nverify")
+        {
+            tool_reply(vec![ToolCall::new("Read", json!({"path": "README.md"}))])
+        } else if prompt.contains("Current step kind:\nimplement")
+            && prompt.contains("Implement the Python CLI")
+        {
+            tool_reply(vec![
+                write_call(
+                    "pyproject.toml",
+                    "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+                ),
+                write_call("src/app/main.py", RECOVERY_SCRIPT),
+                write_call("README.md", SRC_README),
+                ToolCall::new("Bash", json!({"command": "chmod +x src/app/main.py"})),
+            ])
+        } else {
+            AssistantReply::text("verification complete")
+        }
+    });
+    let plan = UltraPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        profile: "python-cli".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![
+            UltraPhase {
+                id: "implement".to_string(),
+                prompt: "Implement the Python CLI".to_string(),
+            },
+            UltraPhase {
+                id: "verify".to_string(),
+                prompt: "Verify the Python CLI".to_string(),
+            },
+        ],
+    };
+
+    let result = auto_recovery::run_plan_with_ui(
+        &mut planner,
+        &mut execution,
+        &plan,
+        &cfg,
+        &commandagent::tui::NOOP_UI,
+    );
+    let text = std::fs::read_to_string(&events).unwrap_or_default();
+    let event_values = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>();
+    let recovery_start = event_values
+        .iter()
+        .position(|event| event["event"] == "recovery_plan_auto_run_start")
+        .unwrap_or_else(|| panic!("missing recovery start: {text}"));
+    let recovery_events = &event_values[recovery_start..];
+    assert!(
+        recovery_events
+            .iter()
+            .any(|event| event["event"] == "final_check_started"),
+        "{text}"
+    );
+    assert!(
+        recovery_events
+            .iter()
+            .any(|event| event["event"] == "final_acceptance_repair_start"),
+        "{text}"
+    );
+    let acceptance = recovery_events
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "ultra_final_acceptance")
+        .unwrap_or_else(|| panic!("missing recovery final acceptance: {text}"));
+    assert_ne!(acceptance["assurance_level"], "full", "{acceptance}");
+    assert!(
+        acceptance["profile_behavior_probe_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| reason
+                .as_str()
+                .is_some_and(|reason| reason.contains("cli_case_binding_changed")))),
+        "{acceptance}"
+    );
+    assert!(result.is_err(), "{result:?}\n{text}");
 }

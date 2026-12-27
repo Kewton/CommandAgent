@@ -784,6 +784,15 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         crate::completion_metadata::cli::apply_snapshot_runtime(root, snapshot);
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        _profile_id: &ProfileId,
+        config: &Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        crate::completion_metadata::cli::apply_snapshot_runtime_for_config(config, snapshot);
+    }
+
     fn apply_completion_projection(
         &self,
         _profile_id: &ProfileId,
@@ -791,6 +800,17 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         projection: &mut crate::eval_events::CompletionProjection,
     ) {
         crate::completion_metadata::cli::apply_terminal_projection_runtime(root, projection);
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        _profile_id: &ProfileId,
+        config: &Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        crate::completion_metadata::cli::apply_terminal_projection_runtime_for_config(
+            config, projection,
+        );
     }
 
     fn canonicalize_create_plan(
@@ -1078,6 +1098,21 @@ impl ProfileRuntime for GenericProfile {
         }
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        if profile_id == &ProfileId::Cli {
+            crate::completion_metadata::cli::apply_snapshot_runtime_for_config(config, snapshot);
+        } else if profile_id == &ProfileId::Generic {
+            crate::completion_metadata::apply_generic_snapshot(snapshot);
+        } else {
+            crate::completion_metadata::apply_full_snapshot(snapshot);
+        }
+    }
+
     fn apply_completion_projection(
         &self,
         profile_id: &ProfileId,
@@ -1086,6 +1121,19 @@ impl ProfileRuntime for GenericProfile {
     ) {
         if profile_id == &ProfileId::Cli {
             crate::completion_metadata::cli::apply_terminal_projection_runtime(root, projection);
+        }
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        if profile_id == &ProfileId::Cli {
+            crate::completion_metadata::cli::apply_terminal_projection_runtime_for_config(
+                config, projection,
+            );
         }
     }
 
@@ -1191,6 +1239,30 @@ pub fn release_gate_static_repair_lines(
 
 pub fn resolve_profile_runtime(profile: &str) -> &'static dyn ProfileRuntime {
     ProfileRuntimeRegistry::resolve(&ProfileId::parse(profile))
+}
+
+pub(crate) fn apply_config_completion_snapshot(
+    config: &Config,
+    snapshot: &mut crate::eval_events::CompletionSnapshot,
+) {
+    let profile_id = ProfileId::parse(&snapshot.effective_profile);
+    resolve_profile_runtime(&snapshot.effective_profile).apply_config_completion_snapshot(
+        &profile_id,
+        config,
+        snapshot,
+    );
+}
+
+pub(crate) fn apply_config_completion_projection(
+    config: &Config,
+    projection: &mut crate::eval_events::CompletionProjection,
+) {
+    let profile_id = ProfileId::parse(&projection.effective_profile);
+    resolve_profile_runtime(&projection.effective_profile).apply_config_completion_projection(
+        &profile_id,
+        config,
+        projection,
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

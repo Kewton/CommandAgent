@@ -1014,6 +1014,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         let goal = "Build a local text transformer";
         let plan = two_phase_ultra_plan(goal, "generic");
         let mut planner = FakeClient::new(vec![
@@ -2983,6 +2984,7 @@ if __name__ == "__main__":
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "python-cli".to_string();
         cfg.eval_events_path = Some(events.clone());
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         let scaffold_plan = r#"{"goal":"Scaffold Python CSV CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/csv_stats/main.py for a CSV file argument CLI","expected_paths":["pyproject.toml","src/csv_stats/main.py"],"verify":[]}]}"#;
         let deps_plan = r#"{"goal":"Prepare Python CLI dependencies","steps":[{"id":"deps","kind":"verify","expected_result":"pass","instruction":"Verify dependency readiness and syntax","expected_paths":["pyproject.toml","src/csv_stats/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
         let implement_plan = r#"{"goal":"Implement Python CSV CLI behavior","steps":[{"id":"implement","kind":"implement","expected_result":"pass","instruction":"Implement the CLI so it reads a CSV path argument, prints aggregate values, and changes output when the input file changes","expected_paths":["src/csv_stats/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
@@ -4181,6 +4183,7 @@ export default function Page() {
                 let events = dir.path().join("events.jsonl");
                 let mut cfg = config(dir.path().to_path_buf());
                 (cfg.profile, cfg.eval_events_path) = (plan.profile.clone(), Some(events.clone()));
+                std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
                 let (mut planner, mut execution) =
                     (FakeClient::new(planner), FakeClient::new(execution));
                 let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg);

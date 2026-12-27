@@ -338,6 +338,7 @@ export default function Memo() {
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "python-cli".to_string();
         cfg.eval_events_path = Some(events.clone());
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         std::fs::create_dir_all(dir.path().join("src/anvil_app")).unwrap();
         std::fs::write(
             dir.path().join("pyproject.toml"),

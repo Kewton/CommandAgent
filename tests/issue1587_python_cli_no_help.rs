@@ -201,6 +201,7 @@ fn run_issue1587_real_run(
     let dir = tempfile::tempdir().unwrap();
     let events_path = dir.path().join(".commandagent/runs/issue1587/events.jsonl");
     std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
     let cfg = config(dir.path().to_path_buf(), events_path.clone());
     let scaffold_plan = r#"{"goal":"Scaffold Python CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/app/main.py for a Python CLI","expected_paths":["pyproject.toml","src/app/main.py"],"verify":[]}]}"#;
     let deps_plan = r#"{"goal":"Prepare Python CLI dependencies","steps":[{"id":"deps","kind":"verify","expected_result":"pass","instruction":"Verify syntax","expected_paths":["pyproject.toml","src/app/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;

@@ -307,14 +307,14 @@ class BonSelectionTests(unittest.TestCase):
             legacy_vector = bon_select.score_vector(legacy)
             current_vector = bon_select.score_vector(current)
 
-            self.assertEqual(legacy_vector["score"], legacy_vector["score"])
             self.assertTrue(
                 all(atom["state"] == "pass" for atom in legacy_vector["atoms"])
             )
             self.assertTrue(
                 all(atom["state"] == "violation" for atom in current_vector["atoms"])
             )
-            self.assertLess(current_vector["score"], legacy_vector["score"])
+            self.assertGreater(legacy_vector["score"], 0)
+            self.assertGreater(legacy_vector["score"], current_vector["score"])
 
     def test_cross_campaign_binomial_dispersion_rejects_duplicate_campaign(
         self,
