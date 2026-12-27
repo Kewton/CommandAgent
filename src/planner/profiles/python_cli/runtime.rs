@@ -316,8 +316,9 @@ pub(crate) fn run_manifest_checks_with(
         .any(|kind| kind == "cli_case_binding:cases_missing");
     let unresolved_examples = !probe.resolved_unverified_output_lines.is_empty()
         || !probe.resolved_fence_unverified_lines.is_empty();
-    let missing_usage_example = cases_missing && !unresolved_examples;
-    let unreadable_usage_example_only = cases_missing && unresolved_examples;
+    let missing_usage_example = probe.binding_intact && cases_missing && !unresolved_examples;
+    let unreadable_usage_example_only =
+        probe.binding_intact && cases_missing && unresolved_examples;
     if missing_usage_example {
         reasons.push(CLI_USAGE_EXAMPLE_MISSING_REASON.to_string());
     } else if unreadable_usage_example_only {
@@ -2670,9 +2671,13 @@ if __name__ == "__main__":
                     &context(Some(key), true, false, Some(events)),
                 )
                 .unwrap();
-                assert_ne!(
+                assert_eq!(
                     second.assurance,
-                    CliAssurance::Full,
+                    CliAssurance::Failed,
+                    "{kind}/{repair} second: {second:?}"
+                );
+                assert!(
+                    !second.missing_usage_example && !second.unreadable_usage_example_only,
                     "{kind}/{repair} second: {second:?}"
                 );
                 assert!(
@@ -2683,6 +2688,68 @@ if __name__ == "__main__":
                     "{kind}/{repair} second: {second:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a1_deleting_wrong_example_in_repair_stays_failed_not_partial() {
+        for (name, repaired) in [
+            ("deleted", "# app\n\nNo examples.\n"),
+            (
+                "usage-only",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n",
+            ),
+        ] {
+            let dir = src_workspace(
+                "app",
+                FULL_SCRIPT,
+                "# app\n\n```console\n$ python3 src/app/main.py hello\napp:WRONG\n```\n",
+            );
+            let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+            let key = run_key_for_events_file(&events).unwrap();
+            let ctx = context(Some(key), true, false, Some(events));
+            let first = run_python_cli_probe(
+                &PythonCliProfile,
+                dir.path(),
+                "create a CLI",
+                &[],
+                false,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(first.status, "failed", "{name} first: {first:?}");
+            assert!(
+                first
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "cli_output_claims:observed_stdout_mismatch"),
+                "{name} first: {first:?}"
+            );
+            std::fs::write(dir.path().join("README.md"), repaired).unwrap();
+            let second = run_python_cli_probe(
+                &PythonCliProfile,
+                dir.path(),
+                "create a CLI",
+                &[],
+                false,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(second.status, "failed", "{name} second: {second:?}");
+            assert!(
+                second
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("cli_case_binding_changed")),
+                "{name} second: {second:?}"
+            );
+            assert!(
+                second
+                    .reasons
+                    .iter()
+                    .all(|reason| !reason.starts_with("cli_usage_example_missing:")),
+                "{name} second: {second:?}"
+            );
         }
     }
 }
