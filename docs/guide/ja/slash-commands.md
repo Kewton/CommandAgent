@@ -218,11 +218,6 @@ preset の `profile` のいずれかがあれば、明示値が `generic` でも
   Backspace で保留中の入力を編集できます。
 - Ctrl-C は interrupt します。Esc は空でない保留入力を消去し、それ以外では interrupt します。
   interrupt を繰り返すと強制 finalize します。
-- `--plan-run` と `--ultra-plan-run` は、実効 profile が `nextjs` の場合に Next.js の使用中
-  ポートと interaction-probe preflight を実行しますが、`--run-plan` と `--run-ultra-plan` は
-  実行しません。GUI では初回 run（`--ultra-plan-run`）だけが preflight を実行し、継続・
-  recovery（`--run-ultra-plan`）は実行しません。`/confirm` で始まる run は `/ultra-plan-run`
-  として実行され、preflight を実行します。
 - `/resume` は再開可能な recovery がない場合（または id / ファイルが見つからない場合）は
   理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。
 - `/exit` と `/quit` は、trim 後の入力全体と一致した場合だけ終了コマンドとして認識されます。

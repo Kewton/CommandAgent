@@ -235,11 +235,6 @@ this routine and must be selected explicitly.
   most 4096 bytes. Backspace edits pending input.
 - Ctrl-C interrupts. Esc clears non-empty pending input; otherwise it
   interrupts. Repeating an interrupt force-finalizes.
-- `--plan-run` and `--ultra-plan-run` run the Next.js busy-port and interaction-probe
-  preflight when the effective profile is `nextjs`; `--run-plan` and `--run-ultra-plan`
-  do not. In the GUI the preflight runs only for the first run (`--ultra-plan-run`), not
-  continuation or recovery (`--run-ultra-plan`); the run started by `/confirm` runs as
-  `/ultra-plan-run` and does run the preflight.
 - `/resume` shows `Resume unavailable` with the reason when there is no resumable
   recovery (or the id/file is not found); otherwise it shows the Gate 1 guidance.
 - `/exit` and `/quit` are recognized only as the complete trimmed input.
