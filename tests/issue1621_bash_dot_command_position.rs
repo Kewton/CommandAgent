@@ -123,7 +123,7 @@ fn shell_dot_command_stays_refused_in_command_position() {
         "(. ./x)",
         "case x in x) . ./x;; esac",
         "while . ./x; do :; done",
-        "until . ./x; do :; done",
+        "until . ./x; do break; done",
         "do . ./x",
         "else . ./x",
         "elif . ./x; then :; fi",
