@@ -214,6 +214,20 @@ fn message_item(role: &str, content_type: &str, content: &str) -> Value {
     })
 }
 
+/// Classifier-only detection of a Responses reply cut by the output limit
+/// (Issue #1622). Existing provider events are left unchanged.
+pub(crate) fn is_length_cutoff(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value.get("status").and_then(Value::as_str) == Some("incomplete")
+        && value
+            .get("incomplete_details")
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str)
+            == Some("max_output_tokens")
+}
+
 pub(crate) fn parse_response(body: &str) -> anyhow::Result<ParsedResponse> {
     parse_response_with(body, None)
 }
@@ -511,6 +525,19 @@ mod tests {
 
         assert_eq!(with_message.reply.content, "hello");
         assert_eq!(fallback.reply.content, "fallback");
+    }
+
+    #[test]
+    fn length_cutoff_requires_incomplete_and_max_output_tokens() {
+        assert!(is_length_cutoff(
+            r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}"#
+        ));
+        assert!(!is_length_cutoff(r#"{"status":"completed"}"#));
+        assert!(!is_length_cutoff(
+            r#"{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}"#
+        ));
+        assert!(!is_length_cutoff(r#"{"status":"incomplete"}"#));
+        assert!(!is_length_cutoff("not json"));
     }
 }
 

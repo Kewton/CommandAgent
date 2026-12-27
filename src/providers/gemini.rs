@@ -33,6 +33,7 @@ pub struct GeminiClient {
     evals_suppressed: bool,
     eval_events_path: Option<PathBuf>,
     previous_interaction_id: Arc<Mutex<Option<String>>>,
+    last_length_cutoff: bool,
 }
 
 impl std::fmt::Debug for GeminiClient {
@@ -64,6 +65,7 @@ impl GeminiClient {
             evals_suppressed: false,
             eval_events_path: config.eval_events_path.clone(),
             previous_interaction_id: Arc::new(Mutex::new(None)),
+            last_length_cutoff: false,
         })
     }
 
@@ -80,6 +82,7 @@ impl GeminiClient {
             evals_suppressed: false,
             eval_events_path: None,
             previous_interaction_id: Arc::new(Mutex::new(None)),
+            last_length_cutoff: false,
         }
     }
 
@@ -131,6 +134,10 @@ impl ChatClient for GeminiClient {
         true
     }
 
+    fn take_length_cutoff(&mut self) -> bool {
+        std::mem::take(&mut self.last_length_cutoff)
+    }
+
     fn chat_stream(
         &mut self,
         model: &str,
@@ -139,6 +146,7 @@ impl ChatClient for GeminiClient {
         _native_tools_enabled: bool,
         on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<AssistantReply> {
+        self.last_length_cutoff = false;
         let body = build_stream_generate_content_request(messages, tools, self.max_predict);
         let normalized_model = model.strip_prefix("models/").unwrap_or(model);
         let url = format!(
@@ -168,17 +176,19 @@ impl ChatClient for GeminiClient {
             })? {
                 Ok(response) if response.status().is_success() => {
                     let mut delivered = false;
-                    let parsed = parse_gemini_stream(call.reader(response), &mut |chunk| {
-                        delivered = true;
-                        on_chunk(chunk)
-                    });
+                    let parsed =
+                        parse_gemini_stream_with_cutoff(call.reader(response), &mut |chunk| {
+                            delivered = true;
+                            on_chunk(chunk)
+                        });
                     match parsed {
                         // A cancel observed before commit wins even when the
                         // buffered stream parsed cleanly.
                         _ if call.is_cancelled() => {
                             return Err(super::streaming::aborted_by_user());
                         }
-                        Ok(reply) => {
+                        Ok((reply, cutoff)) => {
+                            self.last_length_cutoff = cutoff;
                             eval_events::emit(
                                 self.eval_path(),
                                 json!({
@@ -290,6 +300,7 @@ impl ChatClient for GeminiClient {
         tools: &[ToolSpec],
         _native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        self.last_length_cutoff = false;
         let continues_existing_interaction = messages
             .iter()
             .any(|message| matches!(message.role.as_str(), "assistant" | "tool"));
@@ -331,9 +342,11 @@ impl ChatClient for GeminiClient {
             })? {
                 Ok(response) if response.status().is_success() => {
                     let body = call.run(response.text())??;
+                    let cutoff = body_was_length_cutoff(&body);
                     let parsed = super::gemini_function_calling::parse_interactions_response(&body);
                     match parsed {
                         Ok(reply) => {
+                            self.last_length_cutoff = cutoff;
                             if let Some(id) = super::gemini_function_calling::interaction_id(&body)
                             {
                                 *self
@@ -447,6 +460,29 @@ impl ChatClient for GeminiClient {
     }
 }
 
+fn has_max_tokens_finish_reason(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| reason.eq_ignore_ascii_case("MAX_TOKENS"))
+            {
+                return true;
+            }
+            map.values().any(has_max_tokens_finish_reason)
+        }
+        Value::Array(items) => items.iter().any(has_max_tokens_finish_reason),
+        _ => false,
+    }
+}
+
+fn body_was_length_cutoff(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .is_some_and(|value| has_max_tokens_finish_reason(&value))
+}
+
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
@@ -537,7 +573,15 @@ pub fn parse_gemini_stream<R: std::io::Read>(
     reader: R,
     on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<AssistantReply> {
+    parse_gemini_stream_with_cutoff(reader, on_chunk).map(|(reply, _)| reply)
+}
+
+fn parse_gemini_stream_with_cutoff<R: std::io::Read>(
+    reader: R,
+    on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<(AssistantReply, bool)> {
     let mut content = String::new();
+    let mut length_cutoff = false;
     let mut tool_calls = Vec::new();
     let mut prompt_tokens = None;
     let mut completion_tokens = None;
@@ -552,12 +596,11 @@ pub fn parse_gemini_stream<R: std::io::Read>(
         }
         if let Some(candidates) = event.get("candidates").and_then(Value::as_array) {
             for candidate in candidates {
-                if candidate
-                    .get("finishReason")
-                    .and_then(Value::as_str)
-                    .is_some()
-                {
+                if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
                     finished = true;
+                    if reason.eq_ignore_ascii_case("MAX_TOKENS") {
+                        length_cutoff = true;
+                    }
                 }
                 if let Some(parts) = candidate
                     .get("content")
@@ -607,12 +650,15 @@ pub fn parse_gemini_stream<R: std::io::Read>(
     if !finished {
         anyhow::bail!("Gemini stream ended before a finish reason");
     }
-    Ok(AssistantReply {
-        content,
-        tool_calls,
-        prompt_tokens,
-        completion_tokens,
-    })
+    Ok((
+        AssistantReply {
+            content,
+            tool_calls,
+            prompt_tokens,
+            completion_tokens,
+        },
+        length_cutoff,
+    ))
 }
 
 #[cfg(test)]
@@ -732,6 +778,26 @@ mod streaming_tests {
         .expect("provider arguments");
         crate::config::Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
             .expect("config")
+    }
+
+    #[test]
+    fn max_tokens_finish_reason_marks_length_cutoff_for_stream_and_body() {
+        let stream = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n";
+        let (reply, cutoff) =
+            parse_gemini_stream_with_cutoff(stream.as_bytes(), &mut |_| Ok(())).unwrap();
+        assert!(reply.content.is_empty());
+        assert!(cutoff);
+        let stop = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let (_, cutoff) =
+            parse_gemini_stream_with_cutoff(stop.as_bytes(), &mut |_| Ok(())).unwrap();
+        assert!(!cutoff);
+        assert!(body_was_length_cutoff(
+            r#"{"outputs":[{"finishReason":"MAX_TOKENS"}]}"#
+        ));
+        assert!(!body_was_length_cutoff(
+            r#"{"outputs":[{"finishReason":"STOP"}]}"#
+        ));
+        assert!(!body_was_length_cutoff("not json"));
     }
 }
 
