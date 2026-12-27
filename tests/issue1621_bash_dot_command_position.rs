@@ -72,7 +72,7 @@ fn issue_table_and_dot_arguments_run() {
         format!("cat {ws}/a . _build"),
         format!("cat {ws}/a/x . -- file"),
         format!("grep source {ws}/a/file"),
-        format!("grep src/f source file"),
+        "grep src/f source file".to_string(),
         format!("mytool {ws}/a . _build"),
         "cat src/f . _build".to_string(),
         "cat src/f source _build".to_string(),
