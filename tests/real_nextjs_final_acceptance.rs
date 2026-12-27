@@ -49,6 +49,12 @@ function fetchPage(url) {
       let body = "";
       response.setEncoding("utf8");
       response.on("data", (chunk) => { body += chunk; });
+      response.on("error", (err) => {
+        reject(new Error(`fake_playwright_response_error:${err && err.message ? err.message : String(err)}`));
+      });
+      response.on("aborted", () => {
+        reject(new Error("fake_playwright_response_aborted"));
+      });
       response.on("end", () => resolve({ status: response.statusCode || 0, html: body }));
     });
     request.on("timeout", () => request.destroy(new Error("fake_playwright_timeout")));
@@ -58,21 +64,25 @@ function fetchPage(url) {
 
 function parseClickableElements(scope) {
   const elements = [];
-  const tagPattern = /<(button|input|select|textarea|canvas|summary|a|div|span|main)\b([^>]*)>/gi;
+  const tagPattern = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g;
   let match;
   while ((match = tagPattern.exec(scope)) !== null) {
     const tag = match[1].toLowerCase();
     const attrs = {};
-    const attrPattern = /([a-zA-Z0-9_-]+)\s*=\s*["']([^"']*)["']/g;
+    const attrPattern = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
     let attr;
     while ((attr = attrPattern.exec(match[2])) !== null) {
-      attrs[attr[1]] = attr[2];
+      const name = attr[1].toLowerCase();
+      const value = attr[2] !== undefined ? attr[2] : attr[3] !== undefined ? attr[3] : attr[4] !== undefined ? attr[4] : "";
+      attrs[name] = value;
     }
     const role = String(attrs.role || "").toLowerCase();
     const clickable =
       ["button", "input", "select", "textarea", "canvas", "summary"].includes(tag) ||
       ["button", "checkbox", "switch", "tab"].includes(role) ||
-      Boolean(attrs["data-anvil-action"] || attrs["data-anvil-state"] || attrs.contenteditable);
+      Object.prototype.hasOwnProperty.call(attrs, "data-anvil-action") ||
+      Object.prototype.hasOwnProperty.call(attrs, "data-anvil-state") ||
+      Object.prototype.hasOwnProperty.call(attrs, "contenteditable");
     if (!clickable) continue;
     elements.push({
       tagName: tag.toUpperCase(),
@@ -83,17 +93,29 @@ function parseClickableElements(scope) {
   return elements;
 }
 
+function stripEmbeddedBlocks(html) {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
+}
+
 function pageDocument(html) {
-  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
-  const scope = main ? main[1] : html;
+  const stripped = stripEmbeddedBlocks(html);
+  const main = stripped.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const body = stripped.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const scope = main
+    ? main[1]
+    : body
+      ? body[1]
+      : stripped
+        .replace(/<head\b[\s\S]*?<\/head>/gi, " ")
+        .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, " ");
   const text = scope
-    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const clickable = parseClickableElements(scope);
+  const clickable = parseClickableElements(stripped);
   const document = {
     title: (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i) || ["", ""])[1].replace(/<[^>]+>/g, "").trim(),
     body: { innerText: text, innerHTML: html, textContent: text },
