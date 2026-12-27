@@ -1,0 +1,27 @@
+case_id = "issue1622-route-refused"
+source = "Issue #1622 route_refused fixed-label event fixture"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/route-refused-events.jsonl = ["\"event\":\"route_refused\"", "\"reason\":\"provider_error\"", "\"word\":\"cli\"", "\"as\":\"profile:python-cli\"", "\"choices\":[", "\"next_step\":\"retry_or_choose_profile\""]

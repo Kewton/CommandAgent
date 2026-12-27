@@ -176,6 +176,9 @@ fn render_gate_one_for_surface(
         copy.section_required_checks.to_string(),
         String::new(),
     ];
+    if let Some(guidance) = model_profile_guidance(identity, locale) {
+        lines.insert(6, guidance);
+    }
     if let Some(manifest) = identity.draft_manifest.as_ref() {
         let mut profile_lines = vec![
             locale.profile_draft_line(&identity.profile, &manifest.assurance_ceiling),
@@ -378,6 +381,24 @@ pub(super) fn work_type(identity: &ConfirmationIdentity, locale: GateOneLocale) 
         "{intent} ({}): {profile} ({}) / {family} ({})",
         identity.intent, identity.profile, identity.task_family
     )
+}
+
+pub(super) fn model_profile_guidance(
+    identity: &ConfirmationIdentity,
+    locale: GateOneLocale,
+) -> Option<String> {
+    let profile = identity
+        .route_bases
+        .iter()
+        .find_map(|basis| basis.strip_prefix("model.profile="))?;
+    Some(match locale {
+        GateOneLocale::En => format!(
+            "- Note: the profile was chosen by the model; use --profile {profile} or rephrase the request if this is wrong."
+        ),
+        GateOneLocale::Ja => format!(
+            "- 注: プロファイルはモデルが選びました。違う場合は --profile {profile} を指定するか、依頼を言い直してください。"
+        ),
+    })
 }
 
 pub(super) fn contract_check_description(
@@ -1534,6 +1555,40 @@ inject:
             "{en}"
         );
         assert!(!en.contains("修正前"), "{en}");
+    }
+
+    #[test]
+    fn model_chosen_profile_guidance_appears_in_full_and_compact_cards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut identity = identity(PackSelection::None);
+        identity
+            .route_bases
+            .push("model.profile=python-cli".to_string());
+        for (locale, expected) in [
+            (
+                GateOneLocale::En,
+                "- Note: the profile was chosen by the model; use --profile python-cli or rephrase the request if this is wrong.",
+            ),
+            (
+                GateOneLocale::Ja,
+                "- 注: プロファイルはモデルが選びました。違う場合は --profile python-cli を指定するか、依頼を言い直してください。",
+            ),
+        ] {
+            let full = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
+            assert!(full.contains(expected), "{locale:?}: {full}");
+            let compact =
+                crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                    &identity, &locator, None, locale,
+                )
+                .unwrap();
+            assert!(compact.contains(expected), "{locale:?}: {compact}");
+            assert!(
+                compact.lines().count() <= 15,
+                "{locale:?}: {} lines:\\n{compact}",
+                compact.lines().count()
+            );
+        }
     }
 
     /// Issue #1455 fix3: the note-taking entry with `None` is byte-identical to

@@ -46,11 +46,19 @@ pub enum DeterministicResolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteWord {
+    pub word: String,
+    pub as_binding: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeterministicRouteResult {
     pub resolution: DeterministicResolution,
     pub candidates: Vec<RouteCandidate>,
     pub observations: Vec<RouteBasis>,
     pub inventory_omitted: usize,
+    /// Rule-table tokens read from the request/workspace, and what they were read as.
+    pub words_read: Vec<RouteWord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,24 +151,35 @@ fn deterministic_route_with_top_level_exclusions(
             },
             observations,
             inventory_omitted: inventory.omitted,
+            words_read: Vec::new(),
         };
     }
     let mut observations = Vec::new();
+    let mut words_read = Vec::new();
     let mut profiles = BTreeSet::new();
     let mut intents = BTreeSet::new();
     let mut families = BTreeSet::new();
 
     if let Some(profile) = request.explicit.profile.clone() {
+        let canonical = route_profile_name(&profile).to_string();
         observations.push(RouteBasis {
             rule: "explicit.profile",
             observation: profile.to_string(),
         });
-        profiles.insert(route_profile_name(&profile).to_string());
+        words_read.push(RouteWord {
+            word: "explicit.profile".to_string(),
+            as_binding: format!("profile:{canonical}"),
+        });
+        profiles.insert(canonical);
     }
     if let Some(intent) = request.explicit.intent {
         observations.push(RouteBasis {
             rule: "explicit.intent",
             observation: intent.as_str().to_string(),
+        });
+        words_read.push(RouteWord {
+            word: "explicit.intent".to_string(),
+            as_binding: format!("intent:{}", intent.as_str()),
         });
         intents.insert(intent.as_str().to_string());
     }
@@ -169,22 +188,33 @@ fn deterministic_route_with_top_level_exclusions(
             rule: "explicit.family",
             observation: family.to_string(),
         });
+        words_read.push(RouteWord {
+            word: "explicit.family".to_string(),
+            as_binding: format!("family:{}", family.as_str()),
+        });
         families.insert(family);
     }
 
-    observe_workspace(&inventory.paths, &mut profiles, &mut observations);
+    observe_workspace(
+        &inventory.paths,
+        &mut profiles,
+        &mut observations,
+        &mut words_read,
+    );
     observe_request(
         request.request,
         request.explicit.intent.is_none(),
         &mut profiles,
         &mut intents,
         &mut observations,
+        &mut words_read,
     );
     observe_families(
         request.request,
         &inventory.paths,
         &mut families,
         &mut observations,
+        &mut words_read,
     );
 
     let admitted = admitted_profiles()
@@ -201,6 +231,7 @@ fn deterministic_route_with_top_level_exclusions(
             candidates: Vec::new(),
             observations,
             inventory_omitted: inventory.omitted,
+            words_read,
         };
     }
 
@@ -243,6 +274,7 @@ fn deterministic_route_with_top_level_exclusions(
         candidates,
         observations,
         inventory_omitted: inventory.omitted,
+        words_read,
     }
 }
 
@@ -261,6 +293,98 @@ fn route_profile_name(profile: &ProfileId) -> &str {
     descriptor_for_name(profile.as_str())
         .map(|descriptor| descriptor.canonical)
         .unwrap_or_else(|| profile.as_str())
+}
+
+pub(super) fn canonical_profile_name(profile: &str) -> String {
+    descriptor_for_name(profile)
+        .map(|descriptor| descriptor.canonical.to_string())
+        .unwrap_or_else(|| profile.to_string())
+}
+
+pub(super) fn has_profile_evidence(observations: &[RouteBasis]) -> bool {
+    !profile_evidence_profiles(observations).is_empty()
+}
+
+pub(super) fn profile_evidence_profiles(observations: &[RouteBasis]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for basis in observations {
+        match basis.rule {
+            "explicit.profile"
+            | "request.profile.snapshot"
+            | "request.profile.cli"
+            | "request.profile.nextjs"
+            | "request.profile.data" => {
+                out.insert(canonical_profile_name(&basis.observation));
+            }
+            "workspace.snapshots" => {
+                out.insert(INGEST_PROFILE_ID.to_string());
+            }
+            "workspace.cli_main" => {
+                out.insert(PYTHON_CLI_PROFILE_ID.to_string());
+            }
+            "workspace.nextjs_app_router" => {
+                out.insert(NEXTJS_PROFILE_ID.to_string());
+            }
+            "workspace.tabular_pipeline" => {
+                out.insert(DATA_PROFILE_ID.to_string());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(super) fn has_intent_evidence(observations: &[RouteBasis]) -> bool {
+    observations
+        .iter()
+        .any(|basis| basis.rule == "explicit.intent" || basis.rule.starts_with("request.intent."))
+}
+
+pub(super) fn settled_intent(observations: &[RouteBasis]) -> Option<IntentId> {
+    let mut found = BTreeSet::new();
+    for basis in observations {
+        let value = if basis.rule == "explicit.intent" {
+            basis.observation.as_str()
+        } else if let Some(value) = basis.rule.strip_prefix("request.intent.") {
+            value
+        } else {
+            continue;
+        };
+        if let Some(contract) = intent_contract(value) {
+            found.insert(contract.id.as_str().to_string());
+        }
+    }
+    if found.len() != 1 {
+        return None;
+    }
+    match found.into_iter().next().as_deref() {
+        Some("create") => Some(IntentId::Create),
+        Some("fix") => Some(IntentId::Fix),
+        Some("investigate") => Some(IntentId::Investigate),
+        _ => None,
+    }
+}
+
+pub(super) fn observed_families(observations: &[RouteBasis]) -> BTreeSet<TaskFamilyId> {
+    let mut out = BTreeSet::new();
+    for basis in observations {
+        match basis.rule {
+            "material.family.list" => {
+                out.insert(TaskFamilyId::List);
+            }
+            "material.family.table" => {
+                out.insert(TaskFamilyId::Table);
+            }
+            "explicit.family" | "request.family" => {
+                let family = TaskFamilyId::parse(&basis.observation);
+                if family != TaskFamilyId::Unknown {
+                    out.insert(family);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn explicit_binding_conflicts(
@@ -285,6 +409,7 @@ fn observe_workspace(
     paths: &[String],
     profiles: &mut BTreeSet<String>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
     let has = |needle: &str| paths.iter().any(|path| path == needle);
     let prefix = |needle: &str| paths.iter().any(|path| path.starts_with(needle));
@@ -294,6 +419,10 @@ fn observe_workspace(
             rule: "workspace.snapshots",
             observation: "data/snapshots/".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "workspace.snapshots".to_string(),
+            as_binding: format!("profile:{INGEST_PROFILE_ID}"),
+        });
     }
     if has("cli/main.py") {
         profiles.insert(PYTHON_CLI_PROFILE_ID.to_string());
@@ -301,12 +430,20 @@ fn observe_workspace(
             rule: "workspace.cli_main",
             observation: "cli/main.py".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "workspace.cli_main".to_string(),
+            as_binding: format!("profile:{PYTHON_CLI_PROFILE_ID}"),
+        });
     }
     if has("package.json") && (prefix("app/") || prefix("src/app/")) {
         profiles.insert(NEXTJS_PROFILE_ID.to_string());
         observations.push(RouteBasis {
             rule: "workspace.nextjs_app_router",
             observation: "package.json + App Router".to_string(),
+        });
+        words_read.push(RouteWord {
+            word: "workspace.nextjs_app_router".to_string(),
+            as_binding: format!("profile:{NEXTJS_PROFILE_ID}"),
         });
     }
     if has("pipeline/main.py")
@@ -319,6 +456,10 @@ fn observe_workspace(
             rule: "workspace.tabular_pipeline",
             observation: "pipeline/main.py + tabular input".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "workspace.tabular_pipeline".to_string(),
+            as_binding: format!("profile:{DATA_PROFILE_ID}"),
+        });
     }
 }
 
@@ -328,6 +469,7 @@ fn observe_request(
     profiles: &mut BTreeSet<String>,
     intents: &mut BTreeSet<String>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
     let lower = request.to_ascii_lowercase();
     let compact = lower.split_whitespace().collect::<String>();
@@ -337,16 +479,20 @@ fn observe_request(
             &["作成", "作って", "生成", "build", "create", "make"],
             "create",
             "request.intent.create",
+            "intent",
             intents,
             observations,
+            words_read,
         );
         insert_on_tokens(
             &compact,
             &["修正", "直して", "repair", "fix"],
             "fix",
             "request.intent.fix",
+            "intent",
             intents,
             observations,
+            words_read,
         );
         insert_on_tokens(
             &compact,
@@ -360,8 +506,10 @@ fn observe_request(
             ],
             "investigate",
             "request.intent.investigate",
+            "intent",
             intents,
             observations,
+            words_read,
         );
     }
     insert_on_tokens(
@@ -369,32 +517,40 @@ fn observe_request(
         &["snapshot", "スナップショット", "htmlから", "イベント一覧"],
         INGEST_PROFILE_ID,
         "request.profile.ingest",
+        "profile",
         profiles,
         observations,
+        words_read,
     );
     insert_on_tokens(
         &compact,
         &["cli", "コマンドライン", "--help"],
         PYTHON_CLI_PROFILE_ID,
         "request.profile.cli",
+        "profile",
         profiles,
         observations,
+        words_read,
     );
     insert_on_tokens(
         &compact,
         &["next.js", "nextjs", "webアプリ", "クイズ", "ゲーム"],
         NEXTJS_PROFILE_ID,
         "request.profile.nextjs",
+        "profile",
         profiles,
         observations,
+        words_read,
     );
     insert_on_tokens(
         &compact,
         &["csv", "tsv", "集計", "移動平均", "前月比"],
         DATA_PROFILE_ID,
         "request.profile.data",
+        "profile",
         profiles,
         observations,
+        words_read,
     );
 }
 
@@ -403,6 +559,7 @@ fn observe_families(
     paths: &[String],
     families: &mut BTreeSet<TaskFamilyId>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
     let lower = request.to_ascii_lowercase();
     let rules = [
@@ -437,7 +594,15 @@ fn observe_families(
         (TaskFamilyId::Schema, &["schema", "スキーマ"][..]),
     ];
     for (family, tokens) in rules {
-        if tokens.iter().any(|token| lower.contains(token)) {
+        let mut any = false;
+        for token in tokens.iter().filter(|token| lower.contains(**token)) {
+            any = true;
+            words_read.push(RouteWord {
+                word: (*token).to_string(),
+                as_binding: format!("family:{}", family.as_str()),
+            });
+        }
+        if any {
             families.insert(family);
             observations.push(RouteBasis {
                 rule: "request.family",
@@ -456,6 +621,10 @@ fn observe_families(
             rule: "material.family.list",
             observation: "list-shaped snapshot".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "list".to_string(),
+            as_binding: "family:list".to_string(),
+        });
     }
     if paths.iter().any(|path| {
         path.to_ascii_lowercase().contains("events-table")
@@ -467,6 +636,10 @@ fn observe_families(
             rule: "material.family.table",
             observation: "table-shaped snapshot".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "table".to_string(),
+            as_binding: "family:table".to_string(),
+        });
     }
 }
 
@@ -475,10 +648,20 @@ fn insert_on_tokens(
     tokens: &[&str],
     value: &str,
     rule: &'static str,
+    as_kind: &str,
     output: &mut BTreeSet<String>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
-    if tokens.iter().any(|token| text.contains(token)) {
+    let mut any = false;
+    for token in tokens.iter().filter(|token| text.contains(**token)) {
+        any = true;
+        words_read.push(RouteWord {
+            word: (*token).to_string(),
+            as_binding: format!("{as_kind}:{value}"),
+        });
+    }
+    if any {
         output.insert(value.to_string());
         observations.push(RouteBasis {
             rule,

@@ -1,0 +1,731 @@
+//! One shared Gate 1 route entry for the REPL and the GUI (Issue #1622).
+
+use std::collections::BTreeSet;
+
+use crate::planner::adjudication::contract::IntentId;
+use crate::planner::profile::ProfileId;
+
+use super::ambiguity::{self, RouteProposal};
+use super::family_catalog::TASK_FAMILY_CATALOG;
+use super::generic_route;
+use super::route::{
+    self, DeterministicResolution, DeterministicRouteResult, RouteBasis, RouteCandidate,
+};
+use super::route_refusal::{RouteRefusal, RouteRefusalReason};
+use super::unmeasured_route;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOneSurface {
+    Repl,
+    Gui,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateOneRouteResolution {
+    Selected {
+        candidate: RouteCandidate,
+        unmeasured: bool,
+        classifier_length_retry: bool,
+    },
+    GenericFallback {
+        empty_model: bool,
+        classifier_length_retry: bool,
+    },
+    NeedsClassifier,
+    Refused(RouteRefusal),
+}
+
+fn candidate_key(candidate: &RouteCandidate) -> String {
+    format!(
+        "{} × {} × {}",
+        candidate.profile,
+        candidate.intent.as_str(),
+        candidate.family
+    )
+}
+
+fn supported_choices() -> Vec<String> {
+    unmeasured_route::supported_pairs_description()
+        .split(", ")
+        .map(str::to_string)
+        .collect()
+}
+
+fn refusal(
+    deterministic: &DeterministicRouteResult,
+    reason: RouteRefusalReason,
+    classifier_length_retry: bool,
+) -> RouteRefusal {
+    let choices = if deterministic.candidates.is_empty() {
+        supported_choices()
+    } else {
+        deterministic
+            .candidates
+            .iter()
+            .map(candidate_key)
+            .collect::<Vec<_>>()
+    };
+    let profile_evidence = route::profile_evidence_profiles(&deterministic.observations);
+    let profile = (profile_evidence.len() == 1)
+        .then(|| profile_evidence.into_iter().next())
+        .flatten();
+    let intent = route::settled_intent(&deterministic.observations).map(IntentId::as_str);
+    let task_family = deterministic
+        .candidates
+        .first()
+        .map(|candidate| candidate.family.as_str().to_string())
+        .or_else(|| Some("unknown".to_string()));
+    RouteRefusal {
+        reason,
+        words_read: deterministic.words_read.clone(),
+        choices,
+        profile: profile.map(|value| value.to_string()),
+        intent: intent.map(str::to_string),
+        task_family,
+        classifier_length_retry,
+    }
+}
+
+fn refusal_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
+    if parse_reason.contains("provider_response_limit") {
+        RouteRefusalReason::ResponseLimit
+    } else if parse_reason.contains("empty_length") {
+        RouteRefusalReason::EmptyLength
+    } else if parse_reason.contains("empty_output") {
+        RouteRefusalReason::Empty
+    } else if parse_reason.contains("aborted_by_user") || parse_reason == "cancelled" {
+        RouteRefusalReason::Cancelled
+    } else if parse_reason.contains("classifier_error") || parse_reason == "provider_error" {
+        RouteRefusalReason::ProviderError
+    } else if parse_reason.contains("unregistered_candidate") || parse_reason == "outside_list" {
+        RouteRefusalReason::OutsideList
+    } else if parse_reason == ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE
+        || parse_reason == "none"
+    {
+        RouteRefusalReason::None
+    } else if parse_reason.contains("invalid_output") || parse_reason == "invalid_shape" {
+        RouteRefusalReason::InvalidShape
+    } else if parse_reason.contains("contradictory_explicit_binding")
+        || parse_reason == "contradiction"
+    {
+        RouteRefusalReason::Contradiction
+    } else {
+        RouteRefusalReason::Unsettled
+    }
+}
+
+fn pair_families(profile: &str, intent: IntentId) -> BTreeSet<super::family_catalog::TaskFamilyId> {
+    let canonical = route::canonical_profile_name(profile);
+    TASK_FAMILY_CATALOG
+        .iter()
+        .filter(|entry| entry.profile == canonical && entry.intent == intent)
+        .map(|entry| entry.id)
+        .collect()
+}
+
+fn selected_unmeasured(
+    deterministic: &DeterministicRouteResult,
+    profile: ProfileId,
+    intent: IntentId,
+) -> Option<RouteCandidate> {
+    unmeasured_route::candidate_for_pair(&profile, intent, &deterministic.observations)
+}
+
+fn resolver_without_model(
+    deterministic: &DeterministicRouteResult,
+    explicit_profile: Option<&ProfileId>,
+    surface: GateOneSurface,
+) -> GateOneRouteResolution {
+    if deterministic.resolution == DeterministicResolution::Unique {
+        if let Some(candidate) = deterministic.candidates.first().cloned() {
+            return GateOneRouteResolution::Selected {
+                candidate,
+                unmeasured: false,
+                classifier_length_retry: false,
+            };
+        }
+    }
+    let profiles = route::profile_evidence_profiles(&deterministic.observations);
+    if profiles.len() == 1
+        && let Some(candidate) = unmeasured_route::candidate_for(deterministic)
+    {
+        return GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured: true,
+            classifier_length_retry: false,
+        };
+    }
+    if surface == GateOneSurface::Gui {
+        let reason =
+            if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
+                RouteRefusalReason::Contradiction
+            } else {
+                RouteRefusalReason::Unsettled
+            };
+        return GateOneRouteResolution::Refused(refusal(deterministic, reason, false));
+    }
+    if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Contradiction,
+            false,
+        ));
+    }
+    let observed_families = route::observed_families(&deterministic.observations);
+    let profile_evidence = route::profile_evidence_profiles(&deterministic.observations);
+    if profile_evidence.len() == 1
+        && let Some(intent) = route::settled_intent(&deterministic.observations)
+    {
+        let profile_name = profile_evidence.iter().next().expect("one profile").clone();
+        let profile = ProfileId::parse(&profile_name);
+        if unmeasured_route::is_supported_unmeasured_pair(&profile_name, intent) {
+            // D/D/X (two observed families of the same pair) or a foreign family with settled
+            // profile+intent both show the truthful unmeasured candidate in the REPL.
+            let belongs = pair_families(&profile_name, intent);
+            let foreign = !observed_families.is_empty()
+                && observed_families
+                    .iter()
+                    .all(|family| !belongs.contains(family));
+            let multiple = observed_families.len() > 1;
+            if (foreign || multiple) && !observed_families.is_empty() {
+                if let Some(candidate) = selected_unmeasured(deterministic, profile, intent) {
+                    return GateOneRouteResolution::Selected {
+                        candidate,
+                        unmeasured: true,
+                        classifier_length_retry: false,
+                    };
+                }
+            }
+        } else if explicit_profile.is_some_and(|profile| profile != &ProfileId::Generic) {
+            return GateOneRouteResolution::Refused(refusal(
+                deterministic,
+                RouteRefusalReason::UnsupportedPair,
+                false,
+            ));
+        }
+    }
+    if deterministic.resolution == DeterministicResolution::Unknown
+        && generic_route::fallback_applicable(deterministic, explicit_profile)
+    {
+        return GateOneRouteResolution::GenericFallback {
+            empty_model: false,
+            classifier_length_retry: false,
+        };
+    }
+    if explicit_profile.is_some_and(|profile| profile != &ProfileId::Generic)
+        && deterministic.resolution == DeterministicResolution::Unknown
+        && route::settled_intent(&deterministic.observations).is_some()
+    {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::UnsupportedPair,
+            false,
+        ));
+    }
+    GateOneRouteResolution::NeedsClassifier
+}
+
+fn resolver_with_model(
+    deterministic: &DeterministicRouteResult,
+    explicit_profile: Option<&ProfileId>,
+    proposal: &RouteProposal,
+) -> GateOneRouteResolution {
+    let (base_reason, retried) =
+        ambiguity::strip_length_retry_flag(&proposal.classifier.parse_reason);
+    if let Some(mut candidate) = proposal.selected.clone() {
+        if explicit_profile.is_some_and(|profile| {
+            route::canonical_profile_name(profile.as_str())
+                != route::canonical_profile_name(candidate.profile.as_str())
+        }) {
+            return GateOneRouteResolution::Refused(refusal(
+                deterministic,
+                RouteRefusalReason::Contradiction,
+                retried,
+            ));
+        }
+        candidate.family = super::family_catalog::TaskFamilyId::Unknown;
+        if !candidate
+            .bases
+            .iter()
+            .any(|basis| basis.rule == "gui.family.unmeasured")
+        {
+            candidate.bases.push(RouteBasis {
+                rule: "gui.family.unmeasured",
+                observation: unmeasured_route::UNMEASURED_LABEL.to_string(),
+            });
+        }
+        return GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured: true,
+            classifier_length_retry: retried,
+        };
+    }
+    let mapped = refusal_reason_from_parse_reason(base_reason);
+    if mapped.is_empty_answer() {
+        return empty_answer_resolution(deterministic, explicit_profile, retried);
+    }
+    if proposal.selected.is_none()
+        && generic_route::proposal_allows_fallback(proposal)
+        && !explicit_profile.is_some_and(|profile| profile != &ProfileId::Generic)
+    {
+        return GateOneRouteResolution::GenericFallback {
+            empty_model: false,
+            classifier_length_retry: retried,
+        };
+    }
+    GateOneRouteResolution::Refused(refusal(deterministic, mapped, retried))
+}
+
+fn empty_answer_resolution(
+    deterministic: &DeterministicRouteResult,
+    explicit_profile: Option<&ProfileId>,
+    retried: bool,
+) -> GateOneRouteResolution {
+    if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Contradiction,
+            retried,
+        ));
+    }
+    let Some(intent) = route::settled_intent(&deterministic.observations) else {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Empty,
+            retried,
+        ));
+    };
+    let profiles = route::profile_evidence_profiles(&deterministic.observations);
+    if profiles.len() == 1 {
+        let profile_name = profiles.iter().next().expect("one profile").clone();
+        let profile = ProfileId::parse(&profile_name);
+        if let Some(candidate) = selected_unmeasured(deterministic, profile, intent) {
+            return GateOneRouteResolution::Selected {
+                candidate,
+                unmeasured: true,
+                classifier_length_retry: retried,
+            };
+        }
+        if explicit_profile.is_some_and(|profile| profile != &ProfileId::Generic) {
+            return GateOneRouteResolution::Refused(refusal(
+                deterministic,
+                RouteRefusalReason::UnsupportedPair,
+                retried,
+            ));
+        }
+    }
+    if explicit_profile.is_some_and(|profile| profile != &ProfileId::Generic) {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Empty,
+            retried,
+        ));
+    }
+    GateOneRouteResolution::GenericFallback {
+        empty_model: true,
+        classifier_length_retry: retried,
+    }
+}
+
+/// One shared entry. `classifier: None` is the GUI path: only deterministic unique and the
+/// GUI's unmeasured candidate_for run, with no model and no generic fallback.
+pub fn resolve_gate_one_route(
+    deterministic: &DeterministicRouteResult,
+    explicit_profile: Option<&ProfileId>,
+    classifier: Option<&RouteProposal>,
+    surface: GateOneSurface,
+) -> GateOneRouteResolution {
+    if let Some(proposal) = classifier {
+        if surface == GateOneSurface::Gui {
+            return resolver_without_model(deterministic, explicit_profile, surface);
+        }
+        return match resolver_with_model(deterministic, explicit_profile, proposal) {
+            GateOneRouteResolution::NeedsClassifier => GateOneRouteResolution::NeedsClassifier,
+            other => other,
+        };
+    }
+    resolver_without_model(deterministic, explicit_profile, surface)
+}
+
+/// Whether the deterministic observations leave profile intent sufficiently settled for generic
+/// guidance. Re-exported for the REPL note builder.
+pub fn settled_intent_for_note(deterministic: &DeterministicRouteResult) -> Option<IntentId> {
+    route::settled_intent(&deterministic.observations)
+}
+
+pub fn candidate_choices(deterministic: &DeterministicRouteResult) -> Vec<String> {
+    if deterministic.candidates.is_empty() {
+        supported_choices()
+    } else {
+        deterministic.candidates.iter().map(candidate_key).collect()
+    }
+}
+
+pub fn fixed_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
+    refusal_reason_from_parse_reason(ambiguity::strip_length_retry_flag(parse_reason).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::adjudication::contract::IntentId;
+    use crate::planner::profile::ProfileId;
+    use crate::tui::boundary_shell::ambiguity::{
+        ClassifierProvenance, ProposalStatus, RouteProposal,
+    };
+    use crate::tui::boundary_shell::route::{
+        ExplicitRouteBinding, RouteRequest, deterministic_route,
+    };
+
+    fn deterministic(
+        request: &str,
+        profile: Option<&str>,
+        intent: Option<IntentId>,
+    ) -> DeterministicRouteResult {
+        let workspace = tempfile::tempdir().unwrap();
+        deterministic_route(RouteRequest {
+            request,
+            workspace: workspace.path(),
+            explicit: ExplicitRouteBinding {
+                profile: profile.map(ProfileId::parse),
+                intent,
+                family: None,
+            },
+        })
+    }
+
+    fn proposal(selected: Option<RouteCandidate>, parse_reason: &str) -> RouteProposal {
+        RouteProposal {
+            selected,
+            alternatives: Vec::new(),
+            classifier: ClassifierProvenance {
+                used: true,
+                provider: "stub".to_string(),
+                model: "stub-model".to_string(),
+                prompt_version: "fixture",
+                candidate_keys: Vec::new(),
+                raw_response_hash: None,
+                parse_reason: parse_reason.to_string(),
+            },
+            status: ProposalStatus::AwaitingConfirmation,
+            confirmation_required: true,
+        }
+    }
+
+    #[test]
+    fn profile_and_intent_without_family_are_unmeasured_and_explicit_profile_stays() {
+        let result = deterministic(
+            "Create a household budget app",
+            Some("nextjs"),
+            Some(IntentId::Create),
+        );
+        let resolved = resolve_gate_one_route(
+            &result,
+            Some(&ProfileId::Nextjs),
+            None,
+            GateOneSurface::Repl,
+        );
+        let GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured,
+            ..
+        } = resolved
+        else {
+            panic!("expected selected");
+        };
+        assert!(unmeasured);
+        assert_eq!(candidate.profile, ProfileId::Nextjs);
+        assert_eq!(
+            candidate.family,
+            super::super::family_catalog::TaskFamilyId::Unknown
+        );
+    }
+
+    #[test]
+    fn profile_evidence_guard_keeps_intent_only_requests_out_of_unmeasured() {
+        let result = deterministic("Fix the panic in src/main.rs", None, None);
+        let resolved = resolve_gate_one_route(&result, None, None, GateOneSurface::Repl);
+        assert!(matches!(resolved, GateOneRouteResolution::NeedsClassifier));
+    }
+
+    #[test]
+    fn foreign_family_and_two_same_pair_families_are_unmeasured_in_repl_only() {
+        for request in [
+            "Create a Next.js todo app with a summary",
+            "Create a Next.js quiz and breakout app",
+        ] {
+            let result = deterministic(request, Some("nextjs"), Some(IntentId::Create));
+            let repl = resolve_gate_one_route(
+                &result,
+                Some(&ProfileId::Nextjs),
+                None,
+                GateOneSurface::Repl,
+            );
+            assert!(
+                matches!(
+                    repl,
+                    GateOneRouteResolution::Selected {
+                        unmeasured: true,
+                        ..
+                    }
+                ),
+                "{request}: {repl:?}"
+            );
+            let gui = resolve_gate_one_route(
+                &result,
+                Some(&ProfileId::Nextjs),
+                None,
+                GateOneSurface::Gui,
+            );
+            assert!(
+                matches!(gui, GateOneRouteResolution::Refused(_)),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_pair_refuses_only_with_explicit_profile() {
+        let explicit = deterministic("Fix the panic", Some("python-cli"), Some(IntentId::Fix));
+        let refused = resolve_gate_one_route(
+            &explicit,
+            Some(&ProfileId::PythonCli),
+            None,
+            GateOneSurface::Repl,
+        );
+        assert!(matches!(
+            refused,
+            GateOneRouteResolution::Refused(RouteRefusal {
+                reason: RouteRefusalReason::UnsupportedPair,
+                ..
+            })
+        ));
+
+        let inferred = deterministic("Fix the CLI", None, None);
+        let resolved = resolve_gate_one_route(&inferred, None, None, GateOneSurface::Repl);
+        assert!(
+            matches!(resolved, GateOneRouteResolution::GenericFallback { .. }),
+            "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn model_profile_intent_is_accepted_with_family_unknown_and_outside_is_refused() {
+        let result = deterministic("Build a web app", Some("nextjs"), Some(IntentId::Create));
+        let mut candidate = result.candidates[0].clone();
+        candidate.family = super::super::family_catalog::TaskFamilyId::Table;
+        let accepted = resolve_gate_one_route(
+            &result,
+            Some(&ProfileId::Nextjs),
+            Some(&proposal(Some(candidate), "closed_candidate_match")),
+            GateOneSurface::Repl,
+        );
+        let GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured: true,
+            ..
+        } = accepted
+        else {
+            panic!("expected unmeasured selected");
+        };
+        assert_eq!(
+            candidate.family,
+            super::super::family_catalog::TaskFamilyId::Unknown
+        );
+
+        let refused = resolve_gate_one_route(
+            &result,
+            Some(&ProfileId::Nextjs),
+            Some(&proposal(None, "typed_unknown:unregistered_candidate")),
+            GateOneSurface::Repl,
+        );
+        assert!(matches!(
+            refused,
+            GateOneRouteResolution::Refused(RouteRefusal {
+                reason: RouteRefusalReason::OutsideList,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn empty_model_falls_back_when_intent_is_settled_and_refuses_when_unsettled() {
+        let settled = deterministic("Create a toy", None, Some(IntentId::Create));
+        let generic = resolve_gate_one_route(
+            &settled,
+            None,
+            Some(&proposal(None, "typed_unknown:empty_output")),
+            GateOneSurface::Repl,
+        );
+        assert!(
+            matches!(
+                generic,
+                GateOneRouteResolution::GenericFallback {
+                    empty_model: true,
+                    ..
+                }
+            ),
+            "{generic:?}"
+        );
+
+        let with_profile = deterministic("Create a toy", Some("nextjs"), Some(IntentId::Create));
+        let unmeasured = resolve_gate_one_route(
+            &with_profile,
+            Some(&ProfileId::Nextjs),
+            Some(&proposal(None, "length_retry:typed_unknown:empty_length")),
+            GateOneSurface::Repl,
+        );
+        assert!(
+            matches!(
+                unmeasured,
+                GateOneRouteResolution::Selected {
+                    unmeasured: true,
+                    classifier_length_retry: true,
+                    ..
+                }
+            ),
+            "{unmeasured:?}"
+        );
+
+        let unsettled = deterministic("Tidy up", None, None);
+        let refused = resolve_gate_one_route(
+            &unsettled,
+            None,
+            Some(&proposal(None, "typed_unknown:empty_output")),
+            GateOneSurface::Repl,
+        );
+        assert!(
+            matches!(
+                refused,
+                GateOneRouteResolution::Refused(RouteRefusal {
+                    reason: RouteRefusalReason::Empty,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn gui_none_runs_only_steps_one_and_two() {
+        let result = deterministic(
+            "Create a toy with unknown things",
+            Some("nextjs"),
+            Some(IntentId::Create),
+        );
+        let gui = resolve_gate_one_route(
+            &result,
+            Some(&ProfileId::Nextjs),
+            Some(&proposal(None, "typed_unknown:empty_output")),
+            GateOneSurface::Gui,
+        );
+        assert!(
+            matches!(
+                gui,
+                GateOneRouteResolution::Selected {
+                    unmeasured: true,
+                    ..
+                }
+            ),
+            "{gui:?}"
+        );
+    }
+
+    #[test]
+    fn contradiction_shows_rule_table_words_read() {
+        let result = deterministic("Create a CLI", Some("nextjs"), Some(IntentId::Create));
+        assert_eq!(
+            result.resolution,
+            DeterministicResolution::ContradictoryExplicitBinding
+        );
+        let resolved = resolve_gate_one_route(
+            &result,
+            Some(&ProfileId::Nextjs),
+            None,
+            GateOneSurface::Repl,
+        );
+        let GateOneRouteResolution::Refused(refusal) = resolved else {
+            panic!("expected contradiction refusal");
+        };
+        assert_eq!(refusal.reason, RouteRefusalReason::Contradiction);
+        assert!(
+            refusal
+                .words_read
+                .iter()
+                .any(|word| word.word == "cli" && word.as_binding == "profile:python-cli"),
+            "{:?}",
+            refusal.words_read
+        );
+        let screen = super::super::route_refusal::render_route_refusal(
+            &refusal,
+            crate::tui::boundary_shell::locale::GateOneLocale::En,
+            None,
+        );
+        assert!(screen.contains("\"cli\" as profile:python-cli"), "{screen}");
+        assert!(!screen.contains("Create a CLI"), "{screen}");
+    }
+
+    #[test]
+    fn provider_error_never_leaks_request_or_secret_into_screen_or_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let secret = "SECRET-1622-gate-error-abcdef";
+        let request = "Create a private budget app";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", secret)
+            .unwrap();
+        let _scope = crate::sensitive_data::install_scope(catalog, Some(dir.path()), Some(&events));
+        let result = deterministic("Create a toy", None, Some(IntentId::Create));
+        let raw = format!("typed_unknown:classifier_error:provider said {request} {secret}");
+        let resolved = resolve_gate_one_route(
+            &result,
+            None,
+            Some(&proposal(None, &raw)),
+            GateOneSurface::Repl,
+        );
+        let GateOneRouteResolution::Refused(refusal) = resolved else {
+            panic!("expected provider error refusal");
+        };
+        assert_eq!(refusal.reason, RouteRefusalReason::ProviderError);
+        let screen = super::super::route_refusal::render_route_refusal(
+            &refusal,
+            crate::tui::boundary_shell::locale::GateOneLocale::En,
+            Some(&events),
+        );
+        assert!(!screen.contains(secret), "{screen}");
+        assert!(!screen.contains(request), "{screen}");
+        super::super::route_refusal::emit_route_refused(Some(&events), &refusal);
+        let event_text = std::fs::read_to_string(&events).unwrap();
+        assert!(!event_text.contains(secret), "{event_text}");
+        assert!(!event_text.contains(request), "{event_text}");
+    }
+
+    #[test]
+    fn model_chosen_profile_basis_and_guidance_are_truthful() {
+        let result = deterministic("Create a helper", None, Some(IntentId::Create));
+        let mut candidate = result.candidates[0].clone();
+        candidate.profile = ProfileId::Ingest;
+        candidate.intent = IntentId::Create;
+        candidate.family = super::super::family_catalog::TaskFamilyId::Unknown;
+        candidate.bases.push(RouteBasis {
+            rule: "model.profile",
+            observation: "ingest".to_string(),
+        });
+        let resolved = resolve_gate_one_route(
+            &result,
+            None,
+            Some(&proposal(Some(candidate), "closed_candidate_match")),
+            GateOneSurface::Repl,
+        );
+        let GateOneRouteResolution::Selected { candidate, .. } = resolved else {
+            panic!("expected selected");
+        };
+        assert!(
+            candidate
+                .bases
+                .iter()
+                .any(|basis| basis.rule == "model.profile" && basis.observation == "ingest")
+        );
+    }
+}

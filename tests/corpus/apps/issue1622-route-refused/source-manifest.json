@@ -1,0 +1,12 @@
+{
+  "issue": "#1622",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/tui/boundary_shell/route_refusal.rs: fixed-label route_refused event",
+  "origin_note": "Synthetic fixture derived from the route_refused fixed-label schema; no request text, host path, secret, or recorded run is stored",
+  "derived_fixture": "src/tui/boundary_shell/route_refusal.rs tests read fixtures/route-refused-events.jsonl",
+  "regenerate_digests": "shasum -a 256 fixtures/route-refused-events.jsonl",
+  "fixture_sha256": {
+    "route-refused-events.jsonl": "a579aa94b43228f2b30c1daa366e063c8196d57a016d65bddcfb08d29f708a2d"
+  }
+}
