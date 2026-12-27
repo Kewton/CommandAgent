@@ -7290,7 +7290,7 @@ fn gate_one_explicit_profile_among_two_profile_evidences_proceeds_in_gui() {
     assert_eq!(proposal["identity"]["intent"], "create");
     assert_eq!(proposal["identity"]["task_family"], "unknown");
 
-    let refused = serde_json::json!({
+    let contradicted = serde_json::json!({
         "goal": "Create a csv export button",
         "profile": "data",
         "provider": "ollama",
@@ -7298,9 +7298,10 @@ fn gate_one_explicit_profile_among_two_profile_evidences_proceeds_in_gui() {
         "planner_provider": "ollama",
         "planner_model": "fixture-planner"
     });
-    let response = server.request("POST", "/api/session-proposals", Some(&refused));
-    assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(response.json()["identity"]["profile"], "data");
+    let response = server.request("POST", "/api/session-proposals", Some(&contradicted));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let message = response.json()["error"].as_str().unwrap().to_string();
+    assert!(message.contains("work folder"), "{message}");
 
     let unrelated = serde_json::json!({
         "goal": "Create a csv export button",
@@ -7463,7 +7464,7 @@ fn gate_one_workspace_profile_conflict_names_the_work_folder() {
     let mut server = Server::start(&workspace, &cli);
 
     let spec = serde_json::json!({
-        "goal": "Create a helper tool",
+        "goal": "Create a CLI tool",
         "profile": "python-cli",
         "provider": "ollama",
         "model": "fixture-executor",

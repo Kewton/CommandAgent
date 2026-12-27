@@ -8789,6 +8789,155 @@ mod tests {
             assert_eq!(selected.family, TaskFamilyId::Unknown);
         }
     }
+
+    #[test]
+    fn workspace_contradicting_profile_examples_are_omitted_and_valid_examples_work() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("app")).unwrap();
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            root.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request =
+            crate::tui::slash::parse_inline_request("Create a csv export button").unwrap();
+        let empty = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .expect_err("workspace and request profile disagree with an empty answer");
+        let examples = screen
+            .split("type `/profile ")
+            .skip(1)
+            .map(|rest| rest.split('`').next().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(examples, vec!["nextjs"], "{screen}");
+        assert!(screen.contains("--profile nextjs"), "{screen}");
+        assert!(!screen.contains("/profile data"), "{screen}");
+        assert!(!screen.contains("--profile data"), "{screen}");
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert!(
+            screen.contains("ask with a profile that matches the work folder"),
+            "{screen}"
+        );
+
+        for profile in &examples {
+            let switched = update_profile(&config, &["/profile".to_string(), profile.clone()])
+                .unwrap_or_else(|error| panic!("apply /profile {profile}: {error}"));
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _pack) =
+                route_gate_one(&switched, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("after /profile {profile}: expected a card, got {refused}")
+                });
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "/profile {profile} resolves without the model"
+            );
+            let selected = proposal.selected.as_ref().expect("profile card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.family, TaskFamilyId::Unknown);
+
+            let startup = general_repository_config(root.path(), &["--profile", profile]);
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("startup --profile {profile}: expected a card, got {refused}")
+                });
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "startup --profile {profile} resolves without the model"
+            );
+            let selected = proposal.selected.expect("startup profile card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.family, TaskFamilyId::Unknown);
+        }
+
+        let investigate =
+            crate::tui::slash::parse_inline_request("Investigate the csv export").unwrap();
+        let empty = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &investigate,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .expect_err("only the workspace-contradicting candidate is supported");
+        assert!(!screen.contains("/profile "), "{screen}");
+        assert!(!screen.contains("--profile "), "{screen}");
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert!(
+            screen.contains("ask with a profile that matches the work folder"),
+            "{screen}"
+        );
+
+        let ja_context = workspace_context(root.path()).with_locale(GateOneLocale::Ja);
+        let empty = FixedPlanner::responding("");
+        let ja = route_gate_one_with_profile_and_note(
+            &config,
+            &ja_context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese workspace contradiction refusal");
+        assert!(ja.contains("`/profile nextjs`"), "{ja}");
+        assert!(ja.contains("`--profile nextjs`"), "{ja}");
+        assert!(!ja.contains("/profile data"), "{ja}");
+        assert!(ja.contains("別の作業フォルダで始める"), "{ja}");
+        assert!(ja.contains("作業フォルダに合う profile"), "{ja}");
+        assert!(!ja.contains("いずれか"), "{ja}");
+
+        let conflicting_config =
+            general_repository_config(root.path(), &["--profile", "python-cli"]);
+        let conflicting_request =
+            crate::tui::slash::parse_inline_request("Create a CLI tool").unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let refused = route_gate_one(
+            &conflicting_config,
+            &context,
+            &conflicting_request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit profile contradicting the workspace refuses");
+        assert_eq!(
+            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "workspace contradiction refuses before the model"
+        );
+        assert!(
+            refused.contains("start in another work folder"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("ask with a profile that matches the work folder"),
+            "{refused}"
+        );
+        assert!(!refused.contains("/profile "), "{refused}");
+        assert!(!refused.contains("--profile "), "{refused}");
+    }
 }
 
 #[cfg(test)]

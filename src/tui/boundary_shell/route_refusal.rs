@@ -4,6 +4,7 @@
 //! reach the screen or the event. `words_read.word` is a rule-table token, never a slice cut
 //! from the request.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::config::{Config, OpenAiApi, ProviderRole};
@@ -167,16 +168,20 @@ fn parse_intent_label(label: &str) -> Option<IntentId> {
     }
 }
 
-fn profile_examples(refusal: &RouteRefusal) -> Vec<String> {
-    if refusal.reason != RouteRefusalReason::Contradiction
-        || refusal
-            .words_read
-            .iter()
-            .any(|word| word.word == "explicit.profile")
-    {
-        return Vec::new();
+fn workspace_profiles(refusal: &RouteRefusal) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for word in &refusal.words_read {
+        if word.word.starts_with("workspace.")
+            && let Some(profile) = word.as_binding.strip_prefix("profile:")
+        {
+            out.insert(profile.to_string());
+        }
     }
-    let mut examples = Vec::new();
+    out
+}
+
+fn supported_candidate_profiles(refusal: &RouteRefusal) -> Vec<String> {
+    let mut profiles = Vec::new();
     for choice in &refusal.choices {
         let mut parts = choice.split(" × ");
         let (Some(profile), Some(intent), Some(_family)) =
@@ -190,12 +195,36 @@ fn profile_examples(refusal: &RouteRefusal) -> Vec<String> {
         };
         if super::unmeasured_route::is_supported_unmeasured_pair(profile, intent) {
             let profile = profile.to_string();
-            if !examples.contains(&profile) {
-                examples.push(profile);
+            if !profiles.contains(&profile) {
+                profiles.push(profile);
             }
         }
     }
-    examples
+    profiles
+}
+
+fn profile_examples(
+    refusal: &RouteRefusal,
+    workspace_profiles: &BTreeSet<String>,
+    supported_profiles: &[String],
+) -> Vec<String> {
+    if refusal.reason != RouteRefusalReason::Contradiction
+        || refusal
+            .words_read
+            .iter()
+            .any(|word| word.word == "explicit.profile")
+    {
+        return Vec::new();
+    }
+    supported_profiles
+        .iter()
+        .filter(|profile| {
+            workspace_profiles
+                .iter()
+                .all(|workspace_profile| workspace_profile == *profile)
+        })
+        .cloned()
+        .collect()
 }
 
 fn next_step_text(
@@ -203,6 +232,7 @@ fn next_step_text(
     locale: GateOneLocale,
     disable_thinking_available: bool,
     profile_examples: &[String],
+    workspace_guidance: bool,
 ) -> String {
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
@@ -235,7 +265,11 @@ fn next_step_text(
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            format!("Remove the conflicting wording, or proceed with one profile: {items}.")
+            let mut text = format!("Remove the conflicting wording, or proceed with one profile: {items}.");
+            if workspace_guidance {
+                text.push_str(" For candidates that contradict the work folder, start in another work folder, or ask with a profile that matches the work folder.");
+            }
+            text
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if !profile_examples.is_empty() => {
             let items = profile_examples
@@ -247,7 +281,17 @@ fn next_step_text(
                 })
                 .collect::<Vec<_>>()
                 .join("、または ");
-            format!("矛盾する語を除くか、プロファイルを1つ選んで進めてください（{items}）。")
+            let mut text = format!("矛盾する語を除くか、プロファイルを1つ選んで進めてください（{items}）。");
+            if workspace_guidance {
+                text.push_str("作業フォルダと矛盾する候補は、別の作業フォルダで始めるか、作業フォルダに合う profile で依頼してください。");
+            }
+            text
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::En) if workspace_guidance => {
+            "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace. To proceed instead, start in another work folder, or ask with a profile that matches the work folder.".to_string()
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if workspace_guidance => {
+            "矛盾する語を除くか、依頼・作業フォルダに合う --profile/--intent に直して再送してください。代わりに進めるには、別の作業フォルダで始めるか、作業フォルダに合う profile で依頼してください。".to_string()
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
             "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace, then resend.".to_string()
@@ -353,14 +397,24 @@ pub fn render_route_refusal_with_thinking_advice(
         GateOneLocale::En => "Next step: ",
         GateOneLocale::Ja => "次の手順: ",
     };
-    let examples = profile_examples(refusal);
+    let workspace = workspace_profiles(refusal);
+    let supported = supported_candidate_profiles(refusal);
+    let examples = profile_examples(refusal, &workspace, &supported);
+    let workspace_guidance = refusal.reason == RouteRefusalReason::Contradiction
+        && !workspace.is_empty()
+        && (supported.iter().any(|profile| !examples.contains(profile))
+            || refusal
+                .words_read
+                .iter()
+                .any(|word| word.word == "explicit.profile"));
     lines.push(format!(
         "{next_label}{}",
         next_step_text(
             refusal.reason,
             locale,
             disable_thinking_available,
-            &examples
+            &examples,
+            workspace_guidance
         )
     ));
     redact(events_path, &lines.join("\n"))

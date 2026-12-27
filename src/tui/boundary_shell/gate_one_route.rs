@@ -1228,6 +1228,92 @@ mod tests {
     }
 
     #[test]
+    fn explicit_profile_contradicting_the_workspace_still_refuses() {
+        let nextjs_workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs_workspace.path().join("app")).unwrap();
+        std::fs::write(nextjs_workspace.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs_workspace.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        for (request, explicit) in [
+            ("Create a CLI tool", "python-cli"),
+            ("Create a csv export button", "data"),
+            ("Fix the cli flag", "python-cli"),
+            ("Create a csv export button", "ingest"),
+        ] {
+            let result =
+                deterministic_in_workspace(nextjs_workspace.path(), request, Some(explicit), None);
+            assert_eq!(
+                result.resolution,
+                DeterministicResolution::ContradictoryExplicitBinding,
+                "{request} / --profile {explicit}: {:?}",
+                result.observations
+            );
+            let resolved = resolve_gate_one_route(
+                &result,
+                Some(&ProfileId::parse(explicit)),
+                None,
+                GateOneSurface::Repl,
+            );
+            assert!(
+                matches!(
+                    resolved,
+                    GateOneRouteResolution::Refused(RouteRefusal {
+                        reason: RouteRefusalReason::Contradiction,
+                        ..
+                    })
+                ),
+                "{request} / --profile {explicit}: {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_selected_workspace_contradicting_candidate_still_reaches_a_card() {
+        let nextjs_workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs_workspace.path().join("app")).unwrap();
+        std::fs::write(nextjs_workspace.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs_workspace.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let result = deterministic_in_workspace(
+            nextjs_workspace.path(),
+            "Create a csv export button",
+            None,
+            None,
+        );
+        let candidate = result
+            .candidates
+            .iter()
+            .find(|candidate| {
+                candidate.profile == ProfileId::Data && candidate.intent == IntentId::Create
+            })
+            .cloned()
+            .expect("data candidate contradicts the nextjs workspace");
+        let resolved = resolve_gate_one_route(
+            &result,
+            None,
+            Some(&proposal(Some(candidate), "closed_candidate_match")),
+            GateOneSurface::Repl,
+        );
+        let GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured: true,
+            ..
+        } = resolved
+        else {
+            panic!(
+                "model-selected workspace-contradicting candidate must reach a card: {resolved:?}"
+            );
+        };
+        assert_eq!(candidate.profile, ProfileId::Data);
+    }
+
+    #[test]
     fn parse_reason_labels_use_prefix_not_substrings() {
         assert_eq!(
             fixed_reason_from_parse_reason(

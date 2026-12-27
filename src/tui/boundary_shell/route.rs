@@ -205,6 +205,7 @@ fn deterministic_route_with_top_level_exclusions(
         &mut observations,
         &mut words_read,
     );
+    let workspace_profiles = profiles.clone();
     observe_request(
         request.request,
         request.explicit.intent.is_none(),
@@ -226,10 +227,21 @@ fn deterministic_route_with_top_level_exclusions(
         .map(|profile| route_profile_name(&profile).to_string())
         .collect::<BTreeSet<_>>();
     profiles.retain(|profile| admitted.contains(profile));
+    let workspace_profiles = workspace_profiles
+        .into_iter()
+        .filter(|profile| admitted.contains(profile))
+        .collect::<BTreeSet<_>>();
 
-    let explicit_profile_conflict = explicit_profile.as_ref().is_some_and(|explicit| {
-        admitted.contains(explicit) && !profiles.is_empty() && !profiles.contains(explicit)
+    let workspace_conflict = explicit_profile.as_ref().is_some_and(|explicit| {
+        admitted.contains(explicit)
+            && workspace_profiles
+                .iter()
+                .any(|workspace_profile| workspace_profile != explicit)
     });
+    let explicit_profile_conflict = workspace_conflict
+        || explicit_profile.as_ref().is_some_and(|explicit| {
+            admitted.contains(explicit) && !profiles.is_empty() && !profiles.contains(explicit)
+        });
     let explicit_conflict = explicit_profile_conflict
         || explicit_binding_conflicts(&request.explicit, &intents, &families);
     if explicit_conflict {
