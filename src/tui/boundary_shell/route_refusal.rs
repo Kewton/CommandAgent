@@ -87,6 +87,7 @@ impl RouteRefusalReason {
 pub struct WorkingRestartSteps {
     pub profiles: Vec<String>,
     pub pairs: Vec<(String, IntentId)>,
+    pub intent_override: Option<IntentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +360,13 @@ fn start_another_work_folder(
     }
 }
 
+fn profile_restart_label(profile: &str, intent_override: Option<IntentId>) -> String {
+    match intent_override {
+        Some(intent) => format!("`--profile {profile} --intent {}`", intent.as_str()),
+        None => format!("`--profile {profile}`"),
+    }
+}
+
 fn restart_pair_label(pair: &(String, IntentId)) -> String {
     format!("`--profile {} --intent {}`", pair.0, pair.1.as_str())
 }
@@ -411,6 +419,7 @@ fn next_step_text(
     start_another_folder: bool,
     restart_pairs: &[(String, IntentId)],
     intent_settled: bool,
+    intent_override: Option<IntentId>,
 ) -> String {
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
@@ -489,8 +498,9 @@ fn next_step_text(
             if workspace_match.is_some() && !profile_examples.is_empty() =>
         {
             let profile = workspace_match.expect("guarded by workspace_match");
+            let restart = profile_restart_label(profile, intent_override);
             let mut text = format!(
-                "Remove the conflicting wording, or ask with the profile that matches the work folder: type `/profile {profile}` and resend the request, or restart with `--profile {profile}`."
+                "Remove the conflicting wording, or ask with the profile that matches the work folder: type `/profile {profile}` and resend the request, or restart with {restart}."
             );
             if start_another_folder {
                 text.push_str(" You can also start in another work folder.");
@@ -501,8 +511,9 @@ fn next_step_text(
             if workspace_match.is_some() && !profile_examples.is_empty() =>
         {
             let profile = workspace_match.expect("guarded by workspace_match");
+            let restart = profile_restart_label(profile, intent_override);
             let mut text = format!(
-                "矛盾する語を除いてください。作業フォルダに合う profile で依頼するには、`/profile {profile}` を入力して依頼を再送するか、起動時に `--profile {profile}` を指定してください。"
+                "矛盾する語を除いてください。作業フォルダに合う profile で依頼するには、`/profile {profile}` を入力して依頼を再送するか、起動時に {restart} を指定してください。"
             );
             if start_another_folder {
                 text.push_str("別の作業フォルダで始めることもできます。");
@@ -513,8 +524,9 @@ fn next_step_text(
             let items = profile_examples
                 .iter()
                 .map(|profile| {
+                    let restart = profile_restart_label(profile, intent_override);
                     format!(
-                        "type `/profile {profile}` and resend the request, or restart with `--profile {profile}`"
+                        "type `/profile {profile}` and resend the request, or restart with {restart}"
                     )
                 })
                 .collect::<Vec<_>>()
@@ -525,8 +537,9 @@ fn next_step_text(
             let items = profile_examples
                 .iter()
                 .map(|profile| {
+                    let restart = profile_restart_label(profile, intent_override);
                     format!(
-                        "`/profile {profile}` を入力して依頼を再送するか、起動時に `--profile {profile}` を指定する"
+                        "`/profile {profile}` を入力して依頼を再送するか、起動時に {restart} を指定する"
                     )
                 })
                 .collect::<Vec<_>>()
@@ -679,10 +692,11 @@ fn render_route_refusal_inner(
     let profiles = refusal_profile_evidence(refusal);
     let supported = supported_candidate_profiles(refusal);
     let legacy_workspace_match = workspace_matching_profile(refusal, &profiles);
-    let (workspace_match, examples, restart_pairs): (
+    let (workspace_match, examples, restart_pairs, intent_override): (
         Option<String>,
         Vec<String>,
         Vec<(String, IntentId)>,
+        Option<IntentId>,
     ) = if let Some(working) = working_restart {
         let workspace_match = legacy_workspace_match
             .filter(|profile| working.profiles.iter().any(|known| known == profile));
@@ -691,11 +705,16 @@ fn render_route_refusal_inner(
         } else {
             Vec::new()
         };
-        (workspace_match, examples, working.pairs.clone())
+        (
+            workspace_match,
+            examples,
+            working.pairs.clone(),
+            working.intent_override,
+        )
     } else {
         let workspace_match = legacy_workspace_match;
         let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
-        (workspace_match, examples, Vec::new())
+        (workspace_match, examples, Vec::new(), None)
     };
     let start_another_folder = start_another_work_folder(refusal, &profiles, &supported);
     let intent_settled = refusal_intent(refusal).is_some();
@@ -709,7 +728,8 @@ fn render_route_refusal_inner(
             workspace_match.as_deref(),
             start_another_folder,
             &restart_pairs,
-            intent_settled
+            intent_settled,
+            intent_override
         )
     ));
     lines.join("\n")

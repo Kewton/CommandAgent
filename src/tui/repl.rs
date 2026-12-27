@@ -905,7 +905,11 @@ fn working_restart_steps(
             pairs.push((profile.to_string(), intent));
         }
     }
-    crate::tui::boundary_shell::route_refusal::WorkingRestartSteps { profiles, pairs }
+    crate::tui::boundary_shell::route_refusal::WorkingRestartSteps {
+        profiles,
+        pairs,
+        intent_override: config.intent_override,
+    }
 }
 
 fn render_repl_route_refusal(
@@ -10028,6 +10032,7 @@ mod tests {
             ("one", "csv export"),
             ("two", "Next.js csv export"),
             ("contradicting", "CLI export"),
+            ("fix-no-route", "Fix the csv export"),
         ];
         let explicit_profiles = [
             None,
@@ -10036,9 +10041,11 @@ mod tests {
             Some("data"),
             Some("ingest"),
         ];
+        let startup_intents = [None, Some("create"), Some("fix"), Some("investigate")];
         let mut total_cases = 0usize;
         let mut refusal_cases = 0usize;
         let mut applied_steps = 0usize;
+        let mut saw_no_route_refusal = false;
         for workspace_kind in ["empty", "nextjs", "cli", "snapshot", "data"] {
             let root = tempfile::tempdir().unwrap();
             match workspace_kind {
@@ -10072,128 +10079,147 @@ mod tests {
                 other => panic!("unknown workspace {other}"),
             }
             for explicit in explicit_profiles {
-                let args = explicit
-                    .map(|profile| vec!["--profile", profile])
-                    .unwrap_or_default();
-                let config = general_repository_config(root.path(), &args);
-                for (request_kind, base_request) in request_kinds {
-                    for intent_present in [false, true] {
-                        let request_text = if intent_present {
-                            format!("Create {base_request}")
-                        } else {
-                            base_request.to_string()
-                        };
-                        let request =
-                            crate::tui::slash::parse_inline_request(&request_text).unwrap();
-                        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
-                            total_cases += 1;
-                            let context = workspace_context(root.path()).with_locale(locale);
-                            let planner = FixedPlanner::responding("");
-                            let result = route_gate_one_with_profile_and_note(
-                                &config,
-                                &context,
-                                &request,
-                                &mut planner.clone(),
-                                &|| false,
-                            );
-                            let Err(screen) = result else {
-                                continue;
+                for startup_intent in startup_intents {
+                    let mut args = Vec::new();
+                    if let Some(profile) = explicit {
+                        args.push("--profile");
+                        args.push(profile);
+                    }
+                    if let Some(intent) = startup_intent {
+                        args.push("--intent");
+                        args.push(intent);
+                    }
+                    let config = general_repository_config(root.path(), &args);
+                    for (request_kind, base_request) in request_kinds {
+                        for intent_present in [false, true] {
+                            let request_text = if intent_present {
+                                format!("Create {base_request}")
+                            } else {
+                                base_request.to_string()
                             };
-                            refusal_cases += 1;
-                            let case = format!(
-                                "{workspace_kind}/{explicit:?}/{request_kind}/intent={intent_present}/{locale:?}"
-                            );
-                            assert!(
-                                screen.contains("Gate 1")
-                                    || screen.contains("Route remains typed unknown"),
-                                "{case}: {screen}"
-                            );
-                            let steps = all_printed_restart_steps(&screen);
-                            for step in steps {
-                                applied_steps += 1;
-                                match &step {
-                                    PrintedRestartStep::SlashProfile(profile) => {
-                                        let switched = update_profile(
-                                            &config,
-                                            &["/profile".to_string(), profile.clone()],
-                                        )
-                                        .unwrap_or_else(|error| {
-                                            panic!("{case} {step:?}: {error}\n{screen}")
-                                        });
-                                        let planner = CountingPlanner {
-                                            calls: Default::default(),
-                                        };
-                                        let outcome = route_gate_one(
-                                            &switched,
-                                            &context,
-                                            &request,
-                                            &mut planner.clone(),
-                                            &|| false,
-                                        );
-                                        assert!(
-                                            outcome.is_ok(),
-                                            "{case} {step:?} was refused: {outcome:?}\n{screen}"
-                                        );
-                                        assert_eq!(
-                                            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                                            0,
-                                            "{case} {step:?}"
-                                        );
-                                    }
-                                    PrintedRestartStep::StartupProfile(profile) => {
-                                        let startup = general_repository_config(
-                                            root.path(),
-                                            &["--profile", profile.as_str()],
-                                        );
-                                        let planner = CountingPlanner {
-                                            calls: Default::default(),
-                                        };
-                                        let outcome = route_gate_one(
-                                            &startup,
-                                            &context,
-                                            &request,
-                                            &mut planner.clone(),
-                                            &|| false,
-                                        );
-                                        assert!(
-                                            outcome.is_ok(),
-                                            "{case} {step:?} was refused: {outcome:?}\n{screen}"
-                                        );
-                                        assert_eq!(
-                                            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                                            0,
-                                            "{case} {step:?}"
-                                        );
-                                    }
-                                    PrintedRestartStep::StartupPair(profile, intent) => {
-                                        let startup = general_repository_config(
-                                            root.path(),
-                                            &[
-                                                "--profile",
-                                                profile.as_str(),
-                                                "--intent",
-                                                intent.as_str(),
-                                            ],
-                                        );
-                                        let planner = CountingPlanner {
-                                            calls: Default::default(),
-                                        };
-                                        let outcome = route_gate_one(
-                                            &startup,
-                                            &context,
-                                            &request,
-                                            &mut planner.clone(),
-                                            &|| false,
-                                        );
-                                        assert!(
-                                            outcome.is_ok(),
-                                            "{case} {step:?} was refused: {outcome:?}\n{screen}"
-                                        );
-                                        assert_eq!(
-                                            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                                            0,
-                                            "{case} {step:?}"
-                                        );
+                            let request =
+                                crate::tui::slash::parse_inline_request(&request_text).unwrap();
+                            for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+                                total_cases += 1;
+                                let context = workspace_context(root.path()).with_locale(locale);
+                                let planner = FixedPlanner::responding("");
+                                let result = route_gate_one_with_profile_and_note(
+                                    &config,
+                                    &context,
+                                    &request,
+                                    &mut planner.clone(),
+                                    &|| false,
+                                );
+                                let Err(screen) = result else {
+                                    continue;
+                                };
+                                refusal_cases += 1;
+                                let case = format!(
+                                    "{workspace_kind}/{explicit:?}/{request_kind}/intent_word={intent_present}/startup_intent={startup_intent:?}/{locale:?}"
+                                );
+                                if screen.to_ascii_lowercase().contains("no route")
+                                    || screen.contains("ルートがありません")
+                                {
+                                    saw_no_route_refusal = true;
+                                }
+                                assert!(
+                                    screen.contains("Gate 1")
+                                        || screen.contains("Route remains typed unknown"),
+                                    "{case}: {screen}"
+                                );
+                                let steps = all_printed_restart_steps(&screen);
+                                for step in steps {
+                                    applied_steps += 1;
+                                    match &step {
+                                        PrintedRestartStep::SlashProfile(profile) => {
+                                            let switched = update_profile(
+                                                &config,
+                                                &["/profile".to_string(), profile.clone()],
+                                            )
+                                            .unwrap_or_else(|error| {
+                                                panic!("{case} {step:?}: {error}\n{screen}")
+                                            });
+                                            let planner = CountingPlanner {
+                                                calls: Default::default(),
+                                            };
+                                            let outcome = route_gate_one(
+                                                &switched,
+                                                &context,
+                                                &request,
+                                                &mut planner.clone(),
+                                                &|| false,
+                                            );
+                                            assert!(
+                                                outcome.is_ok(),
+                                                "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                            );
+                                            assert_eq!(
+                                                planner
+                                                    .calls
+                                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                                0,
+                                                "{case} {step:?}"
+                                            );
+                                        }
+                                        PrintedRestartStep::StartupProfile(profile) => {
+                                            let startup = general_repository_config(
+                                                root.path(),
+                                                &["--profile", profile.as_str()],
+                                            );
+                                            let planner = CountingPlanner {
+                                                calls: Default::default(),
+                                            };
+                                            let outcome = route_gate_one(
+                                                &startup,
+                                                &context,
+                                                &request,
+                                                &mut planner.clone(),
+                                                &|| false,
+                                            );
+                                            assert!(
+                                                outcome.is_ok(),
+                                                "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                            );
+                                            assert_eq!(
+                                                planner
+                                                    .calls
+                                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                                0,
+                                                "{case} {step:?}"
+                                            );
+                                        }
+                                        PrintedRestartStep::StartupPair(profile, intent) => {
+                                            let startup = general_repository_config(
+                                                root.path(),
+                                                &[
+                                                    "--profile",
+                                                    profile.as_str(),
+                                                    "--intent",
+                                                    intent.as_str(),
+                                                ],
+                                            );
+                                            let planner = CountingPlanner {
+                                                calls: Default::default(),
+                                            };
+                                            let outcome = route_gate_one(
+                                                &startup,
+                                                &context,
+                                                &request,
+                                                &mut planner.clone(),
+                                                &|| false,
+                                            );
+                                            assert!(
+                                                outcome.is_ok(),
+                                                "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                            );
+                                            assert_eq!(
+                                                planner
+                                                    .calls
+                                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                                0,
+                                                "{case} {step:?}"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -10205,6 +10231,10 @@ mod tests {
         assert!(total_cases > 0);
         assert!(refusal_cases > 0, "table never produced a refusal");
         assert!(applied_steps > 0, "table never printed a restart step");
+        assert!(
+            saw_no_route_refusal,
+            "the table never covered a no-route-for-the-pair refusal"
+        );
     }
 
     #[test]
