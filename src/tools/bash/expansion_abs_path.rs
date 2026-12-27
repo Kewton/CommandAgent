@@ -89,6 +89,13 @@ struct SimpleCommandState {
     test_command: bool,
     arithmetic_compare: bool,
     test_v_option: bool,
+    command_word_pending: bool,
+    saw_shell_runner: bool,
+    saw_find: bool,
+    find_exec: bool,
+    redirect_target_pending: bool,
+    expect_function_name: bool,
+    option_prefix: bool,
 }
 
 impl SimpleCommandState {
@@ -100,6 +107,13 @@ impl SimpleCommandState {
             test_command: false,
             arithmetic_compare: false,
             test_v_option: false,
+            command_word_pending: true,
+            saw_shell_runner: false,
+            saw_find: false,
+            find_exec: false,
+            redirect_target_pending: false,
+            expect_function_name: false,
+            option_prefix: false,
         }
     }
 }
@@ -327,8 +341,53 @@ impl<'a> Analyzer<'a> {
         if is_nested_shell_basename(basename) {
             self.expansion.nested_shell = true;
         }
-        if (word == "." || word == "source") && has_shell_argument(self.line, end) {
+        let redirect_target = self.simple.redirect_target_pending;
+        let assignment = is_command_assignment(word);
+        let command_position = !redirect_target
+            && (self.simple.saw_shell_runner
+                || self.simple.find_exec
+                || (self.simple.command_word_pending && !assignment));
+        if (word == "." || word == "source")
+            && command_position
+            && has_shell_argument(self.line, end)
+        {
             self.expansion.nested_shell = true;
+        }
+        if redirect_target {
+            self.simple.redirect_target_pending = false;
+        } else {
+            if is_shell_running_command(basename) {
+                self.simple.saw_shell_runner = true;
+            }
+            if basename == "find" {
+                self.simple.saw_find = true;
+            }
+            if self.simple.saw_find && matches!(word, "-exec" | "-execdir") {
+                self.simple.find_exec = true;
+            }
+            if self.simple.command_word_pending && !assignment {
+                if self.simple.expect_function_name {
+                    self.simple.expect_function_name = false;
+                } else if is_command_introducer(word) {
+                    if word == "function" {
+                        self.simple.expect_function_name = true;
+                    }
+                    if matches!(word, "time" | "command" | "builtin") {
+                        self.simple.option_prefix = true;
+                    }
+                } else if self.simple.option_prefix && word.starts_with('-') {
+                    if word == "--" {
+                        self.simple.option_prefix = false;
+                    }
+                } else if is_shell_running_command(basename) {
+                    if matches!(basename, "time" | "command" | "builtin") {
+                        self.simple.option_prefix = true;
+                    }
+                } else {
+                    self.simple.command_word_pending = false;
+                    self.simple.option_prefix = false;
+                }
+            }
         }
         if word_matches_any_identifier(word, &UNCONDITIONAL_BUILTINS) {
             self.expansion.nested_shell = true;
@@ -671,11 +730,7 @@ impl<'a> Analyzer<'a> {
                 self.on_command_boundary(position, 1);
                 self.close_command_sub_paren(position);
             }
-            '<' | '>' => {
-                self.mark_redirection_expansion(ch);
-                self.flush_word(position);
-                self.index += 1;
-            }
+            '<' | '>' => self.handle_redirect(position, ch),
             '{' => {
                 self.brace_stack.push((self.commas, self.dotdots));
                 self.push_word_char('{');
@@ -797,11 +852,7 @@ impl<'a> Analyzer<'a> {
                 self.on_command_boundary(position, 1);
                 self.index += 1;
             }
-            '<' | '>' => {
-                self.mark_redirection_expansion(ch);
-                self.flush_word(position);
-                self.index += 1;
-            }
+            '<' | '>' => self.handle_redirect(position, ch),
             _ => {
                 self.push_word_char(ch);
                 self.index += 1;
@@ -879,11 +930,7 @@ impl<'a> Analyzer<'a> {
                 self.on_command_boundary(position, 1);
                 self.index += 1;
             }
-            '<' | '>' => {
-                self.mark_redirection_expansion(ch);
-                self.flush_word(position);
-                self.index += 1;
-            }
+            '<' | '>' => self.handle_redirect(position, ch),
             '{' => {
                 self.brace_stack.push((self.commas, self.dotdots));
                 self.push_word_char('{');
@@ -927,6 +974,24 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn handle_redirect(&mut self, position: usize, ch: char) {
+        self.mark_redirection_expansion(ch);
+        if is_redirect_fd_prefix(&self.word) {
+            self.clear_word();
+        } else {
+            self.flush_word(position);
+        }
+        let next = self.next_char();
+        if ch != '<' || next != Some('(') {
+            self.simple.redirect_target_pending = true;
+        }
+        if ch == '>' && next == Some('|') {
+            self.index += 2;
+        } else {
+            self.index += 1;
+        }
+    }
+
     fn mark_redirection_expansion(&mut self, ch: char) {
         if ch == '<' {
             let next = self.next_char();
@@ -938,6 +1003,65 @@ impl<'a> Analyzer<'a> {
             self.expansion.nested_shell = true;
         }
     }
+}
+
+const SHELL_RUNNING_COMMANDS: &[&str] = &[
+    "eval", "trap", "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh",
+    "xargs", "ssh", "su", "watch", "parallel", "tmux", "script", "flock", "busybox", "chroot",
+    "doas", "command", "builtin", "env", "exec", "nohup", "sudo", "timeout", "nice", "time",
+];
+
+const COMMAND_INTRODUCERS: &[&str] = &[
+    "if", "then", "else", "elif", "while", "until", "do", "!", "time", "coproc", "function", "for",
+    "select", "case", "{",
+];
+
+fn is_shell_running_command(basename: &str) -> bool {
+    SHELL_RUNNING_COMMANDS.contains(&basename)
+}
+
+fn is_command_introducer(word: &str) -> bool {
+    COMMAND_INTRODUCERS.contains(&word)
+}
+
+fn is_command_assignment(word: &str) -> bool {
+    let Some(equals) = word.find('=') else {
+        return false;
+    };
+    let left = &word[..equals];
+    if left.is_empty() {
+        return false;
+    }
+    let left = left.strip_suffix('+').unwrap_or(left);
+    let name = match left.find('[') {
+        Some(index) if left.ends_with(']') => &left[..index],
+        Some(_) => return false,
+        None => left,
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn is_redirect_fd_prefix(word: &str) -> bool {
+    if !word.is_empty() && word.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    let Some(inner) = word
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let mut chars = inner.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
 const LONG_NAMES: [&str; 5] = [
