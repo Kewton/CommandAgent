@@ -550,12 +550,14 @@ pub(super) fn ultra_final_acceptance_report_inner(
         create_required_checks::final_acceptance_release_gate_with_checks_and_testimony(
             config,
             runtime,
-            &plan.goal,
-            &required_capabilities,
             Some(&acceptance),
             true,
-            &required_checks,
-            recovery_reason.as_deref(),
+            create_required_checks::AcceptanceGateInputs {
+                goal: &plan.goal,
+                required_capabilities: &required_capabilities,
+                required_checks: &required_checks,
+                recovery_reason: recovery_reason.as_deref(),
+            },
         )
     };
     crate::planner::interaction_qualification::enforce_release_gate(

@@ -89,5 +89,5 @@ fn accepted_japanese_static_shape(request: &str) -> bool {
         "静的なサイトを作ってください",
         "静的なサイトを作成してください",
     ];
-    suffixes.iter().any(|suffix| rest == *suffix)
+    suffixes.contains(&rest)
 }

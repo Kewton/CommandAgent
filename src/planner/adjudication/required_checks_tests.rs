@@ -259,12 +259,14 @@ fn wordless_create_without_playwright_is_partial_naming_both_checks_and_setup() 
     let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
         &cfg,
         runtime,
-        "Create a calculator app",
-        &[],
         Some(&passed_report()),
         true,
-        &checks,
-        None,
+        super::super::create_required_checks::AcceptanceGateInputs {
+            goal: "Create a calculator app",
+            required_capabilities: &[],
+            required_checks: &checks,
+            recovery_reason: None,
+        },
     );
     assert_eq!(gate.status, "partial", "{gate:?}");
     for expected in [
@@ -594,12 +596,14 @@ fn recovery_continuation_wordless_goal_starts_browser_checks() {
     let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
         &cfg,
         runtime,
-        "Create a counter app",
-        &[],
         Some(&passed_report()),
         true,
-        &checks,
-        reason.as_deref(),
+        super::super::create_required_checks::AcceptanceGateInputs {
+            goal: "Create a counter app",
+            required_capabilities: &[],
+            required_checks: &checks,
+            recovery_reason: reason.as_deref(),
+        },
     );
     assert_eq!(gate.status, "partial", "{gate:?}");
     assert!(

@@ -199,26 +199,27 @@ pub(super) fn resolved_required_checks_for_plan(
     resolved_required_checks(config, runtime, &plan.intent, &plan.goal)
 }
 
+pub(super) struct AcceptanceGateInputs<'a> {
+    pub(super) goal: &'a str,
+    pub(super) required_capabilities: &'a [String],
+    pub(super) required_checks: &'a RequiredChecks,
+    pub(super) recovery_reason: Option<&'a str>,
+}
+
 #[cfg(test)]
 pub(super) fn final_acceptance_release_gate_with_checks(
     config: &Config,
     runtime: &dyn ProfileRuntime,
-    goal: &str,
-    required_capabilities: &[String],
     acceptance: Option<&crate::minimal_loop::evidence::RuntimeAcceptanceReport>,
     check_browser_on_runtime_failure: bool,
-    required_checks: &RequiredChecks,
-    recovery_reason: Option<&str>,
+    inputs: AcceptanceGateInputs<'_>,
 ) -> ReleaseGateSummary {
     final_acceptance_release_gate_with_checks_and_testimony(
         config,
         runtime,
-        goal,
-        required_capabilities,
         acceptance,
         check_browser_on_runtime_failure,
-        required_checks,
-        recovery_reason,
+        inputs,
     )
     .0
 }
@@ -226,13 +227,16 @@ pub(super) fn final_acceptance_release_gate_with_checks(
 pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
     config: &Config,
     runtime: &dyn ProfileRuntime,
-    goal: &str,
-    required_capabilities: &[String],
     acceptance: Option<&crate::minimal_loop::evidence::RuntimeAcceptanceReport>,
     check_browser_on_runtime_failure: bool,
-    required_checks: &RequiredChecks,
-    recovery_reason: Option<&str>,
+    inputs: AcceptanceGateInputs<'_>,
 ) -> (ReleaseGateSummary, Option<&'static str>) {
+    let AcceptanceGateInputs {
+        goal,
+        required_capabilities,
+        required_checks,
+        recovery_reason,
+    } = inputs;
     let acceptance_required_evidence = acceptance
         .map(|report| report.evidence_tiers.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
@@ -548,12 +552,14 @@ pub(crate) fn final_acceptance_gate_with_checks(
     let (gate, testimony_status) = final_acceptance_release_gate_with_checks_and_testimony(
         config,
         runtime,
-        goal,
-        required_capabilities,
         acceptance,
         check_browser_on_runtime_failure,
-        &checks,
-        resolved.reason.as_deref(),
+        AcceptanceGateInputs {
+            goal,
+            required_capabilities,
+            required_checks: &checks,
+            recovery_reason: resolved.reason.as_deref(),
+        },
     );
     (
         gate,
