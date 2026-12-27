@@ -262,7 +262,7 @@ fn resolver_with_model(
 ) -> GateOneRouteResolution {
     let (base_reason, retried) =
         ambiguity::strip_length_retry_flag(&proposal.classifier.parse_reason);
-    if route::profile_evidence_profiles(&deterministic.observations).len() > 1 {
+    if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
         return GateOneRouteResolution::Refused(refusal(
             deterministic,
             RouteRefusalReason::Contradiction,
@@ -296,6 +296,13 @@ fn resolver_with_model(
             unmeasured: true,
             classifier_length_retry: retried,
         };
+    }
+    if route::profile_evidence_profiles(&deterministic.observations).len() > 1 {
+        return GateOneRouteResolution::Refused(refusal(
+            deterministic,
+            RouteRefusalReason::Contradiction,
+            retried,
+        ));
     }
     let mapped = refusal_reason_from_parse_reason(base_reason);
     if mapped.is_empty_answer() {
@@ -822,6 +829,7 @@ mod tests {
                 assert!(screen.contains("Next step:"), "{screen}");
             }
             if let Some(candidate) = result.candidates.first().cloned() {
+                let selected_profile = candidate.profile.clone();
                 let resolved = resolve_gate_one_route(
                     &result,
                     None,
@@ -831,12 +839,217 @@ mod tests {
                 assert!(
                     matches!(
                         resolved,
-                        GateOneRouteResolution::Refused(RouteRefusal {
-                            reason: RouteRefusalReason::Contradiction,
+                        GateOneRouteResolution::Selected {
+                            ref candidate,
+                            unmeasured: true,
                             ..
-                        })
+                        } if candidate.profile == selected_profile
                     ),
                     "{request}: {resolved:?}"
+                );
+            }
+        }
+    }
+
+    fn deterministic_in_workspace(
+        workspace: &std::path::Path,
+        request: &str,
+        profile: Option<&str>,
+        intent: Option<IntentId>,
+    ) -> DeterministicRouteResult {
+        deterministic_route(RouteRequest {
+            request,
+            workspace,
+            explicit: ExplicitRouteBinding {
+                profile: profile.map(ProfileId::parse),
+                intent,
+                family: None,
+            },
+        })
+    }
+
+    #[test]
+    fn two_profile_evidence_selected_candidate_reaches_the_selected_profiles_card() {
+        let nextjs_workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs_workspace.path().join("app")).unwrap();
+        std::fs::write(nextjs_workspace.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs_workspace.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let empty_workspace = tempfile::tempdir().unwrap();
+        for (workspace, request, intent, selected_profile) in [
+            (
+                nextjs_workspace.path(),
+                "Create a csv export button",
+                IntentId::Create,
+                "nextjs",
+            ),
+            (
+                nextjs_workspace.path(),
+                "Fix the csv export",
+                IntentId::Fix,
+                "nextjs",
+            ),
+            (
+                nextjs_workspace.path(),
+                "Fix the cli flag",
+                IntentId::Fix,
+                "nextjs",
+            ),
+            (
+                empty_workspace.path(),
+                "Create a CLI that converts csv to json",
+                IntentId::Create,
+                "python-cli",
+            ),
+            (
+                empty_workspace.path(),
+                "CSVを集計するコマンドラインツールを作って",
+                IntentId::Create,
+                "python-cli",
+            ),
+            (
+                empty_workspace.path(),
+                "Create a Next.js app that shows a csv file",
+                IntentId::Create,
+                "nextjs",
+            ),
+        ] {
+            let result = deterministic_in_workspace(workspace, request, None, None);
+            let profiles = route::profile_evidence_profiles(&result.observations);
+            assert!(
+                profiles.len() >= 2,
+                "{request}: expected at least two profiles, got {profiles:?}"
+            );
+            let profile = ProfileId::parse(selected_profile);
+            let candidate = result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.profile == profile && candidate.intent == intent)
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{request}: no candidate for {selected_profile} / {intent:?} in {:?}",
+                        result.candidates
+                    )
+                });
+            let resolved = resolve_gate_one_route(
+                &result,
+                None,
+                Some(&proposal(Some(candidate), "closed_candidate_match")),
+                GateOneSurface::Repl,
+            );
+            assert!(
+                matches!(
+                    resolved,
+                    GateOneRouteResolution::Selected {
+                        ref candidate,
+                        unmeasured: true,
+                        ..
+                    } if candidate.profile == profile
+                        && candidate.family
+                            == super::super::family_catalog::TaskFamilyId::Unknown
+                ),
+                "{request}: expected the {selected_profile} card, got {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_profile_contradiction_refuses_whatever_the_model_answers() {
+        let conflict = deterministic("Create a CLI", Some("nextjs"), Some(IntentId::Create));
+        assert_eq!(
+            conflict.resolution,
+            DeterministicResolution::ContradictoryExplicitBinding
+        );
+        let other = deterministic("Create a toy", Some("nextjs"), Some(IntentId::Create));
+        let selected = other.candidates.first().cloned().unwrap();
+        for classifier in [
+            None,
+            Some(proposal(None, "typed_unknown:empty_output")),
+            Some(proposal(Some(selected), "closed_candidate_match")),
+        ] {
+            let resolved = resolve_gate_one_route(
+                &conflict,
+                Some(&ProfileId::Nextjs),
+                classifier.as_ref(),
+                GateOneSurface::Repl,
+            );
+            let GateOneRouteResolution::Refused(refusal) = resolved else {
+                panic!("explicit contradiction must refuse: {resolved:?}");
+            };
+            assert_eq!(refusal.reason, RouteRefusalReason::Contradiction);
+            assert!(
+                refusal
+                    .words_read
+                    .iter()
+                    .any(|word| word.word == "cli" && word.as_binding == "profile:python-cli"),
+                "{:?}",
+                refusal.words_read
+            );
+        }
+    }
+
+    #[test]
+    fn two_profile_contradiction_names_profile_examples_for_supported_pairs() {
+        use crate::tui::boundary_shell::locale::GateOneLocale;
+        let dir = tempfile::tempdir().unwrap();
+        for (request, expected, absent) in [
+            (
+                "Create a Next.js app with a CLI",
+                vec![
+                    "--profile nextjs",
+                    "--profile python-cli",
+                    "nextjs × create",
+                    "python-cli × create",
+                ],
+                Vec::<&str>::new(),
+            ),
+            (
+                "Fix the Next.js CLI",
+                vec!["--profile nextjs", "nextjs × fix"],
+                vec!["--profile python-cli"],
+            ),
+            (
+                "Create a snapshot csv viewer",
+                vec![
+                    "--profile data",
+                    "--profile ingest",
+                    "data × create",
+                    "ingest × create",
+                ],
+                Vec::<&str>::new(),
+            ),
+        ] {
+            let result = deterministic_in_workspace(dir.path(), request, None, None);
+            let resolved = resolve_gate_one_route(
+                &result,
+                None,
+                Some(&proposal(None, "typed_unknown:empty_output")),
+                GateOneSurface::Repl,
+            );
+            let GateOneRouteResolution::Refused(refusal) = resolved else {
+                panic!("{request}: expected contradiction refusal, got {resolved:?}");
+            };
+            assert_eq!(refusal.reason, RouteRefusalReason::Contradiction);
+            for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+                let screen =
+                    super::super::route_refusal::render_route_refusal(&refusal, locale, None);
+                for marker in &expected {
+                    assert!(screen.contains(marker), "{request} {locale:?}: {screen}");
+                }
+                for marker in &absent {
+                    assert!(!screen.contains(marker), "{request} {locale:?}: {screen}");
+                }
+                let read_label = match locale {
+                    GateOneLocale::En => "Read:",
+                    GateOneLocale::Ja => "読み取り:",
+                };
+                assert!(
+                    screen.contains(read_label),
+                    "{request} {locale:?}: {screen}"
                 );
             }
         }

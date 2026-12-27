@@ -8624,6 +8624,83 @@ mod tests {
         assert!(!refused.contains("model answer was empty"), "{refused}");
         assert!(!refused.contains("cut off"), "{refused}");
     }
+
+    #[test]
+    fn two_profile_evidence_model_selection_reaches_the_selected_profiles_card() {
+        let nextjs_workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs_workspace.path().join("app")).unwrap();
+        std::fs::write(nextjs_workspace.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs_workspace.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let nextjs_config = general_repository_config(nextjs_workspace.path(), &[]);
+        let nextjs_context = workspace_context(nextjs_workspace.path());
+        let empty_workspace = tempfile::tempdir().unwrap();
+        let empty_config = general_repository_config(empty_workspace.path(), &[]);
+        let empty_context = workspace_context(empty_workspace.path());
+        for (config, context, request_text, reply, expected_profile) in [
+            (
+                &nextjs_config,
+                &nextjs_context,
+                "Create a csv export button",
+                r#"{"profile":"nextjs","intent":"create","family":"list"}"#,
+                "nextjs",
+            ),
+            (
+                &nextjs_config,
+                &nextjs_context,
+                "Fix the csv export",
+                r#"{"profile":"nextjs","intent":"fix","family":"list"}"#,
+                "nextjs",
+            ),
+            (
+                &nextjs_config,
+                &nextjs_context,
+                "Fix the cli flag",
+                r#"{"profile":"nextjs","intent":"fix","family":"list"}"#,
+                "nextjs",
+            ),
+            (
+                &empty_config,
+                &empty_context,
+                "Create a CLI that converts csv to json",
+                r#"{"profile":"python-cli","intent":"create","family":"list"}"#,
+                "python-cli",
+            ),
+            (
+                &empty_config,
+                &empty_context,
+                "CSVを集計するコマンドラインツールを作って",
+                r#"{"profile":"python-cli","intent":"create","family":"list"}"#,
+                "python-cli",
+            ),
+            (
+                &empty_config,
+                &empty_context,
+                "Create a Next.js app that shows a csv file",
+                r#"{"profile":"nextjs","intent":"create","family":"list"}"#,
+                "nextjs",
+            ),
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = FixedPlanner::responding(reply);
+            let (proposal, _) =
+                route_gate_one(config, context, &request, &mut planner.clone(), &|| false)
+                    .unwrap_or_else(|refused| {
+                        panic!("{request_text}: expected the selected profile card, got {refused}")
+                    });
+            assert_eq!(planner.calls(), 1, "{request_text}");
+            let selected = proposal.selected.expect("selected profile card");
+            assert_eq!(
+                selected.profile,
+                crate::planner::profile::ProfileId::parse(expected_profile),
+                "{request_text}"
+            );
+            assert_eq!(selected.family, TaskFamilyId::Unknown, "{request_text}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::config::{Config, OpenAiApi, ProviderRole};
+use crate::planner::adjudication::contract::IntentId;
 
 use super::locale::GateOneLocale;
 use super::route::RouteWord;
@@ -157,10 +158,51 @@ pub fn classifier_disable_thinking_available(config: &Config) -> bool {
             .is_some_and(|compatible| compatible.applies_to(ProviderRole::Classifier))
 }
 
+fn parse_intent_label(label: &str) -> Option<IntentId> {
+    match label.trim() {
+        "create" => Some(IntentId::Create),
+        "fix" => Some(IntentId::Fix),
+        "investigate" => Some(IntentId::Investigate),
+        _ => None,
+    }
+}
+
+fn profile_examples(refusal: &RouteRefusal) -> Vec<String> {
+    if refusal.reason != RouteRefusalReason::Contradiction
+        || refusal
+            .words_read
+            .iter()
+            .any(|word| word.word == "explicit.profile")
+    {
+        return Vec::new();
+    }
+    let mut examples = Vec::new();
+    for choice in &refusal.choices {
+        let mut parts = choice.split(" × ");
+        let (Some(profile), Some(intent), Some(_family)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let profile = profile.trim();
+        let Some(intent) = parse_intent_label(intent) else {
+            continue;
+        };
+        if super::unmeasured_route::is_supported_unmeasured_pair(profile, intent) {
+            let example = format!("--profile {profile}");
+            if !examples.contains(&example) {
+                examples.push(example);
+            }
+        }
+    }
+    examples
+}
+
 fn next_step_text(
     reason: RouteRefusalReason,
     locale: GateOneLocale,
     disable_thinking_available: bool,
+    profile_examples: &[String],
 ) -> String {
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
@@ -182,6 +224,18 @@ fn next_step_text(
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::Ja) => {
             "再び空になる場合は、ルート分類器の役割に思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
                 .to_string()
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::En) if !profile_examples.is_empty() => {
+            format!(
+                "Remove the conflicting wording, or resend with one profile to proceed in one step: {}. Correcting --profile/--intent to match the request or workspace also works.",
+                profile_examples.join("; ")
+            )
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if !profile_examples.is_empty() => {
+            format!(
+                "矛盾する語を除くか、{} のいずれかを付けて再送すると、その profile で進めます。依頼・作業フォルダに合う --profile/--intent に直して再送しても進めます。",
+                profile_examples.join(" または ")
+            )
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
             "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace, then resend.".to_string()
@@ -287,9 +341,15 @@ pub fn render_route_refusal_with_thinking_advice(
         GateOneLocale::En => "Next step: ",
         GateOneLocale::Ja => "次の手順: ",
     };
+    let examples = profile_examples(refusal);
     lines.push(format!(
         "{next_label}{}",
-        next_step_text(refusal.reason, locale, disable_thinking_available)
+        next_step_text(
+            refusal.reason,
+            locale,
+            disable_thinking_available,
+            &examples
+        )
     ));
     redact(events_path, &lines.join("\n"))
 }
