@@ -70,11 +70,7 @@ fn refusal(
         .then(|| profile_evidence.into_iter().next())
         .flatten();
     let intent = route::settled_intent(&deterministic.observations).map(IntentId::as_str);
-    let task_family = deterministic
-        .candidates
-        .first()
-        .map(|candidate| candidate.family.as_str().to_string())
-        .or_else(|| Some("unknown".to_string()));
+    let task_family = Some("unknown".to_string());
     RouteRefusal {
         reason,
         words_read: deterministic.words_read.clone(),
@@ -83,16 +79,6 @@ fn refusal(
         intent: intent.map(str::to_string),
         task_family,
         classifier_length_retry,
-    }
-}
-
-fn classifier_error_timed_out(error: &str) -> bool {
-    crate::provider_call::is_scoped_timeout(
-        crate::provider_call::ProviderCallScope::PlannerStep,
-        error,
-    ) || {
-        let lower = error.to_ascii_lowercase();
-        lower.contains("timed out") || lower.contains("timeout")
     }
 }
 
@@ -129,6 +115,7 @@ fn refusal_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
         "contradictory_explicit_binding" => return RouteRefusalReason::Contradiction,
         "invalid_output" => return RouteRefusalReason::InvalidShape,
         "classifier_error" => return RouteRefusalReason::ProviderError,
+        "classifier_timeout" => return RouteRefusalReason::ProviderTimeout,
         "no_deterministic_candidate" => return RouteRefusalReason::Unsettled,
         _ => {}
     }
@@ -138,9 +125,6 @@ fn refusal_reason_from_parse_reason(parse_reason: &str) -> RouteRefusalReason {
         }
         if error == "aborted_by_user" || error.starts_with("aborted_by_user:") {
             return RouteRefusalReason::Cancelled;
-        }
-        if classifier_error_timed_out(error) {
-            return RouteRefusalReason::ProviderTimeout;
         }
         return RouteRefusalReason::ProviderError;
     }
@@ -1328,22 +1312,21 @@ mod tests {
 
     #[test]
     fn classifier_timeout_parse_reason_maps_to_timeout_refusal() {
+        assert_eq!(
+            fixed_reason_from_parse_reason("typed_unknown:classifier_timeout"),
+            RouteRefusalReason::ProviderTimeout
+        );
         for raw in [
             "typed_unknown:classifier_error:phase_step_planner_timeout: provider call exceeded configured deadline of 30s",
             "typed_unknown:classifier_error:operation timed out",
+            "typed_unknown:classifier_error:provider said empty_length empty_output",
         ] {
             assert_eq!(
                 fixed_reason_from_parse_reason(raw),
-                RouteRefusalReason::ProviderTimeout,
+                RouteRefusalReason::ProviderError,
                 "{raw}"
             );
         }
-        assert_eq!(
-            fixed_reason_from_parse_reason(
-                "typed_unknown:classifier_error:provider said empty_length empty_output"
-            ),
-            RouteRefusalReason::ProviderError
-        );
     }
 
     #[test]

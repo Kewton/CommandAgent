@@ -20,6 +20,7 @@ use super::route::{
 const CLASSIFIER_PROMPT_VERSION: &str = "d3c-route-v1";
 const CLASSIFIER_MAX_RESPONSE_BYTES: usize = 512;
 pub const PARSE_REASON_CLASSIFIER_NO_CANDIDATE: &str = "typed_unknown:classifier_no_candidate";
+pub const PARSE_REASON_CLASSIFIER_TIMEOUT: &str = "typed_unknown:classifier_timeout";
 pub const LENGTH_RETRY_PREFIX: &str = "length_retry:";
 
 fn retry_disabled_sessions() -> &'static Mutex<BTreeSet<String>> {
@@ -59,13 +60,6 @@ fn record_retry_timeout(key: &str) -> bool {
     let count = counts.entry(key.to_string()).or_insert(0);
     *count = count.saturating_add(1);
     *count >= 2
-}
-
-fn is_timeout_error_text(error: &str) -> bool {
-    crate::provider_call::is_scoped_timeout(ProviderCallScope::PlannerStep, error) || {
-        let lower = error.to_ascii_lowercase();
-        lower.contains("timed out") || lower.contains("timeout")
-    }
 }
 
 pub fn strip_length_retry_flag(reason: &str) -> (&str, bool) {
@@ -241,10 +235,16 @@ fn classify_closed_candidates(
         provider_call::ProviderCallOverrides::gate_one_classifier(config),
     );
     let mut retried = false;
+    let first_timed_out =
+        first.timed_out || first.elapsed >= Duration::from_secs(config.chat_timeout_secs);
     let mut response = match first.result {
         Ok(response) => response.content,
         Err(error) => {
-            provenance.parse_reason = format!("typed_unknown:classifier_error:{error}");
+            provenance.parse_reason = if first_timed_out {
+                PARSE_REASON_CLASSIFIER_TIMEOUT.to_string()
+            } else {
+                format!("typed_unknown:classifier_error:{error}")
+            };
             return None;
         }
     };
@@ -282,12 +282,7 @@ fn classify_closed_candidates(
                 ),
             );
             let retry_timed_out = retry.timed_out
-                || retry.elapsed >= Duration::from_secs(retry_config.chat_timeout_secs)
-                || retry
-                    .result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| is_timeout_error_text(&error.to_string()));
+                || retry.elapsed >= Duration::from_secs(retry_config.chat_timeout_secs);
             let wallet_refused = retry
                 .result
                 .as_ref()
@@ -1198,7 +1193,8 @@ mod tests {
     #[test]
     fn retry_timeout_stops_reasks_only_after_the_second_timeout_in_the_session() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
+        let mut config = config(dir.path());
+        config.chat_timeout_secs = 2;
         let calls = Arc::new(AtomicUsize::new(0));
         let call_count = calls.clone();
         #[derive(Clone)]
@@ -1228,9 +1224,8 @@ mod tests {
                     self.current_cutoff = true;
                     Ok(AssistantReply::text(String::new()))
                 } else {
-                    anyhow::bail!(
-                        "phase_step_planner_timeout: provider call exceeded configured deadline of 20s"
-                    )
+                    std::thread::sleep(Duration::from_secs(3));
+                    Ok(AssistantReply::text(String::new()))
                 }
             }
         }

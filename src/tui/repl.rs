@@ -9529,60 +9529,186 @@ mod tests {
         assert_eq!(refusal["reason"], "contradiction");
     }
 
-    #[test]
-    fn classifier_timeout_is_shown_as_timeout_and_keeps_provider_error_event_reason() {
-        #[derive(Clone)]
-        struct TimeoutPlanner;
-        impl crate::providers::ChatClient for TimeoutPlanner {
-            fn label(&self) -> &str {
-                "timeout-planner"
+    fn start_slow_http_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        held.push(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
             }
-            fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
-                Box::new(self.clone())
+            drop(held);
+        });
+        (address, stop, handle)
+    }
+
+    fn start_refusing_http_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
             }
-            fn chat(
-                &mut self,
-                _model: &str,
-                _messages: &[crate::state::ConversationMessage],
-                _tools: &[crate::tools::registry::ToolSpec],
-                _native_tools_enabled: bool,
-            ) -> anyhow::Result<crate::providers::AssistantReply> {
-                anyhow::bail!(
-                    "phase_step_planner_timeout: provider call exceeded configured deadline of 30s"
+        });
+        (address, stop, handle)
+    }
+
+    fn provider_timeout_test_config(
+        root: &std::path::Path,
+        provider: &str,
+        address: std::net::SocketAddr,
+    ) -> Config {
+        match provider {
+            "ollama" => {
+                let host = format!("http://{address}");
+                general_repository_config(
+                    root,
+                    &[
+                        "--chat-timeout-secs",
+                        "1",
+                        "--chat-retries",
+                        "0",
+                        "--ollama-host",
+                        &host,
+                    ],
                 )
             }
+            "openai-compatible" => {
+                let base_url = format!("http://{address}/v1");
+                let parsed = crate::provider_cli::parse_from([
+                    "commandagent",
+                    "--cwd",
+                    root.to_str().unwrap(),
+                    "--no-preset",
+                    "--provider",
+                    "openai-compatible",
+                    "--planner-provider",
+                    "openai-compatible",
+                    "--base-url",
+                    &base_url,
+                    "--model",
+                    "m",
+                    "--planner-model",
+                    "m",
+                    "--chat-timeout-secs",
+                    "1",
+                    "--chat-retries",
+                    "0",
+                ])
+                .unwrap();
+                let mut config =
+                    Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                        .unwrap();
+                config.eval_events_path = Some(root.join("events.jsonl"));
+                config.state_dir = root.join("state");
+                config
+            }
+            other => panic!("unknown provider {other}"),
         }
-        let root = tempfile::tempdir().unwrap();
-        let config = general_repository_config(root.path(), &[]);
+    }
+
+    fn route_refused_event(config: &Config) -> serde_json::Value {
+        std::fs::read_to_string(config.eval_events_path.as_ref().unwrap())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "route_refused")
+            .expect("route_refused event")
+    }
+
+    #[test]
+    fn slow_provider_server_times_out_for_ollama_and_openai_compatible() {
         let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
-        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
-            let context = workspace_context(root.path()).with_locale(locale);
+        for provider in ["ollama", "openai-compatible"] {
+            let root = tempfile::tempdir().unwrap();
+            let (address, stop, handle) = start_slow_http_server();
+            let config = provider_timeout_test_config(root.path(), provider, address);
+            let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+            let mut planner = crate::providers::client_from_config(&config, true).unwrap();
             let refused = route_gate_one_with_profile_and_note(
                 &config,
                 &context,
                 &request,
-                &mut TimeoutPlanner,
+                &mut *planner,
                 &|| false,
             )
-            .expect_err("timeout refuses");
-            match locale {
-                GateOneLocale::En => {
-                    assert!(refused.contains("classifier timed out"), "{refused}");
-                    assert!(!refused.contains("classifier provider error"), "{refused}");
-                }
-                GateOneLocale::Ja => {
-                    assert!(refused.contains("タイムアウト"), "{refused}");
-                    assert!(!refused.contains("プロバイダーエラー"), "{refused}");
-                }
-            }
+            .expect_err("a slow provider times out");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            handle.join().unwrap();
+            assert!(
+                refused.contains("classifier timed out"),
+                "{provider}: {refused}"
+            );
+            assert!(
+                !refused.contains("classifier provider error"),
+                "{provider}: {refused}"
+            );
+            let event = route_refused_event(&config);
+            assert_eq!(event["reason"], "provider_error", "{provider}: {event}");
+            assert_eq!(event["task_family"], "unknown", "{provider}: {event}");
         }
-        let events = std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
-        let refusal = events
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|event| event["event"] == "route_refused")
-            .expect("route_refused event");
-        assert_eq!(refusal["reason"], "provider_error");
+    }
+
+    #[test]
+    fn refusing_provider_server_stays_provider_error_for_ollama_and_openai_compatible() {
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        for provider in ["ollama", "openai-compatible"] {
+            let root = tempfile::tempdir().unwrap();
+            let (address, stop, handle) = start_refusing_http_server();
+            let config = provider_timeout_test_config(root.path(), provider, address);
+            let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+            let mut planner = crate::providers::client_from_config(&config, true).unwrap();
+            let refused = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut *planner,
+                &|| false,
+            )
+            .expect_err("a refusing provider fails as provider error");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            handle.join().unwrap();
+            assert!(
+                refused.contains("classifier provider error"),
+                "{provider}: {refused}"
+            );
+            assert!(
+                !refused.contains("classifier timed out"),
+                "{provider}: {refused}"
+            );
+            let event = route_refused_event(&config);
+            assert_eq!(event["reason"], "provider_error", "{provider}: {event}");
+            assert_eq!(event["task_family"], "unknown", "{provider}: {event}");
+        }
     }
 
     #[test]
@@ -9630,11 +9756,11 @@ mod tests {
         for (locale, expected) in [
             (
                 GateOneLocale::En,
-                "- Note: If this is wrong, change it with `/profile <name>` or `--profile <name>`, or rephrase the request.",
+                "- Note: The model chose this profile. If it is wrong, change it with /profile <name> or --profile <name>, or rephrase the request.",
             ),
             (
                 GateOneLocale::Ja,
-                "- 注: 誤っている場合は、`/profile <name>` または `--profile <name>` で変更するか、依頼を言い直してください。",
+                "- 注: この profile は model が選びました。違う場合は、/profile <名> か --profile <名> で変えるか、依頼を言い直してください。",
             ),
         ] {
             let full = crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
@@ -9646,8 +9772,6 @@ mod tests {
             )
             .unwrap();
             assert!(full.contains(expected), "{locale:?}: {full}");
-            assert!(full.contains("/profile <name>"), "{locale:?}: {full}");
-            assert!(full.contains("--profile <name>"), "{locale:?}: {full}");
             assert!(!full.contains("/profile nextjs"), "{locale:?}: {full}");
             assert!(!full.contains("--profile nextjs"), "{locale:?}: {full}");
             let compact =
@@ -9659,11 +9783,6 @@ mod tests {
                 )
                 .unwrap();
             assert!(compact.contains(expected), "{locale:?}: {compact}");
-            assert!(compact.contains("/profile <name>"), "{locale:?}: {compact}");
-            assert!(
-                compact.contains("--profile <name>"),
-                "{locale:?}: {compact}"
-            );
             assert!(
                 !compact.contains("/profile nextjs"),
                 "{locale:?}: {compact}"

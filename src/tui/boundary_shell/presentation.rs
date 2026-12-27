@@ -444,10 +444,10 @@ pub(super) fn model_profile_guidance(
     }
     Some(match locale {
         GateOneLocale::En => {
-            "- Note: If this is wrong, change it with `/profile <name>` or `--profile <name>`, or rephrase the request.".to_string()
+            "- Note: The model chose this profile. If it is wrong, change it with /profile <name> or --profile <name>, or rephrase the request.".to_string()
         }
         GateOneLocale::Ja => {
-            "- 注: 誤っている場合は、`/profile <name>` または `--profile <name>` で変更するか、依頼を言い直してください。".to_string()
+            "- 注: この profile は model が選びました。違う場合は、/profile <名> か --profile <名> で変えるか、依頼を言い直してください。".to_string()
         }
     })
 }
@@ -1619,11 +1619,11 @@ inject:
         for (locale, expected) in [
             (
                 GateOneLocale::En,
-                "- Note: If this is wrong, change it with `/profile <name>` or `--profile <name>`, or rephrase the request.",
+                "- Note: The model chose this profile. If it is wrong, change it with /profile <name> or --profile <name>, or rephrase the request.",
             ),
             (
                 GateOneLocale::Ja,
-                "- 注: 誤っている場合は、`/profile <name>` または `--profile <name>` で変更するか、依頼を言い直してください。",
+                "- 注: この profile は model が選びました。違う場合は、/profile <名> か --profile <名> で変えるか、依頼を言い直してください。",
             ),
         ] {
             let full = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
