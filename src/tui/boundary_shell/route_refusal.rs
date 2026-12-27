@@ -168,16 +168,28 @@ fn parse_intent_label(label: &str) -> Option<IntentId> {
     }
 }
 
-fn workspace_profiles(refusal: &RouteRefusal) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+#[derive(Debug, Clone, Default)]
+struct RefusalProfiles {
+    workspace: BTreeSet<String>,
+    explicit: Option<String>,
+    request: BTreeSet<String>,
+}
+
+fn refusal_profile_evidence(refusal: &RouteRefusal) -> RefusalProfiles {
+    let mut profiles = RefusalProfiles::default();
     for word in &refusal.words_read {
-        if word.word.starts_with("workspace.")
-            && let Some(profile) = word.as_binding.strip_prefix("profile:")
-        {
-            out.insert(profile.to_string());
+        let Some(profile) = word.as_binding.strip_prefix("profile:") else {
+            continue;
+        };
+        if word.word == "explicit.profile" {
+            profiles.explicit = Some(profile.to_string());
+        } else if word.word.starts_with("workspace.") {
+            profiles.workspace.insert(profile.to_string());
+        } else {
+            profiles.request.insert(profile.to_string());
         }
     }
-    out
+    profiles
 }
 
 fn supported_candidate_profiles(refusal: &RouteRefusal) -> Vec<String> {
@@ -203,28 +215,74 @@ fn supported_candidate_profiles(refusal: &RouteRefusal) -> Vec<String> {
     profiles
 }
 
+fn refusal_intent(refusal: &RouteRefusal) -> Option<IntentId> {
+    parse_intent_label(refusal.intent.as_deref()?)
+}
+
+/// The workspace profile guidance is shown only when the workspace gives exactly one profile
+/// and that profile with this request's intent is a supported pair.
+fn workspace_matching_profile(
+    refusal: &RouteRefusal,
+    profiles: &RefusalProfiles,
+) -> Option<String> {
+    if refusal.reason != RouteRefusalReason::Contradiction || profiles.workspace.len() != 1 {
+        return None;
+    }
+    let intent = refusal_intent(refusal)?;
+    let profile = profiles.workspace.iter().next()?;
+    super::unmeasured_route::is_supported_unmeasured_pair(profile, intent).then(|| profile.clone())
+}
+
 fn profile_examples(
     refusal: &RouteRefusal,
-    workspace_profiles: &BTreeSet<String>,
+    profiles: &RefusalProfiles,
     supported_profiles: &[String],
+    workspace_match: Option<&str>,
 ) -> Vec<String> {
-    if refusal.reason != RouteRefusalReason::Contradiction
-        || refusal
-            .words_read
-            .iter()
-            .any(|word| word.word == "explicit.profile")
-    {
+    if refusal.reason != RouteRefusalReason::Contradiction {
         return Vec::new();
     }
-    supported_profiles
-        .iter()
-        .filter(|profile| {
-            workspace_profiles
-                .iter()
-                .all(|workspace_profile| workspace_profile == *profile)
-        })
-        .cloned()
-        .collect()
+    if !profiles.workspace.is_empty() {
+        return workspace_match.map(str::to_string).into_iter().collect();
+    }
+    if profiles.explicit.is_some() {
+        return Vec::new();
+    }
+    supported_profiles.to_vec()
+}
+
+/// `start in another work folder` is shown only when the explicit profile does not contradict
+/// the request words and that profile with the request intent is a supported pair. With no
+/// explicit profile the previous workspace-contradiction behavior is kept.
+fn start_another_work_folder(
+    refusal: &RouteRefusal,
+    profiles: &RefusalProfiles,
+    supported_profiles: &[String],
+) -> bool {
+    if refusal.reason != RouteRefusalReason::Contradiction {
+        return false;
+    }
+    if let Some(explicit) = &profiles.explicit {
+        let explicit_contradicts_workspace = profiles
+            .workspace
+            .iter()
+            .any(|workspace_profile| workspace_profile != explicit);
+        let intent = refusal_intent(refusal);
+        let explicit_matches_request =
+            profiles.request.is_empty() || profiles.request.contains(explicit);
+        let pair_supported = intent.is_some_and(|intent| {
+            super::unmeasured_route::is_supported_unmeasured_pair(explicit, intent)
+        });
+        explicit_contradicts_workspace && explicit_matches_request && pair_supported
+    } else {
+        !profiles.workspace.is_empty()
+            && supported_profiles.iter().any(|profile| {
+                profiles
+                    .workspace
+                    .iter()
+                    .any(|workspace_profile| workspace_profile != profile)
+            })
+    }
 }
 
 fn next_step_text(
@@ -232,7 +290,8 @@ fn next_step_text(
     locale: GateOneLocale,
     disable_thinking_available: bool,
     profile_examples: &[String],
-    workspace_guidance: bool,
+    workspace_match: Option<&str>,
+    start_another_folder: bool,
 ) -> String {
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
@@ -255,6 +314,30 @@ fn next_step_text(
             "再び空になる場合は、ルート分類器の役割に思考しないモデルを選んでください。依頼を言い直すか、選択肢から profile と intent を選んで再送してください。"
                 .to_string()
         }
+        (RouteRefusalReason::Contradiction, GateOneLocale::En)
+            if workspace_match.is_some() && !profile_examples.is_empty() =>
+        {
+            let profile = workspace_match.expect("guarded by workspace_match");
+            let mut text = format!(
+                "Remove the conflicting wording, or ask with the profile that matches the work folder: type `/profile {profile}` and resend the request, or restart with `--profile {profile}`."
+            );
+            if start_another_folder {
+                text.push_str(" You can also start in another work folder.");
+            }
+            text
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::Ja)
+            if workspace_match.is_some() && !profile_examples.is_empty() =>
+        {
+            let profile = workspace_match.expect("guarded by workspace_match");
+            let mut text = format!(
+                "矛盾する語を除くか、作業フォルダに合う profile で依頼するには、`/profile {profile}` を入力して依頼を再送するか、起動時に `--profile {profile}` を指定してください。"
+            );
+            if start_another_folder {
+                text.push_str("別の作業フォルダで始めることもできます。");
+            }
+            text
+        }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) if !profile_examples.is_empty() => {
             let items = profile_examples
                 .iter()
@@ -265,11 +348,7 @@ fn next_step_text(
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            let mut text = format!("Remove the conflicting wording, or proceed with one profile: {items}.");
-            if workspace_guidance {
-                text.push_str(" For candidates that contradict the work folder, start in another work folder, or ask with a profile that matches the work folder.");
-            }
-            text
+            format!("Remove the conflicting wording, or proceed with one profile: {items}.")
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if !profile_examples.is_empty() => {
             let items = profile_examples
@@ -281,17 +360,13 @@ fn next_step_text(
                 })
                 .collect::<Vec<_>>()
                 .join("、または ");
-            let mut text = format!("矛盾する語を除くか、プロファイルを1つ選んで進めてください（{items}）。");
-            if workspace_guidance {
-                text.push_str("作業フォルダと矛盾する候補は、別の作業フォルダで始めるか、作業フォルダに合う profile で依頼してください。");
-            }
-            text
+            format!("矛盾する語を除くか、プロファイルを1つ選んで進めてください（{items}）。")
         }
-        (RouteRefusalReason::Contradiction, GateOneLocale::En) if workspace_guidance => {
-            "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace. To proceed instead, start in another work folder, or ask with a profile that matches the work folder.".to_string()
+        (RouteRefusalReason::Contradiction, GateOneLocale::En) if start_another_folder => {
+            "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace. To proceed instead, you can start in another work folder.".to_string()
         }
-        (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if workspace_guidance => {
-            "矛盾する語を除くか、依頼・作業フォルダに合う --profile/--intent に直して再送してください。代わりに進めるには、別の作業フォルダで始めるか、作業フォルダに合う profile で依頼してください。".to_string()
+        (RouteRefusalReason::Contradiction, GateOneLocale::Ja) if start_another_folder => {
+            "矛盾する語を除くか、依頼・作業フォルダに合う --profile/--intent に直して再送してください。代わりに進めるには、別の作業フォルダで始めることもできます。".to_string()
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
             "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace, then resend.".to_string()
@@ -397,16 +472,11 @@ pub fn render_route_refusal_with_thinking_advice(
         GateOneLocale::En => "Next step: ",
         GateOneLocale::Ja => "次の手順: ",
     };
-    let workspace = workspace_profiles(refusal);
+    let profiles = refusal_profile_evidence(refusal);
     let supported = supported_candidate_profiles(refusal);
-    let examples = profile_examples(refusal, &workspace, &supported);
-    let workspace_guidance = refusal.reason == RouteRefusalReason::Contradiction
-        && !workspace.is_empty()
-        && (supported.iter().any(|profile| !examples.contains(profile))
-            || refusal
-                .words_read
-                .iter()
-                .any(|word| word.word == "explicit.profile"));
+    let workspace_match = workspace_matching_profile(refusal, &profiles);
+    let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
+    let start_another_folder = start_another_work_folder(refusal, &profiles, &supported);
     lines.push(format!(
         "{next_label}{}",
         next_step_text(
@@ -414,7 +484,8 @@ pub fn render_route_refusal_with_thinking_advice(
             locale,
             disable_thinking_available,
             &examples,
-            workspace_guidance
+            workspace_match.as_deref(),
+            start_another_folder
         )
     ));
     redact(events_path, &lines.join("\n"))

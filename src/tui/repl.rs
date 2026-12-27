@@ -8790,153 +8790,402 @@ mod tests {
         }
     }
 
-    #[test]
-    fn workspace_contradicting_profile_examples_are_omitted_and_valid_examples_work() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("app")).unwrap();
-        std::fs::write(root.path().join("package.json"), "{}").unwrap();
-        std::fs::write(
-            root.path().join("app/page.tsx"),
-            "export default function Page() { return null; }\n",
-        )
-        .unwrap();
-        let config = general_repository_config(root.path(), &[]);
-        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
-        let request =
-            crate::tui::slash::parse_inline_request("Create a csv export button").unwrap();
-        let empty = FixedPlanner::responding("");
-        let screen = route_gate_one_with_profile_and_note(
-            &config,
-            &context,
-            &request,
-            &mut empty.clone(),
-            &|| false,
-        )
-        .expect_err("workspace and request profile disagree with an empty answer");
-        let examples = screen
-            .split("type `/profile ")
-            .skip(1)
-            .map(|rest| rest.split('`').next().unwrap().to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(examples, vec!["nextjs"], "{screen}");
-        assert!(screen.contains("--profile nextjs"), "{screen}");
-        assert!(!screen.contains("/profile data"), "{screen}");
-        assert!(!screen.contains("--profile data"), "{screen}");
-        assert!(screen.contains("start in another work folder"), "{screen}");
-        assert!(
-            screen.contains("ask with a profile that matches the work folder"),
-            "{screen}"
+    fn printed_profile_names(screen: &str, needle: &str) -> Vec<String> {
+        let mut profiles = Vec::new();
+        for (index, _) in screen.match_indices(needle) {
+            let rest = &screen[index + needle.len()..];
+            let name = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect::<String>();
+            if !name.is_empty() && !profiles.contains(&name) {
+                profiles.push(name);
+            }
+        }
+        profiles
+    }
+
+    fn printed_profile_steps(screen: &str) -> Vec<String> {
+        let repl = printed_profile_names(screen, "/profile ");
+        let restart = printed_profile_names(screen, "--profile ");
+        assert_eq!(
+            repl, restart,
+            "every printed profile example must appear for /profile and --profile: {screen}"
         );
+        repl
+    }
 
-        for profile in &examples {
-            let switched = update_profile(&config, &["/profile".to_string(), profile.clone()])
-                .unwrap_or_else(|error| panic!("apply /profile {profile}: {error}"));
-            let planner = CountingPlanner {
-                calls: Default::default(),
-            };
-            let (proposal, _pack) =
-                route_gate_one(&switched, &context, &request, &mut planner.clone(), &|| {
-                    false
-                })
-                .unwrap_or_else(|refused| {
-                    panic!("after /profile {profile}: expected a card, got {refused}")
-                });
-            assert_eq!(
-                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "/profile {profile} resolves without the model"
-            );
-            let selected = proposal.selected.as_ref().expect("profile card");
-            assert_eq!(selected.profile, ProfileId::parse(profile));
-            assert_eq!(selected.family, TaskFamilyId::Unknown);
-
-            let startup = general_repository_config(root.path(), &["--profile", profile]);
+    fn follow_printed_profile_steps_and_assert_cards(
+        root: &std::path::Path,
+        config: &Config,
+        context: &pack_selection::ReplPackContext,
+        request_text: &str,
+        screen: &str,
+    ) -> Vec<String> {
+        let profiles = printed_profile_steps(screen);
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        for profile in &profiles {
+            let switched = update_profile(config, &["/profile".to_string(), profile.clone()])
+                .unwrap_or_else(|error| panic!("apply /profile {profile}: {error}\n{screen}"));
             let planner = CountingPlanner {
                 calls: Default::default(),
             };
             let (proposal, _) =
-                route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                route_gate_one(&switched, context, &request, &mut planner.clone(), &|| {
                     false
                 })
                 .unwrap_or_else(|refused| {
-                    panic!("startup --profile {profile}: expected a card, got {refused}")
+                    panic!("after /profile {profile} for {request_text}: {refused}\n{screen}")
                 });
+            let selected = proposal.selected.expect("profile card");
             assert_eq!(
-                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "startup --profile {profile} resolves without the model"
+                selected.profile,
+                ProfileId::parse(profile),
+                "{request_text} /profile {profile}"
             );
+            let startup = general_repository_config(root, &["--profile", profile.as_str()]);
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, context, &request, &mut planner.clone(), &|| false)
+                    .unwrap_or_else(|refused| {
+                        panic!(
+                            "startup --profile {profile} for {request_text}: {refused}\n{screen}"
+                        )
+                    });
             let selected = proposal.selected.expect("startup profile card");
-            assert_eq!(selected.profile, ProfileId::parse(profile));
-            assert_eq!(selected.family, TaskFamilyId::Unknown);
+            assert_eq!(
+                selected.profile,
+                ProfileId::parse(profile),
+                "{request_text} --profile {profile}"
+            );
         }
+        profiles
+    }
 
-        let investigate =
-            crate::tui::slash::parse_inline_request("Investigate the csv export").unwrap();
-        let empty = FixedPlanner::responding("");
-        let screen = route_gate_one_with_profile_and_note(
-            &config,
-            &context,
-            &investigate,
-            &mut empty.clone(),
-            &|| false,
-        )
-        .expect_err("only the workspace-contradicting candidate is supported");
-        assert!(!screen.contains("/profile "), "{screen}");
-        assert!(!screen.contains("--profile "), "{screen}");
-        assert!(screen.contains("start in another work folder"), "{screen}");
-        assert!(
-            screen.contains("ask with a profile that matches the work folder"),
-            "{screen}"
-        );
-
-        let ja_context = workspace_context(root.path()).with_locale(GateOneLocale::Ja);
-        let empty = FixedPlanner::responding("");
-        let ja = route_gate_one_with_profile_and_note(
-            &config,
-            &ja_context,
-            &request,
-            &mut empty.clone(),
-            &|| false,
-        )
-        .expect_err("Japanese workspace contradiction refusal");
-        assert!(ja.contains("`/profile nextjs`"), "{ja}");
-        assert!(ja.contains("`--profile nextjs`"), "{ja}");
-        assert!(!ja.contains("/profile data"), "{ja}");
-        assert!(ja.contains("別の作業フォルダで始める"), "{ja}");
-        assert!(ja.contains("作業フォルダに合う profile"), "{ja}");
-        assert!(!ja.contains("いずれか"), "{ja}");
-
-        let conflicting_config =
-            general_repository_config(root.path(), &["--profile", "python-cli"]);
-        let conflicting_request =
-            crate::tui::slash::parse_inline_request("Create a CLI tool").unwrap();
+    fn follow_start_another_folder_and_assert_card(
+        request_text: &str,
+        explicit_profile: Option<&str>,
+        expected_profile: &str,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let extra = explicit_profile
+            .map(|profile| vec!["--profile", profile])
+            .unwrap_or_default();
+        let config = general_repository_config(root.path(), &extra);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
         let planner = CountingPlanner {
             calls: Default::default(),
         };
-        let refused = route_gate_one(
-            &conflicting_config,
-            &context,
-            &conflicting_request,
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                .unwrap_or_else(|refused| {
+                    panic!(
+                        "another work folder for {request_text} / {explicit_profile:?}: {refused}"
+                    )
+                });
+        let selected = proposal.selected.expect("card in another work folder");
+        assert_eq!(
+            selected.profile,
+            ProfileId::parse(expected_profile),
+            "{request_text} / {explicit_profile:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_contradicting_profile_examples_are_omitted_and_valid_examples_work() {
+        let nextjs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs.path().join("app")).unwrap();
+        std::fs::write(nextjs.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cli.path().join("cli")).unwrap();
+        std::fs::write(cli.path().join("cli/main.py"), "print('ok')\n").unwrap();
+
+        let en = |workspace: &std::path::Path| {
+            workspace_context(workspace).with_locale(GateOneLocale::En)
+        };
+        let ja = |workspace: &std::path::Path| {
+            workspace_context(workspace).with_locale(GateOneLocale::Ja)
+        };
+
+        // Example 1: Next.js folder, no explicit profile, Investigate the csv export.
+        // The workspace profile pair is unsupported; only another work folder works.
+        let config = general_repository_config(nextjs.path(), &[]);
+        let request_text = "Investigate the csv export";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &en(nextjs.path()),
+            &request,
             &mut planner.clone(),
             &|| false,
         )
-        .expect_err("explicit profile contradicting the workspace refuses");
+        .expect_err("workspace profile pair is unsupported");
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert!(
+            !screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(printed_profile_steps(&screen).is_empty(), "{screen}");
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &config,
+            &ja(nextjs.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese workspace profile pair is unsupported");
+        assert!(
+            ja_screen.contains("別の作業フォルダで始める"),
+            "{ja_screen}"
+        );
+        assert!(
+            !ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
+        );
+        assert!(printed_profile_steps(&ja_screen).is_empty(), "{ja_screen}");
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+
+        // Example 2: CLI folder, --profile data, Fix the bug.
+        // Neither a workspace-matching profile pair nor the explicit profile pair exists.
+        let data_config = general_repository_config(cli.path(), &["--profile", "data"]);
+        let request_text = "Fix the bug";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &en(cli.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("no supported workspace or explicit pair");
+        assert!(
+            screen.contains(
+                "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace, then resend."
+            ),
+            "{screen}"
+        );
+        assert!(!screen.contains("start in another work folder"), "{screen}");
+        assert!(
+            !screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(printed_profile_steps(&screen).is_empty(), "{screen}");
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &ja(cli.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese no supported pair");
+        assert!(
+            ja_screen
+                .contains("依頼・作業フォルダに合う --profile/--intent に直して再送してください。"),
+            "{ja_screen}"
+        );
+        assert!(
+            !ja_screen.contains("別の作業フォルダで始める"),
+            "{ja_screen}"
+        );
+        assert!(
+            !ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
+        );
+        assert!(printed_profile_steps(&ja_screen).is_empty(), "{ja_screen}");
+
+        // Example 3: CLI folder, --profile data, Create a CLI tool.
+        // The explicit profile contradicts the CLI request words; the workspace profile works.
+        let request_text = "Create a CLI tool";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &en(cli.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit data contradicts the CLI request words");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(!screen.contains("start in another work folder"), "{screen}");
+        assert!(!screen.contains("/profile data"), "{screen}");
+        assert!(!screen.contains("--profile data"), "{screen}");
         assert_eq!(
-            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "workspace contradiction refuses before the model"
+            follow_printed_profile_steps_and_assert_cards(
+                cli.path(),
+                &data_config,
+                &en(cli.path()),
+                request_text,
+                &screen
+            ),
+            vec!["python-cli"]
+        );
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &ja(cli.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese explicit data contradicts the CLI request words");
+        assert!(
+            ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
+        );
+        assert!(ja_screen.contains("`/profile python-cli`"), "{ja_screen}");
+        assert!(ja_screen.contains("`--profile python-cli`"), "{ja_screen}");
+        assert!(
+            !ja_screen.contains("別の作業フォルダで始める"),
+            "{ja_screen}"
+        );
+        assert!(!ja_screen.contains("いずれか"), "{ja_screen}");
+        follow_printed_profile_steps_and_assert_cards(
+            cli.path(),
+            &data_config,
+            &ja(cli.path()),
+            request_text,
+            &ja_screen,
+        );
+
+        // Next.js folder, no explicit profile, Create a csv export button:
+        // both the workspace-matching profile and another work folder work.
+        let nextjs_config = general_repository_config(nextjs.path(), &[]);
+        let request_text = "Create a csv export button";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &nextjs_config,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("workspace and request profiles disagree");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert!(!screen.contains("/profile data"), "{screen}");
+        assert!(!screen.contains("--profile data"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &nextjs_config,
+                &en(nextjs.path()),
+                request_text,
+                &screen
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &nextjs_config,
+            &ja(nextjs.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese workspace and request profiles disagree");
+        assert!(
+            ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
         );
         assert!(
-            refused.contains("start in another work folder"),
-            "{refused}"
+            ja_screen.contains("別の作業フォルダで始めることもできます"),
+            "{ja_screen}"
         );
+        assert!(!ja_screen.contains("/profile data"), "{ja_screen}");
+        assert!(!ja_screen.contains("いずれか"), "{ja_screen}");
+        follow_printed_profile_steps_and_assert_cards(
+            nextjs.path(),
+            &nextjs_config,
+            &ja(nextjs.path()),
+            request_text,
+            &ja_screen,
+        );
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+
+        // Next.js folder, explicit python-cli matches the CLI request words:
+        // the workspace profile and another work folder with the explicit profile both work.
+        let cli_words_config =
+            general_repository_config(nextjs.path(), &["--profile", "python-cli"]);
+        let request_text = "Create a CLI tool";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &cli_words_config,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit python-cli contradicts the line workspace");
         assert!(
-            refused.contains("ask with a profile that matches the work folder"),
-            "{refused}"
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
         );
-        assert!(!refused.contains("/profile "), "{refused}");
-        assert!(!refused.contains("--profile "), "{refused}");
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &cli_words_config,
+                &en(nextjs.path()),
+                request_text,
+                &screen
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, Some("python-cli"), "python-cli");
+
+        // Next.js folder, explicit data matches the csv request words:
+        // the workspace profile and another work folder with the explicit profile both work.
+        let data_in_nextjs = general_repository_config(nextjs.path(), &["--profile", "data"]);
+        let request_text = "Create a csv export button";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &data_in_nextjs,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit data contradicts the nextjs workspace");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &data_in_nextjs,
+                &en(nextjs.path()),
+                request_text,
+                &screen
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, Some("data"), "data");
     }
 }
 
