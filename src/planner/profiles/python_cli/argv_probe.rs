@@ -794,7 +794,6 @@ fn is_shell_fence_name(info: Option<&str>) -> bool {
         return false;
     };
     let first = info
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or_default()
@@ -1576,6 +1575,13 @@ struct ResolvedBlock {
     labeled_before: bool,
 }
 
+struct ResolvedReader<'a> {
+    root: &'a Path,
+    location: &'a ProgramLocation,
+    console_scripts: &'a [String],
+    source_label: &'a str,
+}
+
 fn extract_resolved_blocks(raw: &[&str]) -> Vec<ResolvedBlock> {
     let mut blocks = Vec::new();
     let mut index = 0usize;
@@ -2021,15 +2027,16 @@ fn process_dollar_block(
 }
 
 fn process_no_dollar_block(
-    root: &Path,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-    source_label: &str,
+    reader: &ResolvedReader<'_>,
     block: &ResolvedBlock,
     lines: &[(usize, String)],
     out: &mut ResolvedReadme,
     from_next_shell_fence: bool,
 ) -> Option<usize> {
+    let root = reader.root;
+    let location = reader.location;
+    let console_scripts = reader.console_scripts;
+    let source_label = reader.source_label;
     let mut owner: Option<usize> = None;
     let mut last_new = None;
     let mut last_was_blank = true;
@@ -2267,10 +2274,12 @@ fn parse_resolved_text(
             }
         }
         pending = process_no_dollar_block(
-            root,
-            location,
-            console_scripts,
-            source_label,
+            &ResolvedReader {
+                root,
+                location,
+                console_scripts,
+                source_label,
+            },
             &block,
             &lines,
             &mut out,

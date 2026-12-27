@@ -234,3 +234,31 @@ fn latest_event(config: &Config, event_name: &str) -> serde_json::Value {
         .find(|event| event["event"] == event_name)
         .unwrap_or_else(|| panic!("missing event {event_name}"))
 }
+
+#[test]
+fn generic_profile_final_probe_emits_no_final_check_started() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "note\n").unwrap();
+    let mut config = Config::from_cli(Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        dir.path().to_str().unwrap(),
+        "--profile",
+        "generic",
+    ]))
+    .unwrap();
+    let events = dir.path().join("events.jsonl");
+    config.eval_events_path = Some(events.clone());
+
+    let report = super::run_profile_behavior_probe(
+        &config,
+        "generic",
+        "Create notes",
+        &[],
+        &crate::planner::verify::VerificationReport::pass(),
+    );
+
+    assert_eq!(report.status, "pass");
+    let text = std::fs::read_to_string(&events).unwrap_or_default();
+    assert!(!text.contains("final_check_started"), "{text}");
+}

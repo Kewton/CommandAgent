@@ -14,20 +14,23 @@ pub(in crate::planner::runner) fn run_profile_behavior_probe(
         return ProfileBehaviorProbeReport::pass();
     }
     let profile_id = ProfileId::parse(profile);
-    let is_cli_profile = matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli);
+    let runtime = resolve_profile_runtime(profile);
+    let requires_final_behavior_probe = runtime.plan_final_behavior_probe_required(&profile_id);
     let registered = registered_probe(config, &profile_id);
     if let Some(report) = registered.as_ref()
-        && !is_cli_profile
+        && !requires_final_behavior_probe
     {
         emit_probe_event(config, profile, report);
         return report.clone();
     }
-    eval_events::emit(
-        config.eval_events_path.as_deref(),
-        json!({
-            "event": crate::planner::profiles::python_cli::runtime::FINAL_CHECK_STARTED_EVENT,
-        }),
-    );
+    if requires_final_behavior_probe {
+        eval_events::emit(
+            config.eval_events_path.as_deref(),
+            json!({
+                "event": crate::planner::profiles::python_cli::runtime::FINAL_CHECK_STARTED_EVENT,
+            }),
+        );
+    }
     let recovery = crate::planner::recovery_inspection::has_origin(config).unwrap_or(false)
         || config
             .completion_contract_path
@@ -39,7 +42,7 @@ pub(in crate::planner::runner) fn run_profile_behavior_probe(
         recovery,
         events_path: config.eval_events_path.clone(),
     };
-    let runtime_report = match resolve_profile_runtime(profile).run_behavior_probe(
+    let runtime_report = match runtime.run_behavior_probe(
         &profile_id,
         &config.workspace_root,
         goal,
