@@ -1546,6 +1546,33 @@ else:
     }
 
     #[test]
+    fn a2_following_bash_fences_after_correct_example_stay_full() {
+        let base = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n";
+        for fence in [
+            "```bash\npip install .\napp b\n```\n",
+            "```bash\nmkdir out\npython3 src/app/main.py --out out\n```\n",
+            "```bash\ncd proj\npython3 src/app/main.py b\n```\n",
+            "```bash\nexport X=1\napp b\n```\n",
+        ] {
+            let readme = format!("{base}{fence}");
+            let dir = workspace(&readme, COUNT_SCRIPT);
+            let report = run_report(dir.path());
+            assert!(reader_would_be_full(&report), "{fence}: {report:?}");
+            assert!(report.ok, "{fence}: {report:?}");
+            assert_eq!(report.output_claims.len(), 1, "{fence}: {report:?}");
+            assert!(report.output_claims[0].matched, "{fence}: {report:?}");
+            assert!(
+                report.resolved_unverified_output_lines.is_empty(),
+                "{fence}: {report:?}"
+            );
+            assert!(
+                report.resolved_fence_unverified_lines.is_empty(),
+                "{fence}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
     fn dollar_command_inline_and_pip_fence_after_usage_only_are_not_output() {
         let dir = workspace(
             "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n$ pip install .\n```\n",
@@ -2416,6 +2443,27 @@ if __name__ == "__main__":
                 }
             }
         }
+
+        fn is_wrong_output(self) -> bool {
+            matches!(
+                self,
+                Self::OneWrong | Self::DollarWrong | Self::NonCommandWrong
+            )
+        }
+
+        fn is_correct_output(self) -> bool {
+            matches!(
+                self,
+                Self::OneCorrect | Self::SeveralCorrect | Self::BlankCorrect
+            )
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct CombSpelling {
+        text: &'static str,
+        one_word: bool,
+        readable: bool,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -2554,7 +2602,7 @@ if __name__ == "__main__":
     }
 
     fn comb_readme(
-        spelling: &str,
+        spelling: CombSpelling,
         prompt: bool,
         info: &str,
         output: CombOutput,
@@ -2563,9 +2611,9 @@ if __name__ == "__main__":
         usage: CombUsageOnly,
     ) -> String {
         let command = if prompt {
-            format!("$ {spelling}")
+            format!("$ {}", spelling.text)
         } else {
-            spelling.to_string()
+            spelling.text.to_string()
         };
         let lines = output.lines();
         let output_text = lines.join("\n");
@@ -2605,68 +2653,461 @@ if __name__ == "__main__":
     }
 
     fn comb_expected_full(
-        spelling: &str,
+        spelling: CombSpelling,
         prompt: bool,
         info: &str,
         output: CombOutput,
         following: CombFollowing,
     ) -> bool {
-        let one_token = !spelling.contains(' ');
-        // A bare one-token line in a non-shell info fence is a file list, not
-        // an invocation; a `$ ` prompt line is always a command.
-        let target_is_invocation = prompt || !(one_token && info == "text");
-        let readable = spelling != "./src/app/main.py";
-        let output_wrong = matches!(
-            output,
-            CombOutput::OneWrong | CombOutput::DollarWrong | CombOutput::NonCommandWrong
-        );
-        let output_correct = matches!(
-            output,
-            CombOutput::OneCorrect | CombOutput::SeveralCorrect | CombOutput::BlankCorrect
-        );
+        let target_is_invocation = prompt || !(spelling.one_word && info == "text");
         let following_content_before_command = matches!(
             following,
             CombFollowing::ContentBeforeCommand
                 | CombFollowing::ContentBeforeProject
                 | CombFollowing::CorrectContentBeforeCommand
         );
+        if output.is_wrong_output() {
+            return false;
+        }
         if !target_is_invocation {
             return true;
         }
-        if output_wrong {
-            return false;
-        }
-        if !readable {
+        if !spelling.readable {
             return matches!(output, CombOutput::None) && !following_content_before_command;
         }
-        if matches!(output, CombOutput::None) || output_correct {
+        if matches!(output, CombOutput::None) {
             return !following_content_before_command;
+        }
+        if output.is_correct_output() {
+            return true;
         }
         false
     }
 
-    fn run_comb_case(name: &str, readme: &str, expected_full: bool, failures: &mut Vec<String>) {
+    fn run_comb_case(
+        name: &str,
+        readme: &str,
+        expected_full: bool,
+        wrong_output: bool,
+        known_limit: &[&str],
+        known_limit_hits: &mut Vec<String>,
+        failures: &mut Vec<String>,
+    ) {
         let actual = reader_only_verdict(readme, COMB_PROGRAM_OUTPUT);
         let ok = if expected_full {
             actual == CombVerdict::Full
         } else {
             actual != CombVerdict::Full
         };
-        if !ok {
-            failures.push(format!(
-                "{name} expected {} got {actual:?}",
-                if expected_full { "Full" } else { "NotFull" }
-            ));
+        if ok {
+            return;
         }
+        if !expected_full && wrong_output && actual == CombVerdict::Full {
+            if known_limit.contains(&name) {
+                known_limit_hits.push(name.to_string());
+            } else {
+                failures.push(format!(
+                    "{name} expected NotFull got Full (new wrong-output Full; add to known limits only with a recorded decision)"
+                ));
+            }
+            return;
+        }
+        failures.push(format!(
+            "{name} expected {} got {actual:?}",
+            if expected_full { "Full" } else { "NotFull" }
+        ));
     }
+
+    // Known limit, pending decision: these generated wrong-output cases still
+    // end Full because a bare one-word line in a non-shell fence is read as a
+    // file list and ignored. Do not add to this list without a recorded
+    // decision; every other wrong-output case must stay NotFull.
+    const KNOWN_LIMIT_WRONG_OUTPUT_FULL: &[&str] = &[
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=app;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=OneWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=DollarWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=None;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ProjectCommandOnly;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=ContentBeforeProject;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=None",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=BashAppAAppB",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=AppAHelp",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=TwoBashFences",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=SameFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+        "sp=./src/app/main.py;prompt=false;info=\"text\";out=NonCommandWrong;place=NextTextFence;follow=CorrectContentBeforeCommand;usage=ThreeFencesPipFirst",
+    ];
 
     #[test]
     fn code5_exhaustive_combinatorial_reader_only() {
         let spellings = [
-            "app",
-            "./src/app/main.py",
-            "python3 src/app/main.py",
-            "python3 -m app.main",
+            CombSpelling {
+                text: "app",
+                one_word: true,
+                readable: true,
+            },
+            CombSpelling {
+                text: "./src/app/main.py",
+                one_word: true,
+                readable: false,
+            },
+            CombSpelling {
+                text: "python3 src/app/main.py",
+                one_word: false,
+                readable: true,
+            },
+            CombSpelling {
+                text: "python3 -m app.main",
+                one_word: false,
+                readable: true,
+            },
         ];
         let infos = ["", "text", "bash", "console", "shell"];
         let outputs = [
@@ -2694,6 +3135,7 @@ if __name__ == "__main__":
             CombUsageOnly::ThreeFencesPipFirst,
         ];
         let mut failures = Vec::new();
+        let mut known_limit_hits = Vec::new();
         let mut total = 0usize;
         for spelling in spellings {
             for prompt in [false, true] {
@@ -2717,9 +3159,18 @@ if __name__ == "__main__":
                                         spelling, prompt, info, output, following,
                                     );
                                     let name = format!(
-                                        "sp={spelling};prompt={prompt};info={info:?};out={output:?};place={placement:?};follow={following:?};usage={usage:?}"
+                                        "sp={};prompt={prompt};info={info:?};out={output:?};place={placement:?};follow={following:?};usage={usage:?}",
+                                        spelling.text
                                     );
-                                    run_comb_case(&name, &readme, expected_full, &mut failures);
+                                    run_comb_case(
+                                        &name,
+                                        &readme,
+                                        expected_full,
+                                        output.is_wrong_output(),
+                                        KNOWN_LIMIT_WRONG_OUTPUT_FULL,
+                                        &mut known_limit_hits,
+                                        &mut failures,
+                                    );
                                 }
                             }
                         }
@@ -2831,7 +3282,15 @@ if __name__ == "__main__":
         ];
         for (name, readme, expected_full) in named {
             total += 1;
-            run_comb_case(name, &readme, expected_full, &mut failures);
+            run_comb_case(
+                name,
+                &readme,
+                expected_full,
+                !name.starts_with("M4_"),
+                KNOWN_LIMIT_WRONG_OUTPUT_FULL,
+                &mut known_limit_hits,
+                &mut failures,
+            );
         }
         assert!(
             failures.is_empty(),
@@ -2839,6 +3298,16 @@ if __name__ == "__main__":
             failures.len(),
             total,
             failures.join("\n")
+        );
+        let missing_known_limits = KNOWN_LIMIT_WRONG_OUTPUT_FULL
+            .iter()
+            .filter(|name| !known_limit_hits.iter().any(|hit| hit == *name))
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(
+            missing_known_limits.is_empty(),
+            "known-limit cases no longer produce wrong-output Full; update the explicit list:\n{}",
+            missing_known_limits.join("\n")
         );
     }
 }

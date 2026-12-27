@@ -2955,3 +2955,32 @@ fn conformance_python_cli_unreadable_example_ends_partial_without_repair() {
         "{reason}"
     );
 }
+
+#[test]
+fn conformance_python_cli_following_bash_fence_after_correct_example_reaches_full() {
+    let readme = format!(
+        "{}\n```bash\npip install .\napp sample.csv\n```\n",
+        python_cli_readme()
+    );
+    let replies = vec![
+        python_cli_workspace_reply(true, Some(&readme)),
+        python_cli_workspace_reply(true, Some(&readme)),
+    ];
+    let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
+    let output =
+        result.unwrap_or_else(|err| panic!("following bash fence should stay full: {err}"));
+    assert!(output.contains("ultra-plan-run complete"), "{output}");
+    assert!(
+        output.contains("Final acceptance: full_success"),
+        "{output}"
+    );
+    assert!(output.contains("Assurance: full"), "{output}");
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_start"),
+        0,
+        "{events:?}"
+    );
+    let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
+    assert_eq!(acceptance["final_acceptance_status"], "full_success");
+    assert_eq!(acceptance["assurance_level"], "full");
+}

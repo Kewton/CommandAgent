@@ -1636,7 +1636,7 @@ pub(super) fn parse_resolved_text(
         if has_dollar {
             if !leading.lines.is_empty()
                 && (leading.found_command || leading.has_unowned_dollar)
-                && let Some(prev) = previous_example
+                && let Some(prev) = pending
             {
                 mark_example_unowned(&mut out, prev, source_label, &leading.lines);
             }
@@ -1649,7 +1649,7 @@ pub(super) fn parse_resolved_text(
         }
         if !leading.lines.is_empty()
             && leading.found_command
-            && let Some(prev) = previous_example
+            && let Some(prev) = pending
         {
             mark_example_unowned(&mut out, prev, source_label, &leading.lines);
         }
