@@ -210,6 +210,11 @@ fn refused_even_without_the_new_rule() {
         "$(. ./x)",
         "` . ./x`",
         "cat <(. ./x)",
+        // Restored Issue #1374 refusal: a two-character redirect operator whose
+        // second character is followed by `(` is a process substitution.
+        "cat a/x 2>>(tee a/b)",
+        "cat a/x <<(cat a/b)",
+        "cat a/x <>(cat a/b)",
         "eval \". ./x\"",
         "trap \". ./x\" EXIT",
         "shopt -s expand_aliases; alias x=.; x ./x",

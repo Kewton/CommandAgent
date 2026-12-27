@@ -987,6 +987,9 @@ impl<'a> Analyzer<'a> {
         }
         let next = self.next_char();
         let next2 = self.chars.get(self.index + 2).map(|(_, ch)| *ch);
+        if matches!(next, Some('<' | '>')) && next2 == Some('(') {
+            self.expansion.nested_shell = true;
+        }
         if ch == '<' && next == Some('(') {
             self.index += 1;
             return;

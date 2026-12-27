@@ -1,6 +1,6 @@
 # Issue #1621 report (code phase)
 
-Base: `f17a6a5e`; commits: `4c2781fd` (command-position fix), `309cbc02` (clippy `useless_format` in the new test), plus the code-fix-2 commit containing this report (branch `feature/issue-1621-bash-dot-after-absolute-cd-refused`).
+Base: `f17a6a5e`; commits: `4c2781fd` (command-position fix), `309cbc02` (clippy `useless_format` in the new test), plus the code-fix-2 and code-fix-3 commits (branch `feature/issue-1621-bash-dot-after-absolute-cd-refused`).
 
 ## What changed
 
