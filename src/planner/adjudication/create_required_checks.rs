@@ -100,18 +100,40 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
     let interaction_options =
         browser_interaction_probe_options(required_capabilities, required_evidence);
+    let screen_only = checks.browser_route() && !checks.interaction_state();
     if !ultra_browser_probe_runtime_enabled(config) {
-        return (
-            None,
-            FinalProbeValue::unavailable("browser_unavailable:dev_server_probe_disabled_in_tests"),
+        if !dev_server_probe_runtime_enabled(config) {
+            return (
+                None,
+                FinalProbeValue::unavailable(
+                    "browser_unavailable:dev_server_probe_disabled_in_tests",
+                ),
+            );
+        }
+        let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
+        let path = nextjs_dev_route_evidence_path(config);
+        let (readiness_value, outcome) = screen_only::with_active(screen_only, || {
+            run_nextjs_dev_route_probe_value_with_interaction_options(
+                config,
+                &path,
+                interaction_options,
+                requested_port.as_ref().map(|requested| requested.port),
+            )
+        });
+        write_final_acceptance_readiness_record(config, &path, &readiness_value);
+        let probe_value = FinalProbeValue::from_probe_outcome(
+            config,
+            ProbeEvidenceRecord::new(readiness_value, path.display().to_string()),
+            outcome,
+            screen_only,
         );
+        return (None, probe_value);
     }
     crate::minimal_loop::probe_preflight::emit_interaction_probe_preflight(
         config.eval_events_path.as_deref(),
         &config.workspace_root,
         "ultra_final_acceptance",
     );
-    let screen_only = checks.browser_route() && !checks.interaction_state();
     let (observation, outcome) = screen_only::with_active(screen_only, || {
         let require_build = !matches!(final_build, BuildObservation::Passed);
         crate::minimal_loop::browser_probe::probe_browser_readiness_value_with_offline_and_interaction_options_and_build(

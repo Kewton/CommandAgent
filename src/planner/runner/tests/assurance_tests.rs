@@ -4,6 +4,73 @@ mod moved {
     use crate::planner::failure_vocabulary::ViolationId;
     use crate::planner::profiles::nextjs::testimony_binding as testimony;
 
+    fn final_gate_with_probe(
+        cfg: &Config,
+        goal: &str,
+        capabilities: &[String],
+        probe: &FinalProbeValue,
+    ) -> ReleaseGateSummary {
+        let contract = crate::planner::required_checks::ContractRequirement::from_config(cfg);
+        final_acceptance_gate_with_checks(
+            cfg,
+            ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
+            FinalAcceptanceGateInputs {
+                goal,
+                required_capabilities: capabilities,
+                required_evidence: &[],
+                contract: &contract,
+                probe,
+            },
+            Some(&RuntimeAcceptanceReport {
+                passed: true,
+                primary_reason: "pass".to_string(),
+                ..RuntimeAcceptanceReport::default()
+            }),
+            true,
+        )
+        .0
+    }
+
+    fn enable_ultra_probe(root: &Path, interaction: &Value) {
+        enable_browser_probe_test_override(root);
+        let _ = write_browser_probe_mock_command(root, "ok");
+        interaction_probe::write_test_availability_override(root, true);
+        interaction_probe::write_test_result_override(root, interaction);
+    }
+
+    fn install_fake_http_npm(root: &Path, status: u16, body: &str) {
+        let bin = root.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let server = root.join("fake-http-server.cjs");
+        let body = serde_json::to_string(body).unwrap();
+        std::fs::write(
+            &server,
+            format!(
+                "const http=require(\"http\");const body={body};http.createServer((q,r)=>{{r.writeHead({status},{{\"Content-Type\":\"text/html\"}});r.end(body);}}).listen(Number(process.env.PORT||\"3011\"),\"127.0.0.1\");\n"
+            ),
+        )
+        .unwrap();
+        let script = "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"build\" ]; then echo fake build ok; exit 0; fi\nif [ \"$1\" = \"run\" ] && { [ \"$2\" = \"dev\" ] || [ \"$2\" = \"start\" ]; }; then exec node fake-http-server.cjs; fi\nexit 2\n";
+        crate::exec_fixture::stage(&bin.join("npm"), Some(script), "755");
+    }
+
+    fn enable_plan_http_probe(root: &Path, status: u16, body: &str, interaction: Option<&Value>) {
+        install_fake_http_npm(root, status, body);
+        enable_dev_server_probe_test_override(root);
+        interaction_probe::write_test_availability_override(root, interaction.is_some());
+        if let Some(value) = interaction {
+            interaction_probe::write_test_result_override(root, value);
+        }
+    }
+
+    fn probe_fixture() -> Value {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/apps/issue1610-contract-added-checks/fixtures/probe-pass.json"
+        )))
+        .unwrap()
+    }
+
     #[test]
     fn ultra_final_acceptance_event_carries_generic_static_assurance() {
         let dir = tempfile::tempdir().unwrap();
@@ -99,6 +166,7 @@ export default function Memo() {
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
         write_fake_npm_dependency_installer(dir.path());
+        enable_ultra_probe(dir.path(), &interaction_state_changed_probe_result());
         let goal = "ちょっとしたメモアプリを作って";
         let plan = two_phase_ultra_plan(goal, "generic");
         let mut planner = FakeClient::new(vec![
@@ -113,7 +181,6 @@ export default function Memo() {
         let contract_page = contract_interactive_game_page_source();
         let mut final_calls = nextjs_interactive_app_tool_calls(&contract_page);
         final_calls.remove(0);
-        final_calls.extend(browser_release_evidence_tool_calls());
         let mut execution = FakeClient::new(vec![
             AssistantReply {
                 content: String::new(),
@@ -513,8 +580,11 @@ if __name__ == "__main__":
             event_text.contains("browser_readiness_or_interaction_evidence_required"),
             "{event_text}"
         );
-        let readiness_text = std::fs::read_to_string(dir.path().join("browser-readiness.json"))
-            .expect("generated browser readiness evidence");
+        let readiness_text = std::fs::read_to_string(
+            dir.path()
+                .join(".commandagent/evidence/browser-readiness.json"),
+        )
+        .expect("generated browser readiness evidence");
         assert!(readiness_text.contains("\"lifecycle_stages\""));
         assert!(readiness_text.contains("\"probe_environment\""));
         assert!(readiness_text.contains("\"NODE_ENV\""));
@@ -534,17 +604,16 @@ if __name__ == "__main__":
     #[test]
     fn plan_run_nextjs_browser_http_500_fails_final_contract() {
         let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":false,"http_status":500,"failure_kind":"browser_http_500"}"#,
-        )
-        .unwrap();
+        enable_plan_http_probe(dir.path(), 500, "Internal Server Error", None);
         let plan = StepPlan {
-            goal: "Create an interactive browser game\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts".to_string(),
+            goal: format!(
+                "Create an interactive browser game on port {port}\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts"
+            ),
             steps: vec![PlanStep {
                 id: "app".to_string(),
                 kind: "implement".to_string(),
@@ -592,13 +661,13 @@ if __name__ == "__main__":
     fn release_gate_marks_interaction_not_exercised_after_build_readiness_failure() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path().to_path_buf());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"status":"failed","ok":false,"failure_kind":"build_verifier_failed","output_excerpt":"./src/app/page.tsx:6:3\nType error: Expected 3 arguments, but got 4.\n"}"#,
-        )
-        .unwrap();
-
-        let gate = browser_release_gate(&cfg);
+        let browser = serde_json::json!({"status":"failed","ok":false,"failure_kind":"build_verifier_failed","output_excerpt":"./src/app/page.tsx:6:3\nType error: Expected 3 arguments, but got 4.\n"});
+        let probe = test_probe_value(Some(browser), None, None, false);
+        let checks = crate::planner::required_checks::RequiredChecks::new([
+            "browser_route",
+            "interaction_state",
+        ]);
+        let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
 
         assert_eq!(gate.status, "failed");
         assert_eq!(
@@ -629,17 +698,21 @@ if __name__ == "__main__":
     #[test]
     fn plan_run_nextjs_tailwind_dev_route_failure_keeps_failure_kind() {
         let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":false,"http_status":500,"browser_failure_kind":"tailwind_dev_pipeline_failure","body_excerpt":"Module parse failed: Unexpected character '@' (1:0)\n> @tailwind base;"}"#,
-        )
-        .unwrap();
+        enable_plan_http_probe(
+            dir.path(),
+            500,
+            "Module parse failed: Unexpected character '@' (1:0)\n> @tailwind base;",
+            None,
+        );
         let plan = StepPlan {
-            goal: "Create an interactive browser game\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts".to_string(),
+            goal: format!(
+                "Create an interactive browser game on port {port}\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts"
+            ),
             steps: vec![PlanStep {
                 id: "app".to_string(),
                 kind: "implement".to_string(),
@@ -681,17 +754,16 @@ if __name__ == "__main__":
     #[test]
     fn plan_run_nextjs_browser_ready_without_interaction_is_partial() {
         let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        )
-        .unwrap();
+        enable_plan_http_probe(dir.path(), 200, "ok", None);
         let plan = StepPlan {
-            goal: "Create an interactive browser game\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts".to_string(),
+            goal: format!(
+                "Create an interactive browser game on port {port}\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts"
+            ),
             steps: vec![PlanStep {
                 id: "app".to_string(),
                 kind: "implement".to_string(),
@@ -758,13 +830,15 @@ if __name__ == "__main__":
         cfg.eval_events_path = Some(events);
         let evidence_path = nextjs_dev_route_evidence_path(&cfg);
 
-        let readiness = run_nextjs_dev_route_probe_with_runtime(
+        let mut interaction = None;
+        let readiness = run_nextjs_dev_route_probe_value_with_runtime(
             &cfg,
             &evidence_path,
             true,
             cleanup_dev_server_child,
             BrowserInteractionProbeOptions::default(),
             Some(port),
+            &mut interaction,
         );
 
         assert_eq!(readiness.get("ok").and_then(Value::as_bool), Some(true));
@@ -774,7 +848,17 @@ if __name__ == "__main__":
             interaction_probe::browser_interaction_evidence_path(dir.path()).is_file(),
             "workspace interaction evidence"
         );
-        let gate = browser_release_gate(&cfg);
+        let probe = FinalProbeValue::from_probe_outcome(
+            &cfg,
+            ProbeEvidenceRecord::new(readiness, evidence_path.display().to_string()),
+            interaction,
+            false,
+        );
+        let checks = crate::planner::required_checks::RequiredChecks::new([
+            "browser_route",
+            "interaction_state",
+        ]);
+        let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
         assert_eq!(gate.status, "pass", "{gate:?}");
         assert_eq!(gate.interaction_evidence_status, "passed");
     }
@@ -805,17 +889,29 @@ if __name__ == "__main__":
         cfg.eval_events_path = Some(events);
         let evidence_path = nextjs_dev_route_evidence_path(&cfg);
 
-        let readiness = run_nextjs_dev_route_probe_with_runtime(
+        let mut interaction = None;
+        let readiness = run_nextjs_dev_route_probe_value_with_runtime(
             &cfg,
             &evidence_path,
             true,
             cleanup_dev_server_child,
             BrowserInteractionProbeOptions::default(),
             Some(port),
+            &mut interaction,
         );
 
         assert_eq!(readiness.get("ok").and_then(Value::as_bool), Some(true));
-        let gate = browser_release_gate(&cfg);
+        let probe = FinalProbeValue::from_probe_outcome(
+            &cfg,
+            ProbeEvidenceRecord::new(readiness, evidence_path.display().to_string()),
+            interaction,
+            false,
+        );
+        let checks = crate::planner::required_checks::RequiredChecks::new([
+            "browser_route",
+            "interaction_state",
+        ]);
+        let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
         assert_eq!(gate.status, "failed", "{gate:?}");
         assert_eq!(
             gate.reasons,
@@ -945,8 +1041,21 @@ if __name__ == "__main__":
         .unwrap();
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
-
-        let gate = browser_release_gate(&cfg);
+        let interaction = serde_json::json!({
+            "ok": false,
+            "status": "failed",
+            "interaction_success": false,
+            "stage": "resolving",
+            "steps": [],
+            "failure_kind": "probe_dependency_missing:playwright_module_missing",
+            "remediation": crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
+        });
+        let probe = test_probe_value(Some(probe_fixture()), None, Some(interaction), false);
+        let checks = crate::planner::required_checks::RequiredChecks::new([
+            "browser_route",
+            "interaction_state",
+        ]);
+        let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
         assert_eq!(gate.status, "failed", "{gate:?}");
         assert!(
             gate.reasons
@@ -998,13 +1107,6 @@ if __name__ == "__main__":
         let port = free_local_port();
         let events = dir.path().join(".anvil/runs/surface-fit/events.jsonl");
         write_probe_nextjs_workspace(dir.path(), port, &contract_interactive_game_page_source());
-        let run_dir = events.parent().unwrap();
-        std::fs::create_dir_all(run_dir).unwrap();
-        std::fs::write(
-            run_dir.join("browser-readiness.json"),
-            r#"{"ok":true,"status":"passed","http_status":200,"route_rendered":true}"#,
-        )
-        .unwrap();
         let mut interaction = interaction_state_changed_probe_result();
         interaction["surface_fit"] = serde_json::json!({
             "surface": "canvas",
@@ -1018,11 +1120,7 @@ if __name__ == "__main__":
             "rect_width_px": 412,
             "rect_height_px": 600
         });
-        std::fs::write(
-            run_dir.join("browser-interaction.json"),
-            serde_json::to_string_pretty(&interaction).unwrap(),
-        )
-        .unwrap();
+        enable_ultra_probe(dir.path(), &interaction);
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -1099,18 +1197,8 @@ if __name__ == "__main__":
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path().to_path_buf());
         testimony::install_measured_quiz_fixture(dir.path());
-        let gate = final_acceptance_release_gate_with_runtime(
-            &cfg,
-            ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
-            "Create a static Quiz page",
-            &[],
-            Some(&RuntimeAcceptanceReport {
-                passed: true,
-                primary_reason: "pass".to_string(),
-                ..RuntimeAcceptanceReport::default()
-            }),
-            true,
-        );
+        let probe = test_probe_value(Some(probe_fixture()), None, Some(probe_fixture()), true);
+        let gate = final_gate_with_probe(&cfg, "Create a static Quiz page", &[], &probe);
         assert_eq!(gate.status, "failed", "{gate:?}");
         assert!(
             gate.reasons
@@ -1127,24 +1215,13 @@ if __name__ == "__main__":
     fn canvas_goal_without_canvas_surface_marker_is_partial_release_gate() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path().to_path_buf());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"}"#,
-        )
-        .unwrap();
-        let report = RuntimeAcceptanceReport {
-            passed: true,
-            primary_reason: "pass".to_string(),
-            ..RuntimeAcceptanceReport::default()
-        };
-
-        let gate = final_acceptance_release_gate_with_runtime(
+        let browser = serde_json::json!({"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"});
+        let probe = test_probe_value(Some(browser), None, None, false);
+        let gate = final_gate_with_probe(
             &cfg,
-            ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
             "Create a canvas-based interactive browser game",
             &["player_control".to_string()],
-            Some(&report),
-            true,
+            &probe,
         );
 
         assert_eq!(gate.status, "partial", "{gate:?}");
@@ -1162,29 +1239,14 @@ if __name__ == "__main__":
     fn interaction_dom_surface_supersedes_empty_ssr_surface_marker() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path().to_path_buf());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":true,"http_status":200,"route_rendered":true,"ssr_has_canvas":false,"ssr_interactive_control_count":0,"has_canvas":false,"interactive_control_count":0,"route_rendered_quality":"rendered_without_expected_surface"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("browser-interaction.json"),
-            r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"start_transition":true,"input_state_change":true,"input_event_observed":true,"state_changed":true,"post_js_has_canvas":true,"post_js_interactive_control_count":1,"canvas_found":true}"#,
-        )
-        .unwrap();
-        let report = RuntimeAcceptanceReport {
-            passed: true,
-            primary_reason: "pass".to_string(),
-            ..RuntimeAcceptanceReport::default()
-        };
-
-        let gate = final_acceptance_release_gate_with_runtime(
+        let browser = serde_json::json!({"ok":true,"http_status":200,"route_rendered":true,"ssr_has_canvas":false,"ssr_interactive_control_count":0,"has_canvas":false,"interactive_control_count":0,"route_rendered_quality":"rendered_without_expected_surface"});
+        let interaction = serde_json::json!({"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"start_transition":true,"input_state_change":true,"input_event_observed":true,"state_changed":true,"post_js_has_canvas":true,"post_js_interactive_control_count":1,"canvas_found":true});
+        let probe = test_probe_value(Some(browser), None, Some(interaction), true);
+        let gate = final_gate_with_probe(
             &cfg,
-            ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
             "Create a canvas-based interactive browser game",
             &["player_control".to_string()],
-            Some(&report),
-            true,
+            &probe,
         );
 
         assert_eq!(gate.status, "pass", "{gate:?}");
@@ -1201,22 +1263,21 @@ if __name__ == "__main__":
     #[test]
     fn plan_run_nextjs_browser_and_interaction_evidence_passes_release_gate() {
         let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("interaction-evidence.json"),
-            contract_interaction_pass_json(),
-        )
-        .unwrap();
+        enable_plan_http_probe(
+            dir.path(),
+            200,
+            "ok",
+            Some(&interaction_state_changed_probe_result()),
+        );
         let plan = StepPlan {
-            goal: "Create an interactive browser game\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts".to_string(),
+            goal: format!(
+                "Create an interactive browser game on port {port}\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts"
+            ),
             steps: vec![PlanStep {
                 id: "app".to_string(),
                 kind: "implement".to_string(),
@@ -1240,7 +1301,6 @@ if __name__ == "__main__":
         }]);
         let result = run_step_plan(&mut fake, &plan, &cfg).unwrap();
         assert_eq!(result, "plan-run complete: 1 steps");
-        // B3: the step plan has no verify command, so the required build check did not run.
         let event_text = std::fs::read_to_string(events).unwrap();
         assert!(event_text.contains("\"release_gate_status\":\"partial\""));
         assert!(event_text.contains("\"final_acceptance_status\":\"partial\""));
@@ -1248,26 +1308,43 @@ if __name__ == "__main__":
         assert!(event_text.contains("\"browser_readiness_status\":\"passed\""));
         assert!(event_text.contains("\"interaction_evidence_status\":\"passed\""));
     }
-
     #[test]
     fn plan_run_nextjs_browser_ok_without_render_detail_is_partial() {
         let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path().to_path_buf());
+        let browser = serde_json::json!({"ok": true, "http_status": 200});
+        let interaction: Value = serde_json::from_str(&contract_interaction_pass_json()).unwrap();
+        let probe = test_probe_value(Some(browser), None, Some(interaction), true);
+        let gate = final_gate_with_probe(&cfg, "Create an interactive browser game", &[], &probe);
+        assert_eq!(gate.status, "partial", "{gate:?}");
+        assert_eq!(
+            gate.browser_readiness_status, "unavailable:browser_render_evidence_missing",
+            "{gate:?}"
+        );
+    }
+    #[test]
+    fn plan_run_nextjs_canvas_unavailable_fails_release_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":true,"http_status":200}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("interaction-evidence.json"),
-            contract_interaction_pass_json(),
-        )
-        .unwrap();
+        let interaction = serde_json::json!({
+            "ok": false,
+            "status": "failed",
+            "interaction_performed": true,
+            "start_transition": true,
+            "input_state_change": true,
+            "state_changed": true,
+            "canvas_found": false,
+            "failure_kind": "canvas_unavailable"
+        });
+        enable_plan_http_probe(dir.path(), 200, "ok", Some(&interaction));
         let plan = StepPlan {
-            goal: "Create an interactive browser game\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts".to_string(),
+            goal: format!(
+                "Create an interactive browser game on port {port}\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts"
+            ),
             steps: vec![PlanStep {
                 id: "app".to_string(),
                 kind: "implement".to_string(),
@@ -1286,59 +1363,6 @@ if __name__ == "__main__":
         let mut fake = FakeClient::new(vec![AssistantReply {
             content: String::new(),
             tool_calls: nextjs_interactive_app_tool_calls(&page),
-            prompt_tokens: None,
-            completion_tokens: None,
-        }]);
-        let result = run_step_plan(&mut fake, &plan, &cfg).unwrap();
-        assert_eq!(result, "plan-run complete: 1 steps");
-        let event_text = std::fs::read_to_string(events).unwrap();
-        assert!(event_text.contains("\"release_gate_status\":\"partial\""));
-        assert!(event_text.contains("\"final_acceptance_status\":\"partial\""));
-        assert!(
-            event_text.contains(
-                "\"browser_readiness_status\":\"unavailable:browser_render_evidence_missing\""
-            ),
-            "{event_text}"
-        );
-    }
-
-    #[test]
-    fn plan_run_nextjs_canvas_unavailable_fails_release_gate() {
-        let dir = tempfile::tempdir().unwrap();
-        let events = dir.path().join("events.jsonl");
-        let mut cfg = config(dir.path().to_path_buf());
-        cfg.profile = "nextjs".to_string();
-        cfg.eval_events_path = Some(events.clone());
-        std::fs::write(
-            dir.path().join("browser-readiness.json"),
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("interaction-evidence.json"),
-            r#"{"ok":true,"interaction_performed":true,"start_transition":true,"input_state_change":true,"state_changed":true,"canvas_found":false}"#,
-        )
-        .unwrap();
-        let plan = StepPlan {
-            goal: "Create an interactive browser game\n\nRequired final artifacts:\n- package.json\n- src/app/page.tsx\n- src/app/layout.tsx\n- src/app/global.d.ts".to_string(),
-            steps: vec![PlanStep {
-                id: "app".to_string(),
-                kind: "implement".to_string(),
-                expected_result: "pass".to_string(),
-                instruction: "Create the interactive Next.js game app".to_string(),
-                expected_paths: vec![
-                    "package.json".to_string(),
-                    "src/app/page.tsx".to_string(),
-                    "src/app/layout.tsx".to_string(),
-                    "src/app/global.d.ts".to_string(),
-                ],
-                verify: Vec::new(),
-            }],
-        };
-        let page = interactive_game_page_source();
-        let mut fake = FakeClient::new(vec![AssistantReply {
-            content: String::new(),
-            tool_calls: nextjs_interactive_app_tool_calls(page),
             prompt_tokens: None,
             completion_tokens: None,
         }]);
@@ -1357,7 +1381,6 @@ if __name__ == "__main__":
             event_text.contains("\"interaction_evidence_status\":\"failed:canvas_unavailable\"")
         );
     }
-
     #[test]
     #[cfg(unix)]
     fn nextjs_claims_absent_with_passing_browser_evidence_stays_full() {
@@ -1365,18 +1388,7 @@ if __name__ == "__main__":
         let port = free_local_port();
         let events = dir.path().join(".anvil/runs/claims-absent/events.jsonl");
         write_probe_nextjs_workspace(dir.path(), port, &contract_interactive_game_page_source());
-        let run_dir = events.parent().unwrap();
-        std::fs::create_dir_all(run_dir).unwrap();
-        std::fs::write(
-            run_dir.join("browser-readiness.json"),
-            r#"{"ok":true,"status":"passed","http_status":200,"route_rendered":true}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            run_dir.join("browser-interaction.json"),
-            contract_interaction_pass_json(),
-        )
-        .unwrap();
+        enable_ultra_probe(dir.path(), &interaction_state_changed_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());

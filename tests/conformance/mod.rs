@@ -12,6 +12,8 @@ use commandagent::tui::status::UiStatus;
 use commandagent::tui::{InteractionUi, UiGuard};
 use serde_json::{Value, json};
 
+static CONFORMANCE_SERVER_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(unix)]
 #[path = "../support/exec_fixture.rs"]
 mod exec_fixture;
@@ -1694,6 +1696,9 @@ fn execute_matrix_scenario(
     scenario: MatrixScenario,
     interaction_evidence: SeededInteractionEvidence,
 ) -> (Trace, Option<String>) {
+    let _server_guard = CONFORMANCE_SERVER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let events_path = root.join(".anvil/runs/conformance/events.jsonl");
@@ -1742,18 +1747,21 @@ fn execute_matrix_scenario(
 fn scenario_prepare_workspace(
     scenario: MatrixScenario,
     root: &Path,
-    run_dir: &Path,
+    _run_dir: &Path,
     interaction_evidence: SeededInteractionEvidence,
 ) {
     match scenario {
         MatrixScenario::Nextjs => {
             write_fake_npm_dependency_installer(root);
             write_fake_nextjs_dependencies_ready(root);
-            write_nextjs_browser_release_evidence(run_dir, interaction_evidence);
+            install_fake_playwright(
+                root,
+                matches!(interaction_evidence, SeededInteractionEvidence::Heuristic),
+            );
         }
         MatrixScenario::GenericPromoted => {
             write_fake_npm_dependency_installer(root);
-            write_browser_release_evidence(run_dir);
+            install_fake_playwright(root, false);
         }
         MatrixScenario::ExternalDraft => external_draft_registry(),
         MatrixScenario::PythonCli | MatrixScenario::GenericStatic => {}
@@ -1972,19 +1980,13 @@ fn scenario_execution_replies(scenario: MatrixScenario) -> Vec<AssistantReply> {
         MatrixScenario::Nextjs => vec![
             AssistantReply {
                 content: String::new(),
-                tool_calls: nextjs_tool_calls()
-                    .into_iter()
-                    .chain(browser_release_evidence_tool_calls())
-                    .collect(),
+                tool_calls: nextjs_tool_calls(),
                 prompt_tokens: None,
                 completion_tokens: None,
             },
             AssistantReply {
                 content: String::new(),
-                tool_calls: nextjs_tool_calls()
-                    .into_iter()
-                    .chain(browser_release_evidence_tool_calls())
-                    .collect(),
+                tool_calls: nextjs_tool_calls(),
                 prompt_tokens: None,
                 completion_tokens: None,
             },
@@ -2035,7 +2037,6 @@ fn scenario_execution_replies(scenario: MatrixScenario) -> Vec<AssistantReply> {
                     .filter(|call| {
                         call.arguments.get("path").and_then(Value::as_str) != Some("package.json")
                     })
-                    .chain(browser_release_evidence_tool_calls())
                     .collect(),
                 prompt_tokens: None,
                 completion_tokens: None,
@@ -2277,45 +2278,23 @@ fn nextjs_tool_calls() -> Vec<ToolCall> {
     ]
 }
 
-fn browser_release_evidence_tool_calls() -> Vec<ToolCall> {
-    vec![
-        ToolCall::new(
-            "Write",
-            json!({"path":"browser-readiness.json","content":r#"{"ok":true,"http_status":200,"route_rendered":true}"#}),
-        ),
-        ToolCall::new(
-            "Write",
-            json!({"path":"browser-interaction.json","content":r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"surface_visible":true,"start_transition":true,"input_state_change":true,"input_state_evaluated_after_start":true,"input_event_observed":true,"state_changed":true,"canvas_found":true}"#}),
-        ),
-    ]
-}
-
-const CONTRACT_INTERACTION_EVIDENCE: &str = r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"surface_visible":true,"start_transition":true,"input_state_change":true,"input_state_evaluated_after_start":true,"input_event_observed":true,"state_changed":true,"canvas_found":true,"probe_mode":"contract","contract_hook_status":"usable","contract_hooks":{"usable":true,"primary_present":true,"restart_present":false,"valid_state_count":1},"action_hooks":["primary"],"state_dimensions_changed":["score"]}"#;
-const HEURISTIC_INTERACTION_EVIDENCE: &str = r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"surface_visible":true,"start_transition":true,"input_state_change":true,"input_state_evaluated_after_start":true,"input_event_observed":true,"state_changed":true,"canvas_found":true}"#;
-
-fn write_browser_release_evidence(run_dir: &Path) {
-    write_release_evidence(run_dir, CONTRACT_INTERACTION_EVIDENCE);
-}
-
-fn write_nextjs_browser_release_evidence(
-    run_dir: &Path,
-    interaction_evidence: SeededInteractionEvidence,
-) {
-    let interaction = match interaction_evidence {
-        SeededInteractionEvidence::Contract => CONTRACT_INTERACTION_EVIDENCE,
-        SeededInteractionEvidence::Heuristic => HEURISTIC_INTERACTION_EVIDENCE,
-    };
-    write_release_evidence(run_dir, interaction);
-}
-
-fn write_release_evidence(run_dir: &Path, interaction: &str) {
-    std::fs::create_dir_all(run_dir).unwrap();
+fn install_fake_playwright(root: &Path, heuristic: bool) {
+    let package = root.join("node_modules").join("playwright");
+    std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
-        run_dir.join("browser-readiness.json"),
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
+        package.join("package.json"),
+        "{\"name\":\"playwright\",\"version\":\"0.0.0-fake\",\"main\":\"index.js\"}\n",
     )
     .unwrap();
-    std::fs::write(run_dir.join("browser-interaction.json"), interaction).unwrap();
+    let mut source =
+        include_str!("../corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs")
+            .replace("__SCENARIO__", "recorded_content_q");
+    if heuristic {
+        source = source
+            .replace("data-anvil-action", "data-disabled-action")
+            .replace("data-anvil-state", "data-disabled-state");
+    }
+    std::fs::write(package.join("index.js"), source).unwrap();
 }
 
 fn nextjs_expected_paths() -> Vec<String> {

@@ -1,5 +1,7 @@
 // Pure extraction from the E-5d responsibility map (pre-split runner.rs:5178-7299).
 // Event names, evidence fields, and emitted strings remain owned by the moved code.
+#[cfg(test)]
+use super::run_nextjs_dev_route_probe_with_interaction_options;
 use super::{
     APP_BEHAVIOR_PROBE_FAILURE_KINDS, BoundCompletionContract, BrowserInteractionProbeOptions,
     BrowserReadinessObservation, Child, CompileError, Config, DEV_SERVER_CLEANUP_KILL_TIMEOUT,

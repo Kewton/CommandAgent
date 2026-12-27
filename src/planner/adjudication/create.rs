@@ -51,6 +51,8 @@ pub(super) use browser_probe_value::run_nextjs_dev_route_probe_with_interaction_
 pub(super) use browser_probe_value::run_nextjs_dev_route_probe_with_runtime;
 #[cfg(test)]
 pub(super) use browser_probe_value::test_probe_value;
+#[cfg(test)]
+pub(super) use browser_probe_value::test_probe_value_with_browser_path;
 pub(super) use browser_probe_value::{
     FinalProbeValue, ProbeEvidenceRecord, browser_release_gate_from_value,
     run_nextjs_dev_route_probe_value_with_interaction_options,
@@ -401,7 +403,9 @@ pub(super) fn ultra_final_acceptance_report_with_deterministic_remedies(
             &mut deterministic_remedies_applied,
             "manifest_changed_dependency_reconciliation",
         );
-        clear_final_acceptance_browser_probe_evidence(config);
+        if resolve_profile_runtime(&plan.profile).browser_release_gate_profile() {
+            clear_final_acceptance_browser_probe_evidence(config);
+        }
     }
     let mut report = ultra_final_acceptance_report_with_cycle(plan, config, cycle_index)?;
     if acceptance_dependency_deterministic_reconcile_needed(config, &report) {
@@ -418,7 +422,9 @@ pub(super) fn ultra_final_acceptance_report_with_deterministic_remedies(
                 &mut deterministic_remedies_applied,
                 "declared_dependencies_not_ready_install",
             );
-            clear_final_acceptance_browser_probe_evidence(config);
+            if resolve_profile_runtime(&plan.profile).browser_release_gate_profile() {
+                clear_final_acceptance_browser_probe_evidence(config);
+            }
             report = ultra_final_acceptance_report_with_cycle(plan, config, cycle_index)?;
         }
     }
@@ -506,7 +512,9 @@ pub(super) fn ultra_final_acceptance_report_inner(
             &contract_requirement,
         );
     let missing = missing_final_artifacts(&config.workspace_root, &required_paths);
-    clear_final_acceptance_browser_probe_evidence(config);
+    if runtime.browser_release_gate_profile() {
+        clear_final_acceptance_browser_probe_evidence(config);
+    }
     let mut acceptance = verify_runtime_acceptance_with_explicit_browser_source_and_hints(
         &config.workspace_root,
         &required_paths,
@@ -535,7 +543,9 @@ pub(super) fn ultra_final_acceptance_report_inner(
             config.eval_events_path.as_deref(),
         )
     };
-    clear_final_acceptance_browser_probe_evidence(config);
+    if runtime.browser_release_gate_profile() {
+        clear_final_acceptance_browser_probe_evidence(config);
+    }
     let mut external_build_lifecycles = Vec::new();
     let mut external_report = bound_contract.as_ref().map(|bound| {
         let (report, lifecycles) = bound
@@ -552,7 +562,9 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &mut external_report,
         &external_build_lifecycles,
     );
-    clear_final_acceptance_browser_probe_evidence(config);
+    if runtime.browser_release_gate_profile() {
+        clear_final_acceptance_browser_probe_evidence(config);
+    }
     let contract_required = runtime.requires_completion_contract(
         &effective_profile_id,
         &plan.goal,

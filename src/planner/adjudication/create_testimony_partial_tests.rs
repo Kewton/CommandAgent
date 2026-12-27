@@ -7,9 +7,10 @@ use std::path::Path;
 use clap::Parser;
 
 use super::{
-    Config, ProfileId, ProfileRuntimeRegistry, ReleaseGateSummary, RuntimeAcceptanceReport,
-    UltraPlan, VerificationReport, final_acceptance_release_gate_with_runtime,
-    ultra_final_acceptance_report_inner,
+    Config, FinalAcceptanceGateInputs, FinalProbeValue, ProfileId, ProfileRuntimeRegistry,
+    ReleaseGateSummary, RuntimeAcceptanceReport, UltraPlan, VerificationReport,
+    final_acceptance_gate_with_checks, final_acceptance_release_gate_with_runtime,
+    test_probe_value, ultra_final_acceptance_report_inner,
 };
 use crate::cli::Cli;
 use crate::minimal_loop::repair_target::{RepairTarget, classify_repair_target};
@@ -71,6 +72,36 @@ fn gate(root: &Path, goal: &str, capabilities: &[String]) -> ReleaseGateSummary 
     )
 }
 
+fn gate_with_probe(
+    root: &Path,
+    goal: &str,
+    capabilities: &[String],
+    probe: &FinalProbeValue,
+) -> ReleaseGateSummary {
+    let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
+    config.workspace_root = root.to_path_buf();
+    config.eval_events_path = Some(root.join(".commandagent/runs/test-gate/events.jsonl"));
+    let contract = crate::planner::required_checks::ContractRequirement::from_config(&config);
+    final_acceptance_gate_with_checks(
+        &config,
+        ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
+        FinalAcceptanceGateInputs {
+            goal,
+            required_capabilities: capabilities,
+            required_evidence: &[],
+            contract: &contract,
+            probe,
+        },
+        Some(&RuntimeAcceptanceReport {
+            passed: true,
+            primary_reason: "pass".to_string(),
+            ..RuntimeAcceptanceReport::default()
+        }),
+        true,
+    )
+    .0
+}
+
 fn has_reason(gate: &ReleaseGateSummary, reason: &str) -> bool {
     gate.reasons.iter().any(|candidate| candidate == reason)
 }
@@ -88,15 +119,13 @@ fn partial_static_check_lowers_a_passing_gate_to_partial_and_adds_the_reason() {
 fn partial_static_check_keeps_an_already_partial_gate_partial() {
     let dir = tempfile::tempdir().unwrap();
     partial_workspace(dir.path());
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"}"#,
-    );
-    let result = gate(
+    let browser = serde_json::json!({"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"});
+    let probe = test_probe_value(Some(browser), None, None, false);
+    let result = gate_with_probe(
         dir.path(),
         "Create a canvas-based interactive browser game",
         &["player_control".to_string()],
+        &probe,
     );
     assert_eq!(result.status, "partial", "{result:?}");
     assert!(has_reason(&result, PARTIAL_REASON), "{result:?}");
@@ -146,15 +175,13 @@ fn static_check_never_raises_a_partial_or_failed_gate() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         workspace(dir.path());
-        write(
-            dir.path(),
-            "browser-readiness.json",
-            r#"{"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"}"#,
-        );
-        let result = gate(
+        let browser = serde_json::json!({"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"});
+        let probe = test_probe_value(Some(browser), None, None, false);
+        let result = gate_with_probe(
             dir.path(),
             "Create a canvas-based interactive browser game",
             &["player_control".to_string()],
+            &probe,
         );
         assert_eq!(result.status, expected, "{result:?}");
     }
@@ -572,7 +599,42 @@ fn gate_probe_writes_only_under_the_configured_workspace_root() {
     let before = commandagent_runtime_snapshot(cwd_runtime);
     let dir = tempfile::tempdir().unwrap();
     unreachable_workspace(dir.path());
-    let result = gate(dir.path(), ABOUT_GOAL, &[]);
+    let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
+    config.workspace_root = dir.path().to_path_buf();
+    config.eval_events_path = Some(dir.path().join(".commandagent/runs/test-gate/events.jsonl"));
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let checks = runtime.required_checks("create", ABOUT_GOAL);
+    let probe = super::run_plan_final_browser_probe(
+        &config,
+        runtime,
+        ABOUT_GOAL,
+        &checks,
+        &[],
+        Some(&RuntimeAcceptanceReport {
+            passed: true,
+            primary_reason: "pass".to_string(),
+            ..RuntimeAcceptanceReport::default()
+        }),
+    );
+    let contract = crate::planner::required_checks::ContractRequirement::from_config(&config);
+    let result = final_acceptance_gate_with_checks(
+        &config,
+        runtime,
+        FinalAcceptanceGateInputs {
+            goal: ABOUT_GOAL,
+            required_capabilities: &[],
+            required_evidence: &[],
+            contract: &contract,
+            probe: &probe,
+        },
+        Some(&RuntimeAcceptanceReport {
+            passed: true,
+            primary_reason: "pass".to_string(),
+            ..RuntimeAcceptanceReport::default()
+        }),
+        true,
+    )
+    .0;
     assert_eq!(result.status, "failed", "{result:?}");
     assert!(
         dir.path()

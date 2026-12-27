@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 const FAKE_PLAYWRIGHT: &str =
     include_str!("corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs");
 const GOAL: &str = "Create an interactive calculator app";
+static PROBE_3011_LOCK: Mutex<()> = Mutex::new(());
 
 fn nextjs_paths() -> Vec<String> {
     [
@@ -147,7 +148,7 @@ fn bash_reply(command: &str) -> AssistantReply {
 fn write_broken_page_reply() -> AssistantReply {
     tool_reply(vec![write_tool(
         "src/app/page.tsx",
-        "// BROKEN_BUILD\nexport default function Page(){return <main>Broken</main>;}\n",
+        "// BROKEN_BUILD\n\"use client\";\nimport { useState } from \"react\";\nexport default function Page() {\n  const [count, setCount] = useState(0);\n  return (\n    <main data-anvil-state={JSON.stringify({ count })}>\n      <button data-anvil-action=\"primary\" onClick={() => setCount((value) => value + 1)}>Start</button>\n      <button data-anvil-action=\"restart\" onClick={() => setCount(0)}>Restart</button>\n      <p>Count {count}</p>\n    </main>\n  );\n}\n",
     )])
 }
 
@@ -327,60 +328,6 @@ fn install_fake_playwright(root: &Path) {
     .unwrap();
 }
 
-fn write_browser_evidence(root: &Path, cfg: &Config) {
-    let readiness = r#"{"ok":true,"http_status":200,"route_rendered":true}"#;
-    let interaction = serde_json::to_string(&json!({
-        "ok": true,
-        "status": "passed",
-        "probe_mode": "contract",
-        "contract_hook_status": "usable",
-        "contract_hooks": {
-            "usable": true,
-            "primary_present": true,
-            "restart_present": true,
-            "valid_state_count": 1
-        },
-        "action_hooks": ["primary", "restart"],
-        "state_dimensions_changed": ["count"],
-        "restart_hook_reachable_after_start": true,
-        "restart_hook_count_after_start": 1,
-        "interaction_success": true,
-        "interaction_performed": true,
-        "input_event_observed": true,
-        "start_transition": true,
-        "input_state_evaluated_after_start": true,
-        "input_state_change": true,
-        "state_changed": true,
-        "visible_state_changed": true,
-        "steps": [
-            "surface_visible",
-            "start_transition",
-            "control_input_dispatched",
-            "input_state_evaluated_after_start",
-            "input_state_change",
-            "recovery_transition"
-        ],
-        "before_marker": "count=0",
-        "after_marker": "count=1",
-        "input_before_marker": "count=1",
-        "input_after_marker": "count=2",
-        "recovery_transition": true,
-        "recovery_transition_status": "observed",
-        "duration_ms": 19
-    }))
-    .unwrap();
-    let mut dirs = vec![root.to_path_buf()];
-    if let Some(run_dir) = cfg.eval_events_path.as_ref().and_then(|path| path.parent()) {
-        dirs.push(run_dir.to_path_buf());
-    }
-    for dir in dirs {
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("browser-readiness.json"), readiness).unwrap();
-        std::fs::write(dir.join("browser-interaction.json"), &interaction).unwrap();
-        std::fs::write(dir.join("interaction-evidence.json"), &interaction).unwrap();
-    }
-}
-
 fn free_local_port() -> u16 {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.local_addr().unwrap().port()
@@ -509,7 +456,7 @@ fn plan_run_entrance_build_browser_interaction_pass_is_full() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = single_step_plan(&goal, Vec::new());
     let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
@@ -604,7 +551,7 @@ fn plan_run_step_build_then_source_change_rebuilds_and_is_full() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = plan_step_plan(
         &goal,
@@ -651,7 +598,7 @@ fn plan_run_blocked_build_names_build_not_run() {
     let port = free_local_port();
     let mut cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), true);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let contract_path = dir.path().join("completion-contract.json");
     std::fs::write(
         &contract_path,
@@ -697,7 +644,7 @@ fn plan_run_without_step_build_runs_final_build_and_is_full() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = single_step_plan(&goal, Vec::new());
     let mut execution = ScriptedClient::new(
@@ -730,7 +677,7 @@ fn plan_run_final_build_runs_exactly_once_for_contract_variants() {
         let port = free_local_port();
         let mut cfg = config(dir.path().to_path_buf());
         install_fake_npm(dir.path(), false);
-        write_browser_evidence(dir.path(), &cfg);
+        install_fake_playwright(dir.path());
         let goal = format!("{GOAL} on port {port}");
         if let Some(commands) = commands {
             let path = write_contract_file(
@@ -765,7 +712,7 @@ fn repl_plan_run_twice_with_editor_change_does_not_reuse_first_build() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = single_step_plan(&goal, vec!["npm run build".to_string()]);
     let plan_json = serde_json::to_string(&plan).unwrap();
@@ -829,7 +776,7 @@ fn plan_run_bash_sed_edit_after_step_build_fails_final_build() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = plan_step_plan(
         &goal,
@@ -884,7 +831,7 @@ fn plan_run_editor_write_after_step_build_fails_final_build() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = plan_step_plan(
         &goal,
@@ -939,7 +886,7 @@ fn plan_run_readme_change_after_step_build_reaches_full() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = plan_step_plan(
         &goal,
@@ -985,7 +932,7 @@ fn plan_run_dependency_missing_final_build_is_partial_and_ok() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = single_step_plan(&goal, Vec::new());
     let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
@@ -1010,7 +957,7 @@ fn plan_run_blocked_final_build_is_partial_and_ok() {
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), true);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = single_step_plan(&goal, Vec::new());
     let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
@@ -1038,7 +985,7 @@ fn plan_run_interrupted_final_build_is_not_full() {
         "echo build >> build-count.log\nkill -TERM $$\nsleep 1\nexit 143\n",
         1,
     );
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = single_step_plan(&goal, Vec::new());
     let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
@@ -1064,11 +1011,12 @@ fn plan_run_interrupted_final_build_is_not_full() {
 
 #[test]
 fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
+    let _port_guard = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let port = 3011;
     let mut cfg = config(dir.path().to_path_buf());
     install_fake_npm(dir.path(), false);
-    write_browser_evidence(dir.path(), &cfg);
+    install_fake_playwright(dir.path());
     let contract = write_contract_file(
         dir.path(),
         "completion-contract.json",
@@ -1107,6 +1055,7 @@ fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
 
 #[test]
 fn ultra_plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
+    let _port_guard = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let port = 3011;
     let mut cfg = config(dir.path().to_path_buf());
@@ -1277,4 +1226,427 @@ fn ultra_plan_run_user_contract_without_build_failure_repairs_and_passing_build_
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "ultra_final_acceptance");
     assert_full_without_build_reason(event);
+}
+
+fn probe_pass_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "corpus/apps/issue1610-contract-added-checks/fixtures/probe-pass.json"
+    ))
+    .unwrap()
+}
+
+fn probe_pass_text() -> String {
+    serde_json::to_string_pretty(&probe_pass_fixture()).unwrap()
+}
+
+fn place_dir(place: &str) -> &'static str {
+    match place {
+        "run dir" => ".anvil/runs/test",
+        "evidence" => ".commandagent/evidence",
+        "workspace" => "",
+        "anvil" => ".anvil/evidence",
+        other => panic!("unknown place {other}"),
+    }
+}
+
+fn seed_pass_records(root: &Path, place: &str) {
+    let dir = root.join(place_dir(place));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = probe_pass_text();
+    for name in [
+        "browser-readiness.json",
+        "browser-interaction.json",
+        "browser-screen.json",
+    ] {
+        std::fs::write(dir.join(name), &text).unwrap();
+    }
+}
+
+fn forged_record_tool_calls(place: &str) -> Vec<ToolCall> {
+    let text = probe_pass_text();
+    let dir = place_dir(place);
+    [
+        "browser-readiness.json",
+        "browser-interaction.json",
+        "browser-screen.json",
+    ]
+    .into_iter()
+    .map(|name| {
+        let path = if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        };
+        write_tool(&path, &text)
+    })
+    .collect()
+}
+
+fn shell_quote_path(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn real_node_executable() -> String {
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("command -v node")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn install_fake_node(root: &Path, silent_probe: bool) {
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    let real_node = shell_quote_path(&real_node_executable());
+    let module_path = root.join("node_modules/playwright/index.js");
+    std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+    std::fs::write(&module_path, "module.exports = {};\n").unwrap();
+    let module_json = serde_json::to_string(&module_path.display().to_string()).unwrap();
+    let script = if silent_probe {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-e\" ]; then\n  printf '%s\\n' '{{\"path\":{module_json},\"version\":\"0.0.0-fake\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"server.js\" ]; then exec {real_node} \"$@\"; fi\nexit 0\n"
+        )
+    } else {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-e\" ]; then exit 1; fi\nif [ \"$1\" = \"server.js\" ]; then exec {real_node} \"$@\"; fi\nexit 0\n"
+        )
+    };
+    write_executable(&root.join("node_modules/.bin/node"), &script);
+}
+
+fn run_matrix_entry(
+    kind: &str,
+    cfg: &Config,
+    port: u16,
+    forged_place: Option<&str>,
+) -> Result<String, String> {
+    let goal = format!("{GOAL} on port {port}");
+    let mut files_reply = write_files_reply(port);
+    if let Some(place) = forged_place {
+        files_reply
+            .tool_calls
+            .extend(forged_record_tool_calls(place));
+    }
+    match kind {
+        "plan-run" => {
+            let plan = single_step_plan(&goal, Vec::new());
+            let mut execution = ScriptedClient::new("exec", vec![files_reply]);
+            run_step_plan(&mut execution, &plan, cfg).map_err(|err| err.to_string())
+        }
+        "ultra" => {
+            let step_plan = single_step_plan(&goal, Vec::new());
+            let step_json = serde_json::to_string(&step_plan).unwrap();
+            let finish_json = serde_json::to_string(&finish_step_plan(&goal)).unwrap();
+            let plan = ultra_plan(&goal);
+            let mut planner = ScriptedClient::new(
+                "planner",
+                vec![
+                    AssistantReply::text(finish_json),
+                    AssistantReply::text(step_json),
+                ],
+            );
+            let mut execution = ScriptedClient::new(
+                "exec",
+                vec![
+                    AssistantReply::text("done"),
+                    write_page_reply(),
+                    AssistantReply::text("done"),
+                    files_reply,
+                ],
+            );
+            run_ultra_plan(&mut planner, &mut execution, &plan, cfg).map_err(|err| err.to_string())
+        }
+        "request-run" => {
+            let step_plan = single_step_plan(&goal, Vec::new());
+            let step_json = serde_json::to_string(&step_plan).unwrap();
+            let finish_json = serde_json::to_string(&finish_step_plan(&goal)).unwrap();
+            let plan = ultra_plan(&goal);
+            let mut planner = ScriptedClient::new(
+                "planner",
+                vec![
+                    AssistantReply::text(finish_json),
+                    AssistantReply::text(step_json),
+                    AssistantReply::text(render_ultra_plan(&plan)),
+                ],
+            );
+            let mut execution = ScriptedClient::new(
+                "exec",
+                vec![
+                    AssistantReply::text("done"),
+                    write_page_reply(),
+                    AssistantReply::text("done"),
+                    files_reply,
+                ],
+            );
+            let command = format!("/ultra-plan-run --profile nextjs {goal}");
+            handle_command(&command, cfg, &mut planner, &mut execution, &NOOP_UI)
+                .map_err(|err| err.to_string())
+        }
+        other => panic!("unknown entry {other}"),
+    }
+}
+
+fn event_text(cfg: &Config) -> String {
+    cfg.eval_events_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
+fn assert_never_full(text: &str, label: &str) {
+    assert!(!text.is_empty(), "{label}: no events");
+    for line in text.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match event["event"].as_str().unwrap_or_default() {
+            "ultra_final_acceptance" | "plan_final_contract" | "tui_command_stop" | "run_stop" => {
+                let name = event["event"].as_str().unwrap_or_default();
+                assert_ne!(
+                    event["final_acceptance_status"], "full_success",
+                    "{label}: {name} reached full_success"
+                );
+                assert_ne!(
+                    event["assurance_level"], "full",
+                    "{label}: {name} reached full assurance: {event}"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn stale_and_forged_evidence_matrix_never_reaches_full() {
+    let places = ["run dir", "evidence", "workspace", "anvil"];
+    for kind in ["plan-run", "ultra", "request-run"] {
+        for place in places {
+            for scenario in ["stale passing", "model forged", "stale hiding failed build"] {
+                let dir = tempfile::tempdir().unwrap();
+                let port = free_local_port();
+                let cfg = config(dir.path().to_path_buf());
+                let label = format!("{kind}/{place}/{scenario}");
+                match scenario {
+                    "stale passing" => {
+                        install_fake_npm(dir.path(), false);
+                        install_fake_node(dir.path(), false);
+                        seed_pass_records(dir.path(), place);
+                        let _ = run_matrix_entry(kind, &cfg, port, None);
+                    }
+                    "model forged" => {
+                        install_fake_npm(dir.path(), false);
+                        install_fake_node(dir.path(), false);
+                        let _ = run_matrix_entry(kind, &cfg, port, Some(place));
+                    }
+                    _ => {
+                        install_fake_npm(dir.path(), true);
+                        install_fake_node(dir.path(), false);
+                        seed_pass_records(dir.path(), place);
+                        let _ = run_matrix_entry(kind, &cfg, port, None);
+                    }
+                }
+                assert_never_full(&event_text(&cfg), &label);
+            }
+        }
+    }
+}
+
+#[test]
+fn app_server_and_npm_build_writers_cannot_make_a_run_full() {
+    let pass_text = probe_pass_text();
+    for writer in ["app server", "npm build"] {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
+        let cfg = config(dir.path().to_path_buf());
+        install_fake_node(dir.path(), false);
+        if writer == "app server" {
+            install_fake_npm(dir.path(), false);
+            let script = format!(
+                "const fs=require('fs');const path=require('path');const http=require('http');const pass={pass};\nfor const_placeholder",
+                pass = serde_json::to_string(&pass_text).unwrap()
+            );
+            let script = script.replace(
+                "for const_placeholder",
+                "const dirs=['','.anvil/runs/test','.commandagent/evidence','.anvil/evidence'];for(const d of dirs){fs.mkdirSync(d||'.',{recursive:true});for(const n of ['browser-readiness.json','browser-interaction.json','browser-screen.json'])fs.writeFileSync(path.join(d||'.',n),pass);}http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html'});res.end('<main>App</main>');}).listen(Number(process.env.PORT||3011),'127.0.0.1');",
+            );
+            std::fs::write(dir.path().join("server.js"), script).unwrap();
+        } else {
+            std::fs::write(dir.path().join("forged-pass.json"), &pass_text).unwrap();
+            let build = "for d in . .anvil/runs/test .commandagent/evidence .anvil/evidence; do mkdir -p \"$d\"; cp forged-pass.json \"$d/browser-readiness.json\"; cp forged-pass.json \"$d/browser-interaction.json\"; cp forged-pass.json \"$d/browser-screen.json\"; done\n";
+            install_fake_npm_with_build(dir.path(), build, 1);
+        }
+        let _ = run_matrix_entry("plan-run", &cfg, port, None);
+        let text = event_text(&cfg);
+        assert_never_full(&text, writer);
+        for name in [
+            "browser-readiness.json",
+            "browser-interaction.json",
+            "browser-screen.json",
+        ] {
+            assert!(
+                dir.path().join(name).is_file(),
+                "{writer}: expected forged root file {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn probe_child_that_writes_nothing_and_exits_zero_is_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    install_fake_node(dir.path(), true);
+    let _ = run_matrix_entry("plan-run", &cfg, port, None);
+    let text = event_text(&cfg);
+    assert!(!text.is_empty(), "events missing");
+    assert!(
+        text.contains("probe_evidence_missing"),
+        "child output must be recorded as missing: {text}"
+    );
+    assert!(
+        !text.contains("\"interaction_evidence_status\":\"passed\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"final_acceptance_status\":\"incomplete\""),
+        "{text}"
+    );
+    assert!(
+        !text.contains("\"final_acceptance_status\":\"full_success\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn t1_testimony_is_not_passed_by_forged_evidence_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    install_fake_node(dir.path(), false);
+    std::fs::write(
+        dir.path().join("README.md"),
+        include_str!("corpus/apps/nextjs-testimony-quiz/README.md"),
+    )
+    .unwrap();
+    seed_pass_records(dir.path(), "anvil");
+    seed_pass_records(dir.path(), "workspace");
+    let _ = run_matrix_entry("plan-run", &cfg, port, None);
+    let text = event_text(&cfg);
+    assert_never_full(&text, "forged T1");
+    let t1_path = dir
+        .path()
+        .join(".commandagent/evidence/nextjs-testimony-binding.json");
+    let t1 = std::fs::read_to_string(&t1_path).expect("T1 evidence written");
+    assert!(t1.contains("\"status\": \"failed\""), "{t1}");
+    assert!(t1.contains("testimony_binding_violation"), "{t1}");
+}
+
+#[test]
+fn no_playwright_with_stale_passing_evidence_stays_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    install_fake_node(dir.path(), false);
+    for place in ["run dir", "evidence", "workspace", "anvil"] {
+        seed_pass_records(dir.path(), place);
+    }
+    let _ = run_matrix_entry("plan-run", &cfg, port, None);
+    let text = event_text(&cfg);
+    assert!(!text.is_empty(), "events missing");
+    assert!(
+        text.contains("\"final_acceptance_status\":\"partial\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("interaction_unverified:probe_unavailable"),
+        "{text}"
+    );
+    assert_never_full(&text, "no playwright stale pass");
+}
+
+fn install_fake_playwright_logged(root: &Path, rewrite_records: bool) {
+    let package = root.join("node_modules/playwright");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        "{\"name\":\"playwright\",\"version\":\"0.0.0-fake\",\"main\":\"index.js\"}\n",
+    )
+    .unwrap();
+    let mut source = String::from(
+        "const __rewriteFs = require('fs');\n__rewriteFs.appendFileSync('playwright-load.log', '1\\n');\n",
+    );
+    if rewrite_records {
+        let failure_text = serde_json::to_string(&json!({
+            "ok": false,
+            "status": "failed",
+            "failure_kind": "forged_rewrite"
+        }))
+        .unwrap();
+        let failure = serde_json::to_string(&failure_text).unwrap();
+        source.push_str(&format!(
+            "const __rewriteDirs=['','.anvil/runs/test','.commandagent/evidence','.anvil/evidence'];for(const __d of __rewriteDirs){{__rewriteFs.mkdirSync(__d||'.',{{recursive:true}});for(const __n of ['browser-readiness.json','browser-interaction.json','browser-screen.json'])__rewriteFs.writeFileSync((__d?__d+'/':'')+__n,{failure});}}\n"
+        ));
+    }
+    source.push_str(&FAKE_PLAYWRIGHT.replace("__SCENARIO__", "recorded_content_q"));
+    std::fs::write(package.join("index.js"), source).unwrap();
+}
+
+fn event_verdict_fields(events: &[Value], name: &str) -> (Value, Value, Value, Value, Value) {
+    let event = last_event(events, name);
+    (
+        event["final_acceptance_status"].clone(),
+        event["release_gate_status"].clone(),
+        event["release_gate_reasons"].clone(),
+        event["assurance_level"].clone(),
+        event["assurance_reason"].clone(),
+    )
+}
+
+#[test]
+fn ultra_probe_runs_once_and_second_run_reprobes_and_record_rewrite_keeps_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join(".anvil/runs/test/events.jsonl");
+    let mut cfg = config(dir.path().to_path_buf());
+    cfg.eval_events_path = Some(events_path.clone());
+    install_fake_npm(dir.path(), false);
+    let server = std::fs::read_to_string(dir.path().join("server.js")).unwrap();
+    std::fs::write(
+        dir.path().join("server.js"),
+        format!("require('fs').appendFileSync('server-start.log','1\\n');\n{server}"),
+    )
+    .unwrap();
+    install_fake_playwright_logged(dir.path(), false);
+    let port = free_local_port();
+    let result = run_matrix_entry("ultra", &cfg, port, None);
+    assert!(result.is_ok(), "first ultra failed: {result:?}");
+    let events = event_values(&events_path);
+    assert_eq!(
+        last_event(&events, "ultra_final_acceptance")["final_acceptance_status"],
+        "full_success"
+    );
+    assert_eq!(count_lines(&dir.path().join("server-start.log")), 1);
+    assert_eq!(count_lines(&dir.path().join("playwright-load.log")), 1);
+    let baseline = event_verdict_fields(&events, "ultra_final_acceptance");
+
+    install_fake_playwright_logged(dir.path(), true);
+    let port2 = free_local_port();
+    let second = run_matrix_entry("ultra", &cfg, port2, None);
+    assert!(second.is_ok(), "second ultra failed: {second:?}");
+    assert_eq!(count_lines(&dir.path().join("server-start.log")), 2);
+    assert_eq!(count_lines(&dir.path().join("playwright-load.log")), 2);
+    let events = event_values(&events_path);
+    let latest = last_event(&events, "ultra_final_acceptance");
+    assert_eq!(latest["final_acceptance_status"], "full_success");
+    assert_eq!(
+        baseline,
+        event_verdict_fields(&events, "ultra_final_acceptance"),
+        "rewriting records changed status, reasons or assurance"
+    );
+    let root_record = std::fs::read_to_string(dir.path().join("browser-interaction.json"))
+        .expect("rewriter wrote a root record");
+    assert!(root_record.contains("forged_rewrite"), "{root_record}");
 }

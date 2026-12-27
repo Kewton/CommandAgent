@@ -372,14 +372,21 @@ fn interaction_probe_failure_evidence_notes_slow_cold_start() {
 #[test]
 fn issue421_startless_form_interaction_reaches_full_acceptance() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, contents) in [
-        ("browser-readiness.json", include_str!("../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-readiness.json")),
-        ("browser-interaction.json", include_str!("../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-interaction.json")),
-    ] {
-        std::fs::write(dir.path().join(name), contents).unwrap();
-    }
+    let browser: Value = serde_json::from_str(include_str!(
+        "../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-readiness.json"
+    ))
+    .unwrap();
+    let interaction: Value = serde_json::from_str(include_str!(
+        "../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-interaction.json"
+    ))
+    .unwrap();
     let cfg = config(dir.path().to_path_buf());
-    let gate = browser_release_gate(&cfg);
+    let probe = test_probe_value(Some(browser), None, Some(interaction), true);
+    let checks = crate::planner::required_checks::RequiredChecks::new([
+        "browser_route",
+        "interaction_state",
+    ]);
+    let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
 
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.interaction_evidence_status, "passed");
@@ -861,18 +868,13 @@ fn overlay_only_restart_after_probe_success_is_partial_not_full() {
         .path()
         .join(".anvil/runs/overlay-restart-partial/events.jsonl");
     write_probe_nextjs_workspace(dir.path(), port, overlay_only_restart_game_page_source());
-    let run_dir = events.parent().unwrap();
-    std::fs::create_dir_all(run_dir).unwrap();
-    std::fs::write(
-        run_dir.join("browser-readiness.json"),
-        r#"{"ok":true,"status":"passed","http_status":200,"route_rendered":true}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        run_dir.join("browser-interaction.json"),
-        serde_json::to_string_pretty(&recovery_not_observed_probe_result()).unwrap(),
-    )
-    .unwrap();
+    enable_browser_probe_test_override(dir.path());
+    let _ = write_browser_probe_mock_command(dir.path(), "ok");
+    interaction_probe::write_test_availability_override(dir.path(), true);
+    interaction_probe::write_test_result_override(
+        dir.path(),
+        &recovery_not_observed_probe_result(),
+    );
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let plan = single_final_acceptance_plan(port);
 

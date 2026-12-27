@@ -191,32 +191,55 @@ mod tests {
             let outer = tempfile::tempdir().unwrap();
             write_playwright(&outer.path().join("node_modules"), "foreign");
             let verified = tempfile::tempdir().unwrap();
-            let real_package = verified.path().join("linked-modules/playwright");
-            let real_modules = real_package.parent().unwrap().to_path_buf();
             let workspace = tempfile::tempdir().unwrap();
-            let workspace_modules = workspace.path().join("node_modules");
-            std::fs::create_dir_all(&workspace_modules).unwrap();
-            let module_path = if app_has_node_modules {
-                write_playwright(&real_modules, "verified");
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&real_package, workspace_modules.join("playwright"))
-                    .unwrap();
-                workspace_modules.join("playwright/index.js")
+            let (module_path, verified_index) = if app_has_node_modules {
+                let linked_modules = verified.path().join("linked-modules");
+                let verified_index = linked_modules.join("playwright/index.js");
+                let package = verified_index.parent().unwrap().to_path_buf();
+                std::fs::create_dir_all(&package).unwrap();
+                std::fs::write(
+                    package.join("package.json"),
+                    "{\"name\":\"playwright\",\"version\":\"0.0.0-test\",\"main\":\"index.js\"}\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    &verified_index,
+                    "module.exports = { marker: 'verified' };\n",
+                )
+                .unwrap();
+                let workspace_modules = workspace.path().join("node_modules");
+                std::fs::create_dir_all(&workspace_modules).unwrap();
+                std::os::unix::fs::symlink(&package, workspace_modules.join("playwright")).unwrap();
+                (
+                    workspace_modules.join("playwright/index.js"),
+                    verified_index,
+                )
             } else {
-                let managed_modules = verified.path().join("node_modules");
-                write_playwright(&managed_modules, "verified-managed");
-                managed_modules.join("playwright/index.js")
+                let verified_modules = verified.path().join("node_modules");
+                write_playwright(&verified_modules, "verified");
+                let verified_index = verified_modules.join("playwright/index.js");
+                (verified_index.clone(), verified_index)
             };
+            assert!(!workspace.path().join("node_modules").exists() || app_has_node_modules);
             let resolution = resolution_for_module(&module_path, None);
             let dir = create_private_probe_dir_at(Some(outer.path()), &resolution).unwrap();
-            let output = require_marker(dir.path());
+            let output = Command::new("node")
+                .args(["-e", "process.stdout.write(require.resolve('playwright'))"])
+                .current_dir(dir.path())
+                .env_remove("NODE_PATH")
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{app_has_node_modules}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let marker = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            assert_ne!(marker, "foreign", "{app_has_node_modules}");
+            let resolved = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            assert_eq!(
+                std::fs::canonicalize(resolved).unwrap(),
+                std::fs::canonicalize(verified_index).unwrap(),
+                "{app_has_node_modules}"
+            );
         }
     }
 
@@ -302,7 +325,7 @@ exit 0
         super::super::write_test_availability_override(workspace.path(), true);
         super::super::write_test_node_program_override(workspace.path(), &fake_node);
         let evidence_path = run_dir.join("browser-interaction.json");
-        with_test_base(outer.path(), || {
+        let outcome = with_test_base(outer.path(), || {
             super::super::probe_browser_interaction_against_running_server(
                 workspace.path(),
                 34001,
@@ -311,6 +334,8 @@ exit 0
                 std::time::Duration::from_secs(5),
             )
         });
+        let observation = outcome.observation().expect("probe observation");
+        assert!(observation.ok, "{observation:?}");
         let leftovers: Vec<_> = std::fs::read_dir(outer.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

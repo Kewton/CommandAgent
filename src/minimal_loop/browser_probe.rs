@@ -256,10 +256,20 @@ fn probe_browser_readiness_with_offline_and_interaction_options_and_build_inner(
         options.dynamic_port = override_command.dynamic_port;
         options.command_override = Some(override_command.command);
     }
-    probe_browser_readiness_with_options(root, profile, options, interaction_out)
+    probe_browser_readiness_with_options_value(root, profile, options, interaction_out)
 }
 
+#[cfg(test)]
 fn probe_browser_readiness_with_options(
+    root: &Path,
+    profile: &str,
+    options: ProbeOptions,
+) -> BrowserReadinessObservation {
+    let mut interaction_out = None;
+    probe_browser_readiness_with_options_value(root, profile, options, &mut interaction_out)
+}
+
+fn probe_browser_readiness_with_options_value(
     root: &Path,
     profile: &str,
     options: ProbeOptions,

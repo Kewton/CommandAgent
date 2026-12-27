@@ -179,18 +179,14 @@ fn ultra_final_acceptance_uses_effective_profile_over_stale_config_profile() {
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "generic".to_string();
     cfg.eval_events_path = Some(events.clone());
-    let port = 3011;
+    let port = free_local_port();
     write_probe_nextjs_workspace(dir.path(), port, &contract_interactive_game_page_source());
-    std::fs::write(
-        dir.path().join("browser-readiness.json"),
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("browser-interaction.json"),
-        contract_interaction_pass_json(),
-    )
-    .unwrap();
+    enable_dev_server_probe_test_override(dir.path());
+    interaction_probe::write_test_availability_override(dir.path(), true);
+    interaction_probe::write_test_result_override(
+        dir.path(),
+        &interaction_state_changed_probe_result(),
+    );
     let plan = UltraPlan::deterministic(
         &explicit_port_goal("Create an interactive browser game", port),
         "next-js",
@@ -606,6 +602,13 @@ fn known_profile_run_never_reinfers_profile() {
     cfg.profile = "nextjs".to_string();
     cfg.eval_events_path = Some(events.clone());
     write_fake_npm_dependency_installer(dir.path());
+    enable_browser_probe_test_override(dir.path());
+    let _ = write_browser_probe_mock_command(dir.path(), "ok");
+    interaction_probe::write_test_availability_override(dir.path(), true);
+    interaction_probe::write_test_result_override(
+        dir.path(),
+        &interaction_state_changed_probe_result(),
+    );
     let goal = "Build an interactive browser game on port 3011";
     let plan = two_phase_ultra_plan(goal, "nextjs");
     let mut planner = FakeClient::new(vec![
@@ -622,7 +625,6 @@ fn known_profile_run_never_reinfers_profile() {
         "Write",
         serde_json::json!({"path":"pyproject.toml","content":"[project]\nname = \"ignored\"\nversion = \"0.1.0\"\n"}),
     ));
-    final_calls.extend(browser_release_evidence_tool_calls());
     let mut execution = FakeClient::new(vec![
         AssistantReply {
             content: String::new(),

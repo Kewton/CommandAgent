@@ -5,9 +5,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::super::{
-    Config, ProfileId, ProfileRuntime, ProfileRuntimeRegistry, ReleaseEvidenceKind,
-    ReleaseEvidenceStatus, RequiredChecks, RuntimeAcceptanceReport,
-    browser_release_gate_with_options, classify_release_evidence_json, read_release_evidence,
+    Config, FinalProbeValue, ProfileId, ProfileRuntime, ProfileRuntimeRegistry,
+    ReleaseEvidenceKind, ReleaseEvidenceStatus, ReleaseGateSummary, RequiredChecks,
+    RuntimeAcceptanceReport, browser_release_gate_from_value, classify_release_evidence_json,
+    test_probe_value,
 };
 use crate::cli::Cli;
 use crate::minimal_loop::interaction_probe;
@@ -39,31 +40,115 @@ fn passed_report() -> RuntimeAcceptanceReport {
     }
 }
 
-fn screen_evidence(interactive_elements: &[&str]) -> String {
-    serde_json::to_string(&json!({
-        "ok": true,
-        "status": "passed",
-        "screen_rendered": true,
-        "interactive_elements": interactive_elements,
-        "steps": ["warmup_navigation", "measured_navigation", "screen_rendered"],
-        "failure_kind": "",
-        "remediation": ""
-    }))
+fn probe_pass() -> serde_json::Value {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/apps/issue1610-contract-added-checks/fixtures/probe-pass.json"
+    )))
     .unwrap()
+}
+
+fn screen_only_value(interactive_elements: &[&str]) -> serde_json::Value {
+    let mut screen = probe_pass();
+    if let Some(object) = screen.as_object_mut() {
+        for key in [
+            "interaction_success",
+            "interaction_performed",
+            "input_event_observed",
+            "start_transition",
+            "start_control_found",
+            "primary_start_transition",
+            "primary_start_transition_missing",
+            "input_state_evaluated_after_start",
+            "input_state_change",
+            "input_state_changed",
+            "state_changed",
+            "visible_state_changed",
+            "probe_mode",
+            "contract_hook_status",
+            "contract_hooks",
+            "action_hooks",
+            "state_dimensions_changed",
+            "restart_hook_reachable_after_start",
+            "restart_hook_count_after_start",
+            "recovery_transition",
+            "recovery_transition_status",
+            "recovery_control",
+            "text_entry",
+            "typed_token",
+            "token_echoed",
+            "token_echoed_after_reload",
+            "text_input_state_change",
+            "persistence_after_reload",
+            "persistence_after_reload_reason",
+            "persistence_changed_dimensions",
+            "persistence_before_reload_marker",
+            "persistence_after_reload_marker",
+            "before_marker",
+            "after_marker",
+            "input_before_marker",
+            "input_after_marker",
+            "recovery_before_marker",
+            "recovery_after_marker",
+            "failure_kind",
+            "has_canvas",
+            "post_js_has_canvas",
+            "post_js_canvas_count",
+            "canvas_count",
+            "interactive_control_count",
+            "post_js_interactive_control_count",
+            "surface_fit",
+        ] {
+            object.remove(key);
+        }
+        object.insert(
+            "interactive_elements".to_string(),
+            json!(interactive_elements),
+        );
+        object.insert(
+            "steps".to_string(),
+            json!([
+                "warmup_navigation",
+                "measured_navigation",
+                "screen_rendered"
+            ]),
+        );
+    }
+    screen
+}
+
+fn screen_only_probe(interactive_elements: &[&str]) -> FinalProbeValue {
+    test_probe_value(
+        Some(probe_pass()),
+        Some(screen_only_value(interactive_elements)),
+        None,
+        false,
+    )
+}
+
+fn passing_probe() -> FinalProbeValue {
+    test_probe_value(Some(probe_pass()), None, Some(probe_pass()), true)
+}
+
+fn browser_gate(
+    cfg: &Config,
+    checks: &RequiredChecks,
+    probe: &FinalProbeValue,
+) -> ReleaseGateSummary {
+    browser_release_gate_from_value(cfg, false, checks, probe)
+}
+
+fn unavailable_probe() -> FinalProbeValue {
+    FinalProbeValue::unavailable("browser_unavailable:dev_server_probe_disabled_in_tests")
 }
 
 #[test]
 fn static_plain_screen_passes_with_screen_only_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(dir.path(), "browser-screen.json", &screen_evidence(&[]));
     let cfg = config(dir.path());
     let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let probe = screen_only_probe(&[]);
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.browser_readiness_status, "passed");
     assert_eq!(gate.interaction_evidence_status, "not_applicable");
@@ -88,20 +173,10 @@ fn static_screen_with_interactive_elements_is_partial_naming_interaction() {
         "div[role=tab]",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
-            "browser-readiness.json",
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        );
-        write(
-            dir.path(),
-            "browser-screen.json",
-            &screen_evidence(&[element]),
-        );
         let cfg = config(dir.path());
         let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-        let gate =
-            browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+        let probe = screen_only_probe(&[element]);
+        let gate = browser_gate(&cfg, &checks, &probe);
         assert_eq!(gate.status, "partial", "{element}: {gate:?}");
         assert!(
             gate.reasons
@@ -116,15 +191,10 @@ fn static_screen_missing_evidence_names_browser_route_and_setup() {
     for availability in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         interaction_probe::write_test_availability_override(dir.path(), availability);
-        write(
-            dir.path(),
-            "browser-readiness.json",
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        );
         let cfg = config(dir.path());
         let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-        let gate =
-            browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+        let probe = test_probe_value(Some(probe_pass()), None, None, false);
+        let gate = browser_gate(&cfg, &checks, &probe);
         assert_eq!(gate.status, "partial", "{availability}: {gate:?}");
         assert!(
             gate.reasons
@@ -143,37 +213,28 @@ fn static_screen_missing_evidence_names_browser_route_and_setup() {
 #[test]
 fn static_screen_link_only_evidence_passes() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(dir.path(), "browser-screen.json", &screen_evidence(&[]));
     let cfg = config(dir.path());
     let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let probe = screen_only_probe(&[]);
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.interaction_evidence_status, "not_applicable");
 }
 
 #[test]
 fn static_screen_http_failure_fails_the_gate() {
-    for evidence in [
-        r#"{"ok":false,"http_status":500,"screen_rendered":false,"interactive_elements":[]}"#,
-        r#"{"ok":true,"http_status":404,"screen_rendered":true,"interactive_elements":[]}"#,
-    ] {
+    for (ok, status) in [(false, 500), (true, 404)] {
         let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
-            "browser-readiness.json",
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        );
-        write(dir.path(), "browser-screen.json", evidence);
         let cfg = config(dir.path());
         let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-        let gate =
-            browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
-        assert_eq!(gate.status, "failed", "{evidence}: {gate:?}");
+        let mut screen = probe_pass();
+        screen["ok"] = json!(ok);
+        screen["http_status"] = json!(status);
+        screen["screen_rendered"] = json!(ok);
+        screen["interactive_elements"] = json!([]);
+        let probe = test_probe_value(Some(probe_pass()), Some(screen), None, false);
+        let gate = browser_gate(&cfg, &checks, &probe);
+        assert_eq!(gate.status, "failed", "{status}: {gate:?}");
         assert_ne!(
             gate.reasons,
             vec!["required_check_not_run:browser_route".to_string()]
@@ -182,7 +243,7 @@ fn static_screen_http_failure_fails_the_gate() {
             gate.reasons
                 .iter()
                 .any(|reason| reason.starts_with("browser_route_failed:")),
-            "{evidence}: {gate:?}"
+            "{status}: {gate:?}"
         );
     }
 }
@@ -190,19 +251,16 @@ fn static_screen_http_failure_fails_the_gate() {
 #[test]
 fn static_screen_render_failure_fails_the_gate() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(
-        dir.path(),
-        "browser-screen.json",
-        r#"{"ok":false,"status":"failed","screen_rendered":false,"interactive_elements":[],"failure_kind":"browser_route_not_rendered"}"#,
-    );
     let cfg = config(dir.path());
     let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let mut screen = probe_pass();
+    screen["ok"] = json!(false);
+    screen["status"] = json!("failed");
+    screen["screen_rendered"] = json!(false);
+    screen["interactive_elements"] = json!([]);
+    screen["failure_kind"] = json!("browser_route_not_rendered");
+    let probe = test_probe_value(Some(probe_pass()), Some(screen), None, false);
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "failed", "{gate:?}");
     assert!(
         gate.reasons
@@ -214,39 +272,21 @@ fn static_screen_render_failure_fails_the_gate() {
 #[test]
 fn screen_only_evidence_is_never_read_or_classified_as_interaction_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "browser-screen.json", &screen_evidence(&[]));
     let cfg = config(dir.path());
-    let as_interaction = read_release_evidence(
-        &cfg,
-        &["browser-screen.json"],
-        "interaction_evidence_missing",
-        ReleaseEvidenceKind::Interaction,
-    );
-    assert!(
-        matches!(as_interaction.status, ReleaseEvidenceStatus::Unavailable(_)),
-        "{as_interaction:?}"
-    );
-    let value: serde_json::Value = serde_json::from_str(&screen_evidence(&[])).unwrap();
+    let screen_only_value = screen_only_value(&[]);
     assert!(matches!(
-        classify_release_evidence_json(ReleaseEvidenceKind::Interaction, &value),
+        classify_release_evidence_json(ReleaseEvidenceKind::Interaction, &screen_only_value),
         ReleaseEvidenceStatus::Unavailable(_)
     ));
-    let missing = read_release_evidence(
-        &cfg,
-        &[
-            "browser-interaction.json",
-            "interaction-evidence.json",
-            "interaction.json",
-        ],
-        "interaction_evidence_missing",
-        ReleaseEvidenceKind::Interaction,
-    );
+    let checks = RequiredChecks::new(["interaction_state"]);
+    let probe = test_probe_value(Some(probe_pass()), Some(screen_only_value), None, false);
+    let gate = browser_gate(&cfg, &checks, &probe);
+    assert_eq!(gate.status, "partial", "{gate:?}");
     assert!(
-        matches!(missing.status, ReleaseEvidenceStatus::Unavailable(_)),
-        "{missing:?}"
+        gate.interaction_evidence_status.starts_with("unavailable:"),
+        "{gate:?}"
     );
 }
-
 #[test]
 fn wordless_create_without_playwright_is_partial_naming_both_checks_and_setup() {
     let dir = tempfile::tempdir().unwrap();
@@ -266,6 +306,7 @@ fn wordless_create_without_playwright_is_partial_naming_both_checks_and_setup() 
             required_capabilities: &[],
             required_checks: &checks,
             recovery_reason: None,
+            probe: &unavailable_probe(),
         },
     );
     assert_eq!(gate.status, "partial", "{gate:?}");
@@ -289,16 +330,6 @@ fn wordless_create_without_playwright_is_partial_naming_both_checks_and_setup() 
 #[test]
 fn wordless_create_with_passing_evidence_passes() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(
-        dir.path(),
-        "browser-interaction.json",
-        r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"start_transition":true,"input_state_changed":true,"input_state_change":true,"input_event_observed":true,"state_changed":true,"visible_state_changed":true,"steps":["surface_visible","start_transition","control_input_dispatched","input_state_evaluated_after_start","input_state_change"]}"#,
-    );
     let cfg = config(dir.path());
     let checks = RequiredChecks::new([
         "build",
@@ -306,7 +337,8 @@ fn wordless_create_with_passing_evidence_passes() {
         "interaction_state",
         "T1_testimony",
     ]);
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let probe = passing_probe();
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.browser_readiness_status, "passed");
     assert_eq!(gate.interaction_evidence_status, "passed");
@@ -349,17 +381,8 @@ fn required_check_unmet_treats_t1_claims_absent_as_performed() {
     let cfg = config(dir.path());
     let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
     let checks = runtime.required_checks("create", "Create a calculator app");
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(
-        dir.path(),
-        "browser-interaction.json",
-        r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"start_transition":true,"input_state_change":true,"input_event_observed":true,"state_changed":true,"visible_state_changed":true,"steps":["surface_visible","start_transition","control_input_dispatched","input_state_evaluated_after_start","input_state_change"]}"#,
-    );
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let probe = passing_probe();
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "pass", "{gate:?}");
     let telemetry = super::super::create_required_checks::acceptance_gate_telemetry_with_checks(
         crate::planner::profile_descriptor::NEXTJS_PROFILE_ID,
@@ -552,15 +575,7 @@ fn directive_or_auto_recovery_plan_intent_recover_resolves_original_intent() {
 
 #[test]
 fn screen_only_probe_writes_only_screen_evidence_and_normal_reader_rejects_it() {
-    let screen_value = json!({
-        "ok": true,
-        "status": "passed",
-        "screen_rendered": true,
-        "interactive_elements": [],
-        "steps": ["warmup_navigation", "measured_navigation", "screen_rendered"],
-        "failure_kind": "",
-        "remediation": ""
-    });
+    let screen_value = screen_only_value(&[]);
     let screen_dir = tempfile::tempdir().unwrap();
     interaction_probe::write_test_availability_override(screen_dir.path(), true);
     interaction_probe::write_test_result_override(screen_dir.path(), &screen_value);
@@ -632,6 +647,7 @@ fn recovery_continuation_wordless_goal_starts_browser_checks() {
             required_capabilities: &[],
             required_checks: &checks,
             recovery_reason: reason.as_deref(),
+            probe: &unavailable_probe(),
         },
     );
     assert_eq!(gate.status, "partial", "{gate:?}");
@@ -741,13 +757,29 @@ fn wordless_nextjs_create_starts_browser_probe_with_fake_evidence() {
     );
     let mut cfg = config(dir.path());
     cfg.eval_events_path = Some(events);
-    let gate = super::super::final_acceptance_release_gate_with_runtime(
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let goal = "Create a calculator app on port 3011";
+    let checks = runtime.required_checks("create", goal);
+    let probe = super::super::run_plan_final_browser_probe(
         &cfg,
-        ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
-        "Create a calculator app on port 3011",
+        runtime,
+        goal,
+        &checks,
         &[],
         Some(&passed_report()),
+    );
+    let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
+        &cfg,
+        runtime,
+        Some(&passed_report()),
         true,
+        super::super::create_required_checks::AcceptanceGateInputs {
+            signal_text: goal,
+            required_capabilities: &[],
+            required_checks: &checks,
+            recovery_reason: None,
+            probe: &probe,
+        },
     );
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.browser_readiness_status, "passed", "{gate:?}");
@@ -764,20 +796,22 @@ fn wordless_nextjs_create_starts_browser_probe_with_fake_evidence() {
 #[test]
 fn static_goal_profile_checks_pass_with_screen_only_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(dir.path(), "browser-screen.json", &screen_evidence(&[]));
     let cfg = config(dir.path());
-    let gate = super::super::final_acceptance_release_gate_with_runtime(
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let checks = runtime.required_checks("create", "Create a static page");
+    let probe = screen_only_probe(&[]);
+    let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
         &cfg,
-        ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
-        "Create a static page",
-        &[],
+        runtime,
         Some(&passed_report()),
         true,
+        super::super::create_required_checks::AcceptanceGateInputs {
+            signal_text: "Create a static page",
+            required_capabilities: &[],
+            required_checks: &checks,
+            recovery_reason: None,
+            probe: &probe,
+        },
     );
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.browser_readiness_status, "passed");
@@ -786,67 +820,177 @@ fn static_goal_profile_checks_pass_with_screen_only_evidence() {
 
 #[test]
 fn clear_final_acceptance_browser_probe_evidence_removes_stale_screen_evidence() {
+    // The old "delete everything" expectation existed so stale evidence could
+    // not pass; reading nothing from root/.anvil now gives that guarantee
+    // without deleting user files. Keep workspace-root and .anvil files
+    // byte-identical, and prove their contract-mode pass content does not
+    // affect status, reasons or assurance at all.
     let dir = tempfile::tempdir().unwrap();
-    let cfg = config(dir.path());
-    write(dir.path(), "browser-screen.json", &screen_evidence(&[]));
     write(
         dir.path(),
-        ".anvil/evidence/browser-screen.json",
-        &screen_evidence(&[]),
+        "src/app/page.tsx",
+        "export default function Page(){return <main>App</main>;}\n",
     );
-    assert!(dir.path().join("browser-screen.json").is_file());
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"scripts":{"build":"next build","dev":"next dev"},"dependencies":{"next":"^14.2.0"}}"#,
+    );
+    let plan = crate::planner::ultra_plan::UltraPlan {
+        goal: "Create an interactive calculator app".to_string(),
+        profile: "nextjs".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: Vec::new(),
+    };
+    let mut baseline_cfg = config(dir.path());
+    baseline_cfg.eval_events_path = Some(dir.path().join("events-baseline.jsonl"));
+    super::super::ultra_final_acceptance_report_inner(&plan, &baseline_cfg, 0).unwrap();
+    let baseline = final_event_fields(&dir.path().join("events-baseline.jsonl"));
+
+    let pass = probe_pass();
+    let pass_text = serde_json::to_string_pretty(&pass).unwrap();
+    assert!(
+        matches!(
+            classify_release_evidence_json(ReleaseEvidenceKind::Interaction, &pass),
+            ReleaseEvidenceStatus::Passed
+        ),
+        "the seeded content must be a contract-mode pass"
+    );
+    let mut seeded = Vec::new();
+    for relative in [
+        "browser-readiness.json",
+        "browser-interaction.json",
+        "browser-screen.json",
+        "interaction.json",
+        "interaction-evidence.json",
+        ".anvil/evidence/browser-readiness.json",
+        ".anvil/evidence/browser-interaction.json",
+        ".anvil/evidence/browser-screen.json",
+        ".anvil/evidence/interaction.json",
+        ".anvil/browser-screen.json",
+        ".anvil/runs/earlier/browser-readiness.json",
+        ".anvil/runs/earlier/browser-screen.json",
+    ] {
+        write(dir.path(), relative, &pass_text);
+        seeded.push(relative.to_string());
+    }
+    let before = snapshot_files(dir.path(), &seeded);
+    let cfg = config(dir.path());
+    write(
+        dir.path(),
+        ".commandagent/evidence/browser-screen.json",
+        &pass_text,
+    );
     super::super::clear_final_acceptance_browser_probe_evidence(&cfg);
-    assert!(!dir.path().join("browser-screen.json").exists());
     assert!(
         !dir.path()
-            .join(".anvil/evidence/browser-screen.json")
-            .exists()
+            .join(".commandagent/evidence/browser-screen.json")
+            .exists(),
+        "our own .commandagent/evidence record is cleared"
+    );
+    assert_eq!(
+        before,
+        snapshot_files(dir.path(), &seeded),
+        "root and .anvil files stay byte-identical after clearing"
+    );
+
+    let mut seeded_cfg = config(dir.path());
+    seeded_cfg.eval_events_path = Some(dir.path().join("events-seeded.jsonl"));
+    super::super::ultra_final_acceptance_report_inner(&plan, &seeded_cfg, 0).unwrap();
+    assert_eq!(
+        before,
+        snapshot_files(dir.path(), &seeded),
+        "root and .anvil files stay byte-identical after a run"
+    );
+    let after = final_event_fields(&dir.path().join("events-seeded.jsonl"));
+    assert_eq!(
+        baseline, after,
+        "contract-mode pass files at root/.anvil do not affect status, reasons or assurance"
     );
 }
 
+fn snapshot_files(root: &Path, relatives: &[String]) -> Vec<(String, Vec<u8>)> {
+    relatives
+        .iter()
+        .map(|relative| {
+            (
+                relative.clone(),
+                std::fs::read(root.join(relative)).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn final_event_fields(path: &Path) -> (String, Vec<String>, String, String, String) {
+    let events = std::fs::read_to_string(path).unwrap_or_default();
+    let event = events
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["event"] == "ultra_final_acceptance")
+        .unwrap_or_else(|| panic!("ultra_final_acceptance event missing in {events}"));
+    (
+        event["final_acceptance_status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        event["release_gate_reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect(),
+        event["assurance_level"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        event["assurance_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        event["release_gate_status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
 #[test]
 fn static_screen_unreadable_missing_key_or_wrong_type_is_partial_naming_browser_route() {
-    let mut cases: Vec<(&str, Vec<u8>)> = vec![
-        (
-            "missing_key",
-            br#"{"ok":true,"status":"passed","screen_rendered":true}"#.to_vec(),
-        ),
-        (
-            "wrong_type",
-            br#"{"ok":true,"status":"passed","screen_rendered":true,"interactive_elements":"button"}"#
-                .to_vec(),
-        ),
-        (
-            "wrong_item_type",
-            br#"{"ok":true,"status":"passed","screen_rendered":true,"interactive_elements":["button",1]}"#
-                .to_vec(),
-        ),
-        ("invalid_json", b"{not json".to_vec()),
-        ("unreadable_utf8", vec![0xff, 0xfe, 0x00]),
+    let mut missing_key = screen_only_value(&[]);
+    missing_key
+        .as_object_mut()
+        .unwrap()
+        .remove("interactive_elements");
+    let mut wrong_type = screen_only_value(&[]);
+    wrong_type["interactive_elements"] = json!("button");
+    let mut wrong_item_type = screen_only_value(&[]);
+    wrong_item_type["interactive_elements"] = json!(["button", 1]);
+    let unavailable = json!({
+        "ok": false,
+        "status": "unavailable",
+        "screen_rendered": false,
+        "failure_kind": "browser_screen_evidence_unreadable"
+    });
+    let cases: Vec<(&str, Option<serde_json::Value>)> = vec![
+        ("missing_key", Some(missing_key)),
+        ("wrong_type", Some(wrong_type)),
+        ("wrong_item_type", Some(wrong_item_type)),
+        ("invalid_json", Some(unavailable.clone())),
+        ("unreadable_utf8", Some(unavailable)),
+        ("missing_file", None),
     ];
-    cases.push(("missing_file", Vec::new()));
-    for (label, content) in cases {
+    for (label, screen) in cases {
         let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
-            "browser-readiness.json",
-            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-        );
-        if label != "missing_file" {
-            let path = dir.path().join("browser-screen.json");
-            std::fs::write(&path, content).unwrap();
-        }
         let cfg = config(dir.path());
-        assert_eq!(
-            super::super::release_evidence_interactive_elements(
-                &dir.path().join("browser-screen.json").display().to_string()
-            ),
-            None,
+        assert!(
+            screen.as_ref().is_none_or(|value| {
+                interaction_probe::screen_only::interactive_elements(value).is_none()
+            }),
             "{label}"
         );
         let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-        let gate =
-            browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+        let probe = test_probe_value(Some(probe_pass()), screen, None, false);
+        let gate = browser_gate(&cfg, &checks, &probe);
         assert_eq!(gate.status, "partial", "{label}: {gate:?}");
         assert!(
             gate.reasons
@@ -855,23 +999,20 @@ fn static_screen_unreadable_missing_key_or_wrong_type_is_partial_naming_browser_
         );
     }
 }
-
 #[test]
 fn unverified_screen_check_evidence_is_partial_naming_browser_route() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(
-        dir.path(),
-        "browser-screen.json",
-        r#"{"ok":false,"status":"unavailable","screen_rendered":true,"interactive_elements":[],"steps":["screen_check_unverified"],"failure_kind":"screen_check_unverified","remediation":"not verified because network activity did not finish"}"#,
-    );
     let cfg = config(dir.path());
+    let mut screen = screen_only_value(&[]);
+    screen["ok"] = json!(false);
+    screen["status"] = json!("unavailable");
+    screen["screen_rendered"] = json!(true);
+    screen["steps"] = json!(["screen_check_unverified"]);
+    screen["failure_kind"] = json!("screen_check_unverified");
+    screen["remediation"] = json!("not verified because network activity did not finish");
     let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let probe = test_probe_value(Some(probe_pass()), Some(screen), None, false);
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "partial", "{gate:?}");
     assert!(
         gate.reasons
@@ -884,7 +1025,6 @@ fn unverified_screen_check_evidence_is_partial_naming_browser_route() {
         "{gate:?}"
     );
 }
-
 #[test]
 fn f17a6a5e_comparison_only_reduces_the_static_shape_phase_words_exception() {
     let scenarios = [
@@ -1006,6 +1146,7 @@ fn f17a6a5e_comparison_only_reduces_the_static_shape_phase_words_exception() {
                                     required_capabilities: &merged_capabilities,
                                     required_checks: &checks,
                                     recovery_reason: reason.as_deref(),
+                                    probe: &unavailable_probe(),
                                 },
                             );
                         let new_browser = gate
@@ -1170,6 +1311,7 @@ fn contract_interaction_evidence_adds_interaction_state_on_table_and_gate() {
                 required_capabilities: &merged_capabilities,
                 required_checks: &checks,
                 recovery_reason: None,
+                probe: &unavailable_probe(),
             },
         );
         assert!(
@@ -1411,19 +1553,10 @@ fn contract_requirement_reads_the_env_loader_without_a_flag() {
 #[test]
 fn p2_only_reduction_static_shape_with_phase_words_interactive_screen_is_partial() {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
-    );
-    write(
-        dir.path(),
-        "browser-screen.json",
-        &screen_evidence(&["button"]),
-    );
     let cfg = config(dir.path());
     let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
-    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    let probe = screen_only_probe(&["button"]);
+    let gate = browser_gate(&cfg, &checks, &probe);
     assert_eq!(gate.status, "partial", "{gate:?}");
     assert!(
         gate.reasons
@@ -1431,7 +1564,6 @@ fn p2_only_reduction_static_shape_with_phase_words_interactive_screen_is_partial
         "{gate:?}"
     );
 }
-
 fn old_word_rule_required(runtime: &dyn ProfileRuntime, signal_text: &str, goal: &str) -> bool {
     runtime.browser_release_gate_profile()
         && (runtime
@@ -1729,6 +1861,7 @@ fn recover_from_fix_with_phase_browser_words_starts_browser_gate_without_changin
             required_capabilities: &capabilities,
             required_checks: &checks,
             recovery_reason: reason.as_deref(),
+            probe: &unavailable_probe(),
         },
     );
     assert_eq!(gate.status, "partial", "{gate:?}");
@@ -1786,6 +1919,7 @@ fn recovery_record_reason_is_added_only_when_the_table_has_a_browser_check() {
                 required_capabilities: &[],
                 required_checks: &checks,
                 recovery_reason: reason.as_deref(),
+                probe: &unavailable_probe(),
             },
         );
         assert!(
@@ -1811,6 +1945,7 @@ fn recovery_record_reason_is_added_only_when_the_table_has_a_browser_check() {
             required_capabilities: &[],
             required_checks: &static_checks,
             recovery_reason: Some("recovery_original_intent_unavailable:missing"),
+            probe: &unavailable_probe(),
         },
     );
     assert!(
@@ -1841,6 +1976,34 @@ fn contract_requirement_flag_wins_over_env_for_card_and_verdict_loader() {
         &[],
     );
     let _ = std::fs::remove_file(&scratch);
+}
+
+#[test]
+fn final_acceptance_modules_never_call_path_reading_gates() {
+    for (path, expected_value_call) in [
+        ("src/planner/adjudication/create.rs", true),
+        ("src/planner/adjudication/create_required_checks.rs", false),
+        ("src/planner/adjudication/browser_probe_value.rs", false),
+        ("src/planner/runner/acceptance.rs", true),
+    ] {
+        let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+            .unwrap_or_else(|err| panic!("read {path}: {err}"));
+        assert!(
+            !source.contains("::enforce_release_gate("),
+            "{path} must not call the path-reading gate"
+        );
+        assert!(
+            !source.contains("read_release_evidence")
+                && !source.contains("release_evidence_interactive_elements"),
+            "{path} must not read release evidence paths for the gate"
+        );
+        if expected_value_call {
+            assert!(
+                source.contains("::enforce_release_gate_value("),
+                "{path} must call the value gate"
+            );
+        }
+    }
 }
 
 #[test]

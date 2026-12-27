@@ -189,6 +189,21 @@ pub(crate) fn test_probe_value(
     }))
 }
 
+#[cfg(test)]
+pub(crate) fn test_probe_value_with_browser_path(
+    browser: Value,
+    path: &str,
+    interaction_probe_performed: bool,
+) -> FinalProbeValue {
+    FinalProbeValue::Observation(Box::new(FinalProbeObservation {
+        browser: FinalProbeEvidence::observed(browser, path.to_string()),
+        screen: None,
+        interaction: None,
+        interaction_probe_performed,
+        screen_only: false,
+    }))
+}
+
 impl FinalProbeValue {
     pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
         Self::Unavailable {
