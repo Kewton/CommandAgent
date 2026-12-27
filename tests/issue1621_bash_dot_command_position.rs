@@ -223,7 +223,30 @@ fn every_shell_running_command_refuses_dot_command() {
     let ws = root.display();
     let names = shell_running_commands_from_source();
     assert!(names.len() >= 20, "constant parse failed: {names:?}");
-    for name in ["rsh", "remsh", "rexec"] {
+    for name in [
+        "rsh",
+        "remsh",
+        "rexec",
+        "slogin",
+        "autossh",
+        "dbclient",
+        "pdsh",
+        "clush",
+        "pssh",
+        "parallel-ssh",
+        "dsh",
+        "sem",
+        "watchexec",
+        "xvfb-run",
+        "fakeroot",
+        "lima",
+        "conda",
+        "nodemon",
+        "adb",
+        "limactl",
+        "heroku",
+        "wsl",
+    ] {
         assert!(
             names.contains(&name),
             "SHELL_RUNNING_COMMANDS must contain {name}: {names:?}"
@@ -233,11 +256,47 @@ fn every_shell_running_command_refuses_dot_command() {
         !names.contains(&"rlogin"),
         "rlogin takes no command and must stay out of SHELL_RUNNING_COMMANDS"
     );
+    assert!(
+        !names.contains(&"git"),
+        "git is not in SHELL_RUNNING_COMMANDS"
+    );
     for name in &names {
         rejected(root, &format!("cd {ws} && {name} . ./x"));
     }
     for name in ["ssh", "rsh", "remsh", "rexec"] {
         rejected(root, &format!("cd {ws} && {name} h . ./x"));
+    }
+    for command in [
+        "conda run . ./x",
+        "nodemon --exec . ./x",
+        "adb shell . ./x",
+        "limactl shell x . ./x",
+        "heroku run . ./x",
+        "wsl . ./x",
+    ] {
+        rejected(root, command);
+    }
+}
+
+#[test]
+fn ordinary_uses_of_new_tools_keep_passing() {
+    // These rows have no `.` followed by an argument (or no `.` at all) and no
+    // expansion plus slash, so the base f17a6a5e logic allows them too.
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "conda install numpy -y",
+        "conda env create -f environment.yml",
+        "nodemon src/app.js",
+        "adb devices",
+        "adb install app.apk",
+        "wsl --list",
+        "heroku logs --tail",
+        "limactl list",
+        "conda develop .",
+        "nodemon .",
+    ] {
+        allowed(root, command);
     }
 }
 
