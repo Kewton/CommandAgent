@@ -410,17 +410,37 @@ fn rephrase_or_restart_ja(pairs: &[(String, IntentId)]) -> String {
     }
 }
 
-fn next_step_text(
+struct RefusalGuidance<'a> {
     reason: RouteRefusalReason,
     locale: GateOneLocale,
     disable_thinking_available: bool,
-    profile_examples: &[String],
-    workspace_match: Option<&str>,
+    profile_examples: &'a [String],
+    workspace_match: Option<&'a str>,
     start_another_folder: bool,
-    restart_pairs: &[(String, IntentId)],
+    restart_pairs: &'a [(String, IntentId)],
     intent_settled: bool,
     intent_override: Option<IntentId>,
-) -> String {
+}
+
+struct ResolvedRestartGuidance {
+    workspace_match: Option<String>,
+    examples: Vec<String>,
+    restart_pairs: Vec<(String, IntentId)>,
+    intent_override: Option<IntentId>,
+}
+
+fn next_step_text(guidance: &RefusalGuidance<'_>) -> String {
+    let &RefusalGuidance {
+        reason,
+        locale,
+        disable_thinking_available,
+        profile_examples,
+        workspace_match,
+        start_another_folder,
+        restart_pairs,
+        intent_settled,
+        intent_override,
+    } = guidance;
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
             if disable_thinking_available =>
@@ -692,12 +712,12 @@ fn render_route_refusal_inner(
     let profiles = refusal_profile_evidence(refusal);
     let supported = supported_candidate_profiles(refusal);
     let legacy_workspace_match = workspace_matching_profile(refusal, &profiles);
-    let (workspace_match, examples, restart_pairs, intent_override): (
-        Option<String>,
-        Vec<String>,
-        Vec<(String, IntentId)>,
-        Option<IntentId>,
-    ) = if let Some(working) = working_restart {
+    let ResolvedRestartGuidance {
+        workspace_match,
+        examples,
+        restart_pairs,
+        intent_override,
+    } = if let Some(working) = working_restart {
         let workspace_match = legacy_workspace_match
             .filter(|profile| working.profiles.iter().any(|known| known == profile));
         let examples = if refusal.reason == RouteRefusalReason::Contradiction {
@@ -705,32 +725,37 @@ fn render_route_refusal_inner(
         } else {
             Vec::new()
         };
-        (
+        ResolvedRestartGuidance {
             workspace_match,
             examples,
-            working.pairs.clone(),
-            working.intent_override,
-        )
+            restart_pairs: working.pairs.clone(),
+            intent_override: working.intent_override,
+        }
     } else {
         let workspace_match = legacy_workspace_match;
         let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
-        (workspace_match, examples, Vec::new(), None)
+        ResolvedRestartGuidance {
+            workspace_match,
+            examples,
+            restart_pairs: Vec::new(),
+            intent_override: None,
+        }
     };
     let start_another_folder = start_another_work_folder(refusal, &profiles, &supported);
     let intent_settled = refusal_intent(refusal).is_some();
     lines.push(format!(
         "{next_label}{}",
-        next_step_text(
-            refusal.reason,
+        next_step_text(&RefusalGuidance {
+            reason: refusal.reason,
             locale,
             disable_thinking_available,
-            &examples,
-            workspace_match.as_deref(),
+            profile_examples: &examples,
+            workspace_match: workspace_match.as_deref(),
             start_another_folder,
-            &restart_pairs,
+            restart_pairs: &restart_pairs,
             intent_settled,
-            intent_override
-        )
+            intent_override,
+        })
     ));
     lines.join("\n")
 }

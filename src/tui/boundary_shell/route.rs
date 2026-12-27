@@ -253,14 +253,14 @@ fn deterministic_route_with_top_level_exclusions(
             words_read,
         };
     }
-    if let Some(explicit) = &explicit_profile {
-        if admitted.contains(explicit) {
-            if profiles.is_empty() {
-                profiles.insert(explicit.clone());
-            } else if profiles.len() > 1 && profiles.contains(explicit) {
-                profiles.clear();
-                profiles.insert(explicit.clone());
-            }
+    if let Some(explicit) = &explicit_profile
+        && admitted.contains(explicit)
+    {
+        if profiles.is_empty() {
+            profiles.insert(explicit.clone());
+        } else if profiles.len() > 1 && profiles.contains(explicit) {
+            profiles.clear();
+            profiles.insert(explicit.clone());
         }
     }
 
