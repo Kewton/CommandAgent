@@ -30,8 +30,140 @@ use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
 const LOGICAL_PORT: u16 = 3011;
-const FAKE_PLAYWRIGHT: &str =
-    include_str!("corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs");
+const FAKE_PLAYWRIGHT: &str = r##"
+const http = require("http");
+
+function fetchPage(url) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const request = http.get({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: `${parsed.pathname || "/"}${parsed.search || ""}`,
+      timeout: 10000,
+      headers: {
+        "Connection": "close",
+        "User-Agent": "commandagent-fake-playwright"
+      }
+    }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { body += chunk; });
+      response.on("end", () => resolve({ status: response.statusCode || 0, html: body }));
+    });
+    request.on("timeout", () => request.destroy(new Error("fake_playwright_timeout")));
+    request.on("error", reject);
+  });
+}
+
+function parseClickableElements(scope) {
+  const elements = [];
+  const tagPattern = /<(button|input|select|textarea|canvas|summary|a|div|span|main)\b([^>]*)>/gi;
+  let match;
+  while ((match = tagPattern.exec(scope)) !== null) {
+    const tag = match[1].toLowerCase();
+    const attrs = {};
+    const attrPattern = /([a-zA-Z0-9_-]+)\s*=\s*["']([^"']*)["']/g;
+    let attr;
+    while ((attr = attrPattern.exec(match[2])) !== null) {
+      attrs[attr[1]] = attr[2];
+    }
+    const role = String(attrs.role || "").toLowerCase();
+    const clickable =
+      ["button", "input", "select", "textarea", "canvas", "summary"].includes(tag) ||
+      ["button", "checkbox", "switch", "tab"].includes(role) ||
+      Boolean(attrs["data-anvil-action"] || attrs["data-anvil-state"] || attrs.contenteditable);
+    if (!clickable) continue;
+    elements.push({
+      tagName: tag.toUpperCase(),
+      getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      getBoundingClientRect: () => ({ width: 120, height: 40, left: 0, top: 0, right: 120, bottom: 40 })
+    });
+  }
+  return elements;
+}
+
+function pageDocument(html) {
+  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const scope = main ? main[1] : html;
+  const text = scope
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const clickable = parseClickableElements(scope);
+  const document = {
+    title: (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i) || ["", ""])[1].replace(/<[^>]+>/g, "").trim(),
+    body: { innerText: text, innerHTML: html, textContent: text },
+    documentElement: { innerText: text, innerHTML: html },
+    querySelectorAll: (selector) => {
+      const value = String(selector);
+      if (value.includes("button") || value.includes("canvas") || value.includes("data-anvil-")) {
+        return clickable;
+      }
+      return [];
+    },
+    querySelector: (selector) => document.querySelectorAll(selector)[0] || null
+  };
+  return {
+    document,
+    window: {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      innerWidth: 1280,
+      innerHeight: 720
+    }
+  };
+}
+
+class FakePage {
+  constructor() {
+    this.urlValue = "";
+    this.html = "";
+    this.listeners = {};
+  }
+  on(name, handler) {
+    if (!this.listeners[name]) this.listeners[name] = [];
+    this.listeners[name].push(handler);
+  }
+  url() { return this.urlValue; }
+  async goto(url) {
+    this.urlValue = String(url);
+    const page = await fetchPage(this.urlValue);
+    if (page.status < 200 || page.status >= 300) {
+      throw new Error(`fake_playwright_http_${page.status}`);
+    }
+    this.html = page.html;
+  }
+  async reload() {
+    if (!this.urlValue) throw new Error("fake_playwright_no_url");
+    const page = await fetchPage(this.urlValue);
+    if (page.status < 200 || page.status >= 300) {
+      throw new Error(`fake_playwright_http_${page.status}`);
+    }
+    this.html = page.html;
+  }
+  async waitForTimeout(ms) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  async evaluate(fn, ...args) {
+    const globals = pageDocument(this.html);
+    global.document = globals.document;
+    global.window = globals.window;
+    return await fn(...args);
+  }
+}
+
+module.exports = {
+  chromium: {
+    launch: async () => ({
+      newPage: async () => new FakePage(),
+      close: async () => {}
+    })
+  }
+};
+"##;
 const FAKE_PLAYWRIGHT_PACKAGE: &str = "fake-playwright";
 
 static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -43,11 +175,7 @@ fn install_fake_playwright(package_dir: &Path) {
         "{\"name\":\"playwright\",\"version\":\"0.0.0-fake\",\"main\":\"index.js\"}\n",
     )
     .unwrap();
-    std::fs::write(
-        package_dir.join("index.js"),
-        FAKE_PLAYWRIGHT.replace("__SCENARIO__", "recorded_content_q"),
-    )
-    .unwrap();
+    std::fs::write(package_dir.join("index.js"), FAKE_PLAYWRIGHT).unwrap();
 }
 
 fn package_json() -> String {
@@ -57,7 +185,9 @@ fn package_json() -> String {
     // phase plan text (`npx --no-install next start -p <port>`).
     //
     // The next build is real; the screen interaction check uses a fake
-    // Playwright. `playwright` is a workspace-local file dependency so the real
+    // Playwright. The fake fetches the opened URL's real HTML and reports the
+    // real <main> text and whether anything clickable is present.
+    // `playwright` is a workspace-local file dependency so the real
     // `npm install --ignore-scripts` after dependency reconciliation installs
     // the fake module (an unlisted `node_modules/playwright` could be pruned).
     format!(
