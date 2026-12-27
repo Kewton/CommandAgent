@@ -47,36 +47,51 @@ Evidence lives at `evidence/` for legacy `cli/main.py` and at
 `.commandagent/evidence/` for src layouts; readers accept both locations. The
 required checks and their card ids come from one profile table (shared
 `required_checks(intent, request)`); the verdict reads the same table. README
-reading is shell-free: literal `printf`/`echo`/`cat` pipes and `< workspace-file`
-redirections become stdin, quotes are preserved, `#` after whitespace outside
-quotes starts a comment to end of line (never an argument), fences include
-```` ``` ```` and `~~~`, output blocks after `Output:`/`出力`/`This prints:`/
-`Result:` or an unlabelled next fence attach to the preceding command, line
-continuations are joined, and unreadable or ambiguous examples are recorded by
-line, never silently dropped or reported as passed. Invocation detection splits
-lines on shell symbols (`$(`, `)`, `;`, `&`, `|`, `<`, `>`) and backticks, and
-matches paths by trailing components (`.../src/app/main.py`, `.../app`,
-`.exe`): the entry path may appear anywhere, package/console-script paths only
-at a command position (line start, after `$ `, or after a shell symbol), and
-plain name equality anywhere. Lines starting with `[` that touch the invocation
-are recorded, not excluded; forms that cannot be read are recorded as not
-verified and no new readable forms are guessed. Only lines inside a fence that
-contain this project's invocation form are counted; other commands in the same
-fence (for example `pip install .`) are not counted. The indentation of the
-line that opened a fence is stripped before reading (for example a fence inside
-a numbered list), while indentation inside output lines is kept.
+reading is shell-free and decides each line once in one place: read invocation
+(parsing succeeds), unreadable invocation, name-path-as-argument (P3), or other.
+Literal `printf`/`echo`/`cat` pipes and `< workspace-file` redirections become
+stdin, quotes are preserved, `#` after whitespace outside quotes starts a
+comment to end of line (never an argument), fences include backtick fences
+and `~~~`, line continuations are joined, and the indentation of the opening
+fence line is stripped (numbered-list fences included) while output indentation
+is kept. Shell separators inside quotes are split too. Touching the entry path,
+module, package name or console-script name anywhere makes a line an invocation;
+a package/console-script NAME path (for example `.venv/bin/app`) at a non-command
+position is the P3 name-path argument. Unreadable forms are recorded with their
+real reason, never guessed into new readable forms, and never silently dropped
+or reported as passed.
 
-In a fence that contains `$ ` commands, lines without `$ ` are output only and
-are never checked as invocation commands (so wrong output such as `Hello from
-app` or `[INFO] app started` fails C3 instead of being read as another
-command). In a fence without `$ `, a line after a read command that touches the
-invocation is recorded as an unreadable line carrying an output example
-(partial, not full), and a line touching the invocation that prevents attaching
-a following fence as output makes the previous command not verified. For src
-layouts an unlabelled no-`$` command whose output does not match is not
-verified partial with its `file:line`; fences with `$ ` or a labelled output
-(line `Output:`/`出力` or an output label) stay failed on mismatch. Legacy
-`cli/main.py` keeps its old reader unchanged.
+In a fence containing `$ ` commands, output runs from a read command to the next
+`$ ` line, blank lines included; a line without `$ ` belongs to the preceding
+command and its characters never change its kind. In a fence without `$ `, a
+line that touches an invocation is a separate example (or an unreadable line
+carrying an output example when it cannot be read), including two command lines
+in a bash fence; every other line (path-like text, `|`, lines after a blank
+line) is output of the previous command. In a `$ ` fence, a line owned by
+another command (for example `$ pip install .`) is not verified partial when it
+has 2+ words and touches the entry path or module, or starts with the package/
+console-script name; a line that merely contains the name elsewhere (for
+example `Building wheels for collected packages: app`, or `src/app/main.py`
+under `$ ls src/app`) is an `unverified line: file:line` (P3) and does not stop
+full. Other lines are dropped only in that one place (under another command, in
+a standalone fence without any invocation, or outside fences).
+
+The next fence after a usage-only command is never dropped by word lists. If its
+info string is a shell name (only bash, sh, shell, zsh, console) it is a command
+sequence; when it calls nothing of this project, matching content becomes an
+example and non-matching content is partial with the README fence location
+(P-1 documented limit). Any other next fence is output (match = example, no
+match = partial). A fence after `Output:` is always output whatever its info
+string or content. A line owned by another command, an unlabeled no-`$` command
+mismatch, and a separate unlabeled next-fence mismatch are not verified partial
+with `file:line`; a same-fence `$ ` wrong output, a labeled next-fence mismatch,
+and a once-matched example that stops matching are failed. A one-word line is
+not an invocation only when its fence has an info string that is not one of the
+five shell names (`text`, `json`, ...); in shell fences or no-info fences it is
+an invocation. `app wrote 3` in the same no-`$` fence is a documented P-2 limit:
+it is shown as `read as a command: file:line` in evidence and on screen, never
+silently full, and if run as a command exits non-zero it is not verified.
+Legacy `cli/main.py` keeps its old reader unchanged.
 
 For src layouts a comment right after a command is an output example when its
 body matches observed stdout; otherwise it is unverified partial
@@ -88,21 +103,23 @@ after an unreadable command counts as an unreadable line carrying an output
 example (partial, not usage-only). Legacy `cli/main.py` keeps its old
 comment/output reader unchanged: the two layouts read comments differently.
 
-An unreadable line carrying an output example makes C3 partial
-(`required_check_not_run:C3` with line numbers); a usage-only unreadable line
-is listed as `unverified examples: N (line numbers)` and does not stop full. An
-unreadable request output example is treated the same (partial with its line
-shown); prose examples in a request outside fenced blocks cannot be read
-(documented limit). A line where this project's path appears as an argument of
-another command (for example `$ time .venv/bin/app x`, `$ git clone
+An unreadable or otherwise not-verified line carrying an output example makes C3
+partial (`required_check_not_run:C3` with line numbers); a usage-only unreadable
+line is listed as `unverified examples: N (line numbers)` and does not stop
+full. An unreadable request output example is treated the same (partial with its
+line shown); prose examples in a request outside fenced blocks cannot be read
+(documented limit). A line that merely has this project's name path as another
+command's argument (for example `$ time .venv/bin/app x`, `$ git clone
 https://github.com/me/app`, `$ ls src/app`, `mkdir -p src/app`, `cd src/app`,
-or a file-tree drawing `├── src/app`) does not stop full, but is never silently
+or a tree drawing `├── src/app`) does not stop full, but is never silently
 dropped: it is shown on the result screen and stored in evidence as `unverified
-line: README.md:<line>` (Japanese: 確かめていない行). Documented limits that
-stay partial: a `toml` fenced block containing `name = "app"`, and the `git
-clone` / `cd app` / `pip install .` sequence. The screen reason names the README
-line to change and how to reach full, for example ``README.md:5 `cd app`
-cannot be read; put the run command in its own fenced block with `$ ` ``.
+line: README.md:<line>` (Japanese: 確かめていない行). The P-1 shell-fence limit
+stays partial with a reason naming the README fence and how to reach full (write
+the output under the usage example, or put unrelated fences before it). Documented
+limits that stay partial: a `toml` fenced block containing `name = "app"`, and
+the `git clone` / `cd app` / `pip install .` sequence. Unreadable examples show
+their real reason (`file:line`, raw line, reason) so the screen can name the line
+to change.
 
 Gate 1 の GUI カードでは ID を変えず、次の説明を併記する。
 
@@ -154,28 +171,29 @@ run key (started, failed, or interrupted counts as ran):
   key it is still compared, so a correct unchanged program is not failed. This
   unknown rule also applies outside recovery when an events path is known.
 
-All examples read from README/request text are frozen. A record with zero
-frozen examples counts as all present (so a first check that stopped before
-reading examples, or a README with no example yet, can later reach full), and a
-check that stops before reading writes a zero-example record for the run key.
-Examples added by a later check are stored in the freeze and, being add-only,
-cannot be removed afterwards; the first readable example added to a zero-example
+Only the record with the SAME run key is frozen; recovery shares that key and
+inherits the record, while a record from another run is not compared and a new
+record is written (as today). Freeze requires retention only: every frozen
+output and comment line must remain, in order; lines added later are appended to
+the freeze and from then on cannot be removed. Exact matches are paired first
+when several examples share one command. Arguments, stdin and output comparison
+of readable examples are not loosened, and becoming unreadable or changing the
+stdin file content stays changed. The freeze also stores strictness (label
+present, same-fence `$ ` failure, once-matched side): removing `Output:` must not
+lower Failed to Partial within the run. A wrong output line added in run 2 cannot
+be removed in that run and ends Failed (documented limit). A record with zero
+frozen examples counts as all present, and a check that stops before reading
+writes a zero-example record. The first readable example added to a zero-example
 record becomes the normal case and fills entry, launch form and console script.
-Matching compares the source file name plus README text (command line, output
-lines, comments) and duplicate count; line numbers are display-only. An example
-that was unreadable when frozen stays present while its text is identical and,
-once it becomes readable, is executed and compared with its args/stdin/launch
-form added to the freeze and fixed from then on; a readable frozen example that
-becomes unreadable or whose stdin file content changes stays changed (never
-loosened). Rewriting, removing or loosening an output example after freezing is
-not allowed (adding examples/output claims is allowed). A once-matched unlabelled
-example that later fails stays failed (the matched-once mark is stored on the
-frozen case and carried to recovery). A README error cannot be fixed within
-that run, including recovery: the result screen shows the failing line and to
-start a new run. Before the first freeze, a change to README examples that
-existed before the run cannot be detected (documented limit). Control flow can
-be frozen explicitly with the declared binding. Request output examples are
-checked with or without a frozen record.
+Unreadable frozen examples stay present while their text is identical and once
+readable are executed and compared with their args/stdin/launch form added to
+the freeze. A once-matched unlabelled example that later fails stays failed (the
+matched-once mark lives on the frozen case and is carried to recovery). A README
+error cannot be fixed within that run, including recovery: the result screen
+shows the failing line and to start a new run. Before the first freeze, a change
+to README examples that existed before the run cannot be detected (documented
+limit). Control flow can be frozen explicitly with the declared binding. Request
+output examples are checked with or without a frozen record.
 
 Known limit (#1618): CLI kinds that the simpler behaviour probe cannot pass
 (for example CSV aggregates whose required columns are not declared, or

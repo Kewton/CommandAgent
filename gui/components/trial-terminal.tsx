@@ -627,8 +627,14 @@ function translateProbeReason(reason: string): string {
   if (reason.startsWith("unverified line:")) {
     return `${reason}（確かめていない行）`;
   }
-  if (reason.includes(" cannot be read; put the run command in its own fenced block with `$ `")) {
-    return `${reason}（この README 行は読み取れません。実行コマンドを \`$ \` 付きの独立したフェンスに書くと full にできます）`;
+  if (reason.startsWith("read as a command:")) {
+    return `${reason}（コマンドとして読んだ行があります）`;
+  }
+  if (reason.includes(" fence did not match; write the output under the usage example, or put unrelated fences before the usage example")) {
+    return `${reason}（このフェンスは使用例の出力と一致しません。使用例の直下に出力を書くか、無関係なフェンスを使用例より前に置くと full にできます）`;
+  }
+  if (reason.includes(" cannot be read; ")) {
+    return `${reason}（この README 行は読み取れません。理由を確認し、実行コマンドを \`$ \` 付きの独立したフェンスに書くなどして新しい run で直してください）`;
   }
   if (reason.startsWith("lines read as headings:")) {
     return `${reason}（見出しとして読んだ行があります）`;
@@ -681,7 +687,7 @@ function translateAssuranceReason(reason: string | null | undefined): string | n
       if (reason.startsWith("required_check_not_run:")) {
         return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。`;
       }
-      if (reason.startsWith("unverified examples:") || reason.startsWith("unverified line:") || reason.startsWith("lines read as headings:") || reason.startsWith("cli_case_binding_changed:") || reason.startsWith("failing line ") || reason.includes(" cannot be read; put the run command in its own fenced block with `$ `")) {
+      if (reason.startsWith("unverified examples:") || reason.startsWith("unverified line:") || reason.startsWith("read as a command:") || reason.startsWith("lines read as headings:") || reason.startsWith("cli_case_binding_changed:") || reason.startsWith("failing line ") || reason.includes(" cannot be read; ") || reason.includes(" fence did not match; ")) {
         return translateProbeReason(reason);
       }
       if (reason.startsWith("missing_required_evidence:")) {

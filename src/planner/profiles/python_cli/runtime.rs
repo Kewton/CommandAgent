@@ -197,16 +197,16 @@ pub(crate) fn run_manifest_checks_with(
     for line in &probe.unverified_lines {
         reasons.push(format!("unverified line: {line}"));
     }
+    for line in &probe.resolved_read_as_command_lines {
+        reasons.push(format!("read as a command: {line}"));
+    }
     for case in &probe.binding.cases {
         if let Some(reason) = &case.unreadable
             && !reason.starts_with("unverified line")
             && let Some(raw) = case.raw.as_deref()
             && !raw.is_empty()
         {
-            reasons.push(format!(
-                "{} `{raw}` cannot be read; put the run command in its own fenced block with `$ `",
-                case.source
-            ));
+            reasons.push(format!("{} `{raw}` cannot be read; {reason}", case.source));
         }
     }
     let c2 = if probe.binding.cases.len() >= argv_probe::REQUIRED_BOUND_CASES {
@@ -241,17 +241,25 @@ pub(crate) fn run_manifest_checks_with(
     }
     let unverified_output = &probe.resolved_unverified_output_lines;
     let unverified_usage = &probe.resolved_unverified_usage_only_lines;
-    if !unverified_output.is_empty() {
+    let unverified_fence = &probe.resolved_fence_unverified_lines;
+    if !unverified_output.is_empty() || !unverified_fence.is_empty() {
         if c3 == CheckStatus::Pass {
             c3 = CheckStatus::ClaimsAbsent;
         }
         if c3 != CheckStatus::Failed {
             reasons.push("required_check_not_run:C3".to_string());
         }
-        reasons.push(unverified_examples_note(
-            unverified_output,
-            unverified_usage,
-        ));
+        if !unverified_output.is_empty() {
+            reasons.push(unverified_examples_note(
+                unverified_output,
+                unverified_usage,
+            ));
+        }
+        for line in unverified_fence {
+            reasons.push(format!(
+                "{line} fence did not match; write the output under the usage example, or put unrelated fences before the usage example"
+            ));
+        }
     } else if !unverified_usage.is_empty() {
         reasons.push(unverified_examples_note(&[], unverified_usage));
     }
@@ -1741,7 +1749,7 @@ if __name__ == "__main__":
             )
             .unwrap();
         assert!(binding.cases.is_empty(), "{binding:?}");
-        std::fs::remove_dir_all(dir.path().join("src/other")).unwrap();
+        std::fs::rename(dir.path().join("src/other"), dir.path().join("saved-other")).unwrap();
         let second = run_manifest_checks_with(
             dir.path(),
             "create a CLI",
@@ -2106,11 +2114,12 @@ if __name__ == "__main__":
         let treatment = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(treatment.path().join("src/app")).unwrap();
         std::fs::create_dir_all(treatment.path().join(".commandagent/evidence")).unwrap();
-        std::fs::copy(
-            binding_path,
+        let binding_bytes = std::fs::read(&binding_path).unwrap();
+        std::fs::write(
             treatment
                 .path()
                 .join(".commandagent/evidence/cli-case-binding.json"),
+            binding_bytes,
         )
         .unwrap();
         std::fs::write(
@@ -2149,5 +2158,180 @@ if __name__ == "__main__":
                 .any(|reason| reason == "cli_output_claims:observed_stdout_mismatch"),
             "{recovered:?}"
         );
+    }
+
+    #[test]
+    fn r1_wrong_output_shapes_never_reach_full() {
+        let cases = [
+            (
+                "entry-path-argument",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\npy src/app/main.py hello\nHello WRONG\n```\n",
+            ),
+            (
+                "quoted-bash",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\nbash -c 'app hello'\nHello WRONG\n```\n",
+            ),
+            (
+                "saved-path-output",
+                "# app\n\n```console\npython3 src/app/main.py hello\nsaved to out/app now WRONG\n```\n",
+            ),
+            (
+                "pipe-output-next-fence",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\na | b\n```\n",
+            ),
+            (
+                "owner-other-command",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\n$ pip install .\npython3 src/app/main.py zzz\nHello WRONG\n```\n",
+            ),
+            (
+                "app-wrote-output",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n\n```console\npython3 src/app/main.py hello\n```\n\n```console\napp wrote 3\n```\n",
+            ),
+        ];
+        for (name, readme) in cases {
+            let dir = src_workspace("app", FULL_SCRIPT, readme);
+            let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+            let key = run_key_for_events_file(&events).unwrap();
+            let summary = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key), true, false, Some(events)),
+            )
+            .unwrap();
+            assert_ne!(summary.assurance, CliAssurance::Full, "{name}: {summary:?}");
+        }
+    }
+
+    #[test]
+    fn r2_adding_output_later_is_allowed_and_added_lines_stay_frozen() {
+        // Same fence addition, Output: + fence addition, one more output line.
+        for (name, first_readme, second_readme, script, first_must_be_partial) in [
+            (
+                "same-fence",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n",
+                FULL_README,
+                FULL_SCRIPT,
+                true,
+            ),
+            (
+                "output-label-fence",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\nOutput:\n\n```text\napp:hello\n```\n",
+                FULL_SCRIPT,
+                true,
+            ),
+            (
+                "one-more-line",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\nline1\n```\n",
+                "# app\n\n```console\n$ python3 src/app/main.py hello\nline1\nline2\n```\n",
+                "import argparse\np=argparse.ArgumentParser(prog=\"app\")\np.add_argument(\"items\", nargs=\"*\")\np.parse_args()\nprint(\"line1\")\nprint(\"line2\")\n",
+                false,
+            ),
+        ] {
+            let dir = src_workspace("app", script, first_readme);
+            let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+            let key = run_key_for_events_file(&events).unwrap();
+            let first = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key.clone()), true, false, Some(events.clone())),
+            )
+            .unwrap();
+            if first_must_be_partial {
+                assert_ne!(
+                    first.assurance,
+                    CliAssurance::Full,
+                    "{name} first: {first:?}"
+                );
+            }
+            std::fs::write(dir.path().join("README.md"), second_readme).unwrap();
+            let second = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key), true, false, Some(events)),
+            )
+            .unwrap();
+            assert_eq!(
+                second.assurance,
+                CliAssurance::Full,
+                "{name} second: {second:?}"
+            );
+        }
+
+        // A wrong output line added in run 2 cannot be removed in run 3.
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        let wrong_added =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\nHello WRONG\n```\n";
+        std::fs::write(dir.path().join("README.md"), wrong_added).unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(second.assurance, CliAssurance::Full, "{second:?}");
+        std::fs::write(dir.path().join("README.md"), FULL_README).unwrap();
+        let third = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(third.assurance, CliAssurance::Failed, "{third:?}");
+        assert!(
+            third
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed")),
+            "{third:?}"
+        );
+
+        // Removing Output: must not lower Failed to Partial within the run.
+        let dir = src_workspace(
+            "app",
+            FULL_SCRIPT,
+            "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n",
+        );
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let _ = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\nOutput:\n\n```text\nHello WRONG\n```\n",
+        )
+        .unwrap();
+        let labeled = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(labeled.assurance, CliAssurance::Failed, "{labeled:?}");
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\nHello WRONG\n```\n",
+        )
+        .unwrap();
+        let unlabeled = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(unlabeled.assurance, CliAssurance::Failed, "{unlabeled:?}");
     }
 }

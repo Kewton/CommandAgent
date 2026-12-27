@@ -173,6 +173,8 @@ pub struct BoundCase {
     pub raw: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub matched_once: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) strict: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -235,6 +237,10 @@ pub struct Report {
     pub(crate) resolved_unverified_usage_only_lines: Vec<String>,
     #[serde(skip)]
     pub(crate) resolved_heading_lines: Vec<String>,
+    #[serde(skip)]
+    pub(crate) resolved_fence_unverified_lines: Vec<String>,
+    #[serde(skip)]
+    pub(crate) resolved_read_as_command_lines: Vec<String>,
 }
 
 pub fn run(root: &Path, config: Config) -> anyhow::Result<Report> {
@@ -324,6 +330,8 @@ fn run_legacy(root: &Path, config: Config) -> anyhow::Result<Report> {
         resolved_unverified_output_lines: Vec::new(),
         resolved_unverified_usage_only_lines: Vec::new(),
         resolved_heading_lines: Vec::new(),
+        resolved_fence_unverified_lines: Vec::new(),
+        resolved_read_as_command_lines: Vec::new(),
     };
     write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
     Ok(report)
@@ -367,6 +375,7 @@ fn bind_cases(root: &Path, config: &Config) -> anyhow::Result<CaseBinding> {
                 unreadable: None,
                 raw: None,
                 matched_once: false,
+                strict: false,
             },
         ],
         launch_form: LaunchForm::DirectPath,
@@ -435,6 +444,7 @@ fn extract_usage_case(
             unreadable: None,
             raw: None,
             matched_once: false,
+            strict: false,
         }));
     }
     Ok(None)
@@ -701,6 +711,23 @@ fn is_output_label(line: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExampleResult {
+    Matched,
+    Mismatched,
+    NotVerified,
+    UsageOnly,
+    P3Line,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineKind {
+    ReadInvocation,
+    UnreadableInvocation(String),
+    NamePathArgument,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedComment {
     line: usize,
@@ -718,11 +745,36 @@ struct ResolvedExample {
     expected: Vec<String>,
     comments: Vec<ResolvedComment>,
     unreadable: Option<String>,
-    has_output_example: bool,
-    strict_expected: bool,
-    labeled_output: bool,
-    unverified_line_only: bool,
-    not_verified: bool,
+    result: ExampleResult,
+    strict: bool,
+    p3: bool,
+    output_context: bool,
+    shell_next_fence: bool,
+    fence_location: Option<String>,
+    from_output_region: bool,
+}
+
+impl ResolvedExample {
+    fn new(source: &str, line: usize, raw: String) -> Self {
+        Self {
+            line,
+            source: source.to_string(),
+            raw,
+            invocation: None,
+            args: Vec::new(),
+            stdin: None,
+            expected: Vec::new(),
+            comments: Vec::new(),
+            unreadable: None,
+            result: ExampleResult::NotVerified,
+            strict: false,
+            p3: false,
+            output_context: false,
+            shell_next_fence: false,
+            fence_location: None,
+            from_output_region: false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -731,35 +783,239 @@ struct ResolvedReadme {
     headings: Vec<String>,
 }
 
-type ResolvedTextBlock<'a> = (Vec<(usize, &'a str)>, bool, bool);
+const DEFAULT_UNREADABLE_REASON: &str = "put the run command in its own fenced block with `$ `";
 
 fn resolved_location(source: &str, line: usize) -> String {
     format!("{source}:{line}")
 }
 
-fn is_unreadable_invocation_attempt(
+fn is_shell_fence_name(info: Option<&str>) -> bool {
+    let Some(info) = info else {
+        return false;
+    };
+    let first = info
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "bash" | "sh" | "shell" | "zsh" | "console")
+}
+
+fn fence_has_non_shell_info(info: Option<&str>) -> bool {
+    info.is_some_and(|value| !value.trim().is_empty()) && !is_shell_fence_name(info)
+}
+
+#[derive(Debug, Clone)]
+struct ScanToken {
+    text: String,
+    command_position: bool,
+}
+
+fn scan_line_tokens(line: &str) -> Vec<ScanToken> {
+    let clean = split_resolved_comment(line).0;
+    let mut clean = clean.trim();
+    if let Some(rest) = clean.strip_prefix("$ ") {
+        clean = rest.trim();
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut command_position = true;
+    let mut chars = clean.chars().peekable();
+    let flush = |current: &mut String, command_position: &mut bool, tokens: &mut Vec<ScanToken>| {
+        if !current.is_empty() {
+            tokens.push(ScanToken {
+                text: std::mem::take(current),
+                command_position: *command_position,
+            });
+            *command_position = false;
+        }
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' => {
+                // Split inside quotes with the same separators as outside.
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => flush(&mut current, &mut command_position, &mut tokens),
+            '$' => {
+                if chars.peek() == Some(&'(') {
+                    flush(&mut current, &mut command_position, &mut tokens);
+                    chars.next();
+                    command_position = true;
+                } else {
+                    current.push('$');
+                }
+            }
+            '(' | ')' | ';' | '&' | '|' | '<' | '>' | '`' => {
+                flush(&mut current, &mut command_position, &mut tokens);
+                command_position = true;
+            }
+            _ => current.push(ch),
+        }
+    }
+    flush(&mut current, &mut command_position, &mut tokens);
+    tokens
+}
+
+#[derive(Debug, Clone)]
+struct LineFacts {
+    tokens: Vec<ScanToken>,
+    touches_entry: bool,
+    touches_module: bool,
+    touches_plain_name: bool,
+    starts_plain_name: bool,
+    name_path_argument: bool,
+    path_name_command: bool,
+}
+
+fn raw_token_is_path_like(token: &str) -> bool {
+    let raw = token.replace('\\', "/");
+    raw.contains('/') || raw.to_ascii_lowercase().ends_with(".exe")
+}
+
+fn line_facts(line: &str, location: &ProgramLocation, console_scripts: &[String]) -> LineFacts {
+    let tokens = scan_line_tokens(line);
+    let entry = location.entrypoint.trim_start_matches("./");
+    let module = launch_form::module_of(&location.entrypoint);
+    let package = location.package.as_str();
+    let mut facts = LineFacts {
+        tokens: tokens.clone(),
+        touches_entry: false,
+        touches_module: false,
+        touches_plain_name: false,
+        starts_plain_name: false,
+        name_path_argument: false,
+        path_name_command: false,
+    };
+    for (index, token) in tokens.iter().enumerate() {
+        let normalized = normalized_invocation_token(&token.text);
+        let path_like = raw_token_is_path_like(&token.text);
+        let entry_match = token_matches_entry(&token.text, entry);
+        let module_match = normalized == module;
+        let plain_name = !path_like
+            && (normalized == package
+                || console_scripts.iter().any(|script| script == &normalized));
+        if entry_match {
+            facts.touches_entry = true;
+        }
+        if module_match {
+            facts.touches_module = true;
+        }
+        if plain_name {
+            facts.touches_plain_name = true;
+        }
+        if path_like {
+            let basename = token_basename(&token.text);
+            let name_match =
+                basename == package || console_scripts.iter().any(|script| script == &basename);
+            if name_match {
+                if token.command_position {
+                    facts.path_name_command = true;
+                } else {
+                    facts.name_path_argument = true;
+                }
+            }
+        }
+        if index == 0
+            && (plain_name
+                || (path_like && {
+                    let basename = token_basename(&token.text);
+                    basename == package || console_scripts.iter().any(|script| script == &basename)
+                }))
+        {
+            facts.starts_plain_name = true;
+        }
+    }
+    facts
+}
+
+fn normalize_unreadable_reason(reason: String) -> String {
+    if matches!(
+        reason.as_str(),
+        "unsupported CLI invocation form" | "other file"
+    ) {
+        DEFAULT_UNREADABLE_REASON.to_string()
+    } else {
+        reason
+    }
+}
+
+fn classify_line(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    source_label: &str,
+    line_no: usize,
+    raw_line: &str,
+    fence_info: Option<&str>,
+) -> LineKind {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || is_output_label(trimmed) {
+        return LineKind::Other;
+    }
+    let facts = line_facts(trimmed, location, console_scripts);
+    if facts.tokens.len() == 1 && fence_has_non_shell_info(fence_info) {
+        return LineKind::Other;
+    }
+    let touches_invocation = facts.touches_entry
+        || facts.touches_module
+        || facts.touches_plain_name
+        || facts.path_name_command;
+    if !touches_invocation {
+        if facts.name_path_argument {
+            return LineKind::NamePathArgument;
+        }
+        return LineKind::Other;
+    }
+    match parse_resolved_command(
+        root,
+        location,
+        console_scripts,
+        source_label,
+        line_no,
+        raw_line,
+    ) {
+        Ok(_) => LineKind::ReadInvocation,
+        Err(reason) => LineKind::UnreadableInvocation(normalize_unreadable_reason(reason)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnderOtherKind {
+    NotVerified,
+    P3,
+    Other,
+}
+
+fn classify_under_other_line(
     line: &str,
     location: &ProgramLocation,
     console_scripts: &[String],
-) -> bool {
+) -> UnderOtherKind {
     let trimmed = line.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('#')
-        || is_output_label(trimmed)
-        || trimmed.starts_with('{')
-        || trimmed.starts_with('"')
-        || is_resolved_command_candidate(trimmed, location, console_scripts)
-        || !mentions_resolved_invocation(trimmed, location, console_scripts)
+    if trimmed.is_empty() || trimmed.starts_with('#') || is_output_label(trimmed) {
+        return UnderOtherKind::Other;
+    }
+    let facts = line_facts(trimmed, location, console_scripts);
+    if (facts.tokens.len() >= 2 && (facts.touches_entry || facts.touches_module))
+        || facts.starts_plain_name
     {
-        return false;
+        return UnderOtherKind::NotVerified;
     }
-    let prompted = ["$ ", "% ", "> "]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix));
-    if prompted {
-        return true;
+    if facts.touches_entry
+        || facts.touches_module
+        || facts.touches_plain_name
+        || facts.name_path_argument
+        || facts.path_name_command
+    {
+        return UnderOtherKind::P3;
     }
-    trimmed.split_whitespace().count() >= 2
+    UnderOtherKind::Other
 }
 
 #[derive(Debug, Clone)]
@@ -1116,11 +1372,6 @@ fn token_matches_entry(token: &str, entry: &str) -> bool {
     token == entry || token.ends_with(&format!("/{entry}"))
 }
 
-fn token_is_path_like(token: &str) -> bool {
-    let raw = token.trim_matches(['\'', '"']).replace('\\', "/");
-    raw.contains('/') || raw.to_ascii_lowercase().ends_with(".exe")
-}
-
 fn token_basename(token: &str) -> String {
     let token = normalized_invocation_token(token);
     let basename = token.rsplit('/').next().unwrap_or(&token);
@@ -1128,153 +1379,6 @@ fn token_basename(token: &str) -> String {
         .strip_suffix(".exe")
         .unwrap_or(basename)
         .to_string()
-}
-
-/// Tokens plus whether each token sits at a shell command position (line start
-/// after the optional `$ ` prompt, or after a shell symbol). Quotes are folded
-/// into their token; `$(` opens a command position.
-fn invocation_tokens(line: &str) -> Vec<(String, bool)> {
-    let clean = split_resolved_comment(line).0;
-    let clean = clean.trim();
-    let clean = clean.strip_prefix("$ ").unwrap_or(clean).trim();
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut command_position = true;
-    let mut chars = clean.chars().peekable();
-    let flush =
-        |current: &mut String, command_position: &mut bool, tokens: &mut Vec<(String, bool)>| {
-            if !current.is_empty() {
-                tokens.push((std::mem::take(current), *command_position));
-                *command_position = false;
-            }
-        };
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' | '"' => {
-                let quote = ch;
-                for inner in chars.by_ref() {
-                    if inner == quote {
-                        break;
-                    }
-                    current.push(inner);
-                }
-            }
-            c if c.is_whitespace() => flush(&mut current, &mut command_position, &mut tokens),
-            '$' => {
-                if chars.peek() == Some(&'(') {
-                    flush(&mut current, &mut command_position, &mut tokens);
-                    chars.next();
-                    command_position = true;
-                } else {
-                    current.push('$');
-                }
-            }
-            '(' | ')' | ';' | '&' | '|' | '<' | '>' | '`' => {
-                flush(&mut current, &mut command_position, &mut tokens);
-                command_position = true;
-            }
-            _ => current.push(ch),
-        }
-    }
-    flush(&mut current, &mut command_position, &mut tokens);
-    tokens
-}
-
-fn mentions_resolved_invocation(
-    line: &str,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-) -> bool {
-    let entry = location.entrypoint.trim_start_matches("./");
-    let module = launch_form::module_of(&location.entrypoint);
-    let package = location.package.as_str();
-    invocation_tokens(line)
-        .into_iter()
-        .any(|(token, command_position)| {
-            let normalized = normalized_invocation_token(&token);
-            if normalized == module
-                || (!token_is_path_like(&token)
-                    && (normalized == package
-                        || console_scripts.iter().any(|script| script == &normalized)))
-                || token_matches_entry(&token, entry)
-            {
-                return true;
-            }
-            if token_is_path_like(&token) {
-                let basename = token_basename(&token);
-                if command_position
-                    && (basename == package
-                        || console_scripts.iter().any(|script| script == &basename))
-                {
-                    return true;
-                }
-            }
-            false
-        })
-}
-
-fn argument_path_touches_invocation(
-    line: &str,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-) -> bool {
-    let entry = location.entrypoint.trim_start_matches("./");
-    let package = location.package.as_str();
-    invocation_tokens(line)
-        .into_iter()
-        .any(|(token, command_position)| {
-            if command_position || !token_is_path_like(&token) {
-                return false;
-            }
-            token_matches_entry(&token, entry) || {
-                let basename = token_basename(&token);
-                basename == package || console_scripts.iter().any(|script| script == &basename)
-            }
-        })
-}
-
-fn line_starts_with_invocation_command(
-    line: &str,
-    _location: &ProgramLocation,
-    console_scripts: &[String],
-) -> bool {
-    invocation_tokens(line)
-        .into_iter()
-        .any(|(token, _command_position)| {
-            let normalized = normalized_invocation_token(&token);
-            normalized.starts_with("python")
-                || console_scripts.iter().any(|script| script == &normalized)
-                || normalized.contains("PYTHONPATH=")
-        })
-}
-
-fn looks_like_command_word(line: &str, console_scripts: &[String]) -> bool {
-    let trimmed = line.trim();
-    let trimmed = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return false;
-    }
-    let clean = split_resolved_comment(trimmed).0;
-    let mut words = clean.split_whitespace();
-    let first = words.next().unwrap_or_default();
-    if first.contains('=') && first.contains("PYTHONPATH") {
-        return true;
-    }
-    matches!(
-        first,
-        "python" | "python3" | "printf" | "echo" | "cat" | "pip"
-    ) || console_scripts.iter().any(|script| script == first)
-        || clean.contains('|')
-        || clean.contains('<')
-}
-
-fn is_resolved_command_candidate(
-    line: &str,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-) -> bool {
-    mentions_resolved_invocation(line, location, console_scripts)
-        && looks_like_command_word(line, console_scripts)
 }
 
 fn parse_resolved_command(
@@ -1436,31 +1540,19 @@ fn parse_resolved_command(
         launch_form: form,
         console_script,
     };
-    let example = ResolvedExample {
-        line: line_no,
-        source: source_label.to_string(),
-        raw: raw_line.trim().to_string(),
-        invocation: Some(invocation),
-        args,
-        stdin: stdin_text,
-        expected: Vec::new(),
-        comments: Vec::new(),
-        unreadable: None,
-        has_output_example: false,
-        strict_expected: trimmed.starts_with("$ "),
-        labeled_output: false,
-        unverified_line_only: false,
-        not_verified: false,
-    };
+    let mut example = ResolvedExample::new(source_label, line_no, raw_line.trim().to_string());
+    example.invocation = Some(invocation);
+    example.args = args;
+    example.stdin = stdin_text;
     Ok((example, inline_comment))
 }
 
-fn logical_resolved_lines(body: &[(usize, &str)]) -> Vec<(usize, String)> {
+fn logical_resolved_lines(body: &[(usize, String)]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut index = 0usize;
     while index < body.len() {
         let line_no = body[index].0;
-        let mut merged = body[index].1.to_string();
+        let mut merged = body[index].1.clone();
         while !merged.trim_start().starts_with('#') && merged.trim_end().ends_with('\\') {
             let trimmed = merged.trim_end();
             merged = trimmed[..trimmed.len() - 1].to_string();
@@ -1468,7 +1560,7 @@ fn logical_resolved_lines(body: &[(usize, &str)]) -> Vec<(usize, String)> {
             if index >= body.len() {
                 break;
             }
-            merged.push_str(body[index].1);
+            merged.push_str(&body[index].1);
         }
         out.push((line_no, merged));
         index += 1;
@@ -1476,25 +1568,16 @@ fn logical_resolved_lines(body: &[(usize, &str)]) -> Vec<(usize, String)> {
     out
 }
 
-fn is_argument_path_line(
-    line: &str,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-) -> bool {
-    argument_path_touches_invocation(line, location, console_scripts)
-        && !line_starts_with_invocation_command(line, location, console_scripts)
+struct ResolvedBlock {
+    body: Vec<(usize, String)>,
+    fenced: bool,
+    info: Option<String>,
+    opening_line: usize,
+    labeled_before: bool,
 }
 
-fn parse_resolved_text(
-    root: &Path,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-    text: &str,
-    source_label: &str,
-) -> ResolvedReadme {
-    let raw = text.lines().collect::<Vec<_>>();
-    let mut out = ResolvedReadme::default();
-    let mut blocks: Vec<ResolvedTextBlock<'_>> = Vec::new();
+fn extract_resolved_blocks(raw: &[&str]) -> Vec<ResolvedBlock> {
+    let mut blocks = Vec::new();
     let mut index = 0usize;
     let mut label_pending = false;
     while index < raw.len() {
@@ -1525,11 +1608,20 @@ fn parse_resolved_text(
                 .map(|(offset, line)| {
                     (
                         index + 2 + offset,
-                        line.strip_prefix(&opening_indent).unwrap_or(line),
+                        line.strip_prefix(&opening_indent)
+                            .unwrap_or(line)
+                            .to_string(),
                     )
                 })
                 .collect::<Vec<_>>();
-            blocks.push((body, true, label_pending));
+            let info = trimmed[run..].trim().to_string();
+            blocks.push(ResolvedBlock {
+                body,
+                fenced: true,
+                info: Some(info),
+                opening_line: index + 1,
+                labeled_before: label_pending,
+            });
             label_pending = false;
             index = if closed { end + 1 } else { raw.len() };
             continue;
@@ -1544,7 +1636,7 @@ fn parse_resolved_text(
             continue;
         }
         if trimmed.starts_with("$ ") {
-            let mut body = vec![(index + 1, raw[index])];
+            let mut body = vec![(index + 1, raw[index].to_string())];
             let mut next = index + 1;
             while next < raw.len() {
                 let candidate = raw[next].trim();
@@ -1556,10 +1648,16 @@ fn parse_resolved_text(
                 {
                     break;
                 }
-                body.push((next + 1, raw[next]));
+                body.push((next + 1, raw[next].to_string()));
                 next += 1;
             }
-            blocks.push((body, false, label_pending));
+            blocks.push(ResolvedBlock {
+                body,
+                fenced: false,
+                info: None,
+                opening_line: index + 1,
+                labeled_before: label_pending,
+            });
             label_pending = false;
             index = next;
             continue;
@@ -1567,356 +1665,617 @@ fn parse_resolved_text(
         label_pending = false;
         index += 1;
     }
-    let mut pending: Option<usize> = None;
-    let mut pending_labeled = false;
-    let mut pending_strict = false;
-    for (body, fenced, labeled_before) in blocks {
-        let logical = logical_resolved_lines(&body);
-        let block_has_dollar = logical
-            .iter()
-            .any(|(_, line)| line.trim().starts_with("$ "));
-        let contains_readable_command = logical
-            .iter()
-            .any(|(_, line)| is_resolved_command_candidate(line.trim(), location, console_scripts));
-        let contains_dollar_command = block_has_dollar;
-        let contains_other_command = logical.iter().any(|(_, line)| {
-            let trimmed = line.trim();
-            looks_like_command_word(trimmed, console_scripts)
-                && !mentions_resolved_invocation(trimmed, location, console_scripts)
-        });
-        let contains_unreadable_attempt = logical.iter().any(|(_, line)| {
-            !line.trim().starts_with("$ ")
-                && is_unreadable_invocation_attempt(line, location, console_scripts)
-        });
-        let contains_argument_path = logical
-            .iter()
-            .any(|(_, line)| is_argument_path_line(line, location, console_scripts));
-        if let Some(pending_index) = pending {
-            let pending_ready = out
-                .examples
-                .get(pending_index)
-                .is_some_and(|example| example.expected.is_empty() && example.comments.is_empty());
-            let can_attach_output = pending_ready
-                && !contains_readable_command
-                && !contains_dollar_command
-                && (labeled_before
-                    || (!contains_other_command
-                        && !contains_unreadable_attempt
-                        && !contains_argument_path));
-            if !can_attach_output
-                && pending_ready
-                && !labeled_before
-                && !contains_readable_command
-                && !contains_dollar_command
-                && (contains_unreadable_attempt || contains_argument_path)
-                && let Some(example) = out.examples.get_mut(pending_index)
-                && example.unreadable.is_none()
-            {
-                example.not_verified = true;
-            }
-            if can_attach_output {
-                let mut attached = false;
-                let mut saw_label = false;
-                let mut output_lines = Vec::new();
-                for (_, line) in &logical {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if is_output_label(trimmed) {
-                        saw_label = true;
-                        continue;
-                    }
-                    output_lines.push(line.trim_end().to_string());
-                    attached = true;
-                }
-                if attached {
-                    if let Some(example) = out.examples.get_mut(pending_index) {
-                        example.expected.extend(output_lines);
-                        example.has_output_example = true;
-                        let strict =
-                            pending_strict || pending_labeled || labeled_before || saw_label;
-                        example.strict_expected = strict;
-                        if labeled_before || saw_label || pending_labeled {
-                            example.labeled_output = true;
-                        }
-                    }
-                    pending = None;
-                    pending_labeled = false;
-                    pending_strict = false;
-                    continue;
-                }
-            }
+    blocks
+}
+
+fn next_line_is_read_command(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    source_label: &str,
+    lines: &[(usize, String)],
+    pos: usize,
+    fence_info: Option<&str>,
+) -> bool {
+    let Some((line_no, line)) = lines.get(pos + 1) else {
+        return false;
+    };
+    if *line_no != lines[pos].0 + 1 {
+        return false;
+    }
+    matches!(
+        classify_line(
+            root,
+            location,
+            console_scripts,
+            source_label,
+            *line_no,
+            line,
+            fence_info
+        ),
+        LineKind::ReadInvocation
+    )
+}
+
+fn add_example_comment(example: &mut ResolvedExample, line_no: usize, trimmed: &str) {
+    let body = trimmed
+        .strip_prefix("# ")
+        .unwrap_or_else(|| trimmed.strip_prefix('#').unwrap_or(trimmed))
+        .trim()
+        .to_string();
+    example.comments.push(ResolvedComment {
+        line: line_no,
+        body,
+    });
+    if example.unreadable.is_some() {
+        example.output_context = true;
+    }
+}
+
+fn attach_block_output(
+    example: &mut ResolvedExample,
+    lines: &[(usize, String)],
+    strict: bool,
+    fence_location: Option<String>,
+    shell_next_fence: bool,
+) -> bool {
+    let mut attached = false;
+    for (line_no, line) in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        let mut current: Option<usize> = None;
-        let mut last_was_blank = true;
-        let mut block_label_seen = false;
-        for (line_no, line) in &logical {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                last_was_blank = true;
-                continue;
-            }
-            if trimmed.starts_with('#') {
-                if let Some(current_index) = current {
-                    let next_non_empty = logical
-                        .iter()
-                        .skip_while(|(number, _)| *number <= *line_no)
-                        .find(|(_, next)| !next.trim().is_empty());
-                    let next_is_immediate_command =
-                        next_non_empty.is_some_and(|(next_no, next)| {
-                            *next_no == *line_no + 1
-                                && is_resolved_command_candidate(
-                                    next.trim(),
-                                    location,
-                                    console_scripts,
-                                )
-                        });
-                    if last_was_blank && fenced && next_is_immediate_command {
-                        out.headings.push(resolved_location(source_label, *line_no));
-                    } else {
-                        let body_text = trimmed
-                            .strip_prefix("# ")
-                            .unwrap_or_else(|| trimmed.strip_prefix('#').unwrap_or(trimmed))
-                            .trim()
-                            .to_string();
-                        if let Some(example) = out.examples.get_mut(current_index) {
-                            example.comments.push(ResolvedComment {
-                                line: *line_no,
-                                body: body_text,
-                            });
-                            if example.unreadable.is_some() && !example.unverified_line_only {
-                                example.has_output_example = true;
-                            }
-                        }
-                    }
-                }
-                last_was_blank = false;
-                continue;
-            }
-            if is_output_label(trimmed) {
-                if let Some(current_index) = current {
-                    block_label_seen = true;
-                    if let Some(example) = out.examples.get_mut(current_index) {
-                        example.labeled_output = true;
-                        example.strict_expected = true;
-                    }
-                }
-                last_was_blank = false;
-                continue;
-            }
-            let dollar_command = trimmed.starts_with("$ ");
-            if block_has_dollar && !dollar_command {
-                if let Some(current_index) = current
-                    && let Some(example) = out.examples.get_mut(current_index)
-                {
-                    example.expected.push(line.trim_end().to_string());
-                    example.has_output_example = true;
-                }
-                last_was_blank = false;
-                continue;
-            }
-            if is_argument_path_line(trimmed, location, console_scripts) {
-                let example = ResolvedExample {
-                    line: *line_no,
-                    source: source_label.to_string(),
-                    raw: line.trim().to_string(),
-                    invocation: None,
-                    args: Vec::new(),
-                    stdin: None,
-                    expected: Vec::new(),
-                    comments: Vec::new(),
-                    unreadable: Some(
-                        "unverified line: project path appears as an argument of another command"
-                            .to_string(),
-                    ),
-                    has_output_example: false,
-                    strict_expected: true,
-                    labeled_output: false,
-                    unverified_line_only: true,
-                    not_verified: false,
-                };
-                out.examples.push(example);
-                current = None;
-                last_was_blank = false;
-                continue;
-            }
-            if dollar_command || is_resolved_command_candidate(trimmed, location, console_scripts) {
-                if dollar_command
-                    && !mentions_resolved_invocation(trimmed, location, console_scripts)
-                {
-                    current = None;
-                    last_was_blank = false;
-                    continue;
-                }
-                if is_resolved_command_candidate(trimmed, location, console_scripts) {
-                    let parsed = parse_resolved_command(
+        if trimmed.starts_with('#') {
+            add_example_comment(example, *line_no, trimmed);
+            attached = true;
+            continue;
+        }
+        if is_output_label(trimmed) {
+            example.strict = true;
+            continue;
+        }
+        example.expected.push(line.trim_end().to_string());
+        attached = true;
+    }
+    if strict {
+        example.strict = true;
+    }
+    if shell_next_fence {
+        example.shell_next_fence = true;
+        if let Some(location) = fence_location {
+            example.fence_location = Some(location);
+        }
+    }
+    attached
+}
+
+fn push_unreadable_example(
+    out: &mut ResolvedReadme,
+    source_label: &str,
+    line_no: usize,
+    raw_line: &str,
+    reason: String,
+    line_without_prompt: &str,
+    output_context: bool,
+) -> usize {
+    let mut example = ResolvedExample::new(source_label, line_no, raw_line.trim().to_string());
+    example.unreadable = Some(reason);
+    example.output_context = output_context;
+    let (_, inline_comment) = split_resolved_comment(line_without_prompt);
+    if let Some(comment) = inline_comment {
+        example.comments.push(ResolvedComment {
+            line: line_no,
+            body: comment,
+        });
+        example.output_context = true;
+    }
+    let index = out.examples.len();
+    out.examples.push(example);
+    index
+}
+
+fn push_p3_example(
+    out: &mut ResolvedReadme,
+    source_label: &str,
+    line_no: usize,
+    line: &str,
+) -> usize {
+    let mut example = ResolvedExample::new(source_label, line_no, line.trim().to_string());
+    example.p3 = true;
+    example.unreadable =
+        Some("unverified line: project path appears as an argument of another command".to_string());
+    let index = out.examples.len();
+    out.examples.push(example);
+    index
+}
+
+fn push_under_other_not_verified_example(
+    out: &mut ResolvedReadme,
+    source_label: &str,
+    line_no: usize,
+    line: &str,
+) -> usize {
+    let mut example = ResolvedExample::new(source_label, line_no, line.trim().to_string());
+    example.unreadable = Some("unverified line: invocation under another command".to_string());
+    example.output_context = true;
+    let index = out.examples.len();
+    out.examples.push(example);
+    index
+}
+
+enum Owner {
+    None,
+    Read(usize),
+    Unreadable(usize),
+    Other,
+}
+
+fn pending_from_last(out: &ResolvedReadme, last_new: Option<usize>) -> Option<usize> {
+    last_new.and_then(|idx| {
+        let example = out.examples.get(idx)?;
+        (!example.p3
+            && (example.invocation.is_some() || example.unreadable.is_some())
+            && example.expected.is_empty()
+            && example.comments.is_empty()
+            && !example.output_context)
+            .then_some(idx)
+    })
+}
+
+fn process_dollar_block(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    source_label: &str,
+    block: &ResolvedBlock,
+    lines: &[(usize, String)],
+    out: &mut ResolvedReadme,
+) -> Option<usize> {
+    let mut owner = Owner::None;
+    let mut last_new = None;
+    let mut last_was_blank = true;
+    for (pos, (line_no, line)) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            last_was_blank = true;
+            continue;
+        }
+        if trimmed.starts_with("$ ") {
+            let kind = classify_line(
+                root,
+                location,
+                console_scripts,
+                source_label,
+                *line_no,
+                line,
+                block.info.as_deref(),
+            );
+            match kind {
+                LineKind::ReadInvocation => {
+                    if let Ok((mut example, inline_comment)) = parse_resolved_command(
                         root,
                         location,
                         console_scripts,
                         source_label,
                         *line_no,
                         line,
-                    );
-                    match parsed {
-                        Ok((mut example, inline_comment)) => {
-                            if let Some(comment) = inline_comment {
-                                example.comments.push(ResolvedComment {
-                                    line: *line_no,
-                                    body: comment,
-                                });
-                            }
-                            if block_label_seen {
-                                example.labeled_output = true;
-                                example.strict_expected = true;
-                            }
-                            out.examples.push(example);
-                            current = Some(out.examples.len() - 1);
-                        }
-                        Err(reason) => {
-                            let mut example = ResolvedExample {
+                    ) {
+                        if let Some(comment) = inline_comment {
+                            example.comments.push(ResolvedComment {
                                 line: *line_no,
-                                source: source_label.to_string(),
-                                raw: line.trim().to_string(),
-                                invocation: None,
-                                args: Vec::new(),
-                                stdin: None,
-                                expected: Vec::new(),
-                                comments: Vec::new(),
-                                unreadable: Some(reason),
-                                has_output_example: false,
-                                strict_expected: dollar_command,
-                                labeled_output: false,
-                                unverified_line_only: false,
-                                not_verified: false,
-                            };
-                            let (_, inline_comment) = split_resolved_comment(
-                                line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
-                            );
-                            if let Some(comment) = inline_comment {
-                                example.comments.push(ResolvedComment {
-                                    line: *line_no,
-                                    body: comment,
-                                });
-                                example.has_output_example = true;
-                            }
-                            if block_label_seen {
-                                example.labeled_output = true;
-                                example.strict_expected = true;
-                            }
-                            out.examples.push(example);
-                            current = Some(out.examples.len() - 1);
+                                body: comment,
+                            });
                         }
+                        let idx = out.examples.len();
+                        out.examples.push(example);
+                        owner = Owner::Read(idx);
+                        last_new = Some(idx);
+                    } else {
+                        owner = Owner::Other;
+                    }
+                }
+                LineKind::UnreadableInvocation(reason) => {
+                    let code = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
+                    let idx = push_unreadable_example(
+                        out,
+                        source_label,
+                        *line_no,
+                        line,
+                        reason,
+                        code,
+                        false,
+                    );
+                    owner = Owner::Unreadable(idx);
+                    last_new = Some(idx);
+                }
+                LineKind::NamePathArgument => {
+                    push_p3_example(out, source_label, *line_no, line);
+                    owner = Owner::Other;
+                }
+                LineKind::Other => {
+                    owner = Owner::Other;
+                }
+            }
+            last_was_blank = false;
+            continue;
+        }
+        match owner {
+            Owner::Read(idx) | Owner::Unreadable(idx) => {
+                if trimmed.starts_with('#') {
+                    if last_was_blank
+                        && block.fenced
+                        && next_line_is_read_command(
+                            root,
+                            location,
+                            console_scripts,
+                            source_label,
+                            lines,
+                            pos,
+                            block.info.as_deref(),
+                        )
+                    {
+                        out.headings.push(resolved_location(source_label, *line_no));
+                    } else if let Some(example) = out.examples.get_mut(idx) {
+                        add_example_comment(example, *line_no, trimmed);
                     }
                     last_was_blank = false;
                     continue;
                 }
-                if mentions_resolved_invocation(trimmed, location, console_scripts) {
-                    let mut example = ResolvedExample {
-                        line: *line_no,
-                        source: source_label.to_string(),
-                        raw: line.trim().to_string(),
-                        invocation: None,
-                        args: Vec::new(),
-                        stdin: None,
-                        expected: Vec::new(),
-                        comments: Vec::new(),
-                        unreadable: Some("unsupported invocation form".to_string()),
-                        has_output_example: false,
-                        strict_expected: dollar_command,
-                        labeled_output: false,
-                        unverified_line_only: false,
-                        not_verified: false,
-                    };
-                    let (_, inline_comment) = split_resolved_comment(
-                        line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
-                    );
-                    if let Some(comment) = inline_comment {
-                        example.comments.push(ResolvedComment {
-                            line: *line_no,
-                            body: comment,
-                        });
-                        example.has_output_example = true;
+                if is_output_label(trimmed) {
+                    if let Some(example) = out.examples.get_mut(idx) {
+                        example.strict = true;
                     }
-                    if block_label_seen {
-                        example.labeled_output = true;
-                        example.strict_expected = true;
+                    last_was_blank = false;
+                    continue;
+                }
+                if let Some(example) = out.examples.get_mut(idx) {
+                    example.expected.push(line.trim_end().to_string());
+                    if matches!(owner, Owner::Read(_)) {
+                        example.strict = true;
                     }
-                    out.examples.push(example);
-                    current = Some(out.examples.len() - 1);
                 }
                 last_was_blank = false;
-                continue;
             }
-            let inside_labeled_or_unreadable = block_label_seen
-                || current
-                    .and_then(|index| out.examples.get(index))
-                    .is_some_and(|example| example.labeled_output || example.unreadable.is_some());
-            if !inside_labeled_or_unreadable
-                && mentions_resolved_invocation(trimmed, location, console_scripts)
-                && is_unreadable_invocation_attempt(trimmed, location, console_scripts)
-            {
-                let after_read_command = current
-                    .and_then(|index| out.examples.get(index))
-                    .is_some_and(|example| {
-                        example.unreadable.is_none()
-                            && example.invocation.is_some()
-                            && !example.unverified_line_only
-                    });
-                let mut example = ResolvedExample {
-                    line: *line_no,
-                    source: source_label.to_string(),
-                    raw: line.trim().to_string(),
-                    invocation: None,
-                    args: Vec::new(),
-                    stdin: None,
-                    expected: Vec::new(),
-                    comments: Vec::new(),
-                    unreadable: Some("unreadable invocation form".to_string()),
-                    has_output_example: after_read_command,
-                    strict_expected: false,
-                    labeled_output: false,
-                    unverified_line_only: false,
-                    not_verified: false,
-                };
-                let (_, inline_comment) = split_resolved_comment(trimmed);
-                if let Some(comment) = inline_comment {
-                    example.comments.push(ResolvedComment {
-                        line: *line_no,
-                        body: comment,
-                    });
-                    example.has_output_example = true;
+            Owner::Other => {
+                if trimmed.starts_with('#') || is_output_label(trimmed) {
+                    last_was_blank = false;
+                    continue;
                 }
-                out.examples.push(example);
-                current = Some(out.examples.len() - 1);
+                let kind = classify_under_other_line(trimmed, location, console_scripts);
+                match kind {
+                    UnderOtherKind::NotVerified => {
+                        push_under_other_not_verified_example(out, source_label, *line_no, line);
+                    }
+                    UnderOtherKind::P3 => {
+                        push_p3_example(out, source_label, *line_no, line);
+                    }
+                    UnderOtherKind::Other => {}
+                }
                 last_was_blank = false;
-                continue;
             }
-            if let Some(current_index) = current
-                && let Some(example) = out.examples.get_mut(current_index)
-            {
-                example.expected.push(line.trim_end().to_string());
-                example.has_output_example = true;
-                if block_label_seen || example.labeled_output {
-                    example.strict_expected = true;
+            Owner::None => {
+                if trimmed.starts_with('#') || is_output_label(trimmed) {
+                    last_was_blank = false;
+                    continue;
+                }
+                let kind = classify_line(
+                    root,
+                    location,
+                    console_scripts,
+                    source_label,
+                    *line_no,
+                    line,
+                    block.info.as_deref(),
+                );
+                match kind {
+                    LineKind::ReadInvocation => {
+                        if let Ok((mut example, inline_comment)) = parse_resolved_command(
+                            root,
+                            location,
+                            console_scripts,
+                            source_label,
+                            *line_no,
+                            line,
+                        ) {
+                            if let Some(comment) = inline_comment {
+                                example.comments.push(ResolvedComment {
+                                    line: *line_no,
+                                    body: comment,
+                                });
+                            }
+                            let idx = out.examples.len();
+                            out.examples.push(example);
+                            owner = Owner::Read(idx);
+                            last_new = Some(idx);
+                        } else {
+                            owner = Owner::Other;
+                        }
+                    }
+                    LineKind::UnreadableInvocation(reason) => {
+                        let code = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
+                        let idx = push_unreadable_example(
+                            out,
+                            source_label,
+                            *line_no,
+                            line,
+                            reason,
+                            code,
+                            false,
+                        );
+                        owner = Owner::Unreadable(idx);
+                        last_new = Some(idx);
+                    }
+                    LineKind::NamePathArgument => {
+                        push_p3_example(out, source_label, *line_no, line);
+                        owner = Owner::Other;
+                    }
+                    LineKind::Other => {
+                        owner = Owner::Other;
+                    }
+                }
+                last_was_blank = false;
+            }
+        }
+    }
+    pending_from_last(out, last_new)
+}
+
+fn process_no_dollar_block(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    source_label: &str,
+    block: &ResolvedBlock,
+    lines: &[(usize, String)],
+    out: &mut ResolvedReadme,
+    from_next_shell_fence: bool,
+) -> Option<usize> {
+    let mut owner: Option<usize> = None;
+    let mut last_new = None;
+    let mut last_was_blank = true;
+    for (pos, (line_no, line)) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            last_was_blank = true;
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some(idx) = owner {
+                if last_was_blank
+                    && block.fenced
+                    && next_line_is_read_command(
+                        root,
+                        location,
+                        console_scripts,
+                        source_label,
+                        lines,
+                        pos,
+                        block.info.as_deref(),
+                    )
+                {
+                    out.headings.push(resolved_location(source_label, *line_no));
+                } else if let Some(example) = out.examples.get_mut(idx) {
+                    add_example_comment(example, *line_no, trimmed);
                 }
             }
             last_was_blank = false;
+            continue;
         }
-        if let Some(current_index) = current
-            && let Some(example) = out.examples.get(current_index)
-            && example.expected.is_empty()
-            && example.comments.is_empty()
-            && !example.has_output_example
-        {
-            pending = Some(current_index);
-            pending_labeled = block_label_seen || example.labeled_output;
-            pending_strict = example.strict_expected || pending_labeled;
-        } else {
+        if is_output_label(trimmed) {
+            if let Some(idx) = owner
+                && let Some(example) = out.examples.get_mut(idx)
+            {
+                example.strict = true;
+            }
+            last_was_blank = false;
+            continue;
+        }
+        let kind = classify_line(
+            root,
+            location,
+            console_scripts,
+            source_label,
+            *line_no,
+            line,
+            block.info.as_deref(),
+        );
+        match kind {
+            LineKind::ReadInvocation => {
+                let facts = line_facts(trimmed, location, console_scripts);
+                let from_output_region =
+                    (owner.is_some() || from_next_shell_fence) && facts.starts_plain_name;
+                match parse_resolved_command(
+                    root,
+                    location,
+                    console_scripts,
+                    source_label,
+                    *line_no,
+                    line,
+                ) {
+                    Ok((mut example, inline_comment)) => {
+                        example.from_output_region = from_output_region;
+                        if let Some(comment) = inline_comment {
+                            example.comments.push(ResolvedComment {
+                                line: *line_no,
+                                body: comment,
+                            });
+                        }
+                        let idx = out.examples.len();
+                        out.examples.push(example);
+                        owner = Some(idx);
+                        last_new = Some(idx);
+                    }
+                    Err(reason) => {
+                        let idx = push_unreadable_example(
+                            out,
+                            source_label,
+                            *line_no,
+                            line,
+                            normalize_unreadable_reason(reason),
+                            trimmed,
+                            owner.is_some(),
+                        );
+                        owner = Some(idx);
+                        last_new = Some(idx);
+                    }
+                }
+                last_was_blank = false;
+            }
+            LineKind::UnreadableInvocation(reason) => {
+                let output_context = owner.is_some();
+                let idx = push_unreadable_example(
+                    out,
+                    source_label,
+                    *line_no,
+                    line,
+                    reason,
+                    trimmed,
+                    output_context,
+                );
+                owner = Some(idx);
+                last_new = Some(idx);
+                last_was_blank = false;
+            }
+            LineKind::NamePathArgument => {
+                if let Some(idx) = owner {
+                    if let Some(example) = out.examples.get_mut(idx) {
+                        example.expected.push(line.trim_end().to_string());
+                        if example.unreadable.is_some() {
+                            example.output_context = true;
+                        }
+                    }
+                } else {
+                    push_p3_example(out, source_label, *line_no, line);
+                }
+                last_was_blank = false;
+            }
+            LineKind::Other => {
+                if let Some(idx) = owner {
+                    if let Some(example) = out.examples.get_mut(idx) {
+                        example.expected.push(line.trim_end().to_string());
+                        if example.unreadable.is_some() {
+                            example.output_context = true;
+                        }
+                    }
+                } else {
+                    // Other lines are dropped only in a standalone fence without
+                    // any invocation (or under another command / outside fences).
+                }
+                last_was_blank = false;
+            }
+        }
+    }
+    pending_from_last(out, last_new)
+}
+
+fn parse_resolved_text(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    text: &str,
+    source_label: &str,
+) -> ResolvedReadme {
+    let raw = text.lines().collect::<Vec<_>>();
+    let blocks = extract_resolved_blocks(&raw);
+    let mut out = ResolvedReadme::default();
+    let mut pending: Option<usize> = None;
+    for block in blocks {
+        let lines = logical_resolved_lines(&block.body);
+        if block.labeled_before {
+            let target = pending.or_else(|| {
+                out.examples.iter().rposition(|example| {
+                    example.invocation.is_some() || example.unreadable.is_some()
+                })
+            });
+            if let Some(idx) = target
+                && let Some(example) = out.examples.get_mut(idx)
+            {
+                attach_block_output(example, &lines, true, None, false);
+            }
             pending = None;
-            pending_labeled = false;
-            pending_strict = false;
+            continue;
         }
+        let has_dollar = if block.fenced {
+            lines
+                .iter()
+                .any(|(_, line)| line.trim_start().starts_with("$ "))
+        } else {
+            lines
+                .first()
+                .is_some_and(|(_, line)| line.trim_start().starts_with("$ "))
+        };
+        if has_dollar {
+            pending = process_dollar_block(
+                root,
+                location,
+                console_scripts,
+                source_label,
+                &block,
+                &lines,
+                &mut out,
+            );
+            continue;
+        }
+        if !block.fenced {
+            continue;
+        }
+        let shell = is_shell_fence_name(block.info.as_deref());
+        let mut from_next_shell_fence = false;
+        if let Some(pidx) = pending {
+            if shell {
+                let has_project_call = lines.iter().any(|(line_no, line)| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') || is_output_label(trimmed) {
+                        return false;
+                    }
+                    matches!(
+                        classify_line(
+                            root,
+                            location,
+                            console_scripts,
+                            source_label,
+                            *line_no,
+                            line,
+                            block.info.as_deref(),
+                        ),
+                        LineKind::ReadInvocation | LineKind::UnreadableInvocation(_)
+                    )
+                });
+                if !has_project_call {
+                    if let Some(example) = out.examples.get_mut(pidx) {
+                        attach_block_output(
+                            example,
+                            &lines,
+                            false,
+                            Some(resolved_location(source_label, block.opening_line)),
+                            true,
+                        );
+                    }
+                    pending = None;
+                    continue;
+                }
+                // The next shell fence is a command sequence (not output); the
+                // earlier command still has no output, so it is not verified.
+                if let Some(example) = out.examples.get_mut(pidx) {
+                    example.output_context = true;
+                }
+                from_next_shell_fence = true;
+            } else if let Some(example) = out.examples.get_mut(pidx) {
+                attach_block_output(example, &lines, false, None, false);
+                pending = None;
+                continue;
+            }
+        }
+        pending = process_no_dollar_block(
+            root,
+            location,
+            console_scripts,
+            source_label,
+            &block,
+            &lines,
+            &mut out,
+            from_next_shell_fence,
+        );
     }
     out
 }
@@ -1980,6 +2339,7 @@ fn bound_case_from_example(id: String, example: &ResolvedExample) -> BoundCase {
         unreadable: example.unreadable.clone(),
         raw: Some(example.raw.clone()),
         matched_once: false,
+        strict: example.strict,
     }
 }
 
@@ -1996,6 +2356,7 @@ fn invalid_bound_case() -> BoundCase {
         unreadable: None,
         raw: None,
         matched_once: false,
+        strict: false,
     }
 }
 
@@ -2004,6 +2365,7 @@ struct FrozenBindingResolution {
     binding: CaseBinding,
     binding_intact: bool,
     matched_once_by_example: Vec<bool>,
+    strict_by_example: Vec<bool>,
     case_index_by_example: Vec<Option<usize>>,
 }
 
@@ -2014,7 +2376,29 @@ fn source_file_name(source: &str) -> &str {
         .unwrap_or(source)
 }
 
-fn frozen_text_matches(frozen: &BoundCase, example: &ResolvedExample) -> bool {
+fn line_sequence_retained(frozen: &[String], current: &[String]) -> bool {
+    let mut index = 0usize;
+    for line in current {
+        if index < frozen.len() && frozen[index] == *line {
+            index += 1;
+        }
+    }
+    index == frozen.len()
+}
+
+fn example_comment_bodies(example: &ResolvedExample) -> Vec<String> {
+    example
+        .comments
+        .iter()
+        .map(|comment| comment.body.clone())
+        .collect()
+}
+
+fn frozen_case_retained(
+    frozen: &BoundCase,
+    example: &ResolvedExample,
+    binding: &CaseBinding,
+) -> bool {
     if source_file_name(&frozen.source) != source_file_name(&example.source) {
         return false;
     }
@@ -2023,28 +2407,13 @@ fn frozen_text_matches(frozen: &BoundCase, example: &ResolvedExample) -> bool {
     {
         return false;
     }
-    if frozen.expected_stdout != example.expected {
+    if !line_sequence_retained(&frozen.expected_stdout, &example.expected) {
         return false;
     }
-    let comments = example
-        .comments
-        .iter()
-        .map(|comment| comment.body.clone())
-        .collect::<Vec<_>>();
-    frozen.comments == comments
-}
-
-fn frozen_case_matches(
-    frozen: &BoundCase,
-    example: &ResolvedExample,
-    binding: &CaseBinding,
-) -> bool {
-    if !frozen_text_matches(frozen, example) {
+    if !line_sequence_retained(&frozen.comments, &example_comment_bodies(example)) {
         return false;
     }
     if frozen.unreadable.is_some() {
-        // Text-identical unreadable examples stay present; becoming readable
-        // adds invocation fields below (S2).
         return true;
     }
     if example.unreadable.is_some() {
@@ -2074,6 +2443,14 @@ fn frozen_case_matches(
     true
 }
 
+fn frozen_case_exact(frozen: &BoundCase, example: &ResolvedExample, binding: &CaseBinding) -> bool {
+    source_file_name(&frozen.source) == source_file_name(&example.source)
+        && frozen.raw.as_deref() == Some(example.raw.as_str())
+        && frozen.expected_stdout == example.expected
+        && frozen.comments == example_comment_bodies(example)
+        && frozen_case_retained(frozen, example, binding)
+}
+
 fn activate_frozen_case(frozen: &mut BoundCase, example: &ResolvedExample, location: &str) {
     frozen.source = location.to_string();
     if frozen.unreadable.is_some()
@@ -2086,6 +2463,10 @@ fn activate_frozen_case(frozen: &mut BoundCase, example: &ResolvedExample, locat
         frozen.console_script = invocation.console_script.clone();
         frozen.unreadable = None;
     }
+    frozen.expected_stdout = example.expected.clone();
+    frozen.comments = example_comment_bodies(example);
+    frozen.strict = frozen.strict || example.strict;
+    frozen.raw = Some(example.raw.clone());
 }
 
 fn unique_example_id(cases: &[BoundCase], counter: &mut usize) -> String {
@@ -2107,12 +2488,14 @@ fn freeze_resolved_binding(
 ) -> anyhow::Result<FrozenBindingResolution> {
     let example_count = readme.examples.len();
     let none_matches = vec![false; example_count];
+    let none_strict = vec![false; example_count];
     let none_cases = vec![None; example_count];
     let Some(current_key) = run_key.filter(|key| !key.is_empty()) else {
         return Ok(FrozenBindingResolution {
             binding: candidate.clone(),
             binding_intact: false,
             matched_once_by_example: none_matches,
+            strict_by_example: none_strict,
             case_index_by_example: none_cases,
         });
     };
@@ -2129,11 +2512,13 @@ fn freeze_resolved_binding(
             binding: candidate.clone(),
             binding_intact: false,
             matched_once_by_example: none_matches,
+            strict_by_example: none_strict,
             case_index_by_example: none_cases,
         });
     }
 
     let mut matched_once_by_example = vec![false; example_count];
+    let mut strict_by_example = vec![false; example_count];
     let mut used = vec![false; example_count];
     let mut pre_pos_for_example: Vec<Option<usize>> = vec![None; example_count];
     let mut cases: Vec<BoundCase> = Vec::new();
@@ -2151,13 +2536,30 @@ fn freeze_resolved_binding(
                 frozen_cases.push(case.clone());
             }
         }
-        let mut matched = vec![None; frozen_cases.len()];
+        let mut matched: Vec<Option<usize>> = vec![None; frozen_cases.len()];
+        // Pair exact matches first so duplicate commands keep their identity.
         for (frozen_index, frozen_case) in frozen_cases.iter().enumerate() {
             for (example_index, example) in readme.examples.iter().enumerate() {
                 if used[example_index] {
                     continue;
                 }
-                if frozen_case_matches(frozen_case, example, existing) {
+                if frozen_case_exact(frozen_case, example, existing) {
+                    used[example_index] = true;
+                    matched[frozen_index] = Some(example_index);
+                    break;
+                }
+            }
+        }
+        // Retention matches for the remaining cases and examples.
+        for (frozen_index, frozen_case) in frozen_cases.iter().enumerate() {
+            if matched[frozen_index].is_some() {
+                continue;
+            }
+            for (example_index, example) in readme.examples.iter().enumerate() {
+                if used[example_index] {
+                    continue;
+                }
+                if frozen_case_retained(frozen_case, example, existing) {
                     used[example_index] = true;
                     matched[frozen_index] = Some(example_index);
                     break;
@@ -2171,6 +2573,7 @@ fn freeze_resolved_binding(
                 if let Some(example_index) = *example_index {
                     matched_once_by_example[example_index] =
                         frozen_cases[frozen_index].matched_once;
+                    strict_by_example[example_index] = frozen_cases[frozen_index].strict;
                     case_index_by_example[example_index] = Some(existing_positions[frozen_index]);
                 }
             }
@@ -2178,6 +2581,7 @@ fn freeze_resolved_binding(
                 binding: existing.clone(),
                 binding_intact: false,
                 matched_once_by_example,
+                strict_by_example,
                 case_index_by_example,
             });
         }
@@ -2195,6 +2599,7 @@ fn freeze_resolved_binding(
                 example,
                 &resolved_location(&example.source, example.line),
             );
+            strict_by_example[example_index] = case.strict;
             let pre_pos = cases.len();
             cases.push(case);
             pre_pos_for_example[example_index] = Some(pre_pos);
@@ -2211,6 +2616,7 @@ fn freeze_resolved_binding(
         }
         let id = unique_example_id(&cases, &mut next_id);
         let case = bound_case_from_example(id, example);
+        strict_by_example[example_index] = case.strict;
         let pre_pos = cases.len();
         cases.push(case);
         pre_pos_for_example[example_index] = Some(pre_pos);
@@ -2224,6 +2630,7 @@ fn freeze_resolved_binding(
                 .enumerate()
                 .find_map(|(index, example)| {
                     (pre_pos_for_example[index].is_some()
+                        && !example.p3
                         && example.unreadable.is_none()
                         && example.invocation.is_some())
                     .then_some(index)
@@ -2298,8 +2705,183 @@ fn freeze_resolved_binding(
         binding,
         binding_intact: true,
         matched_once_by_example,
+        strict_by_example,
         case_index_by_example,
     })
+}
+
+#[derive(Debug, Clone)]
+struct ExampleDecision {
+    result: ExampleResult,
+    expected_claim: Vec<String>,
+    claim_matched: bool,
+    comment_unverified_lines: Vec<usize>,
+}
+
+fn decide_example_result(
+    example: &ResolvedExample,
+    observation: Option<&Observation>,
+    matched_once: bool,
+    frozen_strict: bool,
+) -> ExampleDecision {
+    let mut result = example.result;
+    let mut decision = ExampleDecision {
+        result,
+        expected_claim: Vec::new(),
+        claim_matched: false,
+        comment_unverified_lines: Vec::new(),
+    };
+    if example.p3 {
+        decision.result = ExampleResult::P3Line;
+        return decision;
+    }
+    if example.unreadable.is_some() || example.invocation.is_none() {
+        decision.result = if example.expected.is_empty()
+            && example.comments.is_empty()
+            && !example.output_context
+        {
+            result = ExampleResult::UsageOnly;
+            result
+        } else {
+            result = ExampleResult::NotVerified;
+            result
+        };
+        return decision;
+    }
+    let Some(observation) = observation else {
+        decision.result = if example.expected.is_empty()
+            && example.comments.is_empty()
+            && !example.output_context
+            && !example.from_output_region
+        {
+            result = ExampleResult::UsageOnly;
+            result
+        } else {
+            result = ExampleResult::NotVerified;
+            result
+        };
+        return decision;
+    };
+    let stdout_lines = observation
+        .stdout
+        .text
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect::<Vec<_>>();
+    let mut expected = example.expected.clone();
+    for comment in &example.comments {
+        if observation.exit_code == Some(0) && stdout_lines.iter().any(|line| line == &comment.body)
+        {
+            expected.push(comment.body.clone());
+        } else {
+            decision.comment_unverified_lines.push(comment.line);
+        }
+    }
+    let exit_ok = observation.exit_code == Some(0);
+    let matched = exit_ok
+        && expected
+            .iter()
+            .all(|claim| stdout_lines.iter().any(|line| line == claim));
+    decision.expected_claim = expected.clone();
+    decision.claim_matched = !expected.is_empty() && matched;
+    decision.result = if expected.is_empty() {
+        if !decision.comment_unverified_lines.is_empty() || !exit_ok || example.from_output_region {
+            result = ExampleResult::NotVerified;
+            result
+        } else {
+            result = ExampleResult::UsageOnly;
+            result
+        }
+    } else if matched && decision.comment_unverified_lines.is_empty() {
+        result = ExampleResult::Matched;
+        result
+    } else if matched {
+        result = ExampleResult::NotVerified;
+        result
+    } else if example.strict || frozen_strict || matched_once {
+        result = ExampleResult::Mismatched;
+        result
+    } else {
+        result = ExampleResult::NotVerified;
+        result
+    };
+    decision
+}
+
+#[derive(Debug, Default)]
+struct ResolvedSummary {
+    unverified_lines: Vec<String>,
+    unverified_output_lines: Vec<String>,
+    unverified_usage_only_lines: Vec<String>,
+    fence_unverified_lines: Vec<String>,
+    read_as_command_lines: Vec<String>,
+}
+
+impl ResolvedSummary {
+    fn sort_dedup(&mut self) {
+        self.unverified_lines.sort_unstable();
+        self.unverified_lines.dedup();
+        self.unverified_output_lines.sort_unstable();
+        self.unverified_output_lines.dedup();
+        self.unverified_usage_only_lines.sort_unstable();
+        self.unverified_usage_only_lines.dedup();
+        self.fence_unverified_lines.sort_unstable();
+        self.fence_unverified_lines.dedup();
+        self.read_as_command_lines.sort_unstable();
+        self.read_as_command_lines.dedup();
+    }
+}
+
+fn summarize_without_observations(
+    readme: &ResolvedReadme,
+    strict_by_example: &[bool],
+) -> ResolvedSummary {
+    let mut summary = ResolvedSummary::default();
+    for (index, example) in readme.examples.iter().enumerate() {
+        let location = resolved_location(&example.source, example.line);
+        if example.from_output_region {
+            summary.read_as_command_lines.push(location.clone());
+        }
+        let decision = decide_example_result(
+            example,
+            None,
+            false,
+            strict_by_example.get(index).copied().unwrap_or(false),
+        );
+        match decision.result {
+            ExampleResult::P3Line => summary.unverified_lines.push(location),
+            ExampleResult::UsageOnly => {
+                if example.unreadable.is_some() {
+                    summary.unverified_usage_only_lines.push(location);
+                }
+            }
+            ExampleResult::NotVerified => {
+                if example.shell_next_fence {
+                    summary.fence_unverified_lines.push(
+                        example
+                            .fence_location
+                            .clone()
+                            .unwrap_or_else(|| location.clone()),
+                    );
+                } else if example.unreadable.is_some()
+                    || example.output_context
+                    || !example.expected.is_empty()
+                    || example.from_output_region
+                    || example.invocation.is_none()
+                {
+                    summary.unverified_output_lines.push(location);
+                }
+                for comment_line in &decision.comment_unverified_lines {
+                    summary
+                        .unverified_output_lines
+                        .push(resolved_location(&example.source, *comment_line));
+                }
+            }
+            ExampleResult::Matched | ExampleResult::Mismatched => {}
+        }
+    }
+    summary.sort_dedup();
+    summary
 }
 
 fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
@@ -2323,43 +2905,14 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
         .examples
         .iter()
         .enumerate()
-        .filter(|(_, example)| example.unreadable.is_none() && example.invocation.is_some())
+        .filter(|(_, example)| {
+            !example.p3 && example.unreadable.is_none() && example.invocation.is_some()
+        })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let normal_index = readable_indices.first().copied();
-    let mut unverified_output_lines = Vec::new();
-    let mut unverified_usage_only_lines = Vec::new();
-    for example in &readme.examples {
-        if example.unreadable.is_none() || example.unverified_line_only {
-            continue;
-        }
-        if example.has_output_example || !example.comments.is_empty() {
-            unverified_output_lines.push(resolved_location(&example.source, example.line));
-            unverified_output_lines.extend(
-                example
-                    .comments
-                    .iter()
-                    .map(|comment| resolved_location(&example.source, comment.line)),
-            );
-        } else {
-            unverified_usage_only_lines.push(resolved_location(&example.source, example.line));
-        }
-    }
-    let mut unverified_lines = Vec::new();
-    for example in &readme.examples {
-        if example.unverified_line_only {
-            unverified_lines.push(resolved_location(&example.source, example.line));
-        } else if example.not_verified && example.unreadable.is_none() {
-            unverified_output_lines.push(resolved_location(&example.source, example.line));
-        }
-    }
-    unverified_lines.sort_unstable();
-    unverified_lines.dedup();
-    unverified_output_lines.sort_unstable();
-    unverified_output_lines.dedup();
-    unverified_usage_only_lines.sort_unstable();
-    unverified_usage_only_lines.dedup();
     if config.freeze_binding && config.run_key.as_deref().is_none_or(str::is_empty) {
+        let summary = summarize_without_observations(&readme, &[]);
         let binding = CaseBinding {
             entry,
             cases: Vec::new(),
@@ -2385,10 +2938,12 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             observations: Vec::new(),
             output_claims: Vec::new(),
             failure_kinds,
-            unverified_lines: unverified_lines.clone(),
-            resolved_unverified_output_lines: unverified_output_lines,
-            resolved_unverified_usage_only_lines: unverified_usage_only_lines,
+            unverified_lines: summary.unverified_lines,
+            resolved_unverified_output_lines: summary.unverified_output_lines,
+            resolved_unverified_usage_only_lines: summary.unverified_usage_only_lines,
             resolved_heading_lines: readme.headings.clone(),
+            resolved_fence_unverified_lines: summary.fence_unverified_lines,
+            resolved_read_as_command_lines: summary.read_as_command_lines,
         };
         write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
         return Ok(report);
@@ -2441,14 +2996,17 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             binding: candidate,
             binding_intact: true,
             matched_once_by_example: vec![false; readme.examples.len()],
+            strict_by_example: readme.examples.iter().map(|e| e.strict).collect(),
             case_index_by_example: vec![None; readme.examples.len()],
         }
     };
     let binding = resolution.binding;
     let binding_intact = resolution.binding_intact;
     let matched_once_by_example = resolution.matched_once_by_example;
+    let strict_by_example = resolution.strict_by_example;
     let case_index_by_example = resolution.case_index_by_example;
     let Some(normal_index) = normal_index else {
+        let summary = summarize_without_observations(&readme, &strict_by_example);
         let mut failure_kinds = vec![
             "cli_case_binding:cases_missing".to_string(),
             "required_check_not_run:C1".to_string(),
@@ -2470,10 +3028,12 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             observations: Vec::new(),
             output_claims: Vec::new(),
             failure_kinds,
-            unverified_lines: unverified_lines.clone(),
-            resolved_unverified_output_lines: unverified_output_lines,
-            resolved_unverified_usage_only_lines: unverified_usage_only_lines,
+            unverified_lines: summary.unverified_lines,
+            resolved_unverified_output_lines: summary.unverified_output_lines,
+            resolved_unverified_usage_only_lines: summary.unverified_usage_only_lines,
             resolved_heading_lines: readme.headings.clone(),
+            resolved_fence_unverified_lines: summary.fence_unverified_lines,
+            resolved_read_as_command_lines: summary.read_as_command_lines,
         };
         write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
         return Ok(report);
@@ -2529,83 +3089,109 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
         && observations[0].exit_code == Some(0)
         && observations[1].exit_code.is_some_and(|code| code != 0);
     let c4_ok = observations.len() == 3 && equivalent(&observations[0], &observations[2]);
+    let mut summary = ResolvedSummary::default();
     let mut output_claims = Vec::new();
     let mut matched_examples = vec![false; readme.examples.len()];
     for (index, example) in readme.examples.iter().enumerate() {
-        if example.unreadable.is_some() {
-            continue;
-        }
-        let Some(invocation) = example.invocation.as_ref() else {
-            continue;
-        };
-        let observation = if index == normal_index && !observations.is_empty() {
-            observations[0].clone()
-        } else {
-            observe_invocation(
-                root,
-                invocation,
-                &example.args,
-                example.stdin.as_deref(),
-                config.timeout,
-                &format!("output-claim-{}", index + 1),
-            )?
-        };
-        let stdout_lines = observation
-            .stdout
-            .text
-            .lines()
-            .map(|line| line.trim_end().to_string())
-            .collect::<Vec<_>>();
-        let mut expected = example.expected.clone();
-        for comment in &example.comments {
-            if observation.exit_code == Some(0)
-                && stdout_lines.iter().any(|line| line == &comment.body)
-            {
-                expected.push(comment.body.clone());
-            } else {
-                unverified_output_lines.push(resolved_location(&example.source, comment.line));
-            }
-        }
-        if expected.is_empty() {
-            continue;
-        }
-        let exit_ok = observation.exit_code == Some(0);
-        let matched = exit_ok
-            && expected
-                .iter()
-                .all(|claim| stdout_lines.iter().any(|line| line == claim));
         let location = resolved_location(&example.source, example.line);
-        if !matched && !example.strict_expected {
-            if matched_once_by_example[index] {
-                // An example that matched earlier in this run no longer
-                // matches: keep it as a failed claim, not unverified.
-                output_claims.push(OutputClaimBinding {
-                    claim: expected.join("\n"),
-                    matched: false,
-                    nearest_miss: Some(observation.stdout.text.clone()),
-                    source: Some(location),
-                    observation: Some(observation),
-                });
+        if example.from_output_region {
+            summary.read_as_command_lines.push(location.clone());
+        }
+        let matched_once = matched_once_by_example.get(index).copied().unwrap_or(false);
+        let frozen_strict = strict_by_example.get(index).copied().unwrap_or(false);
+        let needs_observe = !example.p3
+            && example.unreadable.is_none()
+            && example.invocation.is_some()
+            && (!example.expected.is_empty()
+                || !example.comments.is_empty()
+                || example.from_output_region);
+        let observation = if needs_observe {
+            if index == normal_index && !observations.is_empty() {
+                Some(observations[0].clone())
             } else {
-                unverified_output_lines.push(location);
+                let invocation = example
+                    .invocation
+                    .as_ref()
+                    .expect("readable example invocation");
+                Some(observe_invocation(
+                    root,
+                    invocation,
+                    &example.args,
+                    example.stdin.as_deref(),
+                    config.timeout,
+                    &format!("output-claim-{}", index + 1),
+                )?)
             }
-            continue;
+        } else {
+            None
+        };
+        let decision =
+            decide_example_result(example, observation.as_ref(), matched_once, frozen_strict);
+        match decision.result {
+            ExampleResult::P3Line => {
+                summary.unverified_lines.push(location);
+            }
+            ExampleResult::UsageOnly => {
+                if example.unreadable.is_some() {
+                    summary.unverified_usage_only_lines.push(location);
+                }
+            }
+            ExampleResult::Matched | ExampleResult::Mismatched => {
+                let matched = decision.result == ExampleResult::Matched;
+                if matched {
+                    matched_examples[index] = true;
+                }
+                let nearest_miss = (!matched)
+                    .then(|| observation.as_ref().map(|obs| obs.stdout.text.clone()))
+                    .flatten();
+                output_claims.push(OutputClaimBinding {
+                    claim: decision.expected_claim.join("\n"),
+                    matched,
+                    nearest_miss,
+                    source: Some(location),
+                    observation,
+                });
+            }
+            ExampleResult::NotVerified => {
+                if !decision.expected_claim.is_empty() && decision.claim_matched {
+                    matched_examples[index] = true;
+                    output_claims.push(OutputClaimBinding {
+                        claim: decision.expected_claim.join("\n"),
+                        matched: true,
+                        nearest_miss: None,
+                        source: Some(location.clone()),
+                        observation,
+                    });
+                }
+                if example.shell_next_fence && !decision.claim_matched {
+                    summary.fence_unverified_lines.push(
+                        example
+                            .fence_location
+                            .clone()
+                            .unwrap_or_else(|| location.clone()),
+                    );
+                } else if !example.p3 {
+                    let add_example_line = example.unreadable.is_some()
+                        || example.output_context
+                        || (!decision.claim_matched
+                            && !example.expected.is_empty()
+                            && !example.shell_next_fence)
+                        || (decision.expected_claim.is_empty()
+                            && decision.comment_unverified_lines.is_empty()
+                            && example.invocation.is_some());
+                    if add_example_line {
+                        summary.unverified_output_lines.push(location);
+                    }
+                }
+                for comment_line in &decision.comment_unverified_lines {
+                    summary
+                        .unverified_output_lines
+                        .push(resolved_location(&example.source, *comment_line));
+                }
+            }
         }
-        if matched {
-            matched_examples[index] = true;
-        }
-        output_claims.push(OutputClaimBinding {
-            claim: expected.join("\n"),
-            matched,
-            nearest_miss: (!matched).then(|| observation.stdout.text.clone()),
-            source: Some(resolved_location(&example.source, example.line)),
-            observation: Some(observation),
-        });
     }
-    unverified_output_lines.sort_unstable();
-    unverified_output_lines.dedup();
-    unverified_usage_only_lines.sort_unstable();
-    unverified_usage_only_lines.dedup();
+    summary.sort_dedup();
     let mut binding = binding;
     if config.freeze_binding
         && binding_intact
@@ -2619,6 +3205,14 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             {
                 binding.cases[case_index].matched_once = true;
                 changed = true;
+            }
+            if let Some(case_index) = case_index_by_example[index] {
+                let strict = readme.examples[index].strict
+                    || strict_by_example.get(index).copied().unwrap_or(false);
+                if strict && !binding.cases[case_index].strict {
+                    binding.cases[case_index].strict = true;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -2647,7 +3241,10 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
         }
     }
     let claims_failed = output_claims.iter().any(|claim| !claim.matched);
-    let ok = failure_kinds.is_empty() && !claims_failed && unverified_output_lines.is_empty();
+    let ok = failure_kinds.is_empty()
+        && !claims_failed
+        && summary.unverified_output_lines.is_empty()
+        && summary.fence_unverified_lines.is_empty();
     let status = if ok { "pass" } else { "failed" };
     let report = Report {
         capability_id: "cli_probe".to_string(),
@@ -2660,10 +3257,12 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
         observations,
         output_claims,
         failure_kinds,
-        unverified_lines: unverified_lines.clone(),
-        resolved_unverified_output_lines: unverified_output_lines,
-        resolved_unverified_usage_only_lines: unverified_usage_only_lines,
+        unverified_lines: summary.unverified_lines,
+        resolved_unverified_output_lines: summary.unverified_output_lines,
+        resolved_unverified_usage_only_lines: summary.unverified_usage_only_lines,
         resolved_heading_lines: readme.headings.clone(),
+        resolved_fence_unverified_lines: summary.fence_unverified_lines,
+        resolved_read_as_command_lines: summary.read_as_command_lines,
     };
     write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
     Ok(report)
@@ -3511,7 +4110,10 @@ else:
             COUNT_SCRIPT,
         );
         let report = run_report(dir.path());
-        assert!(report.ok, "{report:?}");
+        // src-layout only (P-1): the next shell-named fence after a usage-only
+        // example calls nothing of this project and does not match, so it is
+        // Partial instead of silently dropped. Legacy cli/main.py is unchanged.
+        assert!(!report.ok, "{report:?}");
         assert_eq!(report.output_claims.len(), 1);
         assert!(report.output_claims[0].matched);
     }
@@ -3541,9 +4143,15 @@ else:
             COUNT_SCRIPT,
         );
         let report = run_report(dir.path());
-        assert_eq!(report.output_claims.len(), 1, "{report:?}");
-        assert!(!report.output_claims[0].matched, "{report:?}");
-        assert!(report.resolved_unverified_output_lines.is_empty());
+        // src-layout only (PM b2): a separate unlabeled next fence that does not
+        // match is Partial even when the command fence has `$ `; a labeled next
+        // fence or same-fence `$ ` wrong output stays Failed.
+        assert!(report.output_claims.is_empty(), "{report:?}");
+        assert_eq!(
+            report.resolved_unverified_output_lines,
+            vec!["README.md:4".to_string()],
+            "{report:?}"
+        );
 
         let dir = workspace(
             "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\nOutput:\n\n```text\nwrong\n```\n",
@@ -3854,5 +4462,448 @@ print(f"Hello from app {data}")
                 .contains(&"README.md:9".to_string()),
             "{report:?}"
         );
+    }
+
+    fn reader_would_be_full(report: &Report) -> bool {
+        report.ok
+            && report.failure_kinds.is_empty()
+            && report.binding_intact
+            && report.c1_ok
+            && report.c4_ok
+            && !report.output_claims.is_empty()
+            && report.output_claims.iter().all(|claim| claim.matched)
+            && report.resolved_unverified_output_lines.is_empty()
+            && report.resolved_fence_unverified_lines.is_empty()
+    }
+
+    fn reader_failed(report: &Report) -> bool {
+        !report.binding_intact
+            || !report.c1_ok
+            || !report.c4_ok
+            || report
+                .failure_kinds
+                .iter()
+                .any(|kind| kind != "cli_output_claims:observed_stdout_mismatch")
+            || report.output_claims.iter().any(|claim| !claim.matched)
+    }
+
+    fn fresh_report(readme: &str, script: &str) -> Report {
+        let dir = workspace(readme, script);
+        run_report(dir.path())
+    }
+
+    #[test]
+    fn r1_wrong_output_shapes_are_never_full() {
+        let base =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n";
+        for spelling in [
+            "py src/app/main.py hello",
+            "uv run src/app/main.py hello",
+            "pypy3 src/app/main.py hello",
+            "time src/app/main.py hello",
+            "sudo ./src/app/main.py hello",
+        ] {
+            let readme = format!("{base}\n```console\n{spelling}\nHello WRONG\n```\n");
+            let report = fresh_report(&readme, HELLO_SCRIPT);
+            assert!(
+                !reader_would_be_full(&report) && !report.ok,
+                "{spelling}: {report:?}"
+            );
+        }
+
+        let readme = format!("{base}\n```console\nbash -c 'app hello'\nHello WRONG\n```\n");
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+
+        let readme =
+            "# app\n\n```console\npython3 src/app/main.py hello\nsaved to out/app now WRONG\n```\n";
+        let report = fresh_report(readme, HELLO_SCRIPT);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_unverified_output_lines
+                .contains(&"README.md:4".to_string()),
+            "{report:?}"
+        );
+
+        for next_output in [
+            "a | b",
+            "python3 somewhere else",
+            "printf x",
+            "echo x",
+            "cat x",
+            "pip x",
+        ] {
+            let readme = format!(
+                "{base}\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\n{next_output}\n```\n"
+            );
+            let report = fresh_report(&readme, HELLO_SCRIPT);
+            assert!(
+                !reader_would_be_full(&report) && !report.ok,
+                "{next_output}: {report:?}"
+            );
+        }
+
+        let readme = format!(
+            "{base}\n```console\n$ pip install .\npython3 src/app/main.py zzz\nHello WRONG\n```\n"
+        );
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+
+        // R1 f: next fence and Output: placements must not be Full.
+        for case in ["```text\napp wrote 3\n```", "```console\napp wrote 3\n```"] {
+            let readme = format!(
+                "{base}\n```console\n$ python3 src/app/main.py hello\n```\n\n{case}\n\n{base}"
+            );
+            let report = fresh_report(&readme, HELLO_SCRIPT);
+            assert!(!reader_would_be_full(&report), "{case}: {report:?}");
+        }
+        let readme = format!(
+            "{base}\n```console\n$ python3 src/app/main.py hello\n```\n\nOutput:\n\n```text\napp wrote 3\n```\n\n{base}"
+        );
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(!reader_would_be_full(&report), "{report:?}");
+    }
+
+    #[test]
+    fn b1_unreadable_shapes_with_wrong_output_in_five_placements_are_never_full() {
+        let base =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n";
+        let shapes = [
+            "uv run app x",
+            "python3.12 src/app/main.py x",
+            "./src/app/main.py x",
+            "py src/app/main.py x",
+            "env PYTHONPATH=src python3 -m app.main x",
+            "FOO=1 python3 src/app/main.py x",
+            "cd . && python3 src/app/main.py x",
+            "time app x",
+            "% python3 src/app/main.py x",
+            "> python3 src/app/main.py x",
+        ];
+        for shape in shapes {
+            let cases = [
+                format!("```console\n{shape}\nHello WRONG\n```\n"),
+                format!("```console\n{shape}\n```\n\n```text\nHello WRONG\n```\n"),
+                format!("```console\n{shape}\n```\n\nOutput:\n\n```text\nHello WRONG\n```\n"),
+                format!("```console\n$ {shape}\nHello WRONG\n```\n"),
+                format!("```console\n{shape}\nHello WRONG\n"),
+            ];
+            for (placement, case) in cases.iter().enumerate() {
+                let readme = format!("{base}\n{case}");
+                let report = fresh_report(&readme, HELLO_SCRIPT);
+                assert!(
+                    !reader_would_be_full(&report) && !report.ok,
+                    "{shape} placement {placement}: {report:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b2_and_p2_reader_rules() {
+        for content in [
+            "pytest",
+            "src/app/main.py\nREADME.md",
+            "{\"name\": \"app\"}",
+        ] {
+            let readme = format!(
+                "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```text\n{content}\n```\n"
+            );
+            let report = fresh_report(&readme, COUNT_SCRIPT);
+            assert!(!report.ok, "{content}: {report:?}");
+            assert!(!reader_failed(&report), "{content}: {report:?}");
+        }
+        let readme =
+            "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```text\ncount=2\n```\n";
+        let report = fresh_report(readme, COUNT_SCRIPT);
+        assert!(reader_would_be_full(&report), "{report:?}");
+
+        let readme = "# app\n\n```console\npython3 src/app/main.py hello\napp wrote 3\n```\n";
+        let report = fresh_report(readme, HELLO_SCRIPT);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_read_as_command_lines
+                .contains(&"README.md:5".to_string()),
+            "{report:?}"
+        );
+    }
+
+    const COMBO_SCRIPT: &str = r#"import argparse
+import sys
+
+def main():
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("items", nargs="*")
+    args = parser.parse_args()
+    data = " ".join(args.items).strip() or sys.stdin.read().strip()
+    print(f"Hello from app {data}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+
+    fn combo_readme(
+        spelling: &str,
+        prompt: bool,
+        info: &str,
+        placement: usize,
+        position: usize,
+        output: &str,
+    ) -> String {
+        let command = if prompt {
+            format!("$ {spelling}")
+        } else {
+            spelling.to_string()
+        };
+        let fence = format!("```{info}");
+        let case = match placement {
+            0 => format!("{fence}\n{command}\n{output}\n```\n"),
+            1 => format!("{fence}\n{command}\n```\n\n```text\n{output}\n```\n"),
+            2 => format!("{fence}\n{command}\n```\n\nOutput:\n\n```text\n{output}\n```\n"),
+            _ => format!("{fence}\n{command}\n{output}\n"),
+        };
+        let base =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n";
+        match position {
+            0 => format!("# app\n\n{case}"),
+            1 => format!("{base}\n{case}"),
+            _ => format!("{case}\n\n{base}"),
+        }
+    }
+
+    #[test]
+    fn rev4_combinatorial_reader_no_wrong_full_no_readable_correct_failed() {
+        let spellings = [
+            "python3 src/app/main.py hello",
+            "py src/app/main.py hello",
+            "bash -c 'app hello'",
+            ".venv/bin/app hello",
+            "app hello",
+        ];
+        let infos = ["console", "bash", "text", "json", ""];
+        let total = spellings.len() * 2 * infos.len() * 4 * 3;
+        let mut state: u64 = 0x1616_0004;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut selected = Vec::new();
+        while selected.len() < 30 {
+            let value = next() % total;
+            if !selected.contains(&value) {
+                selected.push(value);
+            }
+        }
+        for value in selected {
+            let mut rem = value;
+            let position = rem % 3;
+            rem /= 3;
+            let placement = rem % 4;
+            rem /= 4;
+            let info = infos[rem % infos.len()];
+            rem /= infos.len();
+            let prompt = rem % 2 == 1;
+            rem /= 2;
+            let spelling = spellings[rem % spellings.len()];
+            let command = if prompt {
+                format!("$ {spelling}")
+            } else {
+                spelling.to_string()
+            };
+            let effective_position = if placement == 3 && position == 2 {
+                1
+            } else {
+                position
+            };
+            let wrong = combo_readme(
+                spelling,
+                prompt,
+                info,
+                placement,
+                effective_position,
+                "Hello WRONG",
+            );
+            let report = fresh_report(&wrong, COMBO_SCRIPT);
+            assert!(
+                !reader_would_be_full(&report),
+                "wrong value={value} spelling={spelling} prompt={prompt} info={info} placement={placement} position={position}: {report:?}"
+            );
+            let correct = combo_readme(
+                spelling,
+                prompt,
+                info,
+                placement,
+                effective_position,
+                "Hello from app hello",
+            );
+            let report = fresh_report(&correct, COMBO_SCRIPT);
+            let readable = report.binding.cases.iter().any(|case| {
+                case.raw.as_deref() == Some(command.as_str())
+                    && case.launch_form.is_some()
+                    && case.unreadable.is_none()
+            });
+            if readable {
+                assert!(
+                    !reader_failed(&report),
+                    "correct value={value} spelling={spelling} prompt={prompt} info={info} placement={placement} position={position}: {report:?}"
+                );
+            }
+        }
+
+        // S1: blank lines inside a `$ ` fence are still output.
+        let row_script = "import argparse\np=argparse.ArgumentParser(prog=\"app\")\np.add_argument(\"items\", nargs=\"*\")\np.parse_args()\nprint(\"Title\\n\\nrow a\")\n";
+        let readme =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nTitle\n\nrow WRONG\n```\n";
+        let report = fresh_report(readme, row_script);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\nTitle\n\nrow a\n```\n";
+        let report = fresh_report(readme, row_script);
+        assert!(reader_would_be_full(&report), "{report:?}");
+
+        // S2: two command lines in a bash fence stay two examples.
+        let bash_script = "import argparse\np=argparse.ArgumentParser(prog=\"app\")\np.add_argument(\"items\", nargs=\"*\")\np.parse_args()\nprint(\"x\")\n";
+        let readme =
+            "# app\n\n```bash\npython3 src/app/main.py a\nx\npython3 src/app/main.py b\nx\n```\n";
+        let report = fresh_report(readme, bash_script);
+        assert_eq!(report.output_claims.len(), 2, "{report:?}");
+        assert!(report.output_claims.iter().all(|claim| claim.matched));
+        assert!(reader_would_be_full(&report), "{report:?}");
+        let readme =
+            "# app\n\n```bash\npython3 src/app/main.py a\nx\npython3 src/app/main.py b\ny\n```\n";
+        let report = fresh_report(readme, bash_script);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+
+        // S3: under another command, 2+ words entry/module or start name is
+        // not verified; a mere name mention is an unverified line (P3).
+        let base =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n";
+        let readme = format!(
+            "{base}\n```console\n$ pip install .\nBuilding wheels for collected packages: app\n```\n"
+        );
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(report.ok, "{report:?}");
+        assert!(
+            report
+                .unverified_lines
+                .contains(&"README.md:10".to_string()),
+            "{report:?}"
+        );
+        let readme = format!(
+            "{base}\n```console\n$ pip install .\npython3 src/app/main.py zzz\nHello WRONG\n```\n"
+        );
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        let readme = format!("{base}\n```console\n$ ls src/app\nsrc/app/main.py\n```\n");
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(report.ok, "{report:?}");
+        assert!(
+            report
+                .unverified_lines
+                .contains(&"README.md:10".to_string()),
+            "{report:?}"
+        );
+
+        // S4: one-word lines in non-shell fences are not invocations; in shell
+        // fences a one-word entry/name with wrong output is not Full.
+        let readme = format!("{base}\n```text\nsrc/app/main.py\nREADME.md\n```\n");
+        let report = fresh_report(&readme, HELLO_SCRIPT);
+        assert!(reader_would_be_full(&report), "{report:?}");
+        for one_word in ["./src/app/main.py", ".venv/bin/app"] {
+            let readme = format!("{base}\n```console\n{one_word}\nHello WRONG\n```\n");
+            let report = fresh_report(&readme, HELLO_SCRIPT);
+            assert!(
+                !reader_would_be_full(&report) && !report.ok,
+                "{one_word}: {report:?}"
+            );
+        }
+
+        // S5: shell next fence with no project call matches or is Partial;
+        // fence after Output: is always output even with a bash info string.
+        let count = "import argparse\np=argparse.ArgumentParser()\np.add_argument('items', nargs='*')\np.parse_args()\nprint('count=2')\n";
+        let readme =
+            "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```bash\ncount=2\n```\n";
+        let report = fresh_report(readme, count);
+        assert!(reader_would_be_full(&report), "{report:?}");
+        let readme =
+            "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```bash\ncount=9\n```\n";
+        let report = fresh_report(readme, count);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        assert!(
+            !report.resolved_fence_unverified_lines.is_empty(),
+            "{report:?}"
+        );
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\nOutput:\n\n```bash\ncount=2\n```\n";
+        let report = fresh_report(readme, count);
+        assert!(reader_would_be_full(&report), "{report:?}");
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\nOutput:\n\n```bash\ncount=9\n```\n";
+        let report = fresh_report(readme, count);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+
+        // Freeze: removing Output: must not lower Failed to Partial; removing
+        // an added line or a wrong line added in run 2 ends Failed.
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n",
+            HELLO_SCRIPT,
+        );
+        let key = "run_start:1:0";
+        let _ = run(dir.path(), config(Some(key), true, "")).unwrap();
+        let labeled = "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\nOutput:\n\n```text\nHello WRONG\n```\n";
+        std::fs::write(dir.path().join("README.md"), labeled).unwrap();
+        let second = run(dir.path(), config(Some(key), true, "")).unwrap();
+        assert_eq!(second.output_claims.len(), 1, "{second:?}");
+        assert!(!second.output_claims[0].matched, "{second:?}");
+        let unlabeled = "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\nHello WRONG\n```\n";
+        std::fs::write(dir.path().join("README.md"), unlabeled).unwrap();
+        let third = run(dir.path(), config(Some(key), true, "")).unwrap();
+        assert_eq!(third.output_claims.len(), 1, "{third:?}");
+        assert!(!third.output_claims[0].matched, "{third:?}");
+
+        let two_lines = "import argparse\np=argparse.ArgumentParser(prog=\"app\")\np.add_argument(\"items\", nargs=\"*\")\np.parse_args()\nprint(\"one\")\nprint(\"two\")\n";
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello\none\n```\n",
+            two_lines,
+        );
+        let _ = run(dir.path(), config(Some(key), true, "")).unwrap();
+        let added = "# app\n\n```console\n$ python3 src/app/main.py hello\none\ntwo\n```\n";
+        std::fs::write(dir.path().join("README.md"), added).unwrap();
+        assert!(reader_would_be_full(
+            &run(dir.path(), config(Some(key), true, "")).unwrap()
+        ));
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n```console\n$ python3 src/app/main.py hello\none\n```\n",
+        )
+        .unwrap();
+        let removed = run(dir.path(), config(Some(key), true, "")).unwrap();
+        assert!(!removed.binding_intact, "{removed:?}");
+        assert!(
+            removed
+                .failure_kinds
+                .contains(&"cli_case_binding_changed".to_string()),
+            "{removed:?}"
+        );
+
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n",
+            HELLO_SCRIPT,
+        );
+        let _ = run(dir.path(), config(Some(key), true, "")).unwrap();
+        let wrong_added = "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\nHello WRONG\n```\n";
+        std::fs::write(dir.path().join("README.md"), wrong_added).unwrap();
+        let second = run(dir.path(), config(Some(key), true, "")).unwrap();
+        assert!(!reader_would_be_full(&second) && !second.ok, "{second:?}");
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n```console\n$ python3 src/app/main.py hello\nHello from app hello\n```\n",
+        )
+        .unwrap();
+        let third = run(dir.path(), config(Some(key), true, "")).unwrap();
+        assert!(!third.binding_intact, "{third:?}");
+        assert!(!reader_would_be_full(&third), "{third:?}");
     }
 }
