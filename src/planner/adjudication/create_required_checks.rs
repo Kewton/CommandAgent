@@ -562,20 +562,30 @@ pub(crate) fn cap_required(level: &mut String, reason: &mut String, required_unm
     }
 }
 
+pub(crate) struct FinalAcceptanceGateInputs<'a> {
+    pub(crate) goal: &'a str,
+    pub(crate) required_capabilities: &'a [String],
+    pub(crate) required_evidence: &'a [String],
+    pub(crate) contract: &'a ContractRequirement,
+}
+
 pub(crate) fn final_acceptance_gate_with_checks(
     config: &Config,
     runtime: &dyn ProfileRuntime,
-    goal: &str,
-    required_capabilities: &[String],
-    required_evidence: &[String],
-    contract: &ContractRequirement,
+    inputs: FinalAcceptanceGateInputs<'_>,
     acceptance: Option<&crate::minimal_loop::evidence::RuntimeAcceptanceReport>,
     check_browser_on_runtime_failure: bool,
 ) -> (ReleaseGateSummary, AcceptanceRequiredChecks) {
+    let FinalAcceptanceGateInputs {
+        goal,
+        required_capabilities,
+        required_evidence,
+        contract,
+    } = inputs;
     let (checks, recovery_reason, _) = resolved_required_checks(
         config,
         runtime,
-        &config.resolved_intent(goal),
+        config.resolved_intent(goal),
         goal,
         required_capabilities,
         required_evidence,
@@ -611,13 +621,16 @@ pub(crate) fn final_acceptance_release_gate_with_runtime(
     acceptance: Option<&crate::minimal_loop::evidence::RuntimeAcceptanceReport>,
     check_browser_on_runtime_failure: bool,
 ) -> ReleaseGateSummary {
+    let contract = ContractRequirement::from_config(config);
     final_acceptance_gate_with_checks(
         config,
         runtime,
-        goal,
-        required_capabilities,
-        &[],
-        &ContractRequirement::from_config(config),
+        FinalAcceptanceGateInputs {
+            goal,
+            required_capabilities,
+            required_evidence: &[],
+            contract: &contract,
+        },
         acceptance,
         check_browser_on_runtime_failure,
     )

@@ -2196,7 +2196,7 @@ pub(super) fn verify_plan_final_contract(
         super::resolved_required_checks(
             config,
             runtime,
-            &config.resolved_intent(&plan.goal),
+            config.resolved_intent(&plan.goal),
             &plan.goal,
             &required_capabilities,
             &required_evidence,
@@ -2246,10 +2246,12 @@ pub(super) fn verify_plan_final_contract(
     let (mut release_gate, required_state) = super::final_acceptance_gate_with_checks(
         config,
         runtime,
-        &plan.goal,
-        &required_capabilities,
-        &required_evidence,
-        &contract_requirement,
+        super::FinalAcceptanceGateInputs {
+            goal: &plan.goal,
+            required_capabilities: &required_capabilities,
+            required_evidence: &required_evidence,
+            contract: &contract_requirement,
+        },
         runtime_acceptance.as_ref(),
         false,
     );

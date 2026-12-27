@@ -40,8 +40,8 @@ pub(super) use build_observation::{
     observe_final_build, release_evidence_compile_output_path_fields,
 };
 pub(super) use create_required_checks::{
-    cap_required, contract_requirement_for_bound, final_acceptance_gate_with_checks,
-    resolved_required_checks,
+    FinalAcceptanceGateInputs, cap_required, contract_requirement_for_bound,
+    final_acceptance_gate_with_checks, resolved_required_checks,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
