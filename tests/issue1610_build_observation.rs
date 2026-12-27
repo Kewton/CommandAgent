@@ -26,53 +26,7 @@ use serde_json::{Value, json};
 const FAKE_PLAYWRIGHT: &str =
     include_str!("corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs");
 const GOAL: &str = "Create an interactive calculator app";
-static PROBE_3011_LOCK: Mutex<()> = Mutex::new(());
-
-/// The closed static request has no explicit port, so the plan-run probe uses
-/// the default 3011. Serialize that fixed-port scene with an in-process mutex
-/// and a machine-wide advisory lock file shared by every test process and
-/// worktree on this machine that uses 3011.
-struct Probe3011Guard {
-    _thread: std::sync::MutexGuard<'static, ()>,
-    _file: std::fs::File,
-}
-
-fn acquire_probe_3011_guard() -> Probe3011Guard {
-    use std::os::fd::AsRawFd;
-    use std::time::{Duration, Instant};
-    let thread = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = std::env::temp_dir().join("commandagent-issue1610-probe-3011.lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .unwrap_or_else(|err| panic!("could not open 3011 lock {}: {err}", path.display()));
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        // SAFETY: `file` is an open descriptor owned by this guard; flock only
-        // uses its descriptor and keeps no pointer.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
-        {
-            if Instant::now() >= deadline {
-                panic!("could not get the 3011 lock within 120s; another test holds it");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        panic!("could not get the 3011 lock: {err}");
-    }
-    Probe3011Guard {
-        _thread: thread,
-        _file: file,
-    }
-}
+include!("support/probe_3011_lock.rs");
 
 fn wait_for_port_3011_free() {
     use std::time::{Duration, Instant};
