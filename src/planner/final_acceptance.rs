@@ -977,8 +977,39 @@ pub(super) fn try_compile_rollback_after_repair_exhaustion(
         }
         snapshot_paths.push(snapshot);
     }
-    let mut pending = Vec::new();
-    let mut any_refused = false;
+    if crate::tools::host_write::host_writes_refused() {
+        let mut any_refused = false;
+        for (rel, snapshot) in failing_paths.iter().zip(snapshot_paths.iter()) {
+            let Some(destination) = writable_workspace_source_path(&config.workspace_root, rel)
+            else {
+                emit_compile_rollback_skipped(
+                    config,
+                    &failing_paths,
+                    exhausted_reason,
+                    &format!("restore_path_rejected:{rel}"),
+                );
+                return Ok(None);
+            };
+            let content = std::fs::read(snapshot)?;
+            let already_satisfied = std::fs::read(&destination)
+                .ok()
+                .is_some_and(|existing| existing == content);
+            if !crate::tools::host_write::permit_unless(
+                &config.workspace_root,
+                &destination,
+                crate::tools::host_write::Operation::Write,
+                "compile_rollback",
+                already_satisfied,
+            ) {
+                any_refused = true;
+            }
+        }
+        if any_refused {
+            return Ok(None);
+        }
+    }
+    let mut restored_paths = Vec::new();
+    let mut origins = Vec::new();
     for (rel, snapshot) in failing_paths.iter().zip(snapshot_paths.iter()) {
         let Some(destination) = writable_workspace_source_path(&config.workspace_root, rel) else {
             emit_compile_rollback_skipped(
@@ -990,26 +1021,6 @@ pub(super) fn try_compile_rollback_after_repair_exhaustion(
             return Ok(None);
         };
         let content = std::fs::read(snapshot)?;
-        let already_satisfied = std::fs::read(&destination)
-            .ok()
-            .is_some_and(|existing| existing == content);
-        if !crate::tools::host_write::permit_unless(
-            &config.workspace_root,
-            &destination,
-            crate::tools::host_write::Operation::Write,
-            "compile_rollback",
-            already_satisfied,
-        ) {
-            any_refused = true;
-        }
-        pending.push((rel, destination, content, snapshot));
-    }
-    if any_refused {
-        return Ok(None);
-    }
-    let mut restored_paths = Vec::new();
-    let mut origins = Vec::new();
-    for (rel, destination, content, snapshot) in pending {
         let outcome = crate::tools::host_write::write_file_status(
             &config.workspace_root,
             &destination,

@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const MODEL: &str = "issue-1609-model";
 
 static SCRATCH_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -312,6 +315,69 @@ fn headless_plan_run_read_only_names_scope_and_blocks_python_scaffold() {
     );
 }
 
+#[test]
+fn headless_cli_main_layout_read_only_keeps_legacy_entrypoint() {
+    let workspace = scratch_workspace("cli-main-layout");
+    let legacy = workspace.join("cli/main.py");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    exec_fixture::stage(&legacy, Some(PYTHON_WORKSPACE_MAIN), "755");
+    let legacy_bytes = std::fs::read(&legacy).unwrap();
+    let server = Server::spawn(|_, body| {
+        if request_text(body).contains("Create a step plan for this task:") {
+            openai_text(PYTHON_STEP_PLAN)
+        } else {
+            openai_text("I cannot create files while writes are refused.")
+        }
+    });
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--max-iterations",
+            "2",
+            "--plan-run",
+            "Create a small Python CLI",
+        ],
+    );
+    assert!(
+        !run.success,
+        "a cli/main.py layout cannot finish full under --allow read:\nstdout: {}\nstderr: {}\nevents: {:#?}",
+        run.stdout, run.stderr, run.events
+    );
+    assert_eq!(
+        std::fs::read(&legacy).unwrap(),
+        legacy_bytes,
+        "existing cli/main.py must stay byte-identical"
+    );
+    assert!(!workspace.join("pyproject.toml").exists());
+    assert!(!workspace.join("src/app/main.py").exists());
+    let suppressed = events_of(&run, "host_write_suppressed");
+    assert!(
+        suppressed
+            .iter()
+            .any(|event| event["path"] == "pyproject.toml"),
+        "{suppressed:#?}"
+    );
+    assert!(
+        events_of(&run, "setup_scaffold_completed").is_empty(),
+        "{:#?}",
+        run.events
+    );
+    let stop = events_of(&run, "tui_command_stop")
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no tui_command_stop: {:#?}", run.events));
+    let stop_reason = stop["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        stop_reason.contains("--allow read"),
+        "cli/main.py layout refusal must name the scope: {stop_reason}"
+    );
+}
+
 const NEXTJS_ULTRA_PLAN: &str = "goal: \"Create a small Next.js app\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-setup\"\n    prompt: \"Create the Next.js page\"\n  - id: \"finish\"\n    prompt: \"Finish and verify the Next.js app\"\n";
 
 const NEXTJS_STEP_PLAN: &str = r#"{"goal":"Scaffold Next.js app","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create the Next.js app shell","expected_paths":["package.json","src/app/page.tsx"],"verify":[]}]}"#;
@@ -441,6 +507,409 @@ fn headless_nextjs_scaffold_still_writes_when_write_scope_is_granted() {
     }
 }
 
+const PYTHON_WORKSPACE_PYPROJECT: &str = r#"[project]
+name = "app"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+[project.scripts]
+app = "app.main:main"
+"#;
+const PYTHON_WORKSPACE_MAIN: &str = r#"#!/usr/bin/env python3
+import sys
+
+
+def main() -> int:
+    data = sys.stdin.read().strip() or "empty"
+    print(f"app: {data}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+const PYTHON_WORKSPACE_PLAN: &str = "goal: \"Create a small Python CLI that reads stdin and prints output that changes with the input.\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"cli-scaffold\"\n    prompt: \"Scaffold the Python CLI package\"\n  - id: \"cli-validation\"\n    prompt: \"Validate the Python CLI\"\n";
+const PYTHON_FIX_RUN_PLAN: &str = r#"goal: "Fix the Python CLI entrypoint"
+steps:
+  - id: "verify-entrypoint"
+    kind: "implement"
+    expected_result: "pass"
+    instruction: "Verify src/app/main.py is executable without changing its bytes"
+    expected_paths:
+      - "src/app/main.py"
+    verify:
+      - "test -x src/app/main.py"
+"#;
+
+fn openai_tool_call(name: &str, arguments: Value) -> String {
+    json!({
+        "id": "chatcmpl-1609-tool",
+        "object": "chat.completion",
+        "model": MODEL,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call-1609",
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    })
+    .to_string()
+}
+
+fn last_message_is_tool_result(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| messages.last())
+        .and_then(|message| message.get("role"))
+        .and_then(Value::as_str)
+        == Some("tool")
+}
+
+fn python_workspace_responder(_index: usize, body: &Value) -> String {
+    if last_message_is_tool_result(body) {
+        openai_text("Verification complete.")
+    } else {
+        openai_tool_call("Read", json!({"path": "pyproject.toml"}))
+    }
+}
+
+fn prepare_python_workspace(workspace: &Path, mode: &str) {
+    let entrypoint = workspace.join("src/app/main.py");
+    std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+    exec_fixture::stage(&entrypoint, Some(PYTHON_WORKSPACE_MAIN), mode);
+    std::fs::write(workspace.join("pyproject.toml"), PYTHON_WORKSPACE_PYPROJECT).unwrap();
+    std::fs::write(workspace.join("ultra-plan.yaml"), PYTHON_WORKSPACE_PLAN).unwrap();
+}
+
+#[cfg(unix)]
+fn file_is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o111 != 0
+}
+
+fn run_python_workspace(label: &str, mode: &str, allow: &str) -> (PathBuf, Run) {
+    let workspace = scratch_workspace(label);
+    prepare_python_workspace(&workspace, mode);
+    let plan_path = workspace.join("ultra-plan.yaml");
+    let server = Server::spawn(python_workspace_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            allow,
+            "--profile",
+            "python-cli",
+            "--max-iterations",
+            "1",
+            "--run-ultra-plan",
+            plan_path.to_str().unwrap(),
+        ],
+    );
+    (workspace, run)
+}
+
+#[test]
+fn complete_python_workspace_reaches_full_under_read_only() {
+    let (workspace, run) = run_python_workspace("python-full-read", "755", "read");
+    assert!(
+        run.success,
+        "already-complete python workspace must finish full:\nstdout: {}\nstderr: {}\nevents: {:#?}",
+        run.stdout, run.stderr, run.events
+    );
+    assert!(
+        events_of(&run, "host_write_suppressed").is_empty(),
+        "{:#?}",
+        run.events
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert_eq!(summary["assurance"], "full", "{summary}");
+    assert_eq!(summary["status"], "completed", "{summary}");
+    assert!(workspace.join("src/app/main.py").is_file());
+    #[cfg(unix)]
+    assert!(file_is_executable(&workspace.join("src/app/main.py")));
+}
+
+#[test]
+fn read_only_chmod_refusal_names_scope_and_read_write_reaches_full() {
+    let (workspace, run) = run_python_workspace("python-chmod-read", "644", "read");
+    assert!(
+        !run.success,
+        "644 entrypoint must fail under read-only:\nstdout: {}\nstderr: {}\nevents: {:#?}",
+        run.stdout, run.stderr, run.events
+    );
+    let suppressed = events_of(&run, "host_write_suppressed");
+    assert!(
+        suppressed.iter().any(|event| {
+            event["operation"] == "chmod"
+                && event["path"] == "src/app/main.py"
+                && event["trigger"] == "entrypoint_chmod"
+                && event["allow_scope"] == "read"
+        }),
+        "{suppressed:#?}"
+    );
+    let stop = events_of(&run, "tui_command_stop")
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no tui_command_stop: {:#?}", run.events));
+    let stop_reason = stop["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        stop_reason.contains("--allow read"),
+        "chmod refusal must name the scope: {stop_reason}"
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert_ne!(summary["assurance"], "full", "{summary}");
+    assert!(
+        summary["stop_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--allow read")
+    );
+    #[cfg(unix)]
+    assert!(!file_is_executable(&workspace.join("src/app/main.py")));
+
+    let (workspace, run) = run_python_workspace("python-chmod-write", "644", "read,write");
+    assert!(
+        run.success,
+        "read,write must allow chmod and finish full:\nstdout: {}\nstderr: {}\nevents: {:#?}",
+        run.stdout, run.stderr, run.events
+    );
+    assert!(
+        events_of(&run, "host_write_suppressed").is_empty(),
+        "{:#?}",
+        run.events
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert_eq!(summary["assurance"], "full", "{summary}");
+    #[cfg(unix)]
+    assert!(file_is_executable(&workspace.join("src/app/main.py")));
+}
+
+#[test]
+fn fix_intent_read_only_chmod_refusal_names_scope() {
+    let workspace = scratch_workspace("python-fix-read");
+    prepare_python_workspace(&workspace, "644");
+    std::fs::write(workspace.join("fix-plan.yaml"), PYTHON_FIX_RUN_PLAN).unwrap();
+    let server = Server::spawn(python_workspace_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--intent",
+            "fix",
+            "--max-iterations",
+            "1",
+            "--run-plan",
+            workspace.join("fix-plan.yaml").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !run.success,
+        "fix intent must stay read-only:\nstdout: {}\nstderr: {}\nevents: {:#?}",
+        run.stdout, run.stderr, run.events
+    );
+    assert!(
+        events_of(&run, "host_write_suppressed")
+            .iter()
+            .any(|event| event["operation"] == "chmod" && event["path"] == "src/app/main.py"),
+        "{:#?}",
+        run.events
+    );
+    let stop = events_of(&run, "tui_command_stop")
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no tui_command_stop: {:#?}", run.events));
+    assert!(
+        stop["stop_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--allow read"),
+        "{stop}"
+    );
+    #[cfg(unix)]
+    assert!(!file_is_executable(&workspace.join("src/app/main.py")));
+}
+
+#[test]
+fn two_package_python_workspace_is_not_modified_under_read_only() {
+    let workspace = scratch_workspace("python-two-packages");
+    for package in ["alpha", "beta"] {
+        let entrypoint = workspace.join(format!("src/{package}/main.py"));
+        std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+        exec_fixture::stage(&entrypoint, Some(PYTHON_WORKSPACE_MAIN), "755");
+    }
+    std::fs::write(workspace.join("pyproject.toml"), PYTHON_WORKSPACE_PYPROJECT).unwrap();
+    std::fs::write(workspace.join("ultra-plan.yaml"), PYTHON_WORKSPACE_PLAN).unwrap();
+    let server = Server::spawn(python_workspace_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--max-iterations",
+            "1",
+            "--run-ultra-plan",
+            workspace.join("ultra-plan.yaml").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !run.success,
+        "two packages cannot be reported full: {}",
+        run.stdout
+    );
+    assert!(
+        events_of(&run, "host_write_suppressed").is_empty(),
+        "{:#?}",
+        run.events
+    );
+    for package in ["alpha", "beta"] {
+        let entrypoint = workspace.join(format!("src/{package}/main.py"));
+        assert_eq!(
+            std::fs::read_to_string(&entrypoint).unwrap(),
+            PYTHON_WORKSPACE_MAIN
+        );
+    }
+}
+
+const NEXTJS_WORK_PHASE_PLAN: &str = "goal: \"Create a Next.js app\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-work\"\n    prompt: \"Build the page component\"\n  - id: \"finish-work\"\n    prompt: \"Confirm the page component\"\n";
+const NEXTJS_PAGE_STEP_PLAN: &str = r#"{"goal":"Build the page component","steps":[{"id":"page-component","kind":"implement","expected_result":"pass","instruction":"Create src/app/page.tsx for the page","expected_paths":["src/app/page.tsx"],"verify":[]}]}"#;
+const NEXTJS_NESTED_PAGE_STEP_PLAN: &str = r#"{"goal":"Build the nested page component","steps":[{"id":"nested-page-component","kind":"implement","expected_result":"pass","instruction":"Create web/src/app/page.js for the nested page","expected_paths":["web/src/app/page.js"],"verify":[]}]}"#;
+
+fn nextjs_page_responder(
+    step_plan: &'static str,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create a step plan for this task") {
+            openai_text(step_plan)
+        } else if last_message_is_tool_result(body) {
+            openai_text("Page component complete.")
+        } else {
+            openai_tool_call("Read", json!({"path": "ultra-plan.yaml"}))
+        }
+    }
+}
+
+#[test]
+fn headless_nextjs_read_only_stop_reason_names_scope() {
+    let workspace = scratch_workspace("nextjs-root-stop");
+    std::fs::write(workspace.join("ultra-plan.yaml"), NEXTJS_WORK_PHASE_PLAN).unwrap();
+    let server = Server::spawn(nextjs_page_responder(NEXTJS_PAGE_STEP_PLAN));
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--max-iterations",
+            "1",
+            "--run-ultra-plan",
+            workspace.join("ultra-plan.yaml").to_str().unwrap(),
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        events_of(&run, "host_write_suppressed")
+            .iter()
+            .any(|event| event["path"] == "src/app/page.tsx"),
+        "{:#?}",
+        run.events
+    );
+    let stop = events_of(&run, "tui_command_stop")
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no tui_command_stop: {:#?}", run.events));
+    let stop_reason = stop["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        stop_reason.contains("--allow read"),
+        "Next.js refusal must name scope: {stop_reason}\n{:#?}",
+        run.events
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert_ne!(summary["assurance"], "full", "{summary}");
+}
+
+#[test]
+fn headless_nextjs_nested_web_read_only_names_scope_and_keeps_package() {
+    let workspace = scratch_workspace("nextjs-nested-web");
+    let web = workspace.join("web");
+    std::fs::create_dir_all(web.join("src/app")).unwrap();
+    let user_package = r#"{"name":"nested-web","scripts":{"dev":"next dev -p 4010"}}"#;
+    std::fs::write(web.join("package.json"), user_package).unwrap();
+    std::fs::write(workspace.join("ultra-plan.yaml"), NEXTJS_WORK_PHASE_PLAN).unwrap();
+    let server = Server::spawn(nextjs_page_responder(NEXTJS_NESTED_PAGE_STEP_PLAN));
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--max-iterations",
+            "1",
+            "--run-ultra-plan",
+            workspace.join("ultra-plan.yaml").to_str().unwrap(),
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(web.join("package.json")).unwrap(),
+        user_package
+    );
+    let suppressed = events_of(&run, "host_write_suppressed");
+    assert!(
+        suppressed.iter().any(|event| event["path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with("web/"))),
+        "{suppressed:#?}"
+    );
+    let stop = events_of(&run, "tui_command_stop")
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no tui_command_stop: {:#?}", run.events));
+    let stop_reason = stop["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        stop_reason.contains("--allow read"),
+        "nested Next.js refusal must name scope: {stop_reason}\n{:#?}",
+        run.events
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert_ne!(summary["assurance"], "full", "{summary}");
+}
+
 #[test]
 fn headless_prompt_read_only_keeps_tool_and_host_writes_blocked() {
     let workspace = scratch_workspace("prompt");
@@ -480,55 +949,122 @@ fn headless_prompt_read_only_keeps_tool_and_host_writes_blocked() {
     );
 }
 
-const MUTATION_PATTERNS: &[&str] = &[
-    "std::fs::write(",
-    "std::fs::create_dir(",
-    "std::fs::create_dir_all(",
-    "std::fs::remove_file(",
-    "std::fs::remove_dir(",
-    "std::fs::remove_dir_all(",
-    "std::fs::rename(",
-    "std::fs::set_permissions(",
-    "OpenOptions::new(",
+const MUTATION_VERBS: &[&str] = &[
+    "write",
+    "create_dir",
+    "create_dir_all",
+    "remove_file",
+    "remove_dir",
+    "remove_dir_all",
+    "rename",
+    "set_permissions",
+    "hard_link",
+    "symlink",
+    "symlink_file",
+    "symlink_dir",
 ];
 
-fn fs_copy_call() -> String {
-    ["std::fs::", "copy("].concat()
-}
+const INSTALLERS: &[&str] = &[
+    "npm", "npx", "pnpm", "yarn", "pip", "pip3", "uv", "poetry", "python", "python3",
+];
 
 /// Host mutation calls already present in profile production code that the
 /// Issue boundary audited and excludes: verification probe fixtures/cleanup
-/// and evidence writers. These are matched only by the enclosing function
-/// name, never by file name.
-const AUDITED_FUNCTIONS: &[(&str, &str)] = &[
-    ("write_json", "evidence envelope writer"),
-    ("write_evidence", "evidence envelope writer"),
-    ("write_summary", "data assurance evidence writer"),
-    ("finish", "ingest stage2 evidence writer"),
+/// and evidence writers. Keyed by (workspace-relative file, enclosing
+/// function), never by bare function name.
+const AUDITED_FUNCTIONS: &[(&str, &str, &str)] = &[
     (
+        "src/planner/profiles/data/checks.rs",
+        "write_evidence",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/data/inspection_schema.rs",
+        "write_evidence",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/data/runtime.rs",
+        "write_summary",
+        "data assurance evidence writer",
+    ),
+    (
+        "src/planner/profiles/ingest/accounting.rs",
+        "write_json",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/ingest/runtime.rs",
+        "write_json",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/ingest/source_binding.rs",
+        "write_evidence",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/ingest/stage2.rs",
+        "finish",
+        "ingest stage2 evidence writer",
+    ),
+    (
+        "src/planner/profiles/nextjs/route_reachability.rs",
+        "write_evidence",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/nextjs/testimony_binding.rs",
+        "write_evidence",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/python_cli/argv_probe.rs",
+        "write_json",
+        "evidence envelope writer",
+    ),
+    (
+        "src/planner/profiles/community_mini_app.rs",
         "verify_build_and_smoke",
         "verification command temp bundle cleanup",
     ),
     (
+        "src/planner/profiles/python_cli/required_option_values.rs",
         "cleanup_created",
         "required_option_values probe fixture cleanup",
     ),
     (
+        "src/planner/profiles/python_cli/required_option_values.rs",
         "ensure_real_directory",
         "required_option_values probe fixture dir",
     ),
-    ("derive", "required_option_values probe fixture writer"),
     (
+        "src/planner/profiles/python_cli/required_option_values.rs",
+        "derive",
+        "required_option_values probe fixture writer",
+    ),
+    (
+        "src/planner/profiles/python_cli/required_option_values.rs",
         "write_fixture_pair",
         "required_option_values probe fixture writer",
     ),
-    ("rewrite", "required_option_probe no-help fixture rewrite"),
-    ("drop", "required_option_probe fixture cleanup"),
     (
+        "src/planner/profiles/python_cli/required_option_probe.rs",
+        "rewrite",
+        "required_option_probe no-help fixture rewrite",
+    ),
+    (
+        "src/planner/profiles/python_cli/required_option_probe.rs",
+        "drop",
+        "required_option_probe fixture cleanup",
+    ),
+    (
+        "src/planner/profiles/python_cli/required_option_probe.rs",
         "create_new_file",
         "required_option_probe no-help fixture writer",
     ),
     (
+        "src/planner/profiles/python_cli/required_option_probe.rs",
         "remove_created_dirs",
         "required_option_probe fixture cleanup",
     ),
@@ -649,11 +1185,51 @@ fn fn_declared(line: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn command_program(line: &str) -> Option<&str> {
-    let index = line.find("Command::new(\"")?;
-    let rest = &line[index + "Command::new(\"".len()..];
+fn fs_mutation_call(code: &str) -> Option<String> {
+    let copy_needle = ["fs::", "copy("].concat();
+    if code.contains(&copy_needle) {
+        return Some(["fs::", "copy"].concat());
+    }
+    for verb in MUTATION_VERBS {
+        let needle = format!("fs::{verb}(");
+        if code.contains(&needle) {
+            return Some(if code.contains(&format!("std::{needle}")) {
+                format!("std::{needle}").trim_end_matches('(').to_string()
+            } else {
+                format!("{needle}").trim_end_matches('(').to_string()
+            });
+        }
+    }
+    for needle in ["File::create(", "File::options(", "OpenOptions::new("] {
+        if code.contains(needle) {
+            return Some(needle.trim_end_matches('(').to_string());
+        }
+    }
+    None
+}
+
+fn command_spawn_operation(raw_lines: &[&str], index: usize) -> Option<String> {
+    if !raw_lines[index].contains("Command::new(") {
+        return None;
+    }
+    let mut statement = String::new();
+    for line in raw_lines.iter().skip(index).take(10) {
+        statement.push_str(line);
+        statement.push('\n');
+        if line.contains(';') {
+            break;
+        }
+    }
+    if statement.contains("\"install\"") {
+        return Some("Command::new(... install)".to_string());
+    }
+    let start = statement.find("Command::new(\"")?;
+    let rest = &statement[start + "Command::new(\"".len()..];
     let end = rest.find('"')?;
-    Some(&rest[..end])
+    let program = &rest[..end];
+    INSTALLERS
+        .contains(&program)
+        .then(|| format!("Command::new({program})"))
 }
 
 fn direct_write_hits(path: &Path) -> Vec<String> {
@@ -665,12 +1241,18 @@ fn direct_write_hits(path: &Path) -> Vec<String> {
         .iter()
         .map(|line| sanitize_rust_line(line, &mut block_comment, &mut raw_string))
         .collect();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file_key = path
+        .strip_prefix(manifest)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
     let mut hits = Vec::new();
     let mut depth = 0i32;
     let mut skip_item: Option<(i32, bool)> = None;
     let mut pending_cfg_test = false;
     let mut fn_stack: Vec<(i32, String, bool)> = Vec::new();
-    for (index, (raw, code)) in raw_lines.iter().zip(sanitized.iter()).enumerate() {
+    for (index, code) in sanitized.iter().enumerate() {
         let trimmed = code.trim();
         let brace_delta = code.matches('{').count() as i32 - code.matches('}').count() as i32;
 
@@ -732,40 +1314,13 @@ fn direct_write_hits(path: &Path) -> Vec<String> {
             }
         }
         let current_fn = fn_stack.last().map(|(_, name, _)| name.as_str());
-        let mut matched_operation = None;
-        if code.contains(&fs_copy_call()) {
-            matched_operation = Some(["std::fs::", "copy"].concat());
-        }
-        if matched_operation.is_none() {
-            for pattern in MUTATION_PATTERNS {
-                if code.contains(*pattern) {
-                    matched_operation = Some((*pattern).trim_end_matches('(').to_string());
-                    break;
-                }
-            }
-        }
-        if let Some(program) = command_program(raw)
-            && matches!(
-                program,
-                "npm"
-                    | "npx"
-                    | "pnpm"
-                    | "yarn"
-                    | "pip"
-                    | "pip3"
-                    | "uv"
-                    | "poetry"
-                    | "python"
-                    | "python3"
-            )
-        {
-            matched_operation = Some(format!("Command::new({program})"));
-        }
-        if let Some(operation) = matched_operation {
+        let operation =
+            fs_mutation_call(code).or_else(|| command_spawn_operation(&raw_lines, index));
+        if let Some(operation) = operation {
             let audited = current_fn.is_some_and(|name| {
                 AUDITED_FUNCTIONS
                     .iter()
-                    .any(|(allowed, _)| *allowed == name)
+                    .any(|(file, function, _)| *file == file_key && *function == name)
             });
             if !audited {
                 hits.push(format!(
@@ -817,13 +1372,54 @@ fn profile_production_code_has_no_unaudited_direct_workspace_write() {
     );
 
     let synthetic = tempfile::tempdir().unwrap();
-    let sample = synthetic.path().join("sample.rs");
-    std::fs::write(
-        &sample,
-        "fn sneaky(root: &Path) {\n    std::fs::write(root.join(\"x\"), b\"x\").unwrap();\n}\n",
-    )
-    .unwrap();
-    let detected = direct_write_hits(&sample);
-    assert_eq!(detected.len(), 1, "{detected:?}");
-    assert!(detected[0].contains("`sneaky`"), "{detected:?}");
+    let samples = [
+        (
+            "fs_write_imported",
+            "use std::fs;\nfn sneaky(root: &Path) {\n    fs::write(root.join(\"x\"), b\"x\").unwrap();\n}\n".to_string(),
+        ),
+        (
+            "file_create",
+            "fn sneaky(root: &Path) {\n    std::fs::File::create(root.join(\"x\")).unwrap();\n}\n".to_string(),
+        ),
+        (
+            "hard_link",
+            "fn sneaky(root: &Path) {\n    std::fs::hard_link(root.join(\"a\"), root.join(\"b\")).unwrap();\n}\n".to_string(),
+        ),
+        (
+            "generic_finish_name_not_exempt_by_name",
+            "fn finish(root: &Path) {\n    std::fs::write(root.join(\"x\"), b\"x\").unwrap();\n}\n".to_string(),
+        ),
+        (
+            "variable_installer",
+            "fn sneaky(npm: &str) {\n    let _ = Command::new(npm).arg(\"install\");\n}\n".to_string(),
+        ),
+        (
+            "file_options",
+            "fn sneaky(path: &Path) {\n    let _ = std::fs::File::options().write(true).open(path);\n}\n".to_string(),
+        ),
+        (
+            "symlink",
+            "fn sneaky(source: &Path, target: &Path) {\n    std::fs::symlink(source, target).unwrap();\n}\n".to_string(),
+        ),
+        (
+            "copy_verb",
+            concat!(
+                "fn sneaky(source: &Path, target: &Path) {\n",
+                "    std::fs::",
+                "copy(source, target).unwrap();\n",
+                "}\n"
+            )
+            .to_string(),
+        ),
+    ];
+    for (name, source) in samples {
+        let sample = synthetic.path().join(format!("{name}.rs"));
+        std::fs::write(&sample, source).unwrap();
+        let detected = direct_write_hits(&sample);
+        assert_eq!(detected.len(), 1, "{name}: {detected:?}");
+        assert!(
+            detected[0].contains("sneaky") || detected[0].contains("finish"),
+            "{name}: {detected:?}"
+        );
+    }
 }

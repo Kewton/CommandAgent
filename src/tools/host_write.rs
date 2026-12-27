@@ -58,6 +58,7 @@ struct SuppressedWrite {
     path: String,
     operation: Operation,
     scope: String,
+    chmod_before: Option<std::fs::Permissions>,
 }
 
 type EmittedRefusalKey = (Option<PathBuf>, PathBuf, String, &'static str);
@@ -94,6 +95,13 @@ impl Drop for TestEventsGuard {
 
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
+    clear_dispatch_state();
+}
+
+/// Start a new confirmed dispatch on this event stream. Dedupe and attribution
+/// state are per dispatch so a `/directive` continuation reusing the same
+/// events file emits its own refusal event.
+pub(crate) fn clear_dispatch_state() {
     EMITTED.with(|set| set.borrow_mut().clear());
     SUPPRESSED.with(|list| list.borrow_mut().clear());
 }
@@ -200,6 +208,7 @@ struct Refusal {
     operation: Operation,
     scope: String,
     trigger: &'static str,
+    chmod_before: Option<std::fs::Permissions>,
 }
 
 impl Refusal {
@@ -219,6 +228,7 @@ impl Refusal {
                 path: self.path.clone(),
                 operation: self.operation,
                 scope: self.scope.clone(),
+                chmod_before: self.chmod_before,
             });
         });
         if newly_emitted {
@@ -272,8 +282,13 @@ fn refusal(
             operation,
             scope,
             trigger,
+            chmod_before: None,
         }),
     }
+}
+
+pub(crate) fn host_writes_refused() -> bool {
+    matches!(host_write_permission(), HostWritePermission::Refused { .. })
 }
 
 fn same_bytes(left: &Path, right: &Path) -> bool {
@@ -389,12 +404,15 @@ pub(crate) fn set_permissions_status(
     permissions: std::fs::Permissions,
     trigger: &'static str,
 ) -> anyhow::Result<MutationOutcome> {
-    if let Some(refusal) = refusal(root, path, Operation::Chmod, trigger) {
+    if let Some(mut refusal) = refusal(root, path, Operation::Chmod, trigger) {
         if std::fs::symlink_metadata(path)
             .is_ok_and(|metadata| metadata.permissions() == permissions)
         {
             return Ok(MutationOutcome::NoOp);
         }
+        refusal.chmod_before = std::fs::symlink_metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions());
         refusal.record();
         return Ok(MutationOutcome::Refused);
     }
@@ -469,6 +487,42 @@ pub(crate) fn workspace_path_is_missing(root: &Path, relative: &str) -> bool {
     std::fs::symlink_metadata(path).is_err()
 }
 
+fn canonical_root(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn chmod_refusal_still_unchanged(workspace_root: &Path, relative: &str) -> bool {
+    let root = canonical_root(workspace_root);
+    let recorded_before = SUPPRESSED.with(|list| {
+        list.borrow()
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.root == root && entry.path == relative && entry.operation == Operation::Chmod
+            })
+            .and_then(|entry| entry.chmod_before.clone())
+    });
+    let current = std::fs::symlink_metadata(workspace_root.join(relative))
+        .ok()
+        .map(|metadata| metadata.permissions());
+    match (recorded_before, current) {
+        (Some(before), Some(current)) => before == current,
+        (None, Some(current)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                current.mode() & 0o111 == 0
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = current;
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Prefix a failure reason once, and only when a refused host write for this
 /// workspace is linked to what is still missing or failed. Dependency blocked
 /// reasons already carry the refusal text, so they are left unchanged.
@@ -480,42 +534,116 @@ pub(crate) fn prefix_scope_refusal(
     if is_refusal_reason(rendered_reason) {
         return rendered_reason.to_string();
     }
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root = canonical_root(workspace_root);
     let recorded_missing_paths = events_path.map(|path| {
-        let events: Vec<serde_json::Value> = std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        failure_missing_paths(&events)
+        let events = read_event_values(Some(path));
+        let prior = if events
+            .last()
+            .is_some_and(|event| event_name(event) == Some("tui_command_stop"))
+        {
+            latest_failure_event_before(&events, events.len().saturating_sub(1))
+        } else {
+            latest_failure_event_at_end(&events)
+        };
+        missing_paths_from_event(prior)
     });
     let suppressed = SUPPRESSED.with(|list| list.borrow().clone());
     for entry in suppressed.into_iter().rev() {
-        if entry.root != canonical_root {
+        if entry.root != root {
             continue;
         }
         if entry.events_path.as_deref() != events_path {
             continue;
         }
-        let named_by_failure = match recorded_missing_paths.as_ref().and_then(Option::as_ref) {
+        let named_by_missing_paths = match recorded_missing_paths.as_ref().and_then(Option::as_ref)
+        {
             Some(missing) => missing
                 .iter()
                 .any(|candidate| normalize_match_path(candidate) == entry.path),
             None => text_names_path(rendered_reason, &entry.path),
         };
-        let linked_missing = matches!(entry.operation, Operation::Write | Operation::Copy)
-            && workspace_path_is_missing(workspace_root, &entry.path)
-            && named_by_failure;
-        let linked_install = entry.operation == Operation::Install
-            && (rendered_reason.contains("dependency_setup_blocked")
-                || rendered_reason.contains("dependency_setup_lifecycle_failed")
-                || rendered_reason.contains("host write refused by --allow"));
-        if linked_missing || linked_install {
+        let linked = match entry.operation {
+            Operation::Write | Operation::Copy => {
+                workspace_path_is_missing(workspace_root, &entry.path) && named_by_missing_paths
+            }
+            Operation::Chmod => {
+                chmod_refusal_still_unchanged(workspace_root, &entry.path)
+                    && text_names_path(rendered_reason, &entry.path)
+            }
+            Operation::Install => {
+                rendered_reason.contains("dependency_setup_blocked")
+                    || rendered_reason.contains("dependency_setup_lifecycle_failed")
+                    || rendered_reason.contains("host write refused by --allow")
+            }
+            Operation::Remove => false,
+        };
+        if linked {
             return format!("{REFUSAL_PREFIX}{}: {rendered_reason}", entry.scope);
         }
     }
     rendered_reason.to_string()
+}
+
+fn read_event_values(path: Option<&Path>) -> Vec<serde_json::Value> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn event_name(event: &serde_json::Value) -> Option<&str> {
+    event.get("event").and_then(|value| value.as_str())
+}
+
+fn latest_failure_event_before(
+    events: &[serde_json::Value],
+    end: usize,
+) -> Option<&serde_json::Value> {
+    events[..end.min(events.len())].iter().rev().find(|event| {
+        matches!(
+            event_name(event),
+            Some("loop_stop") | Some("step_verify_failure")
+        )
+    })
+}
+
+fn latest_failure_event_at_end(events: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    events.iter().rev().find(|event| {
+        matches!(
+            event_name(event),
+            Some("loop_stop") | Some("step_verify_failure")
+        )
+    })
+}
+
+fn missing_paths_from_event(event: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let paths = event?.get("missing_paths")?.as_array()?;
+    let missing: Vec<String> = paths
+        .iter()
+        .filter_map(|value| value.as_str())
+        .map(ToOwned::to_owned)
+        .collect();
+    (!missing.is_empty()).then_some(missing)
+}
+
+fn failure_stop_reason_text(events: &[serde_json::Value], terminal_index: usize) -> String {
+    let terminal = &events[terminal_index];
+    if let Some(reason) = terminal.get("stop_reason").and_then(|value| value.as_str()) {
+        return reason.to_string();
+    }
+    latest_failure_event_before(events, terminal_index)
+        .map(|event| {
+            ["primary_reason", "reason"]
+                .into_iter()
+                .filter_map(|key| event.get(key).and_then(|value| value.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn workspace_root_for_events(events_path: Option<&Path>) -> Option<PathBuf> {
@@ -535,24 +663,26 @@ pub(crate) fn failure_names_host_write_refusal(
     workspace_root: &Path,
     events: &[serde_json::Value],
 ) -> bool {
-    let terminal = events.iter().rev().find(|event| {
-        event.get("event").and_then(|value| value.as_str()) == Some("tui_command_stop")
-    });
-    let Some(terminal) = terminal else {
+    let Some(terminal_index) = events
+        .iter()
+        .rposition(|event| event_name(event) == Some("tui_command_stop"))
+    else {
         return false;
     };
+    let terminal = &events[terminal_index];
     if terminal.get("status").and_then(|value| value.as_str()) != Some("failed")
         && terminal.get("ok").and_then(|value| value.as_bool()) != Some(false)
     {
         return false;
     }
-    let failure_text = failure_text_for(events);
+    let prior = latest_failure_event_before(events, terminal_index);
+    let failure_text = failure_stop_reason_text(events, terminal_index);
     if is_refusal_reason(&failure_text) {
         return true;
     }
-    let missing_paths = failure_missing_paths(events);
-    for event in events.iter().rev() {
-        if event.get("event").and_then(|value| value.as_str()) != Some(HOST_WRITE_SUPPRESSED) {
+    let missing_paths = missing_paths_from_event(prior);
+    for event in events[..=terminal_index].iter().rev() {
+        if event_name(event) != Some(HOST_WRITE_SUPPRESSED) {
             continue;
         }
         let operation = event
@@ -566,32 +696,31 @@ pub(crate) fn failure_names_host_write_refusal(
         if path.is_empty() {
             continue;
         }
-        if operation == "install" {
-            if failure_text.contains("dependency_setup_blocked")
-                || failure_text.contains("dependency_setup_lifecycle_failed")
-                || failure_text.contains("dependency_setup_reconciliation_failed")
-            {
-                return true;
+        let linked = match operation {
+            "install" => {
+                failure_text.contains("dependency_setup_blocked")
+                    || failure_text.contains("dependency_setup_lifecycle_failed")
+                    || failure_text.contains("dependency_setup_reconciliation_failed")
             }
-            continue;
-        }
-        if !workspace_path_is_missing(workspace_root, path) {
-            continue;
-        }
-        match &missing_paths {
-            Some(missing) => {
-                if missing
-                    .iter()
-                    .any(|candidate| normalize_match_path(candidate) == path)
-                {
-                    return true;
+            "chmod" => {
+                chmod_refusal_still_unchanged(workspace_root, path)
+                    && text_names_path(&failure_text, path)
+            }
+            "write" | "copy" => {
+                if !workspace_path_is_missing(workspace_root, path) {
+                    continue;
+                }
+                match &missing_paths {
+                    Some(missing) => missing
+                        .iter()
+                        .any(|candidate| normalize_match_path(candidate) == path),
+                    None => text_names_path(&failure_text, path),
                 }
             }
-            None => {
-                if text_names_path(&failure_text, path) {
-                    return true;
-                }
-            }
+            _ => false,
+        };
+        if linked {
+            return true;
         }
     }
     false
@@ -599,63 +728,6 @@ pub(crate) fn failure_names_host_write_refusal(
 
 fn normalize_match_path(path: &str) -> String {
     path.replace('\\', "/").trim_start_matches("./").to_string()
-}
-
-fn failure_missing_paths(events: &[serde_json::Value]) -> Option<Vec<String>> {
-    for event in events.iter().rev() {
-        let name = event
-            .get("event")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if name != "loop_stop" && name != "step_verify_failure" {
-            continue;
-        }
-        let Some(paths) = event
-            .get("missing_paths")
-            .and_then(|value| value.as_array())
-        else {
-            continue;
-        };
-        return Some(
-            paths
-                .iter()
-                .filter_map(|value| value.as_str())
-                .map(ToOwned::to_owned)
-                .collect(),
-        );
-    }
-    None
-}
-
-fn failure_text_for(events: &[serde_json::Value]) -> String {
-    let mut parts = Vec::new();
-    for event in events.iter().rev() {
-        let name = event
-            .get("event")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        match name {
-            "tui_command_stop" => {
-                if let Some(reason) = event.get("stop_reason").and_then(|value| value.as_str()) {
-                    parts.push(reason.to_string());
-                }
-            }
-            "loop_stop" => {
-                for key in ["primary_reason", "reason"] {
-                    if let Some(reason) = event.get(key).and_then(|value| value.as_str()) {
-                        parts.push(reason.to_string());
-                    }
-                }
-            }
-            "step_verify_failure" => {
-                if let Some(reason) = event.get("primary_reason").and_then(|value| value.as_str()) {
-                    parts.push(reason.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    parts.join("\n")
 }
 
 #[cfg(test)]
@@ -1068,5 +1140,99 @@ mod tests {
             json!({"event": "tui_command_stop", "status": "failed", "ok": false, "stop_reason": reason}),
         ];
         assert!(!failure_names_host_write_refusal(&root, &terminal));
+    }
+
+    #[test]
+    fn attribution_uses_final_failure_and_empty_missing_paths_falls_back_to_reason_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        let missing = root.join("src/app/page.tsx");
+        assert!(!write_file(&root, &missing, b"x", "scaffold").unwrap());
+        assert!(
+            permit_install(
+                &root,
+                "node_modules",
+                Operation::Install,
+                "dependency_setup"
+            )
+            .is_err()
+        );
+
+        let compile_error = "compile error in src/app/other.tsx";
+        let early_dependency = vec![
+            json!({"event": "tui_command_start"}),
+            json!({"event": "host_write_suppressed", "operation": "install", "path": "node_modules", "trigger": "dependency_setup", "allow_scope": "read"}),
+            json!({"event": "loop_stop", "reason": "dependency_setup_blocked", "missing_paths": ["node_modules"]}),
+            json!({"event": "tui_command_stop", "status": "failed", "ok": false, "stop_reason": compile_error}),
+        ];
+        assert!(!failure_names_host_write_refusal(&root, &early_dependency));
+        assert_eq!(
+            prefix_scope_refusal(&root, Some(&events), compile_error),
+            compile_error
+        );
+
+        let existing = std::fs::read_to_string(&events).unwrap();
+        let appended = format!(
+            "{existing}{}\n{}\n",
+            json!({"event": "loop_stop", "missing_paths": [], "reason": "exhausted"}),
+            json!({"event": "tui_command_stop", "status": "failed", "ok": false, "stop_reason": "missing scaffold paths: src/app/page.tsx"}),
+        );
+        std::fs::write(&events, appended).unwrap();
+        let reason = "missing scaffold paths: src/app/page.tsx";
+        assert!(prefix_scope_refusal(&root, Some(&events), reason).starts_with(REFUSAL_PREFIX));
+        let values = read_events(&events);
+        assert!(failure_names_host_write_refusal(&root, &values));
+    }
+
+    #[test]
+    fn chmod_refusal_links_while_mode_unchanged_and_reason_names_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        let path = root.join("src/app/main.py");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"print('ok')\n").unwrap();
+        let mut restricted = std::fs::metadata(&path).unwrap().permissions();
+        restricted.set_readonly(true);
+        assert_eq!(
+            set_permissions_status(&root, &path, restricted.clone(), "entrypoint_chmod").unwrap(),
+            MutationOutcome::Refused
+        );
+        let reason = "Python CLI entrypoint not executable: src/app/main.py";
+        assert!(prefix_scope_refusal(&root, Some(&events), reason).starts_with(REFUSAL_PREFIX));
+        let values = read_events(&events);
+        let linked = vec![
+            json!({"event": "tui_command_start"}),
+            values[0].clone(),
+            json!({"event": "loop_stop", "missing_paths": [], "reason": "verify failed"}),
+            json!({"event": "tui_command_stop", "status": "failed", "ok": false, "stop_reason": reason}),
+        ];
+        assert!(failure_names_host_write_refusal(&root, &linked));
+
+        std::fs::set_permissions(&path, restricted).unwrap();
+        assert_eq!(prefix_scope_refusal(&root, Some(&events), reason), reason);
+        assert!(!failure_names_host_write_refusal(&root, &linked));
+    }
+
+    #[test]
+    fn clearing_dispatch_state_allows_event_again_on_same_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        let path = root.join("src/app/page.tsx");
+        assert!(!write_file(&root, &path, b"x", "scaffold").unwrap());
+        clear_dispatch_state();
+        assert!(!write_file(&root, &path, b"x", "scaffold").unwrap());
+        assert_eq!(suppression_events(&events).len(), 2);
     }
 }

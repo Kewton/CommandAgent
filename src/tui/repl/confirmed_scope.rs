@@ -15,7 +15,10 @@ thread_local! {
 }
 
 /// Record the event-stream offset just before a confirmed dispatch starts.
+/// A continuation reusing the same event stream starts a fresh dispatch, so
+/// per-dispatch suppression dedupe and attribution state are cleared here.
 pub(super) fn mark_dispatch_start(events_path: Option<&Path>) {
+    crate::tools::host_write::clear_dispatch_state();
     let marker = events_path.map(|path| {
         let offset = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         (path.to_path_buf(), offset)
@@ -241,6 +244,33 @@ mod tests {
                 provider: "ollama".to_string(),
                 model: "planner".to_string(),
                 prompt_version: "issue1601",
+                candidate_keys: Vec::new(),
+                raw_response_hash: None,
+                parse_reason: "deterministic_unique".to_string(),
+            },
+            status: ProposalStatus::AwaitingConfirmation,
+            confirmation_required: true,
+        }
+    }
+
+    fn python_cli_directive_proposal() -> RouteProposal {
+        RouteProposal {
+            selected: Some(RouteCandidate {
+                profile: ProfileId::PythonCli,
+                intent: IntentId::Create,
+                family: TaskFamilyId::Filter,
+                bases: vec![RouteBasis {
+                    rule: "fixture",
+                    observation: "python CLI filter".to_string(),
+                }],
+                contract_ref: "docs/python-cli-profile-contract.md",
+            }),
+            alternatives: Vec::new(),
+            classifier: ClassifierProvenance {
+                used: false,
+                provider: "ollama".to_string(),
+                model: "planner".to_string(),
+                prompt_version: "issue1609",
                 candidate_keys: Vec::new(),
                 raw_response_hash: None,
                 parse_reason: "deterministic_unique".to_string(),
@@ -1234,6 +1264,146 @@ mod tests {
     }
 
     #[test]
+    fn issue1609_directive_continuation_reemits_refusal_and_recommends_scope() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config = test_config(&root);
+        config.profile = "python-cli".to_string();
+        config.profile_explicit = true;
+        config.max_iterations = 1;
+        config.offline = true;
+        let events_path = config.eval_events_path.clone().unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let plans = root.join(".commandagent/plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("recovery.yaml"),
+            "goal: \"repair the Python CLI\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"recover\"\nphases:\n  - id: \"repair\"\n    prompt: \"repair the failing run\"\n  - id: \"verify\"\n    prompt: \"verify the repair\"\n",
+        )
+        .unwrap();
+        let context = super::super::pack_selection::ReplPackContext::from_config(&config);
+        let _startup = install(false, &[AllowTarget::Read]);
+        let mut shell = BoundaryShell::new(
+            config.state_dir.join("boundary-confirmations"),
+            Some(events_path.clone()),
+        )
+        .with_workspace_root(root.clone());
+        let identity = shell
+            .begin_gate_one(
+                python_cli_directive_proposal(),
+                "Create a small Python CLI",
+                &root,
+                pins_for(&config),
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let mut dispatch_config = config.clone();
+        super::super::apply_confirmed_identity(&mut dispatch_config, &identity);
+        let mut planner = Issue1609PlanRunPlanner;
+        let mut execution = Issue1609NoWriteExecutor;
+        let command = "/plan-run Create a small Python CLI";
+
+        let refused = |planner: &mut Issue1609PlanRunPlanner,
+                       execution: &mut Issue1609NoWriteExecutor| {
+            super::super::with_confirmed_pack_in(&context, &dispatch_config, &identity, || {
+                crate::tui::slash::handle_command(
+                    command,
+                    &dispatch_config,
+                    planner,
+                    execution,
+                    &crate::tui::NOOP_UI,
+                )
+            })
+        };
+        let pyproject_suppression_count = || {
+            std::fs::read_to_string(&events_path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| {
+                    line.contains(r#""event":"host_write_suppressed""#)
+                        && line.contains(r#""path":"pyproject.toml""#)
+                })
+                .count()
+        };
+
+        assert!(refused(&mut planner, &mut execution).is_err());
+        assert_eq!(pyproject_suppression_count(), 1);
+        assert!(!root.join("pyproject.toml").exists());
+        assert!(!root.join("src/app/main.py").exists());
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "round 1 missing-path refusal must recommend approval_required"
+        );
+
+        let card = identity.card_hash().unwrap();
+        shell.confirm(&card).unwrap();
+        shell.dispatch(|_| Ok("failed".to_string())).unwrap();
+        crate::eval_events::emit(
+            Some(&events_path),
+            json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "profile": "python-cli",
+                "effective_profile": "python-cli",
+                "stop_reason": "failed",
+                "recovery_ultra_plan_path": ".commandagent/plans/recovery.yaml",
+            }),
+        );
+        shell
+            .present_terminal(
+                "# sheet\n\n## 5. Stop reason\nfailed".to_string(),
+                false,
+                Some("failed".to_string()),
+            )
+            .unwrap();
+        let target_run_id = super::super::boundary_run_id(Some(&events_path)).unwrap();
+        let directive = shell
+            .begin_directive("Repair the Python CLI", &target_run_id, 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(&root, &events_path, &identity, &directive)
+            .unwrap();
+        let result =
+            shell.dispatch_directive(&continuation, || refused(&mut planner, &mut execution));
+        assert!(result.is_err(), "continuation must fail: {result:?}");
+        assert_eq!(
+            pyproject_suppression_count(),
+            2,
+            "directive continuation on the same stream must emit its own suppression event"
+        );
+        assert!(!root.join("pyproject.toml").exists());
+        assert!(!root.join("src/app/main.py").exists());
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "continuation missing-path refusal must recommend approval_required"
+        );
+
+        let terminal = crate::tui::boundary_shell::acceptance::TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\nfailed"
+                .to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+        let rendered = super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+        let action_line = rendered
+            .lines()
+            .find(|line| line.starts_with("- approval_required:"))
+            .unwrap_or_else(|| panic!("missing approval_required line:\n{rendered}"));
+        assert!(action_line.contains("read"), "{action_line}");
+        assert!(action_line.contains("--allow"), "{action_line}");
+    }
+
+    #[test]
     fn issue1609_confirmed_read_only_dispatch_leaves_no_writes_and_recommends_scope() {
         use crate::tools::allow_policy::{AllowTarget, install};
         use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
@@ -1253,36 +1423,6 @@ mod tests {
         let _startup = install(false, &[AllowTarget::Read]);
         let mut planner = Issue1609PlanRunPlanner;
         let mut execution = Issue1609NoWriteExecutor;
-
-        let result = super::super::with_confirmed_pack_in(&context, &config, &identity, || {
-            crate::tui::slash::handle_command(
-                "/plan-run Create a small Python CLI",
-                &config,
-                &mut planner,
-                &mut execution,
-                &crate::tui::NOOP_UI,
-            )
-        });
-        assert!(result.is_err(), "read-only dispatch must fail: {result:?}");
-        assert!(
-            !root.join("pyproject.toml").exists(),
-            "confirmed read-only dispatch scaffolded pyproject.toml"
-        );
-        assert!(!root.join("src/app/main.py").exists());
-        let events_text = std::fs::read_to_string(&events_path).unwrap_or_default();
-        assert!(
-            events_text.contains(r#""event":"host_write_suppressed""#),
-            "{events_text}"
-        );
-        assert!(
-            events_text.contains(r#""path":"pyproject.toml""#),
-            "{events_text}"
-        );
-        assert!(
-            super::approval_refusal_after_dispatch(Some(&events_path)),
-            "missing-path refusal must recommend approval_required:\n{events_text}"
-        );
-
         let terminal = crate::tui::boundary_shell::acceptance::TerminalPresentation::new(
             identity.card_hash().unwrap(),
             "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\nfailed"
@@ -1291,18 +1431,60 @@ mod tests {
             Some("failed".to_string()),
         )
         .unwrap();
-        let rendered = super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
-        let action_line = rendered
-            .lines()
-            .find(|line| line.starts_with("- approval_required:"))
-            .unwrap_or_else(|| panic!("missing approval_required line:\n{rendered}"));
-        assert!(action_line.contains("read"), "{action_line}");
-        assert!(action_line.contains("--allow"), "{action_line}");
-        assert!(
-            rendered.contains("approval_required: available"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("elevated_model"), "{rendered}");
+
+        // A continuation reuses the same event stream as a new dispatch; its
+        // refusal event must be emitted again and still link to approval_required.
+        for round in 1..=2 {
+            let result = super::super::with_confirmed_pack_in(&context, &config, &identity, || {
+                crate::tui::slash::handle_command(
+                    "/plan-run Create a small Python CLI",
+                    &config,
+                    &mut planner,
+                    &mut execution,
+                    &crate::tui::NOOP_UI,
+                )
+            });
+            assert!(result.is_err(), "read-only dispatch must fail: {result:?}");
+            assert!(
+                !root.join("pyproject.toml").exists(),
+                "confirmed read-only dispatch scaffolded pyproject.toml"
+            );
+            assert!(!root.join("src/app/main.py").exists());
+            let events_text = std::fs::read_to_string(&events_path).unwrap_or_default();
+            let pyproject_suppression_count = events_text
+                .lines()
+                .filter(|line| {
+                    line.contains(r#""event":"host_write_suppressed""#)
+                        && line.contains(r#""path":"pyproject.toml""#)
+                })
+                .count();
+            assert_eq!(
+                pyproject_suppression_count, round,
+                "round {round} must emit its own host_write_suppressed event:\n{events_text}"
+            );
+            assert!(
+                events_text.contains(r#""path":"pyproject.toml""#),
+                "{events_text}"
+            );
+            assert!(
+                super::approval_refusal_after_dispatch(Some(&events_path)),
+                "round {round} missing-path refusal must recommend approval_required:\n{events_text}"
+            );
+
+            let rendered =
+                super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+            let action_line = rendered
+                .lines()
+                .find(|line| line.starts_with("- approval_required:"))
+                .unwrap_or_else(|| panic!("missing approval_required line:\n{rendered}"));
+            assert!(action_line.contains("read"), "{action_line}");
+            assert!(action_line.contains("--allow"), "{action_line}");
+            assert!(
+                rendered.contains("approval_required: available"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("elevated_model"), "{rendered}");
+        }
         assert!(super::approval_required_reason().contains("--allow"));
     }
 }

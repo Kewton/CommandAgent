@@ -442,112 +442,107 @@ fn sync_source_tree(
 ) -> anyhow::Result<RecoveryRestoreReport> {
     let source_files = files_by_relative_path(source_root)?;
     let current_files = files_by_relative_path(destination_root)?;
-    let mut refused = false;
-    for (relative, current) in &current_files {
-        if source_files.contains_key(relative) {
-            continue;
-        }
-        if !crate::tools::host_write::permit_unless(
-            destination_root,
-            current,
-            crate::tools::host_write::Operation::Remove,
-            "recovery_sync",
-            false,
-        ) {
-            refused = true;
-        }
-    }
-    for (relative, source) in &source_files {
-        let target = destination_root.join(relative);
-        let copy_satisfied = std::fs::read(source)
-            .ok()
-            .zip(std::fs::read(&target).ok())
-            .is_some_and(|(source_bytes, target_bytes)| source_bytes == target_bytes)
-            && std::fs::symlink_metadata(source)
-                .ok()
-                .zip(std::fs::symlink_metadata(&target).ok())
-                .is_some_and(|(source_meta, target_meta)| {
-                    source_meta.permissions() == target_meta.permissions()
+    let refused_policy = crate::tools::host_write::host_writes_refused();
+    if refused_policy {
+        let mut first_context = None;
+        for (relative, current) in &current_files {
+            if source_files.contains_key(relative) {
+                continue;
+            }
+            if !crate::tools::host_write::permit_unless(
+                destination_root,
+                current,
+                crate::tools::host_write::Operation::Remove,
+                "recovery_sync",
+                false,
+            ) {
+                first_context.get_or_insert_with(|| {
+                    format!("remove rejected Recovery artifact {}", relative.display())
                 });
-        if !crate::tools::host_write::permit_unless(
-            destination_root,
-            &target,
-            crate::tools::host_write::Operation::Copy,
-            "recovery_sync",
-            copy_satisfied,
-        ) {
-            refused = true;
+            }
         }
-        if let Ok(metadata) = std::fs::metadata(source) {
-            let chmod_satisfied = std::fs::symlink_metadata(&target)
-                .is_ok_and(|target| target.permissions() == metadata.permissions());
+        for (relative, source) in &source_files {
+            let target = destination_root.join(relative);
+            let copy_satisfied = std::fs::read(source)
+                .ok()
+                .zip(std::fs::read(&target).ok())
+                .is_some_and(|(source_bytes, target_bytes)| source_bytes == target_bytes)
+                && std::fs::symlink_metadata(source)
+                    .ok()
+                    .zip(std::fs::symlink_metadata(&target).ok())
+                    .is_some_and(|(source_meta, target_meta)| {
+                        source_meta.permissions() == target_meta.permissions()
+                    });
             if !crate::tools::host_write::permit_unless(
                 destination_root,
                 &target,
-                crate::tools::host_write::Operation::Chmod,
+                crate::tools::host_write::Operation::Copy,
                 "recovery_sync",
-                chmod_satisfied,
+                copy_satisfied,
             ) {
-                refused = true;
+                first_context.get_or_insert_with(|| {
+                    format!("restore Recovery control artifact {}", relative.display())
+                });
+            }
+            if let Ok(metadata) = std::fs::metadata(source) {
+                let chmod_satisfied = std::fs::symlink_metadata(&target)
+                    .is_ok_and(|target| target.permissions() == metadata.permissions());
+                if !crate::tools::host_write::permit_unless(
+                    destination_root,
+                    &target,
+                    crate::tools::host_write::Operation::Chmod,
+                    "recovery_sync",
+                    chmod_satisfied,
+                ) {
+                    first_context.get_or_insert_with(|| {
+                        format!("restore Recovery control artifact {}", relative.display())
+                    });
+                }
             }
         }
-    }
-    if refused {
-        return Err(refusal_error(
-            destination_root,
-            "Recovery source synchronization refused".to_string(),
-        ));
+        if let Some(context) = first_context {
+            return Err(refusal_error(destination_root, context));
+        }
     }
     let mut removed_file_count = 0usize;
-    for (relative, current) in &current_files {
-        if source_files.contains_key(relative) {
-            continue;
-        }
-        let removed =
-            crate::tools::host_write::remove_file(destination_root, current, "recovery_sync")?;
-        if !removed {
-            return Err(refusal_error(
-                destination_root,
-                format!("remove rejected Recovery artifact {}", relative.display()),
-            ));
-        }
-        removed_file_count += 1;
-    }
-    for (relative, source) in &source_files {
-        let target = destination_root.join(relative);
-        #[cfg(test)]
-        if test_hooks::should_fail_sync_copy(destination_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("simulated failure copying {}", relative.display()),
-            ))
-            .with_context(|| format!("restore Recovery control artifact {}", relative.display()));
-        }
-        let copied = crate::tools::host_write::copy_file_with_status(
-            destination_root,
-            source,
-            &target,
-            "recovery_sync",
-            copy_file,
-        )?;
-        if copied == crate::tools::host_write::MutationOutcome::Refused {
-            return Err(refusal_error(
-                destination_root,
-                format!("restore Recovery control artifact {}", relative.display()),
-            ));
-        }
-        if let Ok(metadata) = std::fs::metadata(source) {
-            let changed = crate::tools::host_write::set_permissions_status(
-                destination_root,
-                &target,
-                metadata.permissions(),
-                "recovery_sync",
-            )?;
-            if changed == crate::tools::host_write::MutationOutcome::Refused {
+    if !refused_policy {
+        for (relative, current) in &current_files {
+            if source_files.contains_key(relative) {
+                continue;
+            }
+            let removed =
+                crate::tools::host_write::remove_file(destination_root, current, "recovery_sync")
+                    .with_context(|| {
+                    format!("remove rejected Recovery artifact {}", relative.display())
+                })?;
+            if !removed {
                 return Err(refusal_error(
                     destination_root,
-                    format!("restore Recovery control artifact {}", relative.display()),
+                    format!("remove rejected Recovery artifact {}", relative.display()),
                 ));
+            }
+            removed_file_count += 1;
+        }
+        for (relative, source) in &source_files {
+            let target = destination_root.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            #[cfg(test)]
+            if test_hooks::should_fail_sync_copy(destination_root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("simulated failure copying {}", relative.display()),
+                ))
+                .with_context(|| {
+                    format!("restore Recovery control artifact {}", relative.display())
+                });
+            }
+            copy_file(source, &target).with_context(|| {
+                format!("restore Recovery control artifact {}", relative.display())
+            })?;
+            if let Ok(metadata) = std::fs::metadata(source) {
+                let _ = std::fs::set_permissions(&target, metadata.permissions());
             }
         }
     }
