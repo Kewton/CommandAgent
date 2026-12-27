@@ -230,6 +230,11 @@ capability または evidence が旧 interaction 要件名を含む場合は `in
 ビルドが依存不足（例: `Module not found`）で失敗した場合も not-run
 （`required_check_not_run:build`）の `partial` として報告され、`full` にはなりません。
 
+既知の制限:
+
+- model が command の実行や build の中で、作業場所の node_modules に偽の Playwright を置いた場合は、見分けられない。普通の使い方では、まれです。作業場所の外に入れた Playwright も、作業場所の後に探します。
+- 契約の file で `browser_interaction` を求めた Next.js の実行（ultra・`/ultra-plan-run`・回復の計画）は、画面の確かめに合格しても incomplete になり、最終の修理が上限まで走ります（#1626）。契約の file を渡さない普通の実行では起きません。以前は、作業フォルダに残った確かめの記録を読んで合格になる事がありましたが、その記録は判定に使わなくなりました。`/plan-run` でこの契約を使うと、最終の判定の前に step の契約の確かめで止まります（以前と同じ）。
+
 ## TUI の注意点
 
 - `/model`、`/provider`、`/profile` は現在の REPL process 内だけで維持され、新しい Gate 1

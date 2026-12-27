@@ -178,6 +178,11 @@ interrupted, or timed-out final build fails the run; a dependency-missing,
 blocked, or policy-rejected final build stays `partial` naming
 `required_check_not_run:build`.
 
+Known limits:
+
+- If the model, while running commands or a build, places a fake Playwright in the workspace's node_modules, CommandAgent cannot tell it apart. This is rare in normal use. A Playwright installed outside the workspace is still searched after the workspace.
+- A Next.js run whose contract file requires `browser_interaction` (ultra, `/ultra-plan-run`, recovery plan) ends incomplete even when the browser check passes, and the final repair runs up to its limit. Ordinary runs that pass no contract file are not affected. Before, a run could pass by reading a check record left in the workspace folder; that record is no longer used for the verdict. With `/plan-run` and such a contract, the run stops at the step contract check before the final verdict (as before).
+
 ## Footer rendering problems
 
 If the fixed footer overlaps output, leaves cursor artifacts, or behaves badly

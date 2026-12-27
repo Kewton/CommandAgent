@@ -204,6 +204,8 @@ pub(crate) fn test_probe_value_with_browser_path(
     }))
 }
 
+type TestimonyValues<'a> = (Option<(&'a Value, &'a str)>, Option<(&'a Value, &'a str)>);
+
 impl FinalProbeValue {
     pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
         Self::Unavailable {
@@ -347,7 +349,7 @@ impl FinalProbeValue {
         }
     }
 
-    pub(crate) fn testimony_values(&self) -> (Option<(&Value, &str)>, Option<(&Value, &str)>) {
+    pub(crate) fn testimony_values(&self) -> TestimonyValues<'_> {
         let Self::Observation(observation) = self else {
             return (None, None);
         };
@@ -582,8 +584,8 @@ pub(crate) fn browser_release_gate_from_value(
                 };
             }
             ReleaseEvidenceStatus::Passed => {
-                let Some(interactive) = screen_value
-                    .and_then(|value| interaction_probe::screen_only::interactive_elements(value))
+                let Some(interactive) =
+                    screen_value.and_then(interaction_probe::screen_only::interactive_elements)
                 else {
                     return ReleaseGateSummary {
                         status: "partial".to_string(),
