@@ -2082,7 +2082,7 @@ mod tests {
         let digest = Sha256::digest(interaction_probe_script().as_bytes());
         assert_eq!(
             format!("{digest:x}"),
-            "d0acdf146d66d3837f4efd25df171ddddd8c016a7f36c0fc4eadc6ad23fcc09a"
+            "5d756a9aa049f7ae7ba85e6f434024cb746da899e985dad7874debac77b2d276"
         );
         let script = interaction_probe_script();
         assert!(script.contains("HELD_INPUT_OBSERVE_MS"));

@@ -2393,146 +2393,146 @@ pub(super) fn verify_plan_final_contract(
     } else {
         None
     };
-    eval_events::emit(
-        config.eval_events_path.as_deref(),
-        json!({
-            "event": "plan_final_contract",
-            "profile": config.profile,
-            "requested_port": requested_port.as_ref().map(|requested| requested.telemetry.clone()),
-            "required_final_artifacts": required_paths,
-            "missing_final_artifacts": missing_final_artifacts,
-            "completion_contract_verification_enabled": external_contract_checked,
-            "completion_contract_path_merge_enabled": external_contract_checked,
-            "completion_contract_path": bound_contract
-                .map(|bound| bound.path.clone())
-                .unwrap_or_default(),
-            "completion_contract_generated": bound_contract
-                .map(|bound| bound.generated)
-                .unwrap_or(false),
-            "external_contract_checked": external_contract_checked,
-            "external_contract_required": contract_required,
-            "external_contract_ok": external_ok,
-            "required_capabilities": required_capabilities,
-            "required_evidence": required_evidence,
-            "required_obligations": required_obligations,
-            "missing_capabilities": runtime_acceptance
-                .as_ref()
-                .map(|report| report.missing_capabilities.clone())
-                .unwrap_or_default(),
-            "missing_evidence": runtime_acceptance
-                .as_ref()
-                .map(|report| report.missing_evidence.clone())
-                .unwrap_or_default(),
-            "missing_obligations": runtime_acceptance
-                .as_ref()
-                .map(|report| report.missing_obligations.clone())
-                .unwrap_or_default(),
-            "weak_evidence": runtime_acceptance
-                .as_ref()
-                .map(|report| report.weak_evidence.clone())
-                .unwrap_or_default(),
-            "runtime_acceptance_diagnostics": runtime_acceptance
-                .as_ref()
-                .map(|report| report.diagnostics.clone())
-                .unwrap_or_default(),
-            "unverified_evidence": runtime_acceptance
-                .as_ref()
-                .map(|report| report.unverified_evidence.clone())
-                .unwrap_or_default(),
-            "evidence_tiers": runtime_acceptance
-                .as_ref()
-                .map(|report| report.evidence_tiers.clone())
-                .unwrap_or_default(),
-            "evidence_arbitration": evidence_arbitration
-                .as_ref()
-                .map(|report| report.records.clone())
-                .unwrap_or_default(),
-            "evidence_arbitration_summary": evidence_arbitration
-                .as_ref()
-                .map(|report| report.summary.clone())
-                .unwrap_or_default(),
-            "artifact_obligations": runtime_acceptance
-                .as_ref()
-                .map(|report| report.artifact_obligations.clone())
-                .unwrap_or_default(),
-            "capability_evidence_bindings": runtime_acceptance
-                .as_ref()
-                .map(|report| report.capability_evidence_bindings.clone())
-                .unwrap_or_default(),
-            "obligation_repair_targets": runtime_acceptance
-                .as_ref()
-                .map(|report| report.obligation_repair_targets.clone())
-                .unwrap_or_default(),
-            "inconclusive_reasons": runtime_acceptance
-                .as_ref()
-                .map(|report| report.inconclusive_reasons.clone())
-                .unwrap_or_default(),
-            "runtime_acceptance_inconclusive": runtime_acceptance
-                .as_ref()
-                .map(|report| report.inconclusive)
-                .unwrap_or(false),
-            "runtime_acceptance_passed": profile_behavior_probe.runtime_acceptance_passed(runtime_ok),
-            "runtime_acceptance_status": runtime_acceptance_status,
-            "final_acceptance_status": final_acceptance_status,
-            "assurance_level": assurance_level,
-            "assurance_reason": assurance_reason,
-            "release_quality_completion": release_quality_completion,
-            "release_gate_status": release_gate.status.clone(),
-            "release_gate_reasons": release_gate.reasons.clone(),
-            "contract_added_checks": contract_added_checks,
-            "profile_behavior_probe_status": profile_behavior_probe.event_status(),
-            "profile_behavior_probe_reasons": profile_behavior_probe.reasons(),
-            "profile_behavior_probe_evidence_path": profile_behavior_probe.evidence_path(),
-            "browser_readiness_status": release_gate.browser_readiness_status.clone(),
-            "browser_readiness_evidence_path": release_gate.browser_readiness_evidence_path.clone(),
-            "interaction_evidence_status": release_gate.interaction_evidence_status.clone(),
-            "interaction_evidence_path": release_gate.interaction_evidence_path.clone(),
-            "state_dimensions_changed": state_dimensions_changed,
-            "action_hooks": action_hooks,
-            "surface_fit": surface_fit.raw,
-            "surface_fit_summary": surface_fit.summary,
-            "surface_fit_guidance": surface_fit.guidance,
-            "text_entry": text_telemetry.text_entry,
-            "text_entry_target": text_telemetry.text_entry_target,
-            "typed_token": text_telemetry.typed_token,
-            "token_echoed": text_telemetry.token_echoed,
-            "echo_latency_ms": text_telemetry.echo_latency_ms,
-            "token_echoed_after_reload": text_telemetry.token_echoed_after_reload,
-            "token_echo_after_reload_latency_ms": text_telemetry.token_echo_after_reload_latency_ms,
-            "text_input_state_change": text_telemetry.text_input_state_change,
-            "next_action": next_action,
-            "recovery_handoff_kind": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.recovery_handoff_kind.as_str())
-                .unwrap_or_default(),
-            "acceptance_layer": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.acceptance_layer.as_str())
-                .unwrap_or_default(),
-            "recovery_prompt_path": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.recovery_prompt_path.as_str())
-                .unwrap_or_default(),
-            "recovery_ultra_plan_path": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.recovery_ultra_plan_path.as_str())
-                .unwrap_or_default(),
-            "suggested_recovery_command": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.suggested_recovery_command.as_str())
-                .unwrap_or_default(),
-            "suggested_recovery_yaml_command": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.suggested_recovery_yaml_command.as_str())
-                .unwrap_or_default(),
-            "recovery_handoff_saved": recovery_handoff
-                .as_ref()
-                .is_some_and(ReleaseRecoveryHandoffSummary::has_artifact),
-            "handoff_saved_not_success": recovery_handoff.is_some(),
-            "ok": ok,
-            "primary_reason": eval_events::body_snippet(&primary_reason),
-        }),
-    );
+    let mut final_event = json!({
+        "event": "plan_final_contract",
+        "profile": config.profile,
+        "requested_port": requested_port.as_ref().map(|requested| requested.telemetry.clone()),
+        "required_final_artifacts": required_paths,
+        "missing_final_artifacts": missing_final_artifacts,
+        "completion_contract_verification_enabled": external_contract_checked,
+        "completion_contract_path_merge_enabled": external_contract_checked,
+        "completion_contract_path": bound_contract
+            .map(|bound| bound.path.clone())
+            .unwrap_or_default(),
+        "completion_contract_generated": bound_contract
+            .map(|bound| bound.generated)
+            .unwrap_or(false),
+        "external_contract_checked": external_contract_checked,
+        "external_contract_required": contract_required,
+        "external_contract_ok": external_ok,
+        "required_capabilities": required_capabilities,
+        "required_evidence": required_evidence,
+        "required_obligations": required_obligations,
+        "missing_capabilities": runtime_acceptance
+            .as_ref()
+            .map(|report| report.missing_capabilities.clone())
+            .unwrap_or_default(),
+        "missing_evidence": runtime_acceptance
+            .as_ref()
+            .map(|report| report.missing_evidence.clone())
+            .unwrap_or_default(),
+        "missing_obligations": runtime_acceptance
+            .as_ref()
+            .map(|report| report.missing_obligations.clone())
+            .unwrap_or_default(),
+        "weak_evidence": runtime_acceptance
+            .as_ref()
+            .map(|report| report.weak_evidence.clone())
+            .unwrap_or_default(),
+        "runtime_acceptance_diagnostics": runtime_acceptance
+            .as_ref()
+            .map(|report| report.diagnostics.clone())
+            .unwrap_or_default(),
+        "unverified_evidence": runtime_acceptance
+            .as_ref()
+            .map(|report| report.unverified_evidence.clone())
+            .unwrap_or_default(),
+        "evidence_tiers": runtime_acceptance
+            .as_ref()
+            .map(|report| report.evidence_tiers.clone())
+            .unwrap_or_default(),
+        "evidence_arbitration": evidence_arbitration
+            .as_ref()
+            .map(|report| report.records.clone())
+            .unwrap_or_default(),
+        "evidence_arbitration_summary": evidence_arbitration
+            .as_ref()
+            .map(|report| report.summary.clone())
+            .unwrap_or_default(),
+        "artifact_obligations": runtime_acceptance
+            .as_ref()
+            .map(|report| report.artifact_obligations.clone())
+            .unwrap_or_default(),
+        "capability_evidence_bindings": runtime_acceptance
+            .as_ref()
+            .map(|report| report.capability_evidence_bindings.clone())
+            .unwrap_or_default(),
+        "obligation_repair_targets": runtime_acceptance
+            .as_ref()
+            .map(|report| report.obligation_repair_targets.clone())
+            .unwrap_or_default(),
+        "inconclusive_reasons": runtime_acceptance
+            .as_ref()
+            .map(|report| report.inconclusive_reasons.clone())
+            .unwrap_or_default(),
+        "runtime_acceptance_inconclusive": runtime_acceptance
+            .as_ref()
+            .map(|report| report.inconclusive)
+            .unwrap_or(false),
+        "runtime_acceptance_passed": profile_behavior_probe.runtime_acceptance_passed(runtime_ok),
+        "runtime_acceptance_status": runtime_acceptance_status,
+        "final_acceptance_status": final_acceptance_status,
+        "assurance_level": assurance_level,
+        "assurance_reason": assurance_reason,
+        "release_quality_completion": release_quality_completion,
+        "release_gate_status": release_gate.status.clone(),
+        "release_gate_reasons": release_gate.reasons.clone(),
+        "profile_behavior_probe_status": profile_behavior_probe.event_status(),
+        "profile_behavior_probe_reasons": profile_behavior_probe.reasons(),
+        "profile_behavior_probe_evidence_path": profile_behavior_probe.evidence_path(),
+        "browser_readiness_status": release_gate.browser_readiness_status.clone(),
+        "browser_readiness_evidence_path": release_gate.browser_readiness_evidence_path.clone(),
+        "interaction_evidence_status": release_gate.interaction_evidence_status.clone(),
+        "interaction_evidence_path": release_gate.interaction_evidence_path.clone(),
+        "state_dimensions_changed": state_dimensions_changed,
+        "action_hooks": action_hooks,
+        "surface_fit": surface_fit.raw,
+        "surface_fit_summary": surface_fit.summary,
+        "surface_fit_guidance": surface_fit.guidance,
+        "text_entry": text_telemetry.text_entry,
+        "text_entry_target": text_telemetry.text_entry_target,
+        "typed_token": text_telemetry.typed_token,
+        "token_echoed": text_telemetry.token_echoed,
+        "echo_latency_ms": text_telemetry.echo_latency_ms,
+        "token_echoed_after_reload": text_telemetry.token_echoed_after_reload,
+        "token_echo_after_reload_latency_ms": text_telemetry.token_echo_after_reload_latency_ms,
+        "text_input_state_change": text_telemetry.text_input_state_change,
+        "next_action": next_action,
+        "recovery_handoff_kind": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.recovery_handoff_kind.as_str())
+            .unwrap_or_default(),
+        "acceptance_layer": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.acceptance_layer.as_str())
+            .unwrap_or_default(),
+        "recovery_prompt_path": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.recovery_prompt_path.as_str())
+            .unwrap_or_default(),
+        "recovery_ultra_plan_path": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.recovery_ultra_plan_path.as_str())
+            .unwrap_or_default(),
+        "suggested_recovery_command": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.suggested_recovery_command.as_str())
+            .unwrap_or_default(),
+        "suggested_recovery_yaml_command": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.suggested_recovery_yaml_command.as_str())
+            .unwrap_or_default(),
+        "recovery_handoff_saved": recovery_handoff
+            .as_ref()
+            .is_some_and(ReleaseRecoveryHandoffSummary::has_artifact),
+        "handoff_saved_not_success": recovery_handoff.is_some(),
+        "ok": ok,
+        "primary_reason": eval_events::body_snippet(&primary_reason),
+    });
+    if !contract_added_checks.is_empty() {
+        final_event["contract_added_checks"] = json!(contract_added_checks);
+    }
+    eval_events::emit(config.eval_events_path.as_deref(), final_event);
     emit_depth_profile(
         config.eval_events_path.as_deref(),
         "plan_final_contract",

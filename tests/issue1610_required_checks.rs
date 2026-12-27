@@ -740,6 +740,7 @@ fn old_events_without_the_field_and_corpus_fixtures_still_read() {
     for (file, expect_reason) in [
         ("events-with-field.jsonl", true),
         ("events-without-field.jsonl", false),
+        ("events-with-empty-field.jsonl", false),
     ] {
         let path = fixture_root.join(file);
         let events = std::fs::read_to_string(&path).unwrap();
@@ -771,4 +772,78 @@ fn old_events_without_the_field_and_corpus_fixtures_still_read() {
             );
         }
     }
+}
+
+#[test]
+fn missing_and_empty_contract_added_checks_read_the_same_in_readers() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/apps/issue1610-contract-added-checks/fixtures");
+    let missing_text =
+        std::fs::read_to_string(fixture_root.join("events-without-field.jsonl")).unwrap();
+    let empty_text =
+        std::fs::read_to_string(fixture_root.join("events-with-empty-field.jsonl")).unwrap();
+    assert!(!missing_text.contains("contract_added_checks"));
+    assert!(
+        empty_text.contains("\"contract_added_checks\":[]"),
+        "{empty_text}"
+    );
+
+    // Corpus reader: both fixtures parse to the same events once the empty field is dropped.
+    let missing_events = missing_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let empty_events = empty_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(missing_events.len(), empty_events.len());
+    for (missing, mut empty) in missing_events.iter().zip(empty_events.iter().cloned()) {
+        if empty["event"].as_str() == Some("tui_command_stop") {
+            assert_eq!(missing, &empty);
+        } else {
+            assert_eq!(empty["contract_added_checks"], serde_json::json!([]));
+            empty
+                .as_object_mut()
+                .unwrap()
+                .remove("contract_added_checks");
+            assert_eq!(missing, &empty);
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join(".commandagent")).unwrap();
+    std::fs::write(
+        temp.path().join(".commandagent/config.toml"),
+        "lang = \"en\"\n",
+    )
+    .unwrap();
+    let identity = nextjs_identity(temp.path(), "Create a static page");
+    let events_path = temp.path().join("events.jsonl");
+    let read_all = |text: &str| {
+        std::fs::write(&events_path, text).unwrap();
+        // REPL reader: the acceptance sheet generated for the REPL.
+        let repl =
+            commandagent::tui::boundary_shell::sheet::generate(&identity, Some(&events_path), true)
+                .unwrap();
+        // GUI reader: the GUI server renders the same sheet through the failed-fallback entry.
+        let gui = commandagent::tui::boundary_shell::sheet::generate_or_failed_fallback(
+            &identity,
+            Some(&events_path),
+            true,
+            false,
+        )
+        .unwrap();
+        let stop_event =
+            commandagent::eval_events::latest_tui_command_stop_event(Some(&events_path));
+        // Summary projection inputs from the same events.
+        let snapshot = commandagent::eval_events::latest_completion_snapshot(Some(&events_path));
+        let projection = commandagent::eval_events::project_completion(true, &snapshot);
+        (repl, gui, stop_event, snapshot, projection)
+    };
+    let missing = read_all(&missing_text);
+    let empty = read_all(&empty_text);
+    assert_eq!(missing, empty);
 }

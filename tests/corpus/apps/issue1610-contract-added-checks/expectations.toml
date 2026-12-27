@@ -33,3 +33,9 @@ fixtures/events-without-field.jsonl = [
   "\"event\":\"ultra_final_acceptance\"",
   "\"event\":\"tui_command_stop\""
 ]
+fixtures/events-with-empty-field.jsonl = [
+  "\"event\":\"plan_final_contract\"",
+  "\"event\":\"ultra_final_acceptance\"",
+  "\"contract_added_checks\":[]",
+  "\"event\":\"tui_command_stop\""
+]

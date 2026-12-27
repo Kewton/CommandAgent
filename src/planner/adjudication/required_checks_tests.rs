@@ -1842,3 +1842,36 @@ fn contract_requirement_flag_wins_over_env_for_card_and_verdict_loader() {
     );
     let _ = std::fs::remove_file(&scratch);
 }
+
+#[test]
+fn summary_reader_treats_missing_and_empty_contract_added_checks_the_same() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/apps/issue1610-contract-added-checks/fixtures");
+    let missing_text =
+        std::fs::read_to_string(fixture_root.join("events-without-field.jsonl")).unwrap();
+    let empty_text =
+        std::fs::read_to_string(fixture_root.join("events-with-empty-field.jsonl")).unwrap();
+    assert!(!missing_text.contains("contract_added_checks"));
+    assert!(empty_text.contains("\"contract_added_checks\":[]"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("events.jsonl");
+    let mut cfg = config(dir.path());
+    cfg.eval_events_path = Some(events_path.clone());
+    let render = |text: &str| {
+        std::fs::write(&events_path, text).unwrap();
+        let events = crate::eval_events::terminal_report::read_events(Some(&events_path));
+        let report = crate::eval_events::terminal_report::project(
+            &events,
+            Some(&events_path),
+            Some(dir.path()),
+            Some(crate::eval_events::terminal_report::TerminalStatus::Completed),
+            Some(0),
+        );
+        let source = crate::headless_summary::Source::from_config(&cfg, None);
+        (report, crate::headless_summary::render(&source))
+    };
+    let missing = render(&missing_text);
+    let empty = render(&empty_text);
+    assert_eq!(missing, empty);
+}
