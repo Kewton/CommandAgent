@@ -253,6 +253,23 @@ impl CompletionContract {
         (report, lifecycles)
     }
 
+    pub fn verify_with_goal_observed_for_final_acceptance(
+        &self,
+        root: &Path,
+        fallback_goal: &str,
+    ) -> (VerificationReport, Vec<BuildVerifierLifecycleObservation>) {
+        let (report, lifecycles, _) = self.verify_with_goal_observed_inner_with_source(
+            root,
+            fallback_goal,
+            NodeDependencySetupAuthority::None,
+            Path::new("npm"),
+            false,
+            None,
+            true,
+        );
+        (report, lifecycles)
+    }
+
     #[cfg(test)]
     pub(crate) fn verify_with_goal_observed_with_setup_program_and_authority(
         &self,
@@ -281,6 +298,35 @@ impl CompletionContract {
         npm_program: &Path,
         offline: bool,
         declared: Option<&[String]>,
+    ) -> (
+        VerificationReport,
+        Vec<BuildVerifierLifecycleObservation>,
+        Vec<crate::minimal_loop::declared_verify::CommandResult>,
+    ) {
+        self.verify_with_goal_observed_inner_with_source(
+            root,
+            fallback_goal,
+            setup_authority,
+            npm_program,
+            offline,
+            declared,
+            false,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "contract verification inputs are explicit"
+    )]
+    fn verify_with_goal_observed_inner_with_source(
+        &self,
+        root: &Path,
+        fallback_goal: &str,
+        setup_authority: NodeDependencySetupAuthority,
+        npm_program: &Path,
+        offline: bool,
+        declared: Option<&[String]>,
+        final_acceptance_browser_source: bool,
     ) -> (
         VerificationReport,
         Vec<BuildVerifierLifecycleObservation>,
@@ -375,7 +421,11 @@ impl CompletionContract {
             }
             report.push_profile_failure(self.deferred_requirement_blocking_reason(requirement));
         }
-        let acceptance = self.runtime_acceptance_report(root);
+        let acceptance = if final_acceptance_browser_source {
+            self.final_acceptance_runtime_acceptance_report(root)
+        } else {
+            self.runtime_acceptance_report(root)
+        };
         if !acceptance.passed {
             if !acceptance.missing_capabilities.is_empty() {
                 report.push_profile_failure(format!(
@@ -440,6 +490,25 @@ impl CompletionContract {
             &self.required_evidence,
             &self.required_obligations,
             &deferred_commands,
+            &self.evidence_hint_tokens,
+        )
+    }
+
+    fn final_acceptance_runtime_acceptance_report(&self, root: &Path) -> RuntimeAcceptanceReport {
+        let deferred_commands = self
+            .deferred_verify_requirements
+            .iter()
+            .map(|requirement| requirement.command.clone())
+            .collect::<Vec<_>>();
+        crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints(
+            root,
+            &self.required_paths,
+            &self.verify_commands,
+            &self.required_capabilities,
+            &self.required_evidence,
+            &self.required_obligations,
+            &deferred_commands,
+            None,
             &self.evidence_hint_tokens,
         )
     }

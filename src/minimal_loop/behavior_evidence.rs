@@ -125,8 +125,47 @@ pub fn arbitrate_final_acceptance(
     required_evidence: &[String],
     required_obligations: &[String],
 ) -> EvidenceArbitrationReport {
-    let static_tiers = report.evidence_tiers.clone();
     let observation = read_behavior_observation(root, extra_dirs);
+    arbitrate_final_acceptance_with_observation(
+        report,
+        observation,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+    )
+}
+
+pub fn arbitrate_final_acceptance_with_source(
+    report: &mut RuntimeAcceptanceReport,
+    source: Option<&Value>,
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+) -> EvidenceArbitrationReport {
+    let observation = source.and_then(|value| {
+        if !value.is_object() || evidence_status_unavailable(value) {
+            None
+        } else {
+            BehaviorObservation::from_value(value)
+        }
+    });
+    arbitrate_final_acceptance_with_observation(
+        report,
+        observation,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+    )
+}
+
+fn arbitrate_final_acceptance_with_observation(
+    report: &mut RuntimeAcceptanceReport,
+    observation: Option<BehaviorObservation>,
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+) -> EvidenceArbitrationReport {
+    let static_tiers = report.evidence_tiers.clone();
     let mut records = BTreeMap::new();
 
     let Some(observation) = observation else {

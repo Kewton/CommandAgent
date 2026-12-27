@@ -879,6 +879,22 @@ impl ProfileRuntime for ManifestDrivenProfile {
         }
     }
 
+    fn run_final_testimony_check_from_values(
+        &self,
+        root: &Path,
+        browser_readiness: Option<(&serde_json::Value, &str)>,
+        interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        match self.base_runtime() {
+            Some(base) => base.run_final_testimony_check_from_values(
+                root,
+                browser_readiness,
+                interaction_evidence,
+            ),
+            None => Ok(None),
+        }
+    }
+
     fn canonicalize_create_plan(
         &self,
         plan: &mut crate::planner::step_plan::StepPlan,

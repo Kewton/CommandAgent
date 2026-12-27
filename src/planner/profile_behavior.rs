@@ -221,6 +221,15 @@ pub trait ProfileRuntime: DomainProfile {
         Ok(None)
     }
 
+    fn run_final_testimony_check_from_values(
+        &self,
+        _root: &Path,
+        _browser_readiness: Option<(&serde_json::Value, &str)>,
+        _interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        Ok(None)
+    }
+
     fn canonicalize_create_plan(
         &self,
         _plan: &mut crate::planner::step_plan::StepPlan,

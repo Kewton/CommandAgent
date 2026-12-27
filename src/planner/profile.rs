@@ -588,6 +588,36 @@ impl ProfileRuntime for crate::planner::profiles::nextjs::NextjsProfile {
         }))
     }
 
+    fn run_final_testimony_check_from_values(
+        &self,
+        root: &Path,
+        browser_readiness: Option<(&serde_json::Value, &str)>,
+        interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        let report = crate::planner::profiles::nextjs::testimony_binding::evaluate_from_records(
+            root,
+            browser_readiness,
+            interaction_evidence,
+        )?;
+        crate::planner::profiles::nextjs::testimony_binding::write_evidence(root, &report)?;
+        let reachability = crate::planner::profiles::nextjs::route_reachability::evaluate(root);
+        crate::planner::profiles::nextjs::route_reachability::write_evidence(root, &reachability)?;
+        let (status, reasons) =
+            crate::planner::profiles::nextjs::route_reachability::merge_with_testimony(
+                report.failed(),
+                report.violations,
+                &reachability,
+            );
+        Ok(Some(ProfileBehaviorProbeReport {
+            status,
+            reasons,
+            evidence_path: Some(
+                crate::planner::profiles::nextjs::testimony_binding::EVIDENCE_RELATIVE_PATH
+                    .to_string(),
+            ),
+        }))
+    }
+
     fn early_static_repair_guidance(&self, root: &Path) -> Vec<String> {
         crate::planner::profiles::nextjs::route_reachability::early_static_repair_guidance(root)
     }

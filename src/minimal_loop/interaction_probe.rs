@@ -147,6 +147,8 @@ pub struct BrowserInteractionObservation {
     pub url: String,
     pub evidence_path: PathBuf,
     pub script_path: PathBuf,
+    #[serde(skip)]
+    pub evidence_value: Value,
     pub steps: Vec<String>,
     pub before_marker: String,
     pub after_marker: String,
@@ -1459,6 +1461,7 @@ fn failure_observation(
         url: url.clone(),
         evidence_path: evidence_path.to_path_buf(),
         script_path: script_path.to_path_buf(),
+        evidence_value: Value::Null,
         steps: Vec::new(),
         before_marker: String::new(),
         after_marker: String::new(),
@@ -1676,7 +1679,7 @@ fn interaction_failure_category(failure_kind: &str, stage: &str) -> &'static str
     }
 }
 
-fn interaction_observation_json(observation: &BrowserInteractionObservation) -> Value {
+pub(crate) fn interaction_observation_json(observation: &BrowserInteractionObservation) -> Value {
     let mut value = json!({
         "ok": observation.ok,
         "status": observation.status,

@@ -1027,6 +1027,62 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
     browser_evidence_dirs: &[PathBuf],
     evidence_hint_tokens: &[String],
 ) -> RuntimeAcceptanceReport {
+    verify_runtime_acceptance_with_browser_source_and_hints(
+        root,
+        required_paths,
+        verify_commands,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+        deferred_verify_requirements,
+        Some(browser_evidence_dirs),
+        None,
+        evidence_hint_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "public API keeps flat lists")]
+pub fn verify_runtime_acceptance_with_explicit_browser_source_and_hints(
+    root: &Path,
+    required_paths: &[String],
+    verify_commands: &[String],
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+    deferred_verify_requirements: &[String],
+    explicit_browser_evidence: Option<&Value>,
+    evidence_hint_tokens: &[String],
+) -> RuntimeAcceptanceReport {
+    verify_runtime_acceptance_with_browser_source_and_hints(
+        root,
+        required_paths,
+        verify_commands,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+        deferred_verify_requirements,
+        None,
+        explicit_browser_evidence,
+        evidence_hint_tokens,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal source plumbing keeps flat lists"
+)]
+fn verify_runtime_acceptance_with_browser_source_and_hints(
+    root: &Path,
+    required_paths: &[String],
+    verify_commands: &[String],
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+    deferred_verify_requirements: &[String],
+    browser_evidence_dirs: Option<&[PathBuf]>,
+    explicit_browser_evidence: Option<&Value>,
+    evidence_hint_tokens: &[String],
+) -> RuntimeAcceptanceReport {
     if required_capabilities.is_empty()
         && required_evidence.is_empty()
         && required_obligations.is_empty()
@@ -1040,11 +1096,25 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
 
     let investigation_acceptance =
         crate::minimal_loop::investigation_acceptance::evaluate_workspace(root);
-    let browser_state_dimension_scan_text =
-        browser_interaction_state_dimension_scan_text(root, browser_evidence_dirs);
+    let browser_state_dimension_scan_text = if let Some(value) = explicit_browser_evidence {
+        explicit_browser_state_dimension_scan_text(value)
+    } else if let Some(dirs) = browser_evidence_dirs {
+        browser_interaction_state_dimension_scan_text(root, dirs)
+    } else {
+        String::new()
+    };
     let browser_required = required_capabilities
         .iter()
         .any(|capability| capability.trim() == "browser_interaction");
+    let browser_interaction = if browser_required {
+        if let Some(value) = explicit_browser_evidence {
+            Some(explicit_browser_interaction_evidence(value))
+        } else {
+            browser_evidence_dirs.map(|dirs| browser_interaction_evidence_for_dirs(root, dirs))
+        }
+    } else {
+        None
+    };
     let observations = runtime_verdict::Observations {
         root,
         workspace: collect_workspace_evidence(root),
@@ -1058,8 +1128,7 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
             &browser_state_dimension_scan_text,
         ),
         browser_state_dimension_scan_text,
-        browser_interaction: browser_required
-            .then(|| browser_interaction_evidence_for_dirs(root, browser_evidence_dirs)),
+        browser_interaction,
         route_diagnostics: route_bound_unattached_ref_diagnostics(
             root,
             resolve_profile_runtime("nextjs"),
@@ -1080,6 +1149,38 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
         },
         observations,
     )
+}
+
+fn explicit_browser_interaction_evidence(value: &Value) -> BrowserInteractionEvidence {
+    let interaction_evidence_status =
+        classify_browser_evidence_json(BrowserEvidenceKind::Interaction, value).as_status();
+    BrowserInteractionEvidence {
+        browser_readiness_status: "not_applicable".to_string(),
+        browser_readiness_evidence_path: String::new(),
+        interaction_evidence_status,
+        interaction_evidence_path: String::new(),
+    }
+}
+
+fn explicit_browser_state_dimension_scan_text(value: &Value) -> String {
+    if !value.is_object()
+        || classify_browser_evidence_json(BrowserEvidenceKind::Interaction, value)
+            != BrowserEvidenceStatus::Passed
+    {
+        return String::new();
+    }
+    let details = value
+        .get("browser_details")
+        .or_else(|| value.get("details"))
+        .filter(|value| value.is_object());
+    string_array_field_values_deep(value, details, "state_dimensions_changed")
+        .into_iter()
+        .map(|dimension| dimension.trim().to_string())
+        .filter(|dimension| !dimension.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn source_first_completion_authority_required(

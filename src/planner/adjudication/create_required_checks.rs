@@ -79,57 +79,6 @@ pub(super) fn acceptance_gate_telemetry_with_checks(
     }
 }
 
-fn maybe_run_ultra_final_browser_probe(
-    config: &Config,
-    plan: &UltraPlan,
-    effective_profile: &str,
-    checks: &RequiredChecks,
-    required_capabilities: &[String],
-    interaction_options: BrowserInteractionProbeOptions,
-    final_build: BuildObservation,
-) -> Option<BrowserReadinessObservation> {
-    let phase_text = ultra_plan_phase_signal_text(plan);
-    let signal_text = ultra_plan_signal_text(plan);
-    let runtime = resolve_profile_runtime(effective_profile);
-    if !browser_probe_required(runtime, checks, &signal_text, required_capabilities)
-        || !ultra_browser_probe_runtime_enabled(config)
-    {
-        return None;
-    }
-    let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
-    let screen_only = checks.browser_route() && !checks.interaction_state();
-    let observation = screen_only::with_active(screen_only, || {
-        if matches!(final_build, BuildObservation::Passed) {
-            crate::minimal_loop::browser_probe::probe_browser_readiness_with_offline_and_interaction_options_and_build(
-                &config.workspace_root,
-                effective_profile,
-                requested_port.as_ref().map(|requested| requested.port),
-                Duration::from_secs(30),
-                config.offline,
-                interaction_options,
-                false,
-            )
-        } else {
-            probe_browser_readiness_with_offline_and_interaction_options(
-                &config.workspace_root,
-                effective_profile,
-                requested_port.as_ref().map(|requested| requested.port),
-                Duration::from_secs(30),
-                config.offline,
-                interaction_options,
-            )
-        }
-    });
-    emit_browser_probe_event(
-        config,
-        &observation,
-        requested_port
-            .as_ref()
-            .map(|requested| requested.telemetry.clone()),
-    );
-    Some(observation)
-}
-
 pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     config: &Config,
     plan: &UltraPlan,
@@ -138,40 +87,90 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     required_capabilities: &[String],
     required_evidence: &[String],
     final_build: BuildObservation,
-) -> Option<BrowserReadinessObservation> {
+) -> (Option<BrowserReadinessObservation>, FinalProbeValue) {
     let phase_text = ultra_plan_phase_signal_text(plan);
     let signal_text = ultra_plan_signal_text(plan);
     let runtime = resolve_profile_runtime(effective_profile);
     if !browser_probe_required(runtime, checks, &signal_text, required_capabilities) {
-        return None;
+        return (
+            None,
+            FinalProbeValue::unavailable("browser_check_not_required"),
+        );
     }
     let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
     let interaction_options =
         browser_interaction_probe_options(required_capabilities, required_evidence);
-    if ultra_browser_probe_runtime_enabled(config) {
-        crate::minimal_loop::probe_preflight::emit_interaction_probe_preflight(
-            config.eval_events_path.as_deref(),
-            &config.workspace_root,
-            "ultra_final_acceptance",
+    if !ultra_browser_probe_runtime_enabled(config) {
+        return (
+            None,
+            FinalProbeValue::unavailable("browser_unavailable:dev_server_probe_disabled_in_tests"),
         );
     }
-    let browser_probe = maybe_run_ultra_final_browser_probe(
-        config,
-        plan,
-        effective_profile,
-        checks,
-        required_capabilities,
-        interaction_options,
-        final_build,
+    crate::minimal_loop::probe_preflight::emit_interaction_probe_preflight(
+        config.eval_events_path.as_deref(),
+        &config.workspace_root,
+        "ultra_final_acceptance",
     );
-    let _ = browser_release_gate_with_options(
+    let screen_only = checks.browser_route() && !checks.interaction_state();
+    let (observation, outcome) = screen_only::with_active(screen_only, || {
+        let require_build = !matches!(final_build, BuildObservation::Passed);
+        crate::minimal_loop::browser_probe::probe_browser_readiness_value_with_offline_and_interaction_options_and_build(
+            &config.workspace_root,
+            effective_profile,
+            requested_port.as_ref().map(|requested| requested.port),
+            Duration::from_secs(30),
+            config.offline,
+            interaction_options,
+            require_build,
+        )
+    });
+    emit_browser_probe_event(
         config,
-        requires_canvas_surface(&signal_text, required_capabilities),
-        interaction_options,
-        requested_port.as_ref().map(|requested| requested.port),
-        checks,
+        &observation,
+        requested_port
+            .as_ref()
+            .map(|requested| requested.telemetry.clone()),
     );
-    browser_probe
+    let probe_value =
+        FinalProbeValue::from_browser_observation(config, &observation, outcome, screen_only);
+    probe_value.write_run_dir_records(config);
+    (Some(observation), probe_value)
+}
+
+pub(crate) fn run_plan_final_browser_probe(
+    config: &Config,
+    runtime: &dyn ProfileRuntime,
+    signal_text: &str,
+    checks: &RequiredChecks,
+    required_capabilities: &[String],
+    acceptance: Option<&RuntimeAcceptanceReport>,
+) -> FinalProbeValue {
+    if !browser_probe_required(runtime, checks, signal_text, required_capabilities) {
+        return FinalProbeValue::unavailable("browser_check_not_required");
+    }
+    let acceptance_required_evidence = acceptance
+        .map(|report| report.evidence_tiers.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let interaction_options =
+        browser_interaction_probe_options(required_capabilities, &acceptance_required_evidence);
+    let requested_port = effective_requested_port(runtime, signal_text, None);
+    let screen_only = checks.browser_route() && !checks.interaction_state();
+    let path = nextjs_dev_route_evidence_path(config);
+    let (readiness_value, outcome) = screen_only::with_active(screen_only, || {
+        run_nextjs_dev_route_probe_value_with_interaction_options(
+            config,
+            &path,
+            interaction_options,
+            requested_port.as_ref().map(|requested| requested.port),
+        )
+    });
+    write_final_acceptance_readiness_record(config, &path, &readiness_value);
+    FinalProbeValue::from_probe_outcome(
+        config,
+        ProbeEvidenceRecord::new(readiness_value, path.display().to_string()),
+        outcome,
+        screen_only,
+    )
 }
 
 pub(crate) fn contract_requirement_for_bound(
@@ -226,6 +225,7 @@ pub(super) struct AcceptanceGateInputs<'a> {
     pub(super) required_capabilities: &'a [String],
     pub(super) required_checks: &'a RequiredChecks,
     pub(super) recovery_reason: Option<&'a str>,
+    pub(super) probe: &'a FinalProbeValue,
 }
 
 #[cfg(test)]
@@ -258,15 +258,11 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         required_capabilities,
         required_checks,
         recovery_reason,
+        probe,
     } = inputs;
-    let acceptance_required_evidence = acceptance
-        .map(|report| report.evidence_tiers.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let interaction_options =
-        browser_interaction_probe_options(required_capabilities, &acceptance_required_evidence);
-    let requested_port = effective_requested_port(runtime, signal_text, None);
     let requires_browser =
         browser_probe_required(runtime, required_checks, signal_text, required_capabilities);
+    let canvas_surface_expected = requires_canvas_surface(signal_text, required_capabilities);
     let Some(report) = acceptance else {
         return (
             ReleaseGateSummary {
@@ -285,12 +281,11 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
             && check_browser_on_runtime_failure
             && runtime_acceptance_has_buildable_nextjs_boundary(report)
         {
-            let mut gate = browser_release_gate_with_options(
+            let mut gate = browser_release_gate_from_value(
                 config,
-                requires_canvas_surface(signal_text, required_capabilities),
-                interaction_options,
-                requested_port.as_ref().map(|requested| requested.port),
+                canvas_surface_expected,
                 required_checks,
+                probe,
             );
             let mut reasons = vec![report.primary_reason.clone()];
             reasons.extend(std::mem::take(&mut gate.reasons));
@@ -309,13 +304,7 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         }
     } else if !report.unverified_evidence.is_empty() {
         let mut gate = if requires_browser {
-            browser_release_gate_with_options(
-                config,
-                requires_canvas_surface(signal_text, required_capabilities),
-                interaction_options,
-                requested_port.as_ref().map(|requested| requested.port),
-                required_checks,
-            )
+            browser_release_gate_from_value(config, canvas_surface_expected, required_checks, probe)
         } else {
             ReleaseGateSummary {
                 status: "partial".to_string(),
@@ -328,20 +317,14 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         };
         let mut reasons = runtime_acceptance_unverified_release_reasons(
             report,
-            interaction_probe_performed_for_run(config),
+            probe.interaction_probe_performed(),
         );
         reasons.extend(std::mem::take(&mut gate.reasons));
         gate.status = "partial".to_string();
         gate.reasons = dedup_strings(reasons);
         gate
     } else if requires_browser {
-        browser_release_gate_with_options(
-            config,
-            requires_canvas_surface(signal_text, required_capabilities),
-            interaction_options,
-            requested_port.as_ref().map(|requested| requested.port),
-            required_checks,
-        )
+        browser_release_gate_from_value(config, canvas_surface_expected, required_checks, probe)
     } else {
         ReleaseGateSummary {
             status: "pass".to_string(),
@@ -353,7 +336,7 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         }
     };
     let (mut gate, testimony_status) = if report.passed {
-        apply_final_testimony_check(config, runtime, gate)
+        apply_final_testimony_check(config, runtime, gate, probe)
     } else {
         (gate, None)
     };
@@ -375,16 +358,14 @@ fn apply_final_testimony_check(
     config: &Config,
     runtime: &dyn ProfileRuntime,
     mut gate: ReleaseGateSummary,
+    probe: &FinalProbeValue,
 ) -> (ReleaseGateSummary, Option<&'static str>) {
-    let readiness_path = (!gate.browser_readiness_evidence_path.is_empty())
-        .then_some(gate.browser_readiness_evidence_path.as_str());
-    let interaction_path = (!gate.interaction_evidence_path.is_empty())
-        .then_some(gate.interaction_evidence_path.as_str());
+    let (browser, interaction) = probe.testimony_values();
     let mut status = None;
-    match runtime.run_final_testimony_check(
+    match runtime.run_final_testimony_check_from_values(
         &config.workspace_root,
-        readiness_path,
-        interaction_path,
+        browser,
+        interaction,
     ) {
         Ok(Some(report)) => {
             status = Some(report.status);
@@ -570,6 +551,7 @@ pub(crate) struct FinalAcceptanceGateInputs<'a> {
     pub(crate) required_capabilities: &'a [String],
     pub(crate) required_evidence: &'a [String],
     pub(crate) contract: &'a ContractRequirement,
+    pub(crate) probe: &'a FinalProbeValue,
 }
 
 pub(crate) fn final_acceptance_gate_with_checks(
@@ -584,6 +566,7 @@ pub(crate) fn final_acceptance_gate_with_checks(
         required_capabilities,
         required_evidence,
         contract,
+        probe,
     } = inputs;
     let (checks, recovery_reason, _) = resolved_required_checks(
         config,
@@ -604,6 +587,7 @@ pub(crate) fn final_acceptance_gate_with_checks(
             required_capabilities,
             required_checks: &checks,
             recovery_reason: recovery_reason.as_deref(),
+            probe,
         },
     );
     (
@@ -625,6 +609,7 @@ pub(crate) fn final_acceptance_release_gate_with_runtime(
     check_browser_on_runtime_failure: bool,
 ) -> ReleaseGateSummary {
     let contract = ContractRequirement::from_config(config);
+    let probe = FinalProbeValue::unavailable("test_gate_without_probe");
     final_acceptance_gate_with_checks(
         config,
         runtime,
@@ -633,6 +618,7 @@ pub(crate) fn final_acceptance_release_gate_with_runtime(
             required_capabilities,
             required_evidence: &[],
             contract: &contract,
+            probe: &probe,
         },
         acceptance,
         check_browser_on_runtime_failure,

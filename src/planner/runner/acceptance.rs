@@ -13,20 +13,19 @@ use super::{
     build_verifier, compile_error_repair_guidance, current_final_acceptance_cycle_index,
     dedup_strings, depth_profile, effective_requested_port, emit_depth_profile, eval_events,
     evidence_hint_tokens_for_goal, external_contract_ok_after_runtime_arbitration,
-    final_acceptance_evidence_arbitration, html_surface_markers_json,
-    interaction_action_hooks_from_path, interaction_candidate_prompt_lines, interaction_probe,
-    interaction_root_cause_repair_guidance, interaction_state_dimensions_changed_from_path,
-    interaction_surface_fit_from_path, interaction_text_telemetry_from_path, json,
-    merge_unique_strings, missing_final_artifacts, raw_bool_field_deep, raw_contract_hook_bool,
-    raw_string_array_field_deep, raw_text_field_deep, raw_u64_field_deep, recovery_scope_token,
-    release_evidence_extra_dirs, release_gate_final_acceptance_status,
+    html_surface_markers_json, interaction_action_hooks_from_path,
+    interaction_candidate_prompt_lines, interaction_probe, interaction_root_cause_repair_guidance,
+    interaction_state_dimensions_changed_from_path, interaction_surface_fit_from_path,
+    interaction_text_telemetry_from_path, json, merge_unique_strings, missing_final_artifacts,
+    raw_bool_field_deep, raw_contract_hook_bool, raw_string_array_field_deep, raw_text_field_deep,
+    raw_u64_field_deep, recovery_scope_token, release_gate_final_acceptance_status,
     release_gate_has_interaction_probe_infrastructure_failure, release_gate_next_action,
     release_quality_completion_status, release_recovery_acceptance_layer, release_recovery_needed,
     resolve_profile_runtime, route_bound_unattached_ref_diagnostics, runtime_acceptance_status,
     save_release_recovery_handoff, surface_fit_guidance_lines_from_value, verifier_env,
-    verify_runtime_acceptance_with_browser_dirs_and_hints, write_release_evidence_json,
 };
 use super::{DEV_SERVER_LIFECYCLE_STAGES, ReleaseRecoveryHandoffSummary};
+use crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
 use crate::planner::adjudication::final_outcome::final_acceptance_status_for_outcome;
 use crate::planner::profile_contract_observations::{non_recovery_failure_kind, registered_probe};
 use std::io::{Read, Write};
@@ -374,31 +373,20 @@ pub(super) struct HttpProbeResult {
     pub(super) body_excerpt: String,
 }
 
-pub(super) fn run_nextjs_dev_route_probe_with_interaction_options(
-    config: &Config,
-    evidence_path: &Path,
-    interaction_options: BrowserInteractionProbeOptions,
-    requested_port: Option<u16>,
-) -> Value {
-    run_nextjs_dev_route_probe_with_runtime(
-        config,
-        evidence_path,
-        dev_server_probe_runtime_enabled(config),
-        cleanup_dev_server_child,
-        interaction_options,
-        requested_port,
-    )
-}
-
 pub(super) type DevServerCleanupFn = fn(Child, &DevServerLogPaths) -> DevServerCleanup;
 
-pub(super) fn run_nextjs_dev_route_probe_with_runtime(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe runtime inputs are explicit"
+)]
+pub(super) fn run_nextjs_dev_route_probe_value_with_runtime(
     config: &Config,
     evidence_path: &Path,
     runtime_enabled: bool,
     cleanup_fn: DevServerCleanupFn,
     interaction_options: BrowserInteractionProbeOptions,
     requested_port: Option<u16>,
+    interaction_out: &mut Option<InteractionProbeOutcome>,
 ) -> Value {
     if !runtime_enabled {
         let failure_kind = if cfg!(test) {
@@ -666,7 +654,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                     &failure_kind,
                     &output_excerpt,
                 );
-                write_release_evidence_json(evidence_path, &evidence);
+                super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
                 let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
                 emit_dev_server_cleanup_lifecycle_stage(
                     config,
@@ -721,7 +709,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                     &failure_kind,
                     &output_excerpt,
                 );
-                write_release_evidence_json(evidence_path, &evidence);
+                super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
                 let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
                 emit_dev_server_cleanup_lifecycle_stage(
                     config,
@@ -807,7 +795,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                         &response.body_excerpt,
                     )
                 };
-                write_release_evidence_json(evidence_path, &evidence);
+                super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
                 if failure_kind.is_none() {
                     let interaction_path = evidence_path.with_file_name("browser-interaction.json");
                     let run_dir = evidence_path.parent().unwrap_or(&config.workspace_root);
@@ -821,6 +809,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                             interaction_options,
                         );
                     emit_browser_interaction_probe_event(config, &interaction);
+                    *interaction_out = Some(interaction);
                 }
                 let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
                 emit_dev_server_cleanup_lifecycle_stage(
@@ -878,7 +867,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
         &failure_kind,
         &output_excerpt,
     );
-    write_release_evidence_json(evidence_path, &evidence);
+    super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
     let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
     emit_dev_server_cleanup_lifecycle_stage(
         config,
@@ -2202,11 +2191,12 @@ pub(super) fn verify_plan_final_contract(
             &required_evidence,
             &contract_requirement,
         );
+    super::clear_final_acceptance_browser_probe_evidence(config);
     let mut external_build_lifecycles = Vec::new();
     let mut external_report = bound_contract.map(|bound| {
         let (report, lifecycles) = bound
             .contract
-            .verify_with_goal_observed(&config.workspace_root, &plan.goal);
+            .verify_with_goal_observed_for_final_acceptance(&config.workspace_root, &plan.goal);
         external_build_lifecycles = lifecycles;
         report
     });
@@ -2218,11 +2208,12 @@ pub(super) fn verify_plan_final_contract(
         &mut external_report,
         &external_build_lifecycles,
     );
+    super::clear_final_acceptance_browser_probe_evidence(config);
     let runtime_acceptance_required = !required_capabilities.is_empty()
         || !required_evidence.is_empty()
         || !required_obligations.is_empty();
     let mut runtime_acceptance = runtime_acceptance_required.then(|| {
-        verify_runtime_acceptance_with_browser_dirs_and_hints(
+        verify_runtime_acceptance_with_explicit_browser_source_and_hints(
             &config.workspace_root,
             &required_paths,
             &verify_commands,
@@ -2230,19 +2221,27 @@ pub(super) fn verify_plan_final_contract(
             &required_evidence,
             &required_obligations,
             &deferred_commands,
-            &release_evidence_extra_dirs(config),
+            None,
             &evidence_hint_tokens,
         )
     });
     let evidence_arbitration = runtime_acceptance.as_mut().map(|report| {
-        final_acceptance_evidence_arbitration(
-            config,
+        crate::minimal_loop::behavior_evidence::arbitrate_final_acceptance_with_source(
             report,
+            None,
             &required_capabilities,
             &required_evidence,
             &required_obligations,
         )
     });
+    let probe_value = super::run_plan_final_browser_probe(
+        config,
+        runtime,
+        &plan.goal,
+        &required_checks,
+        &required_capabilities,
+        runtime_acceptance.as_ref(),
+    );
     let (mut release_gate, required_state) = super::final_acceptance_gate_with_checks(
         config,
         runtime,
@@ -2251,15 +2250,16 @@ pub(super) fn verify_plan_final_contract(
             required_capabilities: &required_capabilities,
             required_evidence: &required_evidence,
             contract: &contract_requirement,
+            probe: &probe_value,
         },
         runtime_acceptance.as_ref(),
         false,
     );
-    crate::planner::interaction_qualification::enforce_release_gate(
+    crate::planner::interaction_qualification::enforce_release_gate_value(
         &mut release_gate.status,
         &mut release_gate.reasons,
         &mut release_gate.interaction_evidence_status,
-        &release_gate.interaction_evidence_path,
+        probe_value.interaction_value(),
         crate::planner::interaction_qualification::contract_requires_restart(
             &required_capabilities,
             &required_evidence,

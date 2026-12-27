@@ -1,30 +1,37 @@
+#[cfg(test)]
+use super::compile_errors_from_release_evidence_path;
+#[allow(
+    unused_imports,
+    reason = "keeps the runner-level browser probe compatibility facade referenced"
+)]
+use super::probe_browser_readiness_with_offline_and_interaction_options;
 use super::{
     BoundCompletionContract, BrowserInteractionProbeOptions, BrowserReadinessObservation,
     CompletionContract, Config, DependencyReconciliationTrigger, Duration,
     EvidenceArbitrationReport, Path, PathBuf, ProfileBehaviorProbeReport, ProfileId,
     ProfileRuntime, ProfileRuntimeRegistry, ProfileSnapshot, RuntimeAcceptanceReport, UltraPlan,
     UltraRunSetupAuthorityState, Value, VerificationReport, behavior_evidence,
-    carry_recorded_promotion_contract_requirements, compile_errors_from_release_evidence_path,
-    dependency_setup, depth_profile, display_path_for_event, earned_assurance_for_completion,
-    effective_requested_port, emit_browser_probe_event, emit_completion_contract_bound,
-    emit_depth_profile, eval_events, evidence_hint_tokens_for_goal,
+    carry_recorded_promotion_contract_requirements, cleanup_dev_server_child, dependency_setup,
+    depth_profile, dev_server_probe_runtime_enabled, display_path_for_event,
+    earned_assurance_for_completion, effective_requested_port, emit_browser_probe_event,
+    emit_completion_contract_bound, emit_depth_profile, eval_events, evidence_hint_tokens_for_goal,
     explicit_completion_contract_path, generated_completion_contract_path, hook_snapshot,
     interaction_action_hooks_from_path, interaction_probe,
     interaction_state_dimensions_changed_from_path, interaction_surface_fit_from_path,
     interaction_text_telemetry_from_path, json, merge_unique_strings, merge_verification_report,
-    missing_final_artifacts, plan_adherence_report,
-    probe_browser_readiness_with_offline_and_interaction_options, push_unique_label,
+    missing_final_artifacts, plan_adherence_report, push_unique_label,
     reconcile_manifest_changed_dependencies_if_needed, reconcile_run_dependency_setup,
     recovery_scope_token, release_recovery_failure_evidence, release_recovery_failure_kind,
     release_recovery_missing_capabilities, release_recovery_repair_targets,
     release_recovery_verify_commands, resolve_profile_runtime,
-    run_nextjs_dev_route_probe_with_interaction_options, run_profile_behavior_probe,
+    run_nextjs_dev_route_probe_value_with_runtime, run_profile_behavior_probe,
     runtime_acceptance_repair_guidance, runtime_acceptance_status, save_release_recovery_handoff,
     signals, ultra_final_acceptance_report_with_cycle, ultra_plan_phase_signal_text,
     ultra_plan_signal_text, verification_report_mentions_dependency_setup_missing,
     verify_runtime_acceptance_with_browser_dirs_and_hints,
 };
 use super::{ContractRequirements, ReleaseRecoveryHandoffSummary, contract_origin_for_acceptance};
+use crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
 use crate::planner::adjudication::{
     GateObservation, append_gate_observation, dedup_strings, disconnected_gate_observations_reason,
     execution_status_from_observed, final_outcome::final_acceptance_status_for_outcome,
@@ -32,16 +39,28 @@ use crate::planner::adjudication::{
 };
 use crate::planner::required_checks::RequiredChecks;
 
+#[path = "browser_probe_value.rs"]
+mod browser_probe_value;
 #[path = "build_observation.rs"]
 mod build_observation;
 #[path = "create_required_checks.rs"]
 mod create_required_checks;
+#[cfg(test)]
+pub(super) use browser_probe_value::run_nextjs_dev_route_probe_with_interaction_options;
+#[cfg(test)]
+pub(super) use browser_probe_value::run_nextjs_dev_route_probe_with_runtime;
+#[cfg(test)]
+pub(super) use browser_probe_value::test_probe_value;
+pub(super) use browser_probe_value::{
+    FinalProbeValue, ProbeEvidenceRecord, browser_release_gate_from_value,
+    run_nextjs_dev_route_probe_value_with_interaction_options,
+};
 pub(super) use build_observation::{
     observe_final_build, release_evidence_compile_output_path_fields,
 };
 pub(super) use create_required_checks::{
     FinalAcceptanceGateInputs, cap_required, contract_requirement_for_bound,
-    final_acceptance_gate_with_checks, resolved_required_checks,
+    final_acceptance_gate_with_checks, resolved_required_checks, run_plan_final_browser_probe,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,7 +506,8 @@ pub(super) fn ultra_final_acceptance_report_inner(
             &contract_requirement,
         );
     let missing = missing_final_artifacts(&config.workspace_root, &required_paths);
-    let mut acceptance = verify_runtime_acceptance_with_browser_dirs_and_hints(
+    clear_final_acceptance_browser_probe_evidence(config);
+    let mut acceptance = verify_runtime_acceptance_with_explicit_browser_source_and_hints(
         &config.workspace_root,
         &required_paths,
         &verify_commands,
@@ -495,7 +515,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &required_evidence,
         &required_obligations,
         &deferred_commands,
-        &release_evidence_extra_dirs(config),
+        None,
         &evidence_hint_tokens,
     );
     let profile_invariant_report =
@@ -515,11 +535,12 @@ pub(super) fn ultra_final_acceptance_report_inner(
             config.eval_events_path.as_deref(),
         )
     };
+    clear_final_acceptance_browser_probe_evidence(config);
     let mut external_build_lifecycles = Vec::new();
     let mut external_report = bound_contract.as_ref().map(|bound| {
         let (report, lifecycles) = bound
             .contract
-            .verify_with_goal_observed(&config.workspace_root, &plan.goal);
+            .verify_with_goal_observed_for_final_acceptance(&config.workspace_root, &plan.goal);
         external_build_lifecycles = lifecycles;
         report
     });
@@ -531,6 +552,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &mut external_report,
         &external_build_lifecycles,
     );
+    clear_final_acceptance_browser_probe_evidence(config);
     let contract_required = runtime.requires_completion_contract(
         &effective_profile_id,
         &plan.goal,
@@ -547,8 +569,11 @@ pub(super) fn ultra_final_acceptance_report_inner(
         || external_report
             .as_ref()
             .is_some_and(report_has_production_build_failure);
-    let browser_probe = if production_build_failed {
-        None
+    let (browser_probe, probe_value) = if production_build_failed {
+        (
+            None,
+            FinalProbeValue::unavailable("production_build_failed_before_browser_probe"),
+        )
     } else {
         create_required_checks::run_ultra_final_browser_checks_before_arbitration(
             config,
@@ -560,13 +585,27 @@ pub(super) fn ultra_final_acceptance_report_inner(
             final_build_observation,
         )
     };
-    let evidence_arbitration = final_acceptance_evidence_arbitration(
-        config,
-        &mut acceptance,
-        &required_capabilities,
-        &required_evidence,
-        &required_obligations,
-    );
+    let mut display_acceptance = None;
+    let evidence_arbitration = if runtime.browser_release_gate_profile() {
+        final_acceptance_evidence_arbitration_from_source(
+            &mut acceptance,
+            probe_value.interaction_value(),
+            &required_capabilities,
+            &required_evidence,
+            &required_obligations,
+        )
+    } else {
+        let mut display = acceptance.clone();
+        let report = final_acceptance_display_arbitration(
+            config,
+            &mut display,
+            &required_capabilities,
+            &required_evidence,
+            &required_obligations,
+        );
+        display_acceptance = Some(display);
+        report
+    };
     let (mut release_gate, testimony_status) = if production_build_failed {
         (production_build_failed_release_gate(), None)
     } else {
@@ -580,14 +619,15 @@ pub(super) fn ultra_final_acceptance_report_inner(
                 required_capabilities: &required_capabilities,
                 required_checks: &required_checks,
                 recovery_reason: recovery_reason.as_deref(),
+                probe: &probe_value,
             },
         )
     };
-    crate::planner::interaction_qualification::enforce_release_gate(
+    crate::planner::interaction_qualification::enforce_release_gate_value(
         &mut release_gate.status,
         &mut release_gate.reasons,
         &mut release_gate.interaction_evidence_status,
-        &release_gate.interaction_evidence_path,
+        probe_value.interaction_value(),
         crate::planner::interaction_qualification::contract_requires_restart(
             &required_capabilities,
             &required_evidence,
@@ -747,7 +787,15 @@ pub(super) fn ultra_final_acceptance_report_inner(
         }
     }
     if append_release_observations {
-        append_release_gate_observation_failures(&mut report, &release_gate);
+        let browser_compile_errors = browser_probe
+            .as_ref()
+            .map(|observation| observation.compile_errors.clone())
+            .unwrap_or_default();
+        append_release_gate_observation_failures_with_compile_errors(
+            &mut report,
+            &release_gate,
+            browser_compile_errors,
+        );
     }
     if let Some(observation) = &browser_probe
         && let Some(reason) = observation.failure_reason()
@@ -893,6 +941,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
     } else {
         None
     };
+    let event_acceptance = display_acceptance.as_ref().unwrap_or(&acceptance);
     let mut final_event = json!({
         "event": "ultra_final_acceptance",
         "command_diagnoses":command_diagnoses,
@@ -936,20 +985,20 @@ pub(super) fn ultra_final_acceptance_report_inner(
         "assurance_level": assurance_level,
         "assurance_reason": assurance_reason,
         "release_quality_completion": release_quality_completion,
-        "missing_capabilities": acceptance.missing_capabilities.clone(),
-        "missing_evidence": acceptance.missing_evidence.clone(),
-        "missing_obligations": acceptance.missing_obligations.clone(),
-        "weak_evidence": acceptance.weak_evidence.clone(),
-        "weak_evidence_sources": acceptance.weak_evidence_sources.clone(),
-        "runtime_acceptance_diagnostics": acceptance.diagnostics.clone(),
-        "unverified_evidence": acceptance.unverified_evidence.clone(),
-        "evidence_tiers": acceptance.evidence_tiers.clone(),
+        "missing_capabilities": event_acceptance.missing_capabilities.clone(),
+        "missing_evidence": event_acceptance.missing_evidence.clone(),
+        "missing_obligations": event_acceptance.missing_obligations.clone(),
+        "weak_evidence": event_acceptance.weak_evidence.clone(),
+        "weak_evidence_sources": event_acceptance.weak_evidence_sources.clone(),
+        "runtime_acceptance_diagnostics": event_acceptance.diagnostics.clone(),
+        "unverified_evidence": event_acceptance.unverified_evidence.clone(),
+        "evidence_tiers": event_acceptance.evidence_tiers.clone(),
         "evidence_arbitration": evidence_arbitration.records.clone(),
         "evidence_arbitration_summary": evidence_arbitration.summary.clone(),
-        "artifact_obligations": acceptance.artifact_obligations.clone(),
-        "capability_evidence_bindings": acceptance.capability_evidence_bindings.clone(),
-        "obligation_repair_targets": acceptance.obligation_repair_targets.clone(),
-        "inconclusive_reasons": acceptance.inconclusive_reasons.clone(),
+        "artifact_obligations": event_acceptance.artifact_obligations.clone(),
+        "capability_evidence_bindings": event_acceptance.capability_evidence_bindings.clone(),
+        "obligation_repair_targets": event_acceptance.obligation_repair_targets.clone(),
+        "inconclusive_reasons": event_acceptance.inconclusive_reasons.clone(),
         "release_gate_status": release_gate.status.clone(),
         "release_gate_reasons": release_gate.reasons.clone(),
         "profile_behavior_probe_status": profile_behavior_probe.status,
@@ -1022,21 +1071,54 @@ pub(super) fn ultra_final_acceptance_report_inner(
 }
 
 pub(super) fn clear_final_acceptance_browser_probe_evidence(config: &Config) {
-    for path in release_evidence_candidate_paths(
-        config,
-        &[
-            "browser-readiness.json",
-            "browser.json",
-            "browser-readiness-evidence.json",
-            "browser-interaction.json",
-            "browser-screen.json",
-        ],
-    ) {
-        let _ = std::fs::remove_file(path);
+    const NAMES: [&str; 3] = [
+        "browser-readiness.json",
+        "browser-interaction.json",
+        "browser-screen.json",
+    ];
+    if let Some(run_dir) = config
+        .eval_events_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|run_dir| !same_path(run_dir, &config.workspace_root))
+    {
+        for name in NAMES {
+            let _ = std::fs::remove_file(run_dir.join(name));
+        }
+    }
+    let evidence_dir = crate::runtime_paths::evidence_dir(&config.workspace_root);
+    for name in NAMES {
+        let _ = std::fs::remove_file(evidence_dir.join(name));
     }
 }
 
-pub(super) fn final_acceptance_evidence_arbitration(
+pub(super) fn same_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    matches!(
+        (left.canonicalize(), right.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+pub(super) fn final_acceptance_evidence_arbitration_from_source(
+    report: &mut RuntimeAcceptanceReport,
+    source: Option<&Value>,
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+) -> EvidenceArbitrationReport {
+    behavior_evidence::arbitrate_final_acceptance_with_source(
+        report,
+        source,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+    )
+}
+
+pub(super) fn final_acceptance_display_arbitration(
     config: &Config,
     report: &mut RuntimeAcceptanceReport,
     required_capabilities: &[String],
@@ -1257,6 +1339,7 @@ pub(super) fn requires_canvas_surface(signal_text: &str, required_capabilities: 
         })
 }
 
+#[cfg(test)]
 pub(super) fn append_release_gate_observation_failures(
     report: &mut VerificationReport,
     release_gate: &ReleaseGateSummary,
@@ -1270,6 +1353,18 @@ pub(super) fn append_release_gate_observation_failures(
     } else {
         Vec::new()
     };
+    append_release_gate_observation_failures_with_compile_errors(
+        report,
+        release_gate,
+        browser_compile_errors,
+    );
+}
+
+fn append_release_gate_observation_failures_with_compile_errors(
+    report: &mut VerificationReport,
+    release_gate: &ReleaseGateSummary,
+    browser_compile_errors: Vec<crate::minimal_loop::build_verifier::CompileError>,
+) {
     append_gate_observation(
         report,
         "browser readiness status",
@@ -1319,341 +1414,21 @@ pub(super) enum ReleaseEvidenceKind {
     BrowserScreen,
 }
 
-#[cfg(test)]
-pub(super) fn browser_release_gate(config: &Config) -> ReleaseGateSummary {
-    let checks = RequiredChecks::new(["browser_route", "interaction_state"]);
-    browser_release_gate_with_options(config, false, Default::default(), None, &checks)
-}
-
-pub(super) fn browser_release_gate_with_options(
-    config: &Config,
-    canvas_surface_expected: bool,
-    interaction_options: BrowserInteractionProbeOptions,
-    requested_port: Option<u16>,
-    required_checks: &RequiredChecks,
-) -> ReleaseGateSummary {
-    let legacy_both = !required_checks.browser_route() && !required_checks.interaction_state();
-    let browser_route_required = required_checks.browser_route() || legacy_both;
-    let interaction_required = required_checks.interaction_state() || legacy_both;
-    let screen_only = browser_route_required && !interaction_required;
-    let mut browser = read_release_evidence(
-        config,
-        &[
-            "browser-readiness.json",
-            "browser.json",
-            "browser-readiness-evidence.json",
-        ],
-        "browser_readiness_evidence_missing",
-        ReleaseEvidenceKind::BrowserReadiness,
-    );
-    if matches!(
-        &browser.status,
-        ReleaseEvidenceStatus::Unavailable(reason)
-            if reason == "browser_readiness_evidence_missing"
-    ) {
-        browser =
-            crate::minimal_loop::interaction_probe::screen_only::with_active(screen_only, || {
-                nextjs_dev_route_release_evidence(config, interaction_options, requested_port)
-            });
-    }
-    let browser_status = browser.status.as_status();
-    if let ReleaseEvidenceStatus::Failed(reason) = &browser.status {
-        let (interaction_status, interaction_path) = if screen_only {
-            ("not_applicable".to_string(), String::new())
-        } else {
-            let interaction = read_release_evidence(
-                config,
-                &[
-                    "browser-interaction.json",
-                    "interaction-evidence.json",
-                    "interaction.json",
-                ],
-                "interaction_evidence_missing",
-                ReleaseEvidenceKind::Interaction,
-            );
-            let mut status = interaction.status.as_status();
-            if matches!(interaction.status, ReleaseEvidenceStatus::Unavailable(_)) {
-                status = format!("not_exercised:{reason}");
-            }
-            (status, interaction.path)
-        };
-        return ReleaseGateSummary {
-            status: "failed".to_string(),
-            reasons: vec![format!("browser_readiness_failed:{reason}")],
-            browser_readiness_status: browser_status,
-            browser_readiness_evidence_path: browser.path,
-            interaction_evidence_status: interaction_status,
-            interaction_evidence_path: interaction_path,
-        };
-    }
-    if screen_only {
-        let screen = read_release_evidence(
-            config,
-            &["browser-screen.json"],
-            "browser_screen_evidence_missing",
-            ReleaseEvidenceKind::BrowserScreen,
-        );
-        if let ReleaseEvidenceStatus::Unavailable(reason) = &browser.status {
-            let mut reasons = vec![
-                format!("browser_readiness_or_interaction_evidence_required:{reason}"),
-                "required_check_not_run:browser_route".to_string(),
-            ];
-            if interaction_probe_unavailable_reason_value(reason)
-                || interaction_probe_unavailable_reason(&config.workspace_root).is_some()
-            {
-                reasons.push(
-                    crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
-                        .to_string(),
-                );
-            }
-            return ReleaseGateSummary {
-                status: "partial".to_string(),
-                reasons: dedup_strings(reasons),
-                browser_readiness_status: browser_status,
-                browser_readiness_evidence_path: browser.path,
-                interaction_evidence_status: "not_applicable".to_string(),
-                interaction_evidence_path: String::new(),
-            };
-        }
-        match &screen.status {
-            ReleaseEvidenceStatus::Failed(reason) => {
-                return ReleaseGateSummary {
-                    status: "failed".to_string(),
-                    reasons: vec![format!("browser_route_failed:{reason}")],
-                    browser_readiness_status: browser_status,
-                    browser_readiness_evidence_path: browser.path,
-                    interaction_evidence_status: "not_applicable".to_string(),
-                    interaction_evidence_path: String::new(),
-                };
-            }
-            ReleaseEvidenceStatus::Unavailable(reason) => {
-                let mut reasons = vec![
-                    format!("browser_readiness_or_interaction_evidence_required:{reason}"),
-                    "required_check_not_run:browser_route".to_string(),
-                ];
-                if let Some(remediation) = interaction_probe_failure_remediation(&screen.path) {
-                    reasons.push(remediation);
-                }
-                if reason != "screen_check_unverified"
-                    || interaction_probe_unavailable_reason(&config.workspace_root).is_some()
-                {
-                    reasons.push(
-                        crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
-                            .to_string(),
-                    );
-                }
-                return ReleaseGateSummary {
-                    status: "partial".to_string(),
-                    reasons: dedup_strings(reasons),
-                    browser_readiness_status: browser_status,
-                    browser_readiness_evidence_path: browser.path,
-                    interaction_evidence_status: "not_applicable".to_string(),
-                    interaction_evidence_path: String::new(),
-                };
-            }
-            ReleaseEvidenceStatus::Passed => {
-                let Some(interactive) = release_evidence_interactive_elements(&screen.path) else {
-                    return ReleaseGateSummary {
-                        status: "partial".to_string(),
-                        reasons: dedup_strings(vec![
-                            "browser_readiness_or_interaction_evidence_required:browser_screen_evidence_unreadable"
-                                .to_string(),
-                            "required_check_not_run:browser_route".to_string(),
-                        ]),
-                        browser_readiness_status: browser_status,
-                        browser_readiness_evidence_path: browser.path,
-                        interaction_evidence_status: "not_applicable".to_string(),
-                        interaction_evidence_path: String::new(),
-                    };
-                };
-                if !interactive.is_empty() {
-                    return ReleaseGateSummary {
-                        status: "partial".to_string(),
-                        reasons: vec!["required_check_not_run:interaction_state".to_string()],
-                        browser_readiness_status: browser_status,
-                        browser_readiness_evidence_path: browser.path,
-                        interaction_evidence_status: "not_applicable".to_string(),
-                        interaction_evidence_path: String::new(),
-                    };
-                }
-                return ReleaseGateSummary {
-                    status: "pass".to_string(),
-                    reasons: Vec::new(),
-                    browser_readiness_status: browser_status,
-                    browser_readiness_evidence_path: browser.path,
-                    interaction_evidence_status: "not_applicable".to_string(),
-                    interaction_evidence_path: String::new(),
-                };
-            }
-        }
-    }
-    let interaction = read_release_evidence(
-        config,
-        &[
-            "browser-interaction.json",
-            "interaction-evidence.json",
-            "interaction.json",
-        ],
-        "interaction_evidence_missing",
-        ReleaseEvidenceKind::Interaction,
-    );
-    let interaction_status = interaction.status.as_status();
-    let canvas_surface_missing =
-        release_gate_canvas_surface_missing(canvas_surface_expected, &browser, &interaction);
-    if let ReleaseEvidenceStatus::Failed(reason) = &interaction.status {
-        if interaction_probe_infrastructure_failure_reason(reason) {
-            let mut reasons = vec![
-                reason.clone(),
-                format!("app interaction untested (probe infrastructure failure: {reason})"),
-            ];
-            if let Some(remediation) = interaction_probe_failure_remediation(&interaction.path) {
-                reasons.push(remediation);
-            } else if reason == "probe_dependency_missing:browser_binaries_missing" {
-                reasons.push(
-                    crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
-                        .to_string(),
-                );
-            }
-            return ReleaseGateSummary {
-                status: "failed".to_string(),
-                reasons: dedup_strings(reasons),
-                browser_readiness_status: browser_status,
-                browser_readiness_evidence_path: browser.path,
-                interaction_evidence_status: interaction_status,
-                interaction_evidence_path: interaction.path,
-            };
-        }
-        return ReleaseGateSummary {
-            status: "failed".to_string(),
-            reasons: vec![format!("browser_interaction_failed:{reason}")],
-            browser_readiness_status: browser_status,
-            browser_readiness_evidence_path: browser.path,
-            interaction_evidence_status: interaction_status,
-            interaction_evidence_path: interaction.path,
-        };
-    }
-    if let ReleaseEvidenceStatus::Unavailable(reason) = &browser.status {
-        let mut reasons = vec![format!(
-            "browser_readiness_or_interaction_evidence_required:{reason}"
-        )];
-        if required_checks.browser_route() || legacy_both {
-            reasons.push("required_check_not_run:browser_route".to_string());
-        }
-        if required_checks.interaction_state() || legacy_both {
-            reasons.push("required_check_not_run:interaction_state".to_string());
-        }
-        if interaction_probe_unavailable_reason_value(reason)
-            || interaction_probe_unavailable_reason(&config.workspace_root).is_some()
-        {
-            reasons.push(
-                crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
-                    .to_string(),
-            );
-        }
-        return ReleaseGateSummary {
-            status: "partial".to_string(),
-            reasons: dedup_strings(reasons),
-            browser_readiness_status: browser_status,
-            browser_readiness_evidence_path: browser.path,
-            interaction_evidence_status: interaction_status,
-            interaction_evidence_path: interaction.path,
-        };
-    }
-    if let ReleaseEvidenceStatus::Unavailable(reason) = &interaction.status {
-        let mut reasons = Vec::new();
-        if canvas_surface_missing {
-            reasons.push(
-                "browser_readiness_or_interaction_evidence_required:rendered_without_expected_surface"
-                    .to_string(),
-            );
-        }
-        if interaction_probe_unavailable_reason_value(reason) {
-            if interaction_probe_performed_for_run(config) {
-                reasons.push(
-                    "browser_interaction_evidence_required:interaction_detail_missing".to_string(),
-                );
-                reasons.push("required_check_not_run:interaction_state".to_string());
-                return ReleaseGateSummary {
-                    status: "partial".to_string(),
-                    reasons: dedup_strings(reasons),
-                    browser_readiness_status: browser_status,
-                    browser_readiness_evidence_path: browser.path,
-                    interaction_evidence_status: interaction_status,
-                    interaction_evidence_path: interaction.path,
-                };
-            }
-            reasons.extend([
-                "interaction_unverified:probe_unavailable".to_string(),
-                crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
-                    .to_string(),
-            ]);
-            if required_checks.browser_route() || legacy_both {
-                reasons.push("required_check_not_run:browser_route".to_string());
-            }
-            if required_checks.interaction_state() || legacy_both {
-                reasons.push("required_check_not_run:interaction_state".to_string());
-            }
-            return ReleaseGateSummary {
-                status: "partial".to_string(),
-                reasons: dedup_strings(reasons),
-                browser_readiness_status: browser_status,
-                browser_readiness_evidence_path: browser.path,
-                interaction_evidence_status: interaction_status,
-                interaction_evidence_path: interaction.path,
-            };
-        }
-        reasons.push(format!("browser_interaction_evidence_required:{reason}"));
-        if required_checks.browser_route() || legacy_both {
-            reasons.push("required_check_not_run:browser_route".to_string());
-        }
-        if required_checks.interaction_state() || legacy_both {
-            reasons.push("required_check_not_run:interaction_state".to_string());
-        }
-        return ReleaseGateSummary {
-            status: "partial".to_string(),
-            reasons: dedup_strings(reasons),
-            browser_readiness_status: browser_status,
-            browser_readiness_evidence_path: browser.path,
-            interaction_evidence_status: interaction_status,
-            interaction_evidence_path: interaction.path,
-        };
-    }
-    ReleaseGateSummary {
-        status: "pass".to_string(),
-        reasons: Vec::new(),
-        browser_readiness_status: browser_status,
-        browser_readiness_evidence_path: browser.path,
-        interaction_evidence_status: interaction_status,
-        interaction_evidence_path: interaction.path,
-    }
-}
-
-pub(super) fn nextjs_dev_route_release_evidence(
-    config: &Config,
-    interaction_options: BrowserInteractionProbeOptions,
-    requested_port: Option<u16>,
-) -> ReleaseEvidence {
-    let path = nextjs_dev_route_evidence_path(config);
-    let value = run_nextjs_dev_route_probe_with_interaction_options(
-        config,
-        &path,
-        interaction_options,
-        requested_port,
-    );
-    let status = classify_release_evidence_json(ReleaseEvidenceKind::BrowserReadiness, &value);
-    write_release_evidence_json(&path, &value);
-    ReleaseEvidence {
-        status,
-        path: path.display().to_string(),
-    }
-}
-
 pub(super) fn write_release_evidence_json(path: &Path, value: &Value) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string_pretty(value) {
         let _ = std::fs::write(path, format!("{text}\n"));
+    }
+}
+
+pub(super) fn write_final_acceptance_readiness_record(config: &Config, path: &Path, value: &Value) {
+    write_release_evidence_json(path, value);
+    let workspace =
+        crate::runtime_paths::evidence_dir(&config.workspace_root).join("browser-readiness.json");
+    if !same_path(path, &workspace) {
+        write_release_evidence_json(&workspace, value);
     }
 }
 
@@ -1675,143 +1450,14 @@ pub(super) fn release_gate_has_interaction_probe_infrastructure_failure(
             .any(|reason| interaction_probe_infrastructure_failure_reason(reason))
 }
 
-pub(super) fn interaction_probe_failure_remediation(path: &str) -> Option<String> {
-    let value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
-    let details = value
-        .get("browser_details")
-        .or_else(|| value.get("details"))
-        .filter(|value| value.is_object());
-    text_field_deep(&value, details, &["remediation"]).filter(|remediation| !remediation.is_empty())
-}
-
 pub(super) fn nextjs_dev_route_evidence_path(config: &Config) -> PathBuf {
     if let Some(events_path) = &config.eval_events_path
         && let Some(run_dir) = events_path.parent()
+        && !same_path(run_dir, &config.workspace_root)
     {
         return run_dir.join("browser-readiness.json");
     }
-    crate::runtime_paths::workspace_dir(&config.workspace_root).join("browser-readiness.json")
-}
-
-pub(super) fn release_evidence_canvas_marker_is_false(path: &str) -> bool {
-    let value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    value.as_ref().is_some_and(|value| {
-        let details = value
-            .get("browser_details")
-            .or_else(|| value.get("details"))
-            .filter(|value| value.is_object());
-        bool_field_deep(value, details, &["ssr_has_canvas", "has_canvas"]) == Some(false)
-    })
-}
-
-pub(super) fn release_gate_canvas_surface_missing(
-    expected: bool,
-    browser: &ReleaseEvidence,
-    interaction: &ReleaseEvidence,
-) -> bool {
-    if !expected {
-        return false;
-    }
-    if release_interaction_surface_authoritative(interaction) {
-        return release_interaction_canvas_marker(&interaction.path) == Some(false);
-    }
-    matches!(browser.status, ReleaseEvidenceStatus::Passed)
-        && release_evidence_canvas_marker_is_false(&browser.path)
-}
-
-pub(super) fn release_interaction_surface_authoritative(interaction: &ReleaseEvidence) -> bool {
-    if interaction.path.is_empty() {
-        return false;
-    }
-    match &interaction.status {
-        ReleaseEvidenceStatus::Passed => true,
-        ReleaseEvidenceStatus::Failed(reason) => {
-            !interaction_probe_infrastructure_failure_reason(reason)
-        }
-        ReleaseEvidenceStatus::Unavailable(_) => false,
-    }
-}
-
-pub(super) fn release_interaction_canvas_marker(path: &str) -> Option<bool> {
-    let value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
-    let details = value
-        .get("browser_details")
-        .or_else(|| value.get("details"))
-        .filter(|value| value.is_object());
-    if let Some(has_canvas) = bool_field_deep(
-        &value,
-        details,
-        &[
-            "post_js_has_canvas",
-            "has_canvas",
-            "canvas_found",
-            "canvas_available",
-        ],
-    ) {
-        return Some(has_canvas);
-    }
-    numeric_field_deep(&value, details, &["post_js_canvas_count", "canvas_count"])
-        .map(|count| count > 0)
-}
-
-pub(super) fn read_release_evidence(
-    config: &Config,
-    names: &[&str],
-    missing_reason: &'static str,
-    kind: ReleaseEvidenceKind,
-) -> ReleaseEvidence {
-    for path in release_evidence_candidate_paths(config, names) {
-        if !path.is_file() {
-            continue;
-        }
-        let display = path.display().to_string();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            let status = if kind == ReleaseEvidenceKind::BrowserScreen {
-                ReleaseEvidenceStatus::Unavailable("browser_screen_evidence_unreadable".to_string())
-            } else {
-                ReleaseEvidenceStatus::Failed("evidence_unreadable".to_string())
-            };
-            return ReleaseEvidence {
-                status,
-                path: display,
-            };
-        };
-        let Ok(json) = serde_json::from_str::<Value>(&text) else {
-            let status = if kind == ReleaseEvidenceKind::BrowserScreen {
-                ReleaseEvidenceStatus::Unavailable("browser_screen_evidence_unreadable".to_string())
-            } else {
-                ReleaseEvidenceStatus::Failed("evidence_invalid_json".to_string())
-            };
-            return ReleaseEvidence {
-                status,
-                path: display,
-            };
-        };
-        return ReleaseEvidence {
-            status: classify_release_evidence_json(kind, &json),
-            path: display,
-        };
-    }
-    if matches!(
-        kind,
-        ReleaseEvidenceKind::Interaction | ReleaseEvidenceKind::BrowserScreen
-    ) && let Some(reason) = interaction_probe_unavailable_reason(&config.workspace_root)
-    {
-        return ReleaseEvidence {
-            status: ReleaseEvidenceStatus::Unavailable(reason),
-            path: String::new(),
-        };
-    }
-    ReleaseEvidence {
-        status: ReleaseEvidenceStatus::Unavailable(missing_reason.to_string()),
-        path: String::new(),
-    }
+    crate::runtime_paths::evidence_dir(&config.workspace_root).join("browser-readiness.json")
 }
 
 pub(super) fn interaction_probe_unavailable_reason(root: &Path) -> Option<String> {
@@ -1836,15 +1482,6 @@ pub(super) fn release_evidence_candidate_paths(config: &Config, names: &[&str]) 
     for name in names {
         out.push(crate::runtime_paths::evidence_dir(&config.workspace_root).join(name));
         out.push(crate::runtime_paths::workspace_dir(&config.workspace_root).join(name));
-        out.push(
-            config
-                .workspace_root
-                .join(".anvil")
-                .join("evidence")
-                .join(name),
-        );
-        out.push(config.workspace_root.join(".anvil").join(name));
-        out.push(config.workspace_root.join(name));
     }
     out
 }
@@ -1928,12 +1565,6 @@ pub(super) fn classify_release_evidence_json(
         );
     }
     ReleaseEvidenceStatus::Unavailable("evidence_inconclusive".to_string())
-}
-
-pub(super) fn release_evidence_interactive_elements(path: &str) -> Option<Vec<String>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<Value>(&text).ok()?;
-    crate::minimal_loop::interaction_probe::screen_only::interactive_elements(&value)
 }
 
 pub(super) fn explicit_release_evidence_failure(

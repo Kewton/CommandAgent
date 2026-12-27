@@ -106,6 +106,7 @@ pub(super) fn decode_observation(
         url: ctx.url.to_string(),
         evidence_path: ctx.evidence_path.to_path_buf(),
         script_path: ctx.script_path.to_path_buf(),
+        evidence_value: value.clone(),
         before_marker: str_field(value, "before_marker", ""),
         after_marker: str_field(value, "after_marker", ""),
         input_before_marker: str_field(value, "input_before_marker", ""),
