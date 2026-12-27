@@ -815,18 +815,18 @@ fn decode_cli_escapes(text: &str) -> String {
             'x' => {
                 let mut hex = String::new();
                 for _ in 0..2 {
-                    if let Some(c) = chars.peek().copied() {
-                        if c.is_ascii_hexdigit() {
-                            hex.push(c);
-                            chars.next();
-                        }
+                    if let Some(c) = chars.peek().copied()
+                        && c.is_ascii_hexdigit()
+                    {
+                        hex.push(c);
+                        chars.next();
                     }
                 }
-                if hex.len() == 2 {
-                    if let Ok(value) = u8::from_str_radix(&hex, 16) {
-                        out.push(value as char);
-                        continue;
-                    }
+                if hex.len() == 2
+                    && let Ok(value) = u8::from_str_radix(&hex, 16)
+                {
+                    out.push(value as char);
+                    continue;
                 }
                 out.push_str("\\x");
                 out.push_str(&hex);
@@ -1646,20 +1646,19 @@ fn freeze_resolved_binding(
     };
     let path = evidence_dir(root).join("cli-case-binding.json");
     let relative = evidence_relative(root, "cli-case-binding.json");
-    if path.exists() {
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(frozen) = serde_json::from_slice::<CaseBinding>(&bytes)
-            && frozen.run_key.as_deref() == Some(current_key)
-        {
-            let still_present = readme
-                .examples
-                .iter()
-                .any(|example| example_matches_frozen(example, &frozen));
-            if !still_present {
-                return Ok((frozen, false));
-            }
-            return Ok((frozen, true));
+    if path.exists()
+        && let Ok(bytes) = std::fs::read(&path)
+        && let Ok(frozen) = serde_json::from_slice::<CaseBinding>(&bytes)
+        && frozen.run_key.as_deref() == Some(current_key)
+    {
+        let still_present = readme
+            .examples
+            .iter()
+            .any(|example| example_matches_frozen(example, &frozen));
+        if !still_present {
+            return Ok((frozen, false));
         }
+        return Ok((frozen, true));
     }
     let mut stored = candidate.clone();
     stored.run_key = Some(current_key.to_string());
@@ -2044,10 +2043,10 @@ pub(super) fn observe_invocation(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = bounded_process::spawn_child(&mut command)?;
-    if let Some(text) = stdin_text {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
+    if let Some(text) = stdin_text
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(text.as_bytes())?;
     }
     let stdout = capture_stream(
         child.stdout.take().context("CLI stdout pipe missing")?,

@@ -45,12 +45,11 @@ fn last_failure_line(root: &Path, report: &VerificationReport) -> Option<String>
         return None;
     }
     let value = serde_json::from_str::<Value>(&std::fs::read_to_string(&full).ok()?).ok()?;
-    if let Some(details) = value.get("details") {
-        if let Some(stderr) = failing_stderr(details) {
-            if let Some(line) = last_non_empty_line(stderr) {
-                return Some(line);
-            }
-        }
+    if let Some(details) = value.get("details")
+        && let Some(stderr) = failing_stderr(details)
+        && let Some(line) = last_non_empty_line(stderr)
+    {
+        return Some(line);
     }
     cli_probe_failure_line(root, &full)
 }

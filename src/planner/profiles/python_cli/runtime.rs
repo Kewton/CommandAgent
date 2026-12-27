@@ -1229,7 +1229,6 @@ if __name__ == "__main__":
         .unwrap();
         assert_eq!(report.status, "pass", "{report:?}");
         assert_eq!(report.reasons, Vec::<String>::new());
-        let _ = [CheckStatus::Pass];
         let summary = run_manifest_checks_with(
             dir.path(),
             "Create a myapp CLI",

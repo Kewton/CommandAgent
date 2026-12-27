@@ -34,10 +34,11 @@ impl LaunchProgram {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LaunchForm {
     /// The direct program path accepted before #1559.
+    #[default]
     DirectPath,
     /// `PYTHONPATH=src python3 <path>`.
     EnvDirectPath,
@@ -47,12 +48,6 @@ pub(crate) enum LaunchForm {
     EnvModule,
     /// A console script that `pyproject.toml` maps to the resolved module.
     ConsoleScript,
-}
-
-impl Default for LaunchForm {
-    fn default() -> Self {
-        Self::DirectPath
-    }
 }
 
 impl LaunchForm {

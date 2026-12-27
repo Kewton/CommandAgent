@@ -2,7 +2,7 @@ use std::path::Path;
 
 use clap::Parser;
 use commandagent::cli::Cli;
-use commandagent::config::{Config, ConfigFieldSources};
+use commandagent::config::Config;
 use commandagent::planner::profile::DomainProfile;
 use commandagent::planner::profiles::python_cli::PythonCliProfile;
 use commandagent::planner::profiles::python_cli::runtime;
@@ -343,6 +343,4 @@ fn runtime_required_checks_are_shared_for_create_and_delegate_other_intents() {
             .iter()
             .all(|id| !matches!(id.as_str(), "C1" | "C2" | "C3" | "C4"))
     );
-    let _ = ConfigFieldSources::default();
-    let _ = PythonCliProfile.id();
 }

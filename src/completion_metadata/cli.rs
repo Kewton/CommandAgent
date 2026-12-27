@@ -115,17 +115,16 @@ pub(crate) fn completion_assurance(root: &Path) -> (CliAssurance, &'static str) 
         return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
     };
     let assurance = classify(&summary.evidence);
-    if assurance == CliAssurance::Full {
-        if let Some(simpler) = simple_behavior_result(root)
-            && simpler != CliAssurance::Full
-        {
-            let reason = match simpler {
-                CliAssurance::Partial => CLI_CLAIMS_ABSENT,
-                CliAssurance::Static => CLI_PROBE_NOT_RUN,
-                _ => CLI_ASSURANCE_FAILED,
-            };
-            return (simpler, reason);
-        }
+    if assurance == CliAssurance::Full
+        && let Some(simpler) = simple_behavior_result(root)
+        && simpler != CliAssurance::Full
+    {
+        let reason = match simpler {
+            CliAssurance::Partial => CLI_CLAIMS_ABSENT,
+            CliAssurance::Static => CLI_PROBE_NOT_RUN,
+            _ => CLI_ASSURANCE_FAILED,
+        };
+        return (simpler, reason);
     }
     let reason = match assurance {
         CliAssurance::Full => "",

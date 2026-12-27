@@ -644,7 +644,7 @@ const RECOVERY_CARRY_EVIDENCE: &str = ".commandagent/recovery-runtime/cli-case-b
 
 fn recovery_run_key(root: &Path) -> Option<String> {
     let mut candidates = Vec::new();
-    collect_event_files(root, root, 0, &mut candidates);
+    collect_event_files(root, 0, &mut candidates);
     candidates.sort_by(|left, right| {
         let left_modified = left
             .metadata()
@@ -662,7 +662,7 @@ fn recovery_run_key(root: &Path) -> Option<String> {
     crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
 }
 
-fn collect_event_files(root: &Path, directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_event_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 5 {
         return;
     }
@@ -694,7 +694,7 @@ fn collect_event_files(root: &Path, directory: &Path, depth: usize, out: &mut Ve
             ) {
                 continue;
             }
-            collect_event_files(root, &path, depth + 1, out);
+            collect_event_files(&path, depth + 1, out);
         } else if file_type.is_file() && name == "events.jsonl" {
             out.push(path);
         }
