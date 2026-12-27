@@ -8,7 +8,10 @@ Generate Python CLI tools. Accepted layouts are `cli/main.py` (legacy, unchanged
 and the src layout `src/<package>/main.py` or `src/<package>/__main__.py`,
 declared console entry points in `[project.scripts]`, module invocation
 (`python3 -m ...` / `python3 -m <package>` for `__main__.py`) and
-`PYTHONPATH=src` forms. The package is chosen from an explicit request file name,
+`PYTHONPATH=src` forms. The attached module option `python3 -m<module> x` is read
+and executed like `python3 -m <module> x`; for `src/<pkg>/__main__.py` both
+`python3 -m <pkg>` and `python3 -m<pkg>` are accepted. The package is chosen
+from an explicit request file name,
 an existing src package, or the pyproject identity (default `app`); multiple
 packages or a conflicting request name ask for a correction. Deliverables
 include `--help` output and usage examples. Runtime is `python3`, as for the data
@@ -90,9 +93,15 @@ not an invocation only when its fence has an info string that is not one of the
 five shell names (`text`, `json`, ...); in shell fences or no-info fences it is
 an invocation. `app wrote 3` in the same no-`$` fence is a documented P-2 limit:
 it is recorded as `read as a command: file:line` in the event and
-`cli-assurance.json`; when the run ends full it is not shown on the final
-result screen or the GUI, and if run as a command exits non-zero it is not
-verified. Legacy `cli/main.py` keeps its old reader unchanged.
+`cli-assurance.json`; it is also an unverified README line in the display list
+below (shown on the result screen and GUI), and if run as a command exits
+non-zero it is not verified. Legacy `cli/main.py` keeps its old reader unchanged.
+
+A label line (`Output example:` and similar) attaches output only when a pending
+or previous example exists. With no prior example the label is prose and the fence
+is parsed normally: a compared command example with wrong output is failed, a
+matching one is full, and a command-less fence stays unverified (its lines are
+listed below).
 
 For src layouts a comment right after a command is an output example when its
 body matches observed stdout; otherwise it is unverified partial
@@ -114,8 +123,7 @@ command's argument (for example `$ time .venv/bin/app x`, `$ git clone
 https://github.com/me/app`, `$ ls src/app`, `mkdir -p src/app`, `cd src/app`,
 or a tree drawing `├── src/app`) does not stop full, but it is recorded in the
 event and `cli-assurance.json` as `unverified line: README.md:<line>`
-(Japanese: 確かめていない行); when the run ends full it is not shown on the
-final result screen or the GUI. The P-1 shell-fence limit
+(Japanese: 確かめていない行) and appears in the display list below. The P-1 shell-fence limit
 stays partial with a reason naming the README fence and how to reach full (write
 the output under the usage example, or put unrelated fences before it). Documented
 limits that stay partial: a `toml` fenced block containing `name = "app"`, and
@@ -125,8 +133,6 @@ to change.
 
 Documented invocation and output limits (never guessed into new readable forms):
 
-- `python3 -mapp.main x` (no space between `-m` and the module) is not read:
-  it shows nothing and the run can end full.
 - `cd src/app && python3 main.py x` is unreadable: the reader does not change
   directories and rejects shell control operators; use a workspace-root form.
 - `python3 src/app x` (a package directory instead of a program file) is
@@ -135,8 +141,28 @@ Documented invocation and output limits (never guessed into new readable forms):
   `$ 5.00`, is a documented limit: it is shown as an unverified line (together
   with the following lines) and the example is not verified (partial), never
   silently full. Other shapes whose first token contains a letter, such as
-  `$ 5M`, `$ 5.00USD` or `$ USD 5.00`, are read as another command: that line
-  and the lines after it are dropped and the run can end full with no display.
+  `$ 5M`, `$ 5.00USD` or `$ USD 5.00`, are read as a separate command: that line
+  and the lines after it are dropped from comparison and the verdict is unchanged
+  (the run can end full); those lines appear in `unverified_readme_lines` below.
+- Output claims are matched by membership (any stdout line equal to the claim),
+  not by order or multiplicity: expected lines in reversed order still match an
+  observed list, and the same expected line twice matches when stdout contains it
+  once (documented limit, B8).
+
+Every non-blank fenced-body line in README/USAGE that is not owned by a verified
+example (one whose output was compared and matched in this check) is carried in
+the optional `unverified_readme_lines` field (`README.md:<line>`, sorted and
+deduplicated) in `cli-assurance.json` and the in-process report. The list is
+display-only: it never changes the assurance, C1–C4 status, reasons or release
+gates, `full` keeps an empty assurance reason, and current partial/failed
+decisions stay. Old records without the field still read (serde default, omitted
+when empty). When non-empty it is shown neutrally on the summary, the terminal
+summary card, the GUI and the Gate 3/4 card from the same field: EN
+`README lines not verified: N (first 3: ...)`, JA
+`README のうち、確かめていない行：N 行（先頭 3 件：…）` with at most the first 3
+entries; the GUI probe reason is emitted only for pass/partial runs (failed runs
+keep the list in the record field only). Legacy `cli/main.py` layouts produce no
+list.
 
 A README output example error cannot be fixed within the same run (including
 recovery): same-run README edits fail with `cli_case_binding_changed`, so fix
