@@ -2226,10 +2226,13 @@ pub(super) fn verify_plan_final_contract(
         &runtime.required_evidence(&plan.goal, &required_capabilities),
     );
     let missing_final_artifacts = missing_final_artifacts(&config.workspace_root, &required_paths);
+    let mut external_build_lifecycles = Vec::new();
     let external_report = bound_contract.map(|bound| {
-        bound
+        let (report, lifecycles) = bound
             .contract
-            .verify_with_goal(&config.workspace_root, &plan.goal)
+            .verify_with_goal_observed(&config.workspace_root, &plan.goal);
+        external_build_lifecycles = lifecycles;
+        report
     });
     let runtime_acceptance_required = !required_capabilities.is_empty()
         || !required_evidence.is_empty()
@@ -2310,7 +2313,7 @@ pub(super) fn verify_plan_final_contract(
         && runtime_ok
         && pack_checks_ok
         && !release_gate_failed;
-    let build = super::build_for_config(config, &verify_commands, external_report.as_ref());
+    let build = super::observe_build_for_config(config, &external_build_lifecycles);
     let required_unmet = required_state.apply(config, &plan.goal, &mut release_gate, build);
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),

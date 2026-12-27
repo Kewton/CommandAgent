@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::{
     Config, ProfileId, ProfileRuntime, ProfileRuntimeRegistry, ReleaseEvidenceKind,
-    ReleaseEvidenceStatus, RequiredChecks, RuntimeAcceptanceReport, VerificationReport,
+    ReleaseEvidenceStatus, RequiredChecks, RuntimeAcceptanceReport,
     browser_release_gate_with_options, classify_release_evidence_json, read_release_evidence,
 };
 use crate::cli::Cli;
@@ -372,14 +372,14 @@ fn required_check_unmet_treats_t1_claims_absent_as_performed() {
     let unmet_reasons = super::super::create_required_checks::required_check_unmet(
         &checks,
         &telemetry,
-        super::super::create_required_checks::BuildObservation::Passed,
+        super::super::build_observation::BuildObservation::Passed,
         Some("claims_absent"),
     );
     assert!(unmet_reasons.is_empty(), "{unmet_reasons:?}");
     let missing_testimony = super::super::create_required_checks::required_check_unmet(
         &checks,
         &telemetry,
-        super::super::create_required_checks::BuildObservation::Passed,
+        super::super::build_observation::BuildObservation::Passed,
         None,
     );
     assert_eq!(
@@ -848,7 +848,7 @@ fn unverified_screen_check_evidence_is_partial_naming_browser_route() {
     write(
         dir.path(),
         "browser-screen.json",
-        r#"{"ok":false,"status":"unavailable","screen_rendered":true,"interactive_elements":[],"steps":["screen_check_unverified"],"failure_kind":"screen_check_unverified","remediation":""}"#,
+        r#"{"ok":false,"status":"unavailable","screen_rendered":true,"interactive_elements":[],"steps":["screen_check_unverified"],"failure_kind":"screen_check_unverified","remediation":"not verified because network activity did not finish"}"#,
     );
     let cfg = config(dir.path());
     let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
@@ -859,56 +859,51 @@ fn unverified_screen_check_evidence_is_partial_naming_browser_route() {
             .contains(&"required_check_not_run:browser_route".to_string()),
         "{gate:?}"
     );
+    assert!(
+        gate.reasons
+            .contains(&"not verified because network activity did not finish".to_string()),
+        "{gate:?}"
+    );
 }
 
 #[test]
-fn build_observation_tracks_build_execution_not_overall_verification() {
-    use super::super::create_required_checks::{
-        BuildObservation, acceptance_gate_telemetry_with_checks, build_observation,
-        build_observation_for_report, required_check_unmet,
-    };
-    let commands = vec!["npm run build".to_string()];
-    let other_failure = VerificationReport::missing_path("promised.txt");
-    let profile = crate::planner::profile_descriptor::NEXTJS_PROFILE_ID;
-    assert_eq!(
-        build_observation_for_report(profile, &commands, Some(&other_failure)),
-        BuildObservation::Passed
+fn p2_only_reduction_static_shape_with_phase_words_keeps_browser_only() {
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let goal = "Create a static page";
+    let phase = "Verify in the browser";
+    let signal = signal_text(goal, phase);
+    assert!(
+        old_word_rule_required(runtime, &signal, goal),
+        "the old rule required browser and interaction for the phase words"
     );
-    assert_eq!(
-        build_observation_for_report(profile, &[], Some(&other_failure)),
-        BuildObservation::NotRun
+    let checks = runtime.required_checks("create", goal);
+    let (browser, interaction) = effective_required_now(runtime, &checks, &signal, goal);
+    assert!(browser, "browser_route stays required");
+    assert!(!interaction, "interaction_state is the only reduction");
+    assert_eq!(checks.ids(), ["build", "browser_route", "T1_testimony"]);
+}
+
+#[test]
+fn p2_only_reduction_static_shape_with_phase_words_interactive_screen_is_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "browser-readiness.json",
+        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
     );
-    let build_failure = VerificationReport::command_failed("npm run build", "build_verify_failed");
-    assert_eq!(
-        build_observation_for_report(profile, &commands, Some(&build_failure)),
-        BuildObservation::Failed
+    write(
+        dir.path(),
+        "browser-screen.json",
+        &screen_evidence(&["button"]),
     );
-    assert_eq!(
-        build_observation(profile, &commands, false),
-        BuildObservation::Passed
-    );
-    let checks = RequiredChecks::new(["build"]);
-    let gate = super::super::ReleaseGateSummary {
-        status: "pass".to_string(),
-        reasons: Vec::new(),
-        browser_readiness_status: "performed".to_string(),
-        browser_readiness_evidence_path: String::new(),
-        interaction_evidence_status: "not_applicable".to_string(),
-        interaction_evidence_path: String::new(),
-    };
-    let telemetry = acceptance_gate_telemetry_with_checks(
-        crate::planner::profile_descriptor::NEXTJS_PROFILE_ID,
-        &checks,
-        "Create a calculator app",
-        &[],
-        &[],
-        &gate,
-    );
-    assert!(required_check_unmet(&checks, &telemetry, BuildObservation::Passed, None).is_empty());
-    assert!(required_check_unmet(&checks, &telemetry, BuildObservation::Failed, None).is_empty());
-    assert_eq!(
-        required_check_unmet(&checks, &telemetry, BuildObservation::NotRun, None),
-        vec!["required_check_not_run:build".to_string()]
+    let cfg = config(dir.path());
+    let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
+    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    assert_eq!(gate.status, "partial", "{gate:?}");
+    assert!(
+        gate.reasons
+            .contains(&"required_check_not_run:interaction_state".to_string()),
+        "{gate:?}"
     );
 }
 

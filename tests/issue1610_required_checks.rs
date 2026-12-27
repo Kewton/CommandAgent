@@ -206,6 +206,15 @@ fn card_lists_and_meaning_follow_the_single_required_checks_source() {
         if locale == GateOneLocale::Ja {
             assert!(!card.contains("不合格"), "{card}");
             assert!(card.contains("partial のまま"), "{card}");
+            assert!(
+                card.contains("通信が終わらないため確かめていない"),
+                "{card}"
+            );
+        } else {
+            assert!(
+                card.contains("not verified because network activity did not finish"),
+                "{card}"
+            );
         }
     }
 

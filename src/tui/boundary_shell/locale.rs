@@ -759,8 +759,8 @@ impl GateOneLocale {
                 "Build, real-browser route display, interaction state change, and description checks all pass",
             ),
             FullMeaningKey::NextjsStaticPage => (
-                "ビルド、実ブラウザ表示、記述の各チェックがすべて合格すること（この静的な依頼では操作状態チェックは不要。開いた画面に操作要素があれば partial のまま）",
-                "Build, real-browser display, and description checks all pass; interaction state is not required for this static request (an opened screen with interactive elements stays partial)",
+                "ビルド、実ブラウザ表示、記述の各チェックがすべて合格すること（この静的な依頼では操作状態チェックは不要。開いた画面に操作要素があれば partial のまま。通信が終わらないため確かめていない場合も partial のまま）",
+                "Build, real-browser display, and description checks all pass; interaction state is not required for this static request (an opened screen with interactive elements stays partial; not verified because network activity did not finish stays partial)",
             ),
             FullMeaningKey::Fix => (
                 "修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと",

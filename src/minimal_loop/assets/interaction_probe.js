@@ -27,6 +27,7 @@ const RENDER_SETTLE_MS = 120;
 const SCREEN_CHECK_WAIT_MS = 3000;
 const SCREEN_CHECK_POLL_MS = 100;
 const SCREEN_CHECK_SETTLE_MS = 250;
+const SCREEN_NETWORK_UNFINISHED_REMEDIATION = "not verified because network activity did not finish";
 const SCREEN_VISIBLE_SELECTOR = "img, svg, canvas, video, picture, iframe, object, embed, input, button, select, textarea, summary, [role], [data-anvil-action], [data-anvil-state], [contenteditable]";
 const RECOVERY_ATTEMPT_MS = 2500;
 const RECOVERY_EFFECT_WINDOW_MS = 700;
@@ -79,6 +80,7 @@ let http_mutation_observations = [];
 let http_mutation_failure = "";
 let server_check = { ok: false, status: null, error: "" };
 let post_js_surface = null;
+const screenPendingRequests = new Set();
 let cold_start_ms = null;
 let measured_navigation_ms = null;
 let warmup_attempts = 0;
@@ -251,6 +253,12 @@ async function screenSnapshot(page) {
     const signature = body ? String(body.innerHTML || "") : "";
     return { interactive, rendered, signature };
   }, { selector: INTERACTIVE_ELEMENTS_SELECTOR, visibleSelector: SCREEN_VISIBLE_SELECTOR });
+}
+
+function trackScreenNetwork(page) {
+  page.on("request", (request) => screenPendingRequests.add(request));
+  page.on("requestfinished", (request) => screenPendingRequests.delete(request));
+  page.on("requestfailed", (request) => screenPendingRequests.delete(request));
 }
 
 async function recordCanvasSnapshot(page, name) {
@@ -1479,6 +1487,7 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
       throw err;
     }
     await warmUpNavigation(page, url);
+    if (screenOnly) trackScreenNetwork(page);
     await measuredNavigation(page, url);
     if (screenOnly) {
       mark("screen_check");
@@ -1523,8 +1532,9 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
         await browser.close();
         process.exit(0);
       }
+      const pendingAtBound = screenPendingRequests.size > 0;
       const settled = now - lastChangeAt >= SCREEN_CHECK_SETTLE_MS;
-      if (last.rendered && settled) {
+      if (!pendingAtBound && last.rendered && settled) {
         steps.push("screen_rendered");
         write({
           ok: true,
@@ -1539,6 +1549,7 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
         process.exit(0);
       }
       if (last.rendered) steps.push("screen_rendered");
+      if (pendingAtBound) steps.push("screen_network_unfinished");
       steps.push("screen_check_unverified");
       write({
         ok: false,
@@ -1547,7 +1558,7 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
         interactive_elements: last.interactive,
         steps,
         failure_kind: "screen_check_unverified",
-        remediation: "",
+        remediation: pendingAtBound ? SCREEN_NETWORK_UNFINISHED_REMEDIATION : "",
       });
       await browser.close();
       process.exit(1);

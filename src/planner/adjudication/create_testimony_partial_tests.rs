@@ -420,12 +420,9 @@ fn passed_runtime_unreachable_round_gets_one_guidance_line_after_the_gate_line()
         "{gate_line}"
     );
     assert_eq!(report.profile_failures[1], GUIDANCE_LINE);
-    // Required-check reasons now coexist with the unreachable-route gate line;
-    // reclassifying them to Implementation lives in src/minimal_loop/repair_target.rs,
-    // which is outside this Issue's scope. See report-1610.md.
     assert_eq!(
         classify_repair_target(&report),
-        RepairTarget::RequiredEvidenceMissing
+        RepairTarget::Implementation
     );
     assert_eq!(
         final_acceptance_model_fixable_profile_failures(&report),

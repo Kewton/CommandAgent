@@ -242,8 +242,9 @@ const scenario = "__SCENARIO__";
 const started = Date.now();
 let calls = 0;
 class FakePage {
-  constructor() { this.urlValue = ""; }
-  on() {}
+  constructor() { this.urlValue = ""; this.listeners = {}; }
+  on(name, handler) { this.listeners[name] = handler; }
+  emit(name, value) { const handler = this.listeners[name]; if (handler) handler(value); }
   url() { return this.urlValue; }
   async goto(url) { this.urlValue = url; }
   async reload() {}
@@ -278,6 +279,37 @@ class FakePage {
       text = "Loading";
       visible = true;
       signature = "tick-" + calls;
+    } else if (scenario === "pending_request") {
+      if (!this.pendingRequest) {
+        this.pendingRequest = {};
+        this.emit("request", this.pendingRequest);
+      }
+      text = "Loading";
+      visible = true;
+      signature = "loading";
+    } else if (scenario === "late_input_fetch") {
+      if (!this.fetchRequest) {
+        this.fetchRequest = {};
+        this.emit("request", this.fetchRequest);
+      }
+      if (elapsed >= 1000) {
+        if (!this.fetchFinished) {
+          this.fetchFinished = true;
+          this.emit("requestfinished", this.fetchRequest);
+        }
+        interactive = [{ tag: "INPUT", action: "" }];
+        text = "Loaded";
+        visible = true;
+        signature = "input";
+      } else {
+        text = "Loading";
+        visible = true;
+        signature = "loading";
+      }
+    } else if (scenario === "static_text") {
+      text = "Static page";
+      visible = true;
+      signature = "static";
     }
     const elements = interactive.map((item) => ({
       tagName: item.tag,
@@ -399,5 +431,47 @@ module.exports = {
         assert_eq!(value["status"], "unavailable", "{value}");
         assert_eq!(value["screen_rendered"], true, "{value}");
         assert_eq!(value["failure_kind"], "screen_check_unverified", "{value}");
+    }
+
+    #[test]
+    fn screen_check_marks_unfinished_network_at_bound_unverified_with_reason() {
+        let Some((_dir, value)) = run_screen_probe("pending_request") else {
+            return;
+        };
+        assert_eq!(value["ok"], false, "{value}");
+        assert_eq!(value["status"], "unavailable", "{value}");
+        assert_eq!(value["failure_kind"], "screen_check_unverified", "{value}");
+        assert_eq!(
+            value["remediation"], "not verified because network activity did not finish",
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn screen_check_accepts_input_after_fetch_within_bound() {
+        let Some((_dir, value)) = run_screen_probe("late_input_fetch") else {
+            return;
+        };
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["status"], "passed", "{value}");
+        assert_eq!(
+            value["interactive_elements"],
+            serde_json::json!(["input"]),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn screen_check_static_text_without_network_passes() {
+        let Some((_dir, value)) = run_screen_probe("static_text") else {
+            return;
+        };
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["status"], "passed", "{value}");
+        assert_eq!(
+            value["interactive_elements"],
+            serde_json::json!([]),
+            "{value}"
+        );
     }
 }

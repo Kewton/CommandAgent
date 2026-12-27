@@ -32,11 +32,12 @@ use crate::planner::adjudication::{
 };
 use crate::planner::required_checks::RequiredChecks;
 
+#[path = "build_observation.rs"]
+mod build_observation;
 #[path = "create_required_checks.rs"]
 mod create_required_checks;
-pub(super) use create_required_checks::{
-    build_for_config, cap_required, final_acceptance_gate_with_checks,
-};
+pub(super) use build_observation::observe_build_for_config;
+pub(super) use create_required_checks::{cap_required, final_acceptance_gate_with_checks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReleaseGateSummary {
@@ -500,10 +501,13 @@ pub(super) fn ultra_final_acceptance_report_inner(
             config.eval_events_path.as_deref(),
         )
     };
+    let mut external_build_lifecycles = Vec::new();
     let external_report = bound_contract.as_ref().map(|bound| {
-        bound
+        let (report, lifecycles) = bound
             .contract
-            .verify_with_goal(&config.workspace_root, &plan.goal)
+            .verify_with_goal_observed(&config.workspace_root, &plan.goal);
+        external_build_lifecycles = lifecycles;
+        report
     });
     let contract_required = runtime.requires_completion_contract(
         &effective_profile_id,
@@ -747,10 +751,10 @@ pub(super) fn ultra_final_acceptance_report_inner(
         Some(reason) => format!("declared verification failed: {reason}"),
         None => primary_reason,
     };
-    let build_observation = create_required_checks::build_observation(
+    let build_observation = build_observation::observe_build(
         &effective_profile,
-        &verify_commands,
-        production_build_failed,
+        &external_build_lifecycles,
+        config.eval_events_path.as_deref(),
     );
     let required_unmet = if required_checks.browser_route() || required_checks.interaction_state() {
         create_required_checks::required_check_unmet(
@@ -1401,12 +1405,17 @@ pub(super) fn browser_release_gate_with_options(
                 };
             }
             ReleaseEvidenceStatus::Unavailable(reason) => {
-                let reasons = vec![
+                let mut reasons = vec![
                     format!("browser_readiness_or_interaction_evidence_required:{reason}"),
                     "required_check_not_run:browser_route".to_string(),
+                ];
+                if let Some(remediation) = interaction_probe_failure_remediation(&screen.path) {
+                    reasons.push(remediation);
+                }
+                reasons.push(
                     crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
                         .to_string(),
-                ];
+                );
                 return ReleaseGateSummary {
                     status: "partial".to_string(),
                     reasons: dedup_strings(reasons),

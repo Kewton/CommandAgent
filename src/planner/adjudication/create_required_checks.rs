@@ -1,3 +1,4 @@
+use super::build_observation::BuildObservation;
 use super::*;
 use crate::minimal_loop::interaction_probe::screen_only;
 use crate::planner::required_checks::{
@@ -396,54 +397,6 @@ fn apply_final_testimony_check(
         }
     }
     (gate, status)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BuildObservation {
-    NotRun,
-    Passed,
-    Failed,
-}
-
-impl BuildObservation {
-    fn ran(self) -> bool {
-        !matches!(self, Self::NotRun)
-    }
-}
-
-pub(crate) fn build_observation_for_report(
-    profile: &str,
-    verify_commands: &[String],
-    report: Option<&VerificationReport>,
-) -> BuildObservation {
-    let build_failed = report.is_some_and(report_has_production_build_failure);
-    build_observation(profile, verify_commands, build_failed)
-}
-
-pub(crate) fn build_for_config(
-    config: &Config,
-    verify_commands: &[String],
-    report: Option<&VerificationReport>,
-) -> BuildObservation {
-    build_observation_for_report(&config.profile, verify_commands, report)
-}
-
-pub(crate) fn build_observation(
-    profile: &str,
-    verify_commands: &[String],
-    build_failed: bool,
-) -> BuildObservation {
-    if build_failed {
-        return BuildObservation::Failed;
-    }
-    if verify_commands
-        .iter()
-        .any(|command| crate::planner::profile::is_production_build_command(Some(profile), command))
-    {
-        BuildObservation::Passed
-    } else {
-        BuildObservation::NotRun
-    }
 }
 
 fn gate_check_performed(applicable: bool, execution_status: &str) -> bool {

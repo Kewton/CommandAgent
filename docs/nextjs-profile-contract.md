@@ -42,7 +42,14 @@ For Next.js create the default required checks are `build`, `browser_route`,
 interaction state check are required by default in English and Japanese,
 including wordless requests such as a quiz, calculator, counter, dashboard,
 todo, form, or timer, and requests that do not name an interactive element.
-Plan or phase model text never lowers the required checks.
+Plan or phase model text never lowers the required checks. The only case that
+requires less than before is an accepted final closed static shape whose plan
+phase text contains browser words (for example `Create a static page` with
+phase text `Verify in the browser`): the old word rule required browser and
+interaction, while the shared request-only decision keeps `browser_route` and
+drops `interaction_state`. If the opened screen contains any interactive
+element, that case stays `partial` naming
+`required_check_not_run:interaction_state`.
 
 ### Final closed static shapes
 
@@ -142,6 +149,17 @@ content has not appeared or the rendered DOM has not stayed settled for 250 ms
 by the bound, the check is not verified: the evidence records
 `status: unavailable` with `failure_kind: screen_check_unverified`, and the gate
 stays `partial` naming `required_check_not_run:browser_route`, never `full`.
+
+The probe also counts requests started by the page (`request` /
+`requestfinished` / `requestfailed`). If any request has not finished when the
+3 second bound is reached, the result is not verified: the evidence records
+`status: unavailable`, `failure_kind: screen_check_unverified`, and
+`remediation: not verified because network activity did not finish` (the
+Japanese card says `通信が終わらないため確かめていない`), and the gate stays
+`partial` naming `required_check_not_run:browser_route`, never `full`. The wait
+is not lengthened for slow requests. This is a limit: apps that keep a
+connection open forever (SSE, long polling) never reach `full`, and elements
+that appear after the 3 second bound are not seen.
 
 A plain static screen passes with `browser_route` only and
 `interaction_evidence_status: not_applicable`. If the screen contains any
