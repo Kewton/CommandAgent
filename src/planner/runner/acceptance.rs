@@ -32,6 +32,42 @@ use crate::planner::adjudication::final_outcome::final_acceptance_status_for_out
 use crate::planner::profile_contract_observations::non_recovery_failure_kind;
 use std::io::{Read, Write};
 
+pub(in crate::planner::runner) fn apply_probe_release_gate(
+    release_gate: &mut ReleaseGateSummary,
+    profile_behavior_probe: &ProfileBehaviorProbeReport,
+) {
+    if profile_behavior_probe.status == "failed" {
+        super::mark_release_gate_profile_behavior_failed(release_gate, profile_behavior_probe);
+    } else if matches!(profile_behavior_probe.status, "partial" | "static") {
+        release_gate.status = "partial".to_string();
+        let guidance = profile_behavior_probe.reasons.iter().find(|reason| {
+            reason.starts_with("cli_usage_example_missing:")
+                || reason.starts_with("cli_usage_example_unreadable:")
+        });
+        release_gate.reasons = dedup_strings(
+            release_gate
+                .reasons
+                .iter()
+                .cloned()
+                .chain(std::iter::once(format!(
+                    "profile_behavior_probe_{}",
+                    profile_behavior_probe.status
+                )))
+                .chain(guidance.cloned())
+                .collect(),
+        );
+    }
+}
+
+pub(in crate::planner::runner) fn repairable_missing_example(
+    probe: &ProfileBehaviorProbeReport,
+) -> bool {
+    probe
+        .reasons
+        .iter()
+        .any(|reason| reason.starts_with("cli_usage_example_missing:"))
+}
+
 #[path = "acceptance/plan_final_probe.rs"]
 mod plan_final_probe;
 #[path = "acceptance/profile_contract_event.rs"]

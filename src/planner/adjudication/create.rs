@@ -687,29 +687,9 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &profile_report,
     );
     let profile_behavior_failed = profile_behavior_probe.status == "failed";
-    let usage_example_guidance = profile_behavior_probe.reasons.iter().find(|reason| {
-        reason.starts_with("cli_usage_example_missing:")
-            || reason.starts_with("cli_usage_example_unreadable:")
-    });
-    let repairable_missing_usage_example = usage_example_guidance
-        .is_some_and(|reason| reason.starts_with("cli_usage_example_missing:"));
-    if profile_behavior_failed {
-        mark_release_gate_profile_behavior_failed(&mut release_gate, &profile_behavior_probe);
-    } else if matches!(profile_behavior_probe.status, "partial" | "static") {
-        release_gate.status = "partial".to_string();
-        release_gate.reasons = dedup_strings(
-            release_gate
-                .reasons
-                .iter()
-                .cloned()
-                .chain(std::iter::once(format!(
-                    "profile_behavior_probe_{}",
-                    profile_behavior_probe.status
-                )))
-                .chain(usage_example_guidance.cloned())
-                .collect(),
-        );
-    }
+    super::acceptance::apply_probe_release_gate(&mut release_gate, &profile_behavior_probe);
+    let repairable_missing_usage_example =
+        super::acceptance::repairable_missing_example(&profile_behavior_probe);
     let mut compile_errors = profile_report.compile_errors.clone();
     if let Some(report) = external_report.as_ref() {
         for error in &report.compile_errors {
@@ -797,9 +777,6 @@ pub(super) fn ultra_final_acceptance_report_inner(
             report.push_profile_failure(format!("profile behavior evidence: {path}"));
         }
     } else if repairable_missing_usage_example && cycle_index == 0 {
-        // Missing/usage-only example: a repair that adds a correct README
-        // example can reach full, so enter final-acceptance repair. After the
-        // repair attempt this failure stays PARTIAL instead of failed.
         for reason in &profile_behavior_probe.reasons {
             report.push_profile_failure(reason.clone());
         }
