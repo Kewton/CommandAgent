@@ -262,6 +262,7 @@ LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設
 サーバーでは通常どおり HTTP 200 で成功し、接続先の endpoint がこの field を HTTP 400 で拒否
 した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
 CommandAgent はこの field を外して再送しません。
+分類器の応答が空で出力上限により途中で切れた場合、ルート分類器は上限を広げてあと1回だけ確認します（最大 20 秒）。この再試行は任意のプロバイダーで 1 リクエスト分のコストを追加することがあります。思考型のルートモデルでは、選択した preset に `classifier_disable_thinking = true` を設定してください。
 
 ### compatible の reasoning を再送する
 

@@ -7261,6 +7261,71 @@ fn gate_one_admits_only_the_supported_unmeasured_pairs_and_explains_rejections()
 
 #[cfg(unix)]
 #[test]
+fn gate_one_shared_entry_keeps_gui_refusal_text_and_unmeasured_family() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("shared-entry-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let refused = serde_json::json!({
+        "goal": "Create a Quiz and Breakout game",
+        "profile": "nextjs",
+        "intent": "create",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&refused));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains("Gate 1 requires one deterministic registered route; candidates:"),
+        "{message}"
+    );
+    assert!(message.contains("nextjs × create × Quiz"), "{message}");
+    assert!(message.contains("nextjs × create × Breakout"), "{message}");
+    assert!(
+        message.contains("keep one family term or remove the family wording, then retry"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Route remains typed unknown"),
+        "{message}"
+    );
+
+    let accepted = serde_json::json!({
+        "goal": "家計簿アプリを作ってください",
+        "profile": "nextjs",
+        "intent": "create",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&accepted));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let proposal = response.json();
+    assert_eq!(proposal["identity"]["profile"], "nextjs");
+    assert_eq!(proposal["identity"]["intent"], "create");
+    assert_eq!(proposal["identity"]["task_family"], "unknown");
+    assert_eq!(
+        proposal["identity"]["contract_ref"],
+        "docs/nextjs-profile-contract.md"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn gate_one_auto_intent_rejection_names_the_supported_pairs() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");

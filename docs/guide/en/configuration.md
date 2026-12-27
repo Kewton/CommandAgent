@@ -249,6 +249,10 @@ HTTP 400, so the default is off. Against a server that accepts the field the
 request succeeds normally (HTTP 200); only when the connected endpoint rejects
 it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
 non-retryable provider error, and CommandAgent does not resend without the field.
+When a classifier reply is empty and cut off by the output limit, the route
+classifier asks once more with a larger limit (up to 20 s); that retry can add
+one request's cost on any provider. For thinking-type route models, set
+`classifier_disable_thinking = true` in the selected preset.
 
 ### Replaying compatible reasoning
 
