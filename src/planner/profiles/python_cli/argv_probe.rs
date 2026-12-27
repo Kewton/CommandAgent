@@ -752,6 +752,7 @@ struct ResolvedExample {
     shell_next_fence: bool,
     fence_location: Option<String>,
     from_output_region: bool,
+    unowned_lines: Vec<String>,
 }
 
 impl ResolvedExample {
@@ -773,6 +774,7 @@ impl ResolvedExample {
             shell_next_fence: false,
             fence_location: None,
             from_output_region: false,
+            unowned_lines: Vec::new(),
         }
     }
 }
@@ -958,7 +960,8 @@ fn classify_line(
         return LineKind::Other;
     }
     let facts = line_facts(trimmed, location, console_scripts);
-    if facts.tokens.len() == 1 && fence_has_non_shell_info(fence_info) {
+    let dollar_line = trimmed.starts_with("$ ");
+    if !dollar_line && facts.tokens.len() == 1 && fence_has_non_shell_info(fence_info) {
         return LineKind::Other;
     }
     let touches_invocation = facts.touches_entry
@@ -1813,6 +1816,7 @@ enum Owner {
     None,
     Read(usize),
     Unreadable(usize),
+    Unowned(usize),
     Other,
 }
 
@@ -1823,20 +1827,111 @@ fn pending_from_last(out: &ResolvedReadme, last_new: Option<usize>) -> Option<us
             && (example.invocation.is_some() || example.unreadable.is_some())
             && example.expected.is_empty()
             && example.comments.is_empty()
-            && !example.output_context)
-            .then_some(idx)
+            && !example.output_context
+            && example.unowned_lines.is_empty())
+        .then_some(idx)
+    })
+}
+
+fn add_unowned_line(example: &mut ResolvedExample, source_label: &str, line_no: usize) {
+    let location = resolved_location(source_label, line_no);
+    if !example.unowned_lines.contains(&location) {
+        example.unowned_lines.push(location);
+    }
+}
+
+fn mark_example_unowned(
+    out: &mut ResolvedReadme,
+    idx: usize,
+    source_label: &str,
+    lines: &[(usize, String)],
+) {
+    if let Some(example) = out.examples.get_mut(idx) {
+        for (line_no, _) in lines {
+            add_unowned_line(example, source_label, *line_no);
+        }
+    }
+}
+
+fn dollar_line_is_unowned_content(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("$ ") else {
+        return false;
+    };
+    let clean = split_resolved_comment(rest.trim()).0;
+    let first = clean.split_whitespace().next().unwrap_or_default();
+    if first.is_empty() {
+        return true;
+    }
+    !first.chars().any(|ch| ch.is_ascii_alphabetic())
+}
+
+struct LeadingScan {
+    found_command: bool,
+    has_unowned_dollar: bool,
+    lines: Vec<(usize, String)>,
+}
+
+fn scan_leading_unowned(
+    reader: &ResolvedReader<'_>,
+    lines: &[(usize, String)],
+    fence_info: Option<&str>,
+) -> LeadingScan {
+    let mut scan = LeadingScan {
+        found_command: false,
+        has_unowned_dollar: false,
+        lines: Vec::new(),
+    };
+    for (line_no, line) in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || is_output_label(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("$ ") {
+            if dollar_line_is_unowned_content(trimmed) {
+                scan.has_unowned_dollar = true;
+                scan.lines.push((*line_no, line.clone()));
+                continue;
+            }
+            scan.found_command = true;
+            break;
+        }
+        match classify_line(
+            reader.root,
+            reader.location,
+            reader.console_scripts,
+            reader.source_label,
+            *line_no,
+            line,
+            fence_info,
+        ) {
+            LineKind::ReadInvocation | LineKind::UnreadableInvocation(_) => {
+                scan.found_command = true;
+                break;
+            }
+            _ => scan.lines.push((*line_no, line.clone())),
+        }
+    }
+    scan
+}
+
+fn last_active_example(out: &ResolvedReadme, from: usize) -> Option<usize> {
+    (from..out.examples.len()).rev().find(|&idx| {
+        let example = &out.examples[idx];
+        !example.p3 && (example.invocation.is_some() || example.unreadable.is_some())
     })
 }
 
 fn process_dollar_block(
-    root: &Path,
-    location: &ProgramLocation,
-    console_scripts: &[String],
-    source_label: &str,
+    reader: &ResolvedReader<'_>,
     block: &ResolvedBlock,
     lines: &[(usize, String)],
     out: &mut ResolvedReadme,
+    previous_example: Option<usize>,
 ) -> Option<usize> {
+    let root = reader.root;
+    let location = reader.location;
+    let console_scripts = reader.console_scripts;
+    let source_label = reader.source_label;
     let mut owner = Owner::None;
     let mut last_new = None;
     let mut last_was_blank = true;
@@ -1844,6 +1939,22 @@ fn process_dollar_block(
         let trimmed = line.trim();
         if trimmed.is_empty() {
             last_was_blank = true;
+            continue;
+        }
+        if trimmed.starts_with("$ ") && dollar_line_is_unowned_content(trimmed) {
+            let target = match owner {
+                Owner::Read(idx) | Owner::Unreadable(idx) | Owner::Unowned(idx) => Some(idx),
+                Owner::None | Owner::Other => previous_example,
+            };
+            if let Some(idx) = target {
+                if let Some(example) = out.examples.get_mut(idx) {
+                    add_unowned_line(example, source_label, *line_no);
+                }
+                owner = Owner::Unowned(idx);
+            } else {
+                owner = Owner::Other;
+            }
+            last_was_blank = false;
             continue;
         }
         if trimmed.starts_with("$ ") {
@@ -1939,6 +2050,15 @@ fn process_dollar_block(
                     if matches!(owner, Owner::Read(_)) {
                         example.strict = true;
                     }
+                }
+                last_was_blank = false;
+            }
+            Owner::Unowned(idx) => {
+                if !trimmed.starts_with('#')
+                    && !is_output_label(trimmed)
+                    && let Some(example) = out.examples.get_mut(idx)
+                {
+                    add_unowned_line(example, source_label, *line_no);
                 }
                 last_was_blank = false;
             }
@@ -2184,8 +2304,15 @@ fn parse_resolved_text(
 ) -> ResolvedReadme {
     let raw = text.lines().collect::<Vec<_>>();
     let blocks = extract_resolved_blocks(&raw);
+    let reader = ResolvedReader {
+        root,
+        location,
+        console_scripts,
+        source_label,
+    };
     let mut out = ResolvedReadme::default();
     let mut pending: Option<usize> = None;
+    let mut previous_example: Option<usize> = None;
     for block in blocks {
         let lines = logical_resolved_lines(&block.body);
         if block.labeled_before {
@@ -2198,6 +2325,7 @@ fn parse_resolved_text(
                 && let Some(example) = out.examples.get_mut(idx)
             {
                 attach_block_output(example, &lines, true, None, false);
+                previous_example = Some(idx);
             }
             pending = None;
             continue;
@@ -2211,20 +2339,27 @@ fn parse_resolved_text(
                 .first()
                 .is_some_and(|(_, line)| line.trim_start().starts_with("$ "))
         };
+        let before = out.examples.len();
+        let leading = scan_leading_unowned(&reader, &lines, block.info.as_deref());
         if has_dollar {
-            pending = process_dollar_block(
-                root,
-                location,
-                console_scripts,
-                source_label,
-                &block,
-                &lines,
-                &mut out,
-            );
+            if !leading.lines.is_empty()
+                && (leading.found_command || leading.has_unowned_dollar)
+                && let Some(prev) = previous_example
+            {
+                mark_example_unowned(&mut out, prev, source_label, &leading.lines);
+            }
+            pending = process_dollar_block(&reader, &block, &lines, &mut out, previous_example);
+            previous_example = last_active_example(&out, before);
             continue;
         }
         if !block.fenced {
             continue;
+        }
+        if !leading.lines.is_empty()
+            && leading.found_command
+            && let Some(prev) = previous_example
+        {
+            mark_example_unowned(&mut out, prev, source_label, &leading.lines);
         }
         let shell = is_shell_fence_name(block.info.as_deref());
         let mut from_next_shell_fence = false;
@@ -2259,32 +2394,19 @@ fn parse_resolved_text(
                         );
                     }
                     pending = None;
+                    previous_example = Some(pidx);
                     continue;
-                }
-                // The next shell fence is a command sequence (not output); the
-                // earlier command still has no output, so it is not verified.
-                if let Some(example) = out.examples.get_mut(pidx) {
-                    example.output_context = true;
                 }
                 from_next_shell_fence = true;
             } else if let Some(example) = out.examples.get_mut(pidx) {
                 attach_block_output(example, &lines, false, None, false);
                 pending = None;
+                previous_example = Some(pidx);
                 continue;
             }
         }
-        pending = process_no_dollar_block(
-            &ResolvedReader {
-                root,
-                location,
-                console_scripts,
-                source_label,
-            },
-            &block,
-            &lines,
-            &mut out,
-            from_next_shell_fence,
-        );
+        pending = process_no_dollar_block(&reader, &block, &lines, &mut out, from_next_shell_fence);
+        previous_example = last_active_example(&out, before);
     }
     out
 }
@@ -2748,6 +2870,7 @@ fn decide_example_result(
         decision.result = if example.expected.is_empty()
             && example.comments.is_empty()
             && !example.output_context
+            && example.unowned_lines.is_empty()
         {
             result = ExampleResult::UsageOnly;
             result
@@ -2762,6 +2885,7 @@ fn decide_example_result(
             && example.comments.is_empty()
             && !example.output_context
             && !example.from_output_region
+            && example.unowned_lines.is_empty()
         {
             result = ExampleResult::UsageOnly;
             result
@@ -2793,14 +2917,18 @@ fn decide_example_result(
             .all(|claim| stdout_lines.iter().any(|line| line == claim));
     decision.expected_claim = expected.clone();
     decision.claim_matched = !expected.is_empty() && matched;
+    let has_unowned = !example.unowned_lines.is_empty();
     decision.result = if expected.is_empty() {
-        if !decision.comment_unverified_lines.is_empty() || !exit_ok || example.from_output_region {
+        if !decision.comment_unverified_lines.is_empty() || !exit_ok || has_unowned {
             result = ExampleResult::NotVerified;
             result
         } else {
             result = ExampleResult::UsageOnly;
             result
         }
+    } else if has_unowned {
+        result = ExampleResult::NotVerified;
+        result
     } else if matched && decision.comment_unverified_lines.is_empty() {
         result = ExampleResult::Matched;
         result
@@ -2865,6 +2993,9 @@ fn summarize_without_observations(
                 }
             }
             ExampleResult::NotVerified => {
+                for unowned in &example.unowned_lines {
+                    summary.unverified_output_lines.push(unowned.clone());
+                }
                 if example.shell_next_fence {
                     summary.fence_unverified_lines.push(
                         example
@@ -3162,6 +3293,9 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
                 });
             }
             ExampleResult::NotVerified => {
+                for unowned in &example.unowned_lines {
+                    summary.unverified_output_lines.push(unowned.clone());
+                }
                 if !decision.expected_claim.is_empty() && decision.claim_matched {
                     matched_examples[index] = true;
                     output_claims.push(OutputClaimBinding {
@@ -4628,12 +4762,36 @@ print(f"Hello from app {data}")
         let report = fresh_report(readme, COUNT_SCRIPT);
         assert!(reader_would_be_full(&report), "{report:?}");
 
+        const QUIET_SCRIPT: &str = r#"import argparse
+
+def main():
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("items", nargs="*")
+    parser.parse_args()
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
         let readme = "# app\n\n```console\npython3 src/app/main.py hello\napp wrote 3\n```\n";
-        let report = fresh_report(readme, HELLO_SCRIPT);
-        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        let report = fresh_report(readme, QUIET_SCRIPT);
+        // P-2 literal (PM approved): an output-region example with exit 0 and
+        // no output lines is usage_only and keeps the `read as a command`
+        // display; non-zero exit is not verified.
+        assert!(report.ok, "{report:?}");
         assert!(
             report
                 .resolved_read_as_command_lines
+                .contains(&"README.md:5".to_string()),
+            "{report:?}"
+        );
+        let readme =
+            "# app\n\n```console\npython3 src/app/main.py hello\napp wrote 3\nnot a command\n```\n";
+        let report = fresh_report(readme, QUIET_SCRIPT);
+        assert!(!reader_would_be_full(&report) && !report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_unverified_output_lines
                 .contains(&"README.md:5".to_string()),
             "{report:?}"
         );
@@ -4914,5 +5072,467 @@ if __name__ == "__main__":
         let third = run(dir.path(), config(Some(key), true, "")).unwrap();
         assert!(!third.binding_intact, "{third:?}");
         assert!(!reader_would_be_full(&third), "{third:?}");
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CombVerdict {
+        Full,
+        Partial,
+        Failed,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CombOutput {
+        None,
+        OneCorrect,
+        OneWrong,
+        SeveralCorrect,
+        BlankCorrect,
+        DollarWrong,
+        NonCommandWrong,
+    }
+
+    impl CombOutput {
+        fn lines(self) -> Vec<&'static str> {
+            match self {
+                Self::None => Vec::new(),
+                Self::OneCorrect => vec!["Total 5.00"],
+                Self::OneWrong => vec!["Total WRONG"],
+                Self::SeveralCorrect => vec!["Title", "Total 5.00", "Second line"],
+                Self::BlankCorrect => {
+                    vec!["Title", "", "Total 5.00", "", "Second line"]
+                }
+                Self::DollarWrong => {
+                    vec!["Total 5.00", "$ 5.00", "WRONG AFTER"]
+                }
+                Self::NonCommandWrong => {
+                    vec!["Total 5.00", "not a command line", "WRONG AFTER"]
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CombPlacement {
+        SameFence,
+        NextTextFence,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CombFollowing {
+        None,
+        CommandOnly,
+        ContentBeforeCommand,
+        ProjectCommandOnly,
+        ContentBeforeProject,
+        CorrectContentBeforeCommand,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CombUsageOnly {
+        None,
+        BashAppAAppB,
+        AppAHelp,
+        TwoBashFences,
+        ThreeFencesPipFirst,
+    }
+
+    const COMB_PROGRAM_OUTPUT: &str = "Title\n\nTotal 5.00\nSecond line\n";
+
+    fn comb_observation(output: &str) -> Observation {
+        Observation {
+            case_id: "comb".to_string(),
+            args: Vec::new(),
+            outcome: "exited".to_string(),
+            exit_code: Some(0),
+            duration_ms: 0,
+            stdout: StreamCapture {
+                text: output.to_string(),
+                captured_bytes: output.len(),
+                total_bytes: output.len() as u64,
+                truncated: false,
+                invalid_utf8_replaced: false,
+            },
+            stderr: StreamCapture {
+                text: String::new(),
+                captured_bytes: 0,
+                total_bytes: 0,
+                truncated: false,
+                invalid_utf8_replaced: false,
+            },
+        }
+    }
+
+    fn reader_only_verdict(readme: &str, output: &str) -> CombVerdict {
+        let location = ProgramLocation {
+            package: "app".to_string(),
+            entrypoint: "src/app/main.py".to_string(),
+        };
+        let scripts = vec!["app".to_string()];
+        let parsed = parse_resolved_text(Path::new("."), &location, &scripts, readme, "README.md");
+        let observation = comb_observation(output);
+        let mut matched = false;
+        let mut failed = false;
+        let mut unverified = false;
+        for example in &parsed.examples {
+            let needs_observation = !example.p3
+                && example.unreadable.is_none()
+                && example.invocation.is_some()
+                && (!example.expected.is_empty()
+                    || !example.comments.is_empty()
+                    || example.from_output_region);
+            let decision = decide_example_result(
+                example,
+                needs_observation.then_some(&observation),
+                false,
+                false,
+            );
+            match decision.result {
+                ExampleResult::Matched => matched = true,
+                ExampleResult::Mismatched => failed = true,
+                ExampleResult::NotVerified => unverified = true,
+                ExampleResult::UsageOnly | ExampleResult::P3Line => {}
+            }
+        }
+        if failed {
+            CombVerdict::Failed
+        } else if unverified {
+            CombVerdict::Partial
+        } else if matched {
+            CombVerdict::Full
+        } else {
+            CombVerdict::Partial
+        }
+    }
+
+    fn comb_fence(info: &str, body: &str) -> String {
+        format!("```{info}\n{body}\n```\n")
+    }
+
+    fn comb_baseline() -> String {
+        comb_fence("console", "python3 src/app/main.py\nTotal 5.00")
+    }
+
+    fn comb_usage_block(kind: CombUsageOnly) -> String {
+        match kind {
+            CombUsageOnly::None => String::new(),
+            CombUsageOnly::BashAppAAppB => comb_fence("bash", "app a\napp b"),
+            CombUsageOnly::AppAHelp => comb_fence("bash", "app a\napp --help"),
+            CombUsageOnly::TwoBashFences => {
+                format!(
+                    "{}\n{}",
+                    comb_fence("bash", "app a"),
+                    comb_fence("bash", "app b")
+                )
+            }
+            CombUsageOnly::ThreeFencesPipFirst => {
+                format!(
+                    "{}\n{}\n{}",
+                    comb_fence("bash", "pip install ."),
+                    comb_fence("bash", "app a"),
+                    comb_fence("bash", "app b")
+                )
+            }
+        }
+    }
+
+    fn comb_following_block(kind: CombFollowing) -> String {
+        match kind {
+            CombFollowing::None => String::new(),
+            CombFollowing::CommandOnly => comb_fence("console", "$ ls"),
+            CombFollowing::ContentBeforeCommand => comb_fence("console", "WRONG LINE\n$ ls"),
+            CombFollowing::ProjectCommandOnly => comb_fence("console", "$ app b"),
+            CombFollowing::ContentBeforeProject => comb_fence("console", "WRONG LINE\n$ app b"),
+            CombFollowing::CorrectContentBeforeCommand => comb_fence("console", "Total 5.00\n$ ls"),
+        }
+    }
+
+    fn comb_readme(
+        spelling: &str,
+        prompt: bool,
+        info: &str,
+        output: CombOutput,
+        placement: CombPlacement,
+        following: CombFollowing,
+        usage: CombUsageOnly,
+    ) -> String {
+        let command = if prompt {
+            format!("$ {spelling}")
+        } else {
+            spelling.to_string()
+        };
+        let lines = output.lines();
+        let output_text = lines.join("\n");
+        let mut readme = String::from("# app\n\n");
+        match placement {
+            CombPlacement::SameFence => {
+                let body = if lines.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{command}\n{output_text}")
+                };
+                readme.push_str(&comb_fence(info, &body));
+            }
+            CombPlacement::NextTextFence => {
+                readme.push_str(&comb_fence(info, &command));
+                if !lines.is_empty() {
+                    readme.push('\n');
+                    readme.push_str(&comb_fence("text", &output_text));
+                }
+            }
+        }
+        let following_text = comb_following_block(following);
+        if !following_text.is_empty() {
+            readme.push('\n');
+            readme.push_str(&following_text);
+        }
+        readme.push('\n');
+        readme.push_str(&comb_baseline());
+        let usage_text = comb_usage_block(usage);
+        if !usage_text.is_empty() {
+            readme.push('\n');
+            readme.push_str(&usage_text);
+            readme.push('\n');
+            readme.push_str(&comb_baseline());
+        }
+        readme
+    }
+
+    fn comb_expected_full(
+        spelling: &str,
+        prompt: bool,
+        info: &str,
+        output: CombOutput,
+        following: CombFollowing,
+    ) -> bool {
+        let one_token = !spelling.contains(' ');
+        // A bare one-token line in a non-shell info fence is a file list, not
+        // an invocation; a `$ ` prompt line is always a command.
+        let target_is_invocation = prompt || !(one_token && info == "text");
+        let readable = spelling != "./src/app/main.py";
+        let output_wrong = matches!(
+            output,
+            CombOutput::OneWrong | CombOutput::DollarWrong | CombOutput::NonCommandWrong
+        );
+        let output_correct = matches!(
+            output,
+            CombOutput::OneCorrect | CombOutput::SeveralCorrect | CombOutput::BlankCorrect
+        );
+        let following_content_before_command = matches!(
+            following,
+            CombFollowing::ContentBeforeCommand
+                | CombFollowing::ContentBeforeProject
+                | CombFollowing::CorrectContentBeforeCommand
+        );
+        if !target_is_invocation {
+            return true;
+        }
+        if output_wrong {
+            return false;
+        }
+        if !readable {
+            return matches!(output, CombOutput::None) && !following_content_before_command;
+        }
+        if matches!(output, CombOutput::None) || output_correct {
+            return !following_content_before_command;
+        }
+        false
+    }
+
+    fn run_comb_case(name: &str, readme: &str, expected_full: bool, failures: &mut Vec<String>) {
+        let actual = reader_only_verdict(readme, COMB_PROGRAM_OUTPUT);
+        let ok = if expected_full {
+            actual == CombVerdict::Full
+        } else {
+            actual != CombVerdict::Full
+        };
+        if !ok {
+            failures.push(format!(
+                "{name} expected {} got {actual:?}",
+                if expected_full { "Full" } else { "NotFull" }
+            ));
+        }
+    }
+
+    #[test]
+    fn code5_exhaustive_combinatorial_reader_only() {
+        let spellings = [
+            "app",
+            "./src/app/main.py",
+            "python3 src/app/main.py",
+            "python3 -m app.main",
+        ];
+        let infos = ["", "text", "bash", "console", "shell"];
+        let outputs = [
+            CombOutput::None,
+            CombOutput::OneCorrect,
+            CombOutput::OneWrong,
+            CombOutput::SeveralCorrect,
+            CombOutput::BlankCorrect,
+            CombOutput::DollarWrong,
+            CombOutput::NonCommandWrong,
+        ];
+        let followings = [
+            CombFollowing::None,
+            CombFollowing::CommandOnly,
+            CombFollowing::ContentBeforeCommand,
+            CombFollowing::ProjectCommandOnly,
+            CombFollowing::ContentBeforeProject,
+            CombFollowing::CorrectContentBeforeCommand,
+        ];
+        let usages = [
+            CombUsageOnly::None,
+            CombUsageOnly::BashAppAAppB,
+            CombUsageOnly::AppAHelp,
+            CombUsageOnly::TwoBashFences,
+            CombUsageOnly::ThreeFencesPipFirst,
+        ];
+        let mut failures = Vec::new();
+        let mut total = 0usize;
+        for spelling in spellings {
+            for prompt in [false, true] {
+                for info in infos {
+                    for output in outputs {
+                        for following in followings {
+                            for usage in usages {
+                                let placements: &[CombPlacement] =
+                                    if matches!(output, CombOutput::None) {
+                                        &[CombPlacement::SameFence]
+                                    } else {
+                                        &[CombPlacement::SameFence, CombPlacement::NextTextFence]
+                                    };
+                                for placement in placements {
+                                    total += 1;
+                                    let readme = comb_readme(
+                                        spelling, prompt, info, output, *placement, following,
+                                        usage,
+                                    );
+                                    let expected_full = comb_expected_full(
+                                        spelling, prompt, info, output, following,
+                                    );
+                                    let name = format!(
+                                        "sp={spelling};prompt={prompt};info={info:?};out={output:?};place={placement:?};follow={following:?};usage={usage:?}"
+                                    );
+                                    run_comb_case(&name, &readme, expected_full, &mut failures);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Named M2, M3 and M4 shapes called out by the review.
+        let named = [
+            (
+                "M2_one_word_dollar_app_in_text_fence_with_wrong_output",
+                format!(
+                    "# app\n\n{}\n{}",
+                    comb_fence("text", "$ app\nTotal WRONG"),
+                    comb_baseline()
+                ),
+                false,
+            ),
+            (
+                "M2_one_word_dollar_app_in_text_fence_next_text_wrong",
+                format!(
+                    "# app\n\n{}\n{}\n{}",
+                    comb_fence("text", "$ app"),
+                    comb_fence("text", "Total WRONG"),
+                    comb_baseline()
+                ),
+                false,
+            ),
+            (
+                "M3_wrong_then_dollar_ls",
+                format!(
+                    "# app\n\n{}\n{}\n{}",
+                    comb_fence("console", "$ app"),
+                    comb_fence("console", "WRONG\n$ ls"),
+                    comb_baseline()
+                ),
+                false,
+            ),
+            (
+                "M3_wrong_then_dollar_RUN",
+                format!(
+                    "# app\n\n{}\n{}\n{}",
+                    comb_fence("console", "$ app"),
+                    comb_fence("console", "WRONG\n$ RUN"),
+                    comb_baseline()
+                ),
+                false,
+            ),
+            (
+                "M3_total_wrong_then_dollar_5",
+                format!(
+                    "# app\n\n{}\n{}\n{}",
+                    comb_fence("console", "$ app"),
+                    comb_fence("console", "Total WRONG\n$ 5.00"),
+                    comb_baseline()
+                ),
+                false,
+            ),
+            (
+                "M3_total_wrong_then_app_done",
+                format!(
+                    "# app\n\n{}\n{}\n{}",
+                    comb_fence("bash", "$ app"),
+                    comb_fence("bash", "total WRONG\napp done"),
+                    comb_baseline()
+                ),
+                false,
+            ),
+            (
+                "M4_bash_fence_app_a_app_b",
+                format!(
+                    "# app\n\n{}\n{}",
+                    comb_fence("bash", "app a\napp b"),
+                    comb_baseline()
+                ),
+                true,
+            ),
+            (
+                "M4_app_a_app_help",
+                format!(
+                    "# app\n\n{}\n{}",
+                    comb_fence("bash", "app a\napp --help"),
+                    comb_baseline()
+                ),
+                true,
+            ),
+            (
+                "M4_two_bash_fences",
+                format!(
+                    "# app\n\n{}\n{}\n{}",
+                    comb_fence("bash", "app a"),
+                    comb_fence("bash", "app b"),
+                    comb_baseline()
+                ),
+                true,
+            ),
+            (
+                "M4_three_fences_pip_first",
+                format!(
+                    "# app\n\n{}\n{}\n{}\n{}",
+                    comb_fence("bash", "pip install ."),
+                    comb_fence("bash", "app a"),
+                    comb_fence("bash", "app b"),
+                    comb_baseline()
+                ),
+                true,
+            ),
+        ];
+        for (name, readme, expected_full) in named {
+            total += 1;
+            run_comb_case(name, &readme, expected_full, &mut failures);
+        }
+        assert!(
+            failures.is_empty(),
+            "combinatorial reader failures ({}/{}):\n{}",
+            failures.len(),
+            total,
+            failures.join("\n")
+        );
     }
 }
