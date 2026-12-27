@@ -120,13 +120,20 @@ impl PlanFinalProbe {
             });
         let cli_assurance =
             matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli).then(|| {
-                let (assurance, reason) =
-                    crate::completion_metadata::cli::completion_assurance_for_config(
-                        &config.workspace_root,
-                        config,
-                        true,
-                    );
-                (assurance.as_str().to_string(), reason.to_string())
+                // The verdict comes from the probe result returned by value in
+                // this run; evidence files are records only, and a matching
+                // run_key never makes a record that did not run here pass.
+                match report.as_ref() {
+                    Some(report) => {
+                        let (assurance, reason) =
+                            crate::completion_metadata::cli::assurance_from_probe_report(
+                                report.status,
+                                &report.reasons,
+                            );
+                        (assurance.as_str().to_string(), reason)
+                    }
+                    None => ("static".to_string(), "cli_probe_not_run".to_string()),
+                }
             });
         Self {
             report,
@@ -189,7 +196,7 @@ impl PlanFinalProbe {
         verdicts_passed: bool,
     ) -> (String, String) {
         if let Some((assurance, reason)) = &self.cli_assurance {
-            if assurance == "full" && !root.join("cli/main.py").is_file() && !verdicts_passed {
+            if assurance == "full" && !verdicts_passed {
                 return ("failed".to_string(), "cli_assurance_failed".to_string());
             }
             return (assurance.clone(), reason.clone());

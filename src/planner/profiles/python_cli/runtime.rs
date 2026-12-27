@@ -104,6 +104,7 @@ pub(crate) fn run_manifest_checks_with(
         .map(String::as_str)
         .collect::<Vec<_>>();
     let timeout = Duration::from_secs(probe_adapter.timeout_seconds.into());
+    clear_cli_assurance_records(root);
     let legacy = root.join("cli/main.py").is_file();
     if legacy {
         return run_legacy_manifest_checks(root, goal, context, &probe_adapter, &usage, timeout);
@@ -312,6 +313,17 @@ pub(crate) fn run_manifest_checks_with(
     Ok(summary)
 }
 
+fn clear_cli_assurance_records(root: &Path) {
+    for path in [
+        root.join("evidence/cli-assurance.json"),
+        root.join(".commandagent/evidence/cli-assurance.json"),
+    ] {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn clear_stale_probe_evidence(root: &Path) {
     let dir = argv_probe::evidence_dir(root);
     for name in ["cli-assurance.json", "cli-probe.json", "help-binding.json"] {
@@ -323,11 +335,11 @@ fn clear_stale_probe_evidence(root: &Path) {
 }
 
 pub(crate) fn clear_final_check_evidence(root: &Path) {
+    clear_cli_assurance_records(root);
     if root.join("cli/main.py").is_file() {
         return;
     }
     for path in [
-        argv_probe::evidence_dir(root).join("cli-assurance.json"),
         root.join(".commandagent/evidence/python-cli-behavior.json"),
         root.join(".anvil/evidence/python-cli-behavior.json"),
     ] {
@@ -498,17 +510,35 @@ fn format_failing_source_line(root: &Path, source: &str) -> String {
 fn run_legacy_manifest_checks(
     root: &Path,
     _goal: &str,
-    _context: &BehaviorProbeContext,
+    context: &BehaviorProbeContext,
     probe_adapter: &CliCapability,
     usage: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<CliCheckSummary> {
     let config = argv_probe::Config::new(probe_adapter.entry.clone(), usage).with_timeout(timeout);
-    let probe = argv_probe::run(root, config)?;
+    let probe = match argv_probe::run(root, config) {
+        Ok(probe) => probe,
+        Err(error) => {
+            return write_probe_error_summary(
+                root,
+                format!("cli_probe_error: {error}"),
+                context.run_key.clone(),
+            );
+        }
+    };
     let mut reasons = probe.failure_kinds.clone();
     let entry = Path::new(&probe.binding.entry);
     let c2 = if probe.binding.cases.len() >= argv_probe::REQUIRED_BOUND_CASES {
-        let help = help_binding::run(root, entry, &probe.binding.cases[0].args, timeout)?;
+        let help = match help_binding::run(root, entry, &probe.binding.cases[0].args, timeout) {
+            Ok(help) => help,
+            Err(error) => {
+                return write_probe_error_summary(
+                    root,
+                    format!("cli_probe_error: {error}"),
+                    context.run_key.clone(),
+                );
+            }
+        };
         reasons.extend(help.failure_kinds);
         match help.status.as_str() {
             "pass" => CheckStatus::Pass,
@@ -554,7 +584,7 @@ fn run_legacy_manifest_checks(
         assurance,
         evidence,
         reasons,
-        run_key: None,
+        run_key: context.run_key.clone(),
     };
     argv_probe::write_json(
         root,
@@ -2333,5 +2363,222 @@ if __name__ == "__main__":
         )
         .unwrap();
         assert_eq!(unlabeled.assurance, CliAssurance::Failed, "{unlabeled:?}");
+    }
+
+    fn forged_full_record(run_key: Option<&str>) -> String {
+        let summary = CliCheckSummary {
+            status: "full".to_string(),
+            assurance: CliAssurance::Full,
+            evidence: EvidenceState {
+                probe_attempted: true,
+                binding_intact: true,
+                checks: BTreeMap::from([
+                    (C1.to_string(), CheckStatus::Pass),
+                    (C2.to_string(), CheckStatus::Pass),
+                    (C3.to_string(), CheckStatus::Pass),
+                    (C4.to_string(), CheckStatus::Pass),
+                ]),
+            },
+            reasons: Vec::new(),
+            run_key: run_key.map(str::to_string),
+        };
+        serde_json::to_string_pretty(&summary).unwrap()
+    }
+
+    #[test]
+    fn m1_legacy_check_clears_forged_records_and_records_early_failure_with_run_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+        std::fs::write(
+            dir.path().join("cli/main.py"),
+            "import argparse\np=argparse.ArgumentParser(prog='legacy')\np.parse_args()\nprint('legacy: ok')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# legacy\n\n```console\n$ python3 cli/main.py\nlegacy: WRONG\n```\n",
+        )
+        .unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+        std::fs::write(
+            dir.path().join("evidence/cli-assurance.json"),
+            forged_full_record(Some(&key)),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent/evidence")).unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/evidence/cli-assurance.json"),
+            forged_full_record(Some(&key)),
+        )
+        .unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_ne!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert_eq!(summary.run_key.as_deref(), Some(key.as_str()));
+        let recorded: CliCheckSummary = serde_json::from_slice(
+            &std::fs::read(dir.path().join("evidence/cli-assurance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(recorded.assurance, CliAssurance::Full, "{recorded:?}");
+        assert_eq!(recorded.run_key.as_deref(), Some(key.as_str()));
+        assert!(
+            !dir.path()
+                .join(".commandagent/evidence/cli-assurance.json")
+                .exists(),
+            "the reader's fallback assurance location must be cleared at check start"
+        );
+
+        // Early exit (no usage example) must record failure with the run_key
+        // instead of returning through `?` without a record.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+        std::fs::write(dir.path().join("cli/main.py"), "print('legacy: ok')\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "# legacy\n\nNo fence here.\n").unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent/evidence")).unwrap();
+        std::fs::write(
+            dir.path().join("evidence/cli-assurance.json"),
+            forged_full_record(Some(&key)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/evidence/cli-assurance.json"),
+            forged_full_record(Some(&key)),
+        )
+        .unwrap();
+        let failed = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(failed.assurance, CliAssurance::Failed, "{failed:?}");
+        assert_eq!(failed.run_key.as_deref(), Some(key.as_str()));
+        assert!(
+            failed
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("cli_probe_error:")),
+            "{failed:?}"
+        );
+        let recorded: CliCheckSummary = serde_json::from_slice(
+            &std::fs::read(dir.path().join("evidence/cli-assurance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded.assurance, CliAssurance::Failed, "{recorded:?}");
+        assert_eq!(recorded.run_key.as_deref(), Some(key.as_str()));
+        assert!(
+            !dir.path()
+                .join(".commandagent/evidence/cli-assurance.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn m1_src_check_clears_both_assurance_locations_and_ignores_forged_matching_record() {
+        let dir = src_workspace(
+            "app",
+            FULL_SCRIPT,
+            "# app\n\n```console\n$ python3 src/app/main.py hello\napp:WRONG\n```\n",
+        );
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent/evidence")).unwrap();
+        std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/evidence/cli-assurance.json"),
+            forged_full_record(Some(&key)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("evidence/cli-assurance.json"),
+            forged_full_record(Some(&key)),
+        )
+        .unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_ne!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert_eq!(summary.run_key.as_deref(), Some(key.as_str()));
+        assert!(
+            !dir.path().join("evidence/cli-assurance.json").exists(),
+            "the legacy-location forged record must be cleared at check start"
+        );
+    }
+
+    #[test]
+    fn m1_recovery_check_clears_forged_matching_key_records_for_both_layouts() {
+        for layout in ["src", "legacy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = "import argparse\np=argparse.ArgumentParser(prog='app')\np.add_argument('items', nargs='*')\np.parse_args()\nprint('app:ok')\n";
+            let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\napp:WRONG\n```\n";
+            if layout == "src" {
+                std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+                std::fs::write(
+                    dir.path().join("pyproject.toml"),
+                    "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+                )
+                .unwrap();
+                std::fs::write(dir.path().join("src/app/main.py"), script).unwrap();
+                std::fs::write(dir.path().join("README.md"), readme).unwrap();
+            } else {
+                std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+                std::fs::write(dir.path().join("cli/main.py"), script).unwrap();
+                std::fs::write(dir.path().join("README.md"), readme).unwrap();
+            }
+            let events = events_with(
+                dir.path(),
+                &[
+                    "{\"event\":\"run_start\"}",
+                    "{\"event\":\"step_verify_failure\",\"status\":\"failed\"}",
+                ],
+            );
+            let key = run_key_for_events_file(&events).unwrap();
+            for path in [
+                dir.path().join("evidence/cli-assurance.json"),
+                dir.path().join(".commandagent/evidence/cli-assurance.json"),
+            ] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, forged_full_record(Some(&key))).unwrap();
+            }
+            let summary = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key.clone()), true, true, Some(events)),
+            )
+            .unwrap();
+            assert_ne!(
+                summary.assurance,
+                CliAssurance::Full,
+                "{layout}: {summary:?}"
+            );
+            assert_eq!(summary.run_key.as_deref(), Some(key.as_str()));
+            let recorded: CliCheckSummary = serde_json::from_slice(
+                &std::fs::read(dir.path().join("evidence/cli-assurance.json"))
+                    .or_else(|_| {
+                        std::fs::read(dir.path().join(".commandagent/evidence/cli-assurance.json"))
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_ne!(recorded.assurance, CliAssurance::Full, "{layout}");
+            let other = if layout == "src" {
+                dir.path().join("evidence/cli-assurance.json")
+            } else {
+                dir.path().join(".commandagent/evidence/cli-assurance.json")
+            };
+            assert!(!other.exists(), "{layout} forged record was not cleared");
+        }
     }
 }

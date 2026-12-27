@@ -205,10 +205,6 @@ pub(crate) fn completion_assurance_for_config(
     config: &Config,
     verdicts_passed: bool,
 ) -> (CliAssurance, &'static str) {
-    let legacy = root.join("cli/main.py").is_file();
-    if legacy {
-        return completion_assurance(root);
-    }
     let Some(summary) = read_summary(root) else {
         return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
     };
@@ -223,12 +219,43 @@ pub(crate) fn completion_assurance_for_config(
     (assurance, reason)
 }
 
+/// The CLI assurance of the probe result this run returned by value. Files
+/// are records only; a matching run key alone must never decide the verdict.
+pub(crate) fn assurance_from_probe_report(
+    status: &str,
+    reasons: &[String],
+) -> (CliAssurance, String) {
+    match status {
+        "pass" => (CliAssurance::Full, String::new()),
+        "partial" => {
+            let reason = if reasons
+                .iter()
+                .any(|reason| reason.starts_with(CLI_REQUIRED_CHECK_NOT_RUN_C3))
+            {
+                CLI_REQUIRED_CHECK_NOT_RUN_C3
+            } else {
+                CLI_CLAIMS_ABSENT
+            };
+            (CliAssurance::Partial, reason.to_string())
+        }
+        "static" => (CliAssurance::Static, CLI_PROBE_NOT_RUN.to_string()),
+        _ => {
+            let reason = reasons
+                .iter()
+                .find(|reason| reason.starts_with("required_check_not_run:"))
+                .cloned()
+                .unwrap_or_else(|| CLI_ASSURANCE_FAILED.to_string());
+            (CliAssurance::Failed, reason)
+        }
+    }
+}
+
 fn terminal_completion_assurance(
     root: &Path,
     verdicts_passed: bool,
 ) -> (CliAssurance, &'static str) {
     let (assurance, reason) = completion_assurance(root);
-    if assurance == CliAssurance::Full && !root.join("cli/main.py").is_file() && !verdicts_passed {
+    if assurance == CliAssurance::Full && !verdicts_passed {
         return (CliAssurance::Failed, CLI_ASSURANCE_FAILED);
     }
     (assurance, reason)
@@ -695,6 +722,105 @@ mod tests {
     }
 
     #[test]
+    fn m1_forged_matching_key_stale_and_check_not_run_records_never_give_full() {
+        for (layout, profile) in [("src", "python-cli"), ("legacy", "cli")] {
+            for (case, run_key, verdicts_pass) in [
+                ("stale_without_run_key", None, true),
+                (
+                    "check_not_run_with_matching_key",
+                    Some("run_start:1:0"),
+                    false,
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                if layout == "legacy" {
+                    std::fs::create_dir_all(root.path().join("cli")).unwrap();
+                    std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+                } else {
+                    write_src_entrypoint(root.path());
+                }
+                let events = root.path().join("events.jsonl");
+                std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+                let mut config = Config::from_cli(Cli::parse_from([
+                    "commandagent",
+                    "--cwd",
+                    root.path().to_str().unwrap(),
+                    "--profile",
+                    profile,
+                ]))
+                .unwrap();
+                config.eval_events_path = Some(events);
+                config.profile_inference = None;
+                let evidence = checks_state(
+                    CheckStatus::Pass,
+                    CheckStatus::Pass,
+                    CheckStatus::Pass,
+                    CheckStatus::Pass,
+                );
+                let assurance = classify(&evidence);
+                let forged = CliCheckSummary {
+                    status: assurance.as_str().into(),
+                    assurance,
+                    evidence,
+                    reasons: Vec::new(),
+                    run_key: run_key.map(str::to_string),
+                };
+                for path in [
+                    root.path().join("evidence/cli-assurance.json"),
+                    root.path()
+                        .join(".commandagent/evidence/cli-assurance.json"),
+                ] {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(&path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
+                }
+                let mut snapshot = cli_snapshot();
+                snapshot.profile = profile.into();
+                snapshot.effective_profile = profile.into();
+                snapshot.assurance_level = "partial".into();
+                if !verdicts_pass {
+                    snapshot.profile_behavior_probe_status.clear();
+                }
+                crate::completion_metadata::apply_config_completion_metadata(
+                    &config,
+                    &mut snapshot,
+                );
+                assert_ne!(
+                    snapshot.assurance_level, "full",
+                    "{layout} {case}: {snapshot:?}"
+                );
+                if run_key.is_none() {
+                    assert_eq!(snapshot.assurance_level, "static", "{layout} {case}");
+                    assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
+                } else {
+                    assert_eq!(snapshot.assurance_level, "failed", "{layout} {case}");
+                    assert_eq!(snapshot.assurance_reason, CLI_ASSURANCE_FAILED);
+                    // The root hook without config reads the same record, but a
+                    // Run whose check did not run still never reaches Full.
+                    let mut root_snapshot = cli_snapshot();
+                    root_snapshot.profile = profile.into();
+                    root_snapshot.effective_profile = profile.into();
+                    root_snapshot.assurance_level = "partial".into();
+                    root_snapshot.profile_behavior_probe_status.clear();
+                    apply_snapshot(root.path(), &mut root_snapshot);
+                    assert_ne!(
+                        root_snapshot.assurance_level, "full",
+                        "{layout} {case} root: {root_snapshot:?}"
+                    );
+                }
+                let mut projection = project_completion(true, &snapshot);
+                crate::completion_metadata::apply_config_completion_projection(
+                    &config,
+                    &mut projection,
+                );
+                assert_ne!(
+                    projection.assurance_level, "full",
+                    "{layout} {case} projection"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn non_cli_profiles_displayed_result_and_assurance_are_unchanged() {
         for profile in ["nextjs", "data", "ingest", "generic"] {
             let root = tempfile::tempdir().unwrap();
@@ -775,7 +901,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("cli")).unwrap();
         std::fs::write(root.path().join("cli/main.py"), "print('legacy: ok')\n").unwrap();
-        write_evidence(
+        // PM-approved expectation update (M1): the seeded legacy record carries
+        // this test's run_key ("run_start:1:0" from its events file). The full
+        // expectation is kept; a matching key alone never passes without the
+        // probe verdicts below.
+        write_evidence_with_run_key(
             root.path(),
             checks_state(
                 CheckStatus::Pass,
@@ -783,6 +913,7 @@ mod tests {
                 CheckStatus::Pass,
                 CheckStatus::Pass,
             ),
+            Some("run_start:1:0"),
         );
         let events = root.path().join("events.jsonl");
         std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
@@ -851,7 +982,11 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(root.path().join("cli")).unwrap();
             std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
-            write_evidence(
+            // PM-approved expectation update (M1): the seeded record carries
+            // this test's run_key ("run_start:1:0" from its events file). The
+            // comparison with the legacy root hook is kept; a matching key alone
+            // never passes without the probe verdicts.
+            write_evidence_with_run_key(
                 root.path(),
                 checks_state(
                     CheckStatus::Pass,
@@ -859,6 +994,7 @@ mod tests {
                     CheckStatus::Pass,
                     CheckStatus::Pass,
                 ),
+                Some("run_start:1:0"),
             );
             let events = root.path().join("events.jsonl");
             std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
@@ -1151,6 +1287,10 @@ mod tests {
     }
 
     fn write_evidence(root: &Path, evidence: EvidenceState) {
+        write_evidence_with_run_key(root, evidence, None);
+    }
+
+    fn write_evidence_with_run_key(root: &Path, evidence: EvidenceState, run_key: Option<&str>) {
         std::fs::create_dir_all(root.join("evidence")).unwrap();
         let assurance = classify(&evidence);
         let summary = CliCheckSummary {
@@ -1158,7 +1298,7 @@ mod tests {
             assurance,
             evidence,
             reasons: Vec::new(),
-            run_key: None,
+            run_key: run_key.map(str::to_string),
         };
         std::fs::write(
             root.join(EVIDENCE_PATH),
