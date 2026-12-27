@@ -145,7 +145,7 @@ struct Trace {
 
 fn run_python_cli_scenario_with_replies(
     execution_replies: Vec<AssistantReply>,
-) -> (Result<String, String>, Vec<Value>, String) {
+) -> (Result<String, String>, Vec<Value>, String, usize) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let events_path = root.join(".anvil/runs/conformance/events.jsonl");
@@ -174,7 +174,8 @@ fn run_python_cli_scenario_with_replies(
     let events = read_events(&events_path);
     let summary = std::fs::read_to_string(events_path.parent().unwrap().join("summary.md"))
         .unwrap_or_default();
-    (result, events, summary)
+    let execution_requests = execution.state.lock().unwrap().requests.len();
+    (result, events, summary, execution_requests)
 }
 
 fn python_cli_workspace_reply(include_readme: bool, readme: Option<&str>) -> AssistantReply {
@@ -2848,65 +2849,55 @@ fn events_named_count(events: &[Value], name: &str) -> usize {
 const README_UNREADABLE_ONLY: &str =
     "# app\n\n```console\n$ python3 src/app/main.py < missing.txt\napp:ok\n```\n";
 
-#[test]
-fn conformance_python_cli_repair_adding_readme_usage_reaches_full() {
-    let replies = vec![
-        python_cli_workspace_reply(false, None),
-        python_cli_workspace_reply(false, None),
-        python_cli_workspace_reply(true, None),
-    ];
-    let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
-    let output =
-        result.unwrap_or_else(|err| panic!("repair adding README should reach full: {err}"));
-    assert!(output.contains("ultra-plan-run complete"), "{output}");
-    assert!(
-        output.contains("Final acceptance: full_success"),
-        "{output}"
-    );
-    assert!(output.contains("Assurance: full"), "{output}");
-    let probes: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.get("event").and_then(Value::as_str) == Some("profile_behavior_probe")
-        })
-        .collect();
-    assert_eq!(probes.len(), 2, "{events:?}");
-    assert_eq!(probes[0]["status"], "partial");
-    assert_eq!(probes[1]["status"], "pass");
-    assert_eq!(
-        events_named_count(&events, "final_acceptance_repair_start"),
-        1
-    );
-    let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
-    assert_eq!(acceptance["final_acceptance_status"], "full_success");
-    assert_eq!(acceptance["assurance_level"], "full");
-    assert_eq!(acceptance["profile_behavior_probe_status"], "pass");
+fn python_cli_broken_program_reply() -> AssistantReply {
+    AssistantReply {
+        content: String::new(),
+        tool_calls: vec![
+            ToolCall::new(
+                "Write",
+                json!({"path":"pyproject.toml","content":python_cli_pyproject()}),
+            ),
+            ToolCall::new(
+                "Write",
+                json!({"path":"src/app/main.py","content":"print('constant output')\n"}),
+            ),
+            ToolCall::new(
+                "Write",
+                json!({"path":"sample.csv","content":python_cli_sample_csv()}),
+            ),
+        ],
+        prompt_tokens: None,
+        completion_tokens: None,
+    }
 }
 
 #[test]
-fn conformance_python_cli_without_readme_never_reaches_full_and_ends_partial() {
-    let touched_main = format!("# repaired without README\n{}", python_cli_main());
-    let repair_reply = AssistantReply {
-        content: String::new(),
-        tool_calls: vec![ToolCall::new(
-            "Write",
-            json!({"path":"src/app/main.py","content":touched_main}),
-        )],
-        prompt_tokens: None,
-        completion_tokens: None,
-    };
+fn conformance_python_cli_missing_example_only_ends_partial_without_repair() {
     let replies = vec![
         python_cli_workspace_reply(false, None),
         python_cli_workspace_reply(false, None),
-        repair_reply,
     ];
-    let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
-    let output = result.unwrap_or_else(|err| panic!("missing README should end partial: {err}"));
+    let (result, events, _summary, execution_requests) =
+        run_python_cli_scenario_with_replies(replies);
+    let output =
+        result.unwrap_or_else(|err| panic!("missing README example should end partial: {err}"));
+    assert!(output.contains("ultra-plan-run complete"), "{output}");
     assert!(output.contains("Final acceptance: partial"), "{output}");
     assert!(!output.contains("Assurance: full"), "{output}");
     assert!(
         output.contains("add a `$ ` example and its output to README"),
         "{output}"
+    );
+    assert_eq!(execution_requests, 2, "no extra model calls: {events:?}");
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_start"),
+        0,
+        "{events:?}"
+    );
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_failed"),
+        0,
+        "{events:?}"
     );
     let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
     assert_eq!(acceptance["final_acceptance_status"], "partial");
@@ -2918,14 +2909,69 @@ fn conformance_python_cli_without_readme_never_reaches_full_and_ends_partial() {
         reason.contains("add a `$ ` example and its output to README"),
         "{reason}"
     );
-    assert_eq!(
-        events_named_count(&events, "final_acceptance_repair_start"),
-        1
-    );
     let stop = latest_event_named(&events, "tui_command_stop").unwrap();
     assert_eq!(stop["ok"], true, "{stop}");
     assert_eq!(stop["final_acceptance_status"], "partial", "{stop}");
     assert_ne!(stop["assurance_level"], "full", "{stop}");
+}
+
+#[test]
+fn conformance_python_cli_missing_example_only_never_reaches_text_only_repair() {
+    let replies = vec![
+        python_cli_workspace_reply(false, None),
+        python_cli_workspace_reply(false, None),
+        AssistantReply::text("I will add the README usage example next."),
+    ];
+    let (result, events, _summary, execution_requests) =
+        run_python_cli_scenario_with_replies(replies);
+    let output = result.unwrap_or_else(|err| panic!("text-only repair must not be reached: {err}"));
+    assert!(output.contains("ultra-plan-run complete"), "{output}");
+    assert!(output.contains("Final acceptance: partial"), "{output}");
+    assert!(
+        output.contains("add a `$ ` example and its output to README"),
+        "{output}"
+    );
+    assert_eq!(execution_requests, 2, "text-only reply must not be called");
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_start"),
+        0,
+        "{events:?}"
+    );
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_failed"),
+        0,
+        "{events:?}"
+    );
+    let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
+    assert_eq!(acceptance["final_acceptance_status"], "partial");
+    assert_eq!(acceptance["assurance_level"], "partial");
+}
+
+#[test]
+fn conformance_python_cli_failed_check_with_missing_example_still_enters_repair() {
+    let replies = vec![
+        python_cli_broken_program_reply(),
+        python_cli_broken_program_reply(),
+        python_cli_workspace_reply(true, None),
+    ];
+    let (result, events, _summary, execution_requests) =
+        run_python_cli_scenario_with_replies(replies);
+    let output = result.unwrap_or_else(|err| panic!("failed check plus missing example: {err}"));
+    assert!(output.contains("ultra-plan-run complete"), "{output}");
+    assert!(
+        output.contains("Final acceptance: full_success"),
+        "{output}"
+    );
+    assert!(output.contains("Assurance: full"), "{output}");
+    assert!(execution_requests >= 3, "repair turn must run: {events:?}");
+    assert_eq!(
+        events_named_count(&events, "final_acceptance_repair_start"),
+        1,
+        "{events:?}"
+    );
+    let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
+    assert_eq!(acceptance["final_acceptance_status"], "full_success");
+    assert_eq!(acceptance["assurance_level"], "full");
 }
 
 #[test]
@@ -2934,7 +2980,8 @@ fn conformance_python_cli_unreadable_example_ends_partial_without_repair() {
         python_cli_workspace_reply(true, Some(README_UNREADABLE_ONLY)),
         python_cli_workspace_reply(true, Some(README_UNREADABLE_ONLY)),
     ];
-    let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
+    let (result, events, _summary, _execution_requests) =
+        run_python_cli_scenario_with_replies(replies);
     let output =
         result.unwrap_or_else(|err| panic!("unreadable example should end partial: {err}"));
     assert!(output.contains("Final acceptance: partial"), "{output}");
@@ -2966,7 +3013,8 @@ fn conformance_python_cli_following_bash_fence_after_correct_example_reaches_ful
         python_cli_workspace_reply(true, Some(&readme)),
         python_cli_workspace_reply(true, Some(&readme)),
     ];
-    let (result, events, _summary) = run_python_cli_scenario_with_replies(replies);
+    let (result, events, _summary, _execution_requests) =
+        run_python_cli_scenario_with_replies(replies);
     let output =
         result.unwrap_or_else(|err| panic!("following bash fence should stay full: {err}"));
     assert!(output.contains("ultra-plan-run complete"), "{output}");

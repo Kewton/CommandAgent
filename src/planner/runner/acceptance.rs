@@ -59,15 +59,6 @@ pub(in crate::planner::runner) fn apply_probe_release_gate(
     }
 }
 
-pub(in crate::planner::runner) fn repairable_missing_example(
-    probe: &ProfileBehaviorProbeReport,
-) -> bool {
-    probe
-        .reasons
-        .iter()
-        .any(|reason| reason.starts_with("cli_usage_example_missing:"))
-}
-
 #[path = "acceptance/plan_final_probe.rs"]
 mod plan_final_probe;
 #[path = "acceptance/profile_contract_event.rs"]

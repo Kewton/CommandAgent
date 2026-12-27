@@ -688,8 +688,6 @@ pub(super) fn ultra_final_acceptance_report_inner(
     );
     let profile_behavior_failed = profile_behavior_probe.status == "failed";
     super::acceptance::apply_probe_release_gate(&mut release_gate, &profile_behavior_probe);
-    let repairable_missing_usage_example =
-        super::acceptance::repairable_missing_example(&profile_behavior_probe);
     let mut compile_errors = profile_report.compile_errors.clone();
     if let Some(report) = external_report.as_ref() {
         for error in &report.compile_errors {
@@ -770,13 +768,6 @@ pub(super) fn ultra_final_acceptance_report_inner(
         report.push_profile_failure("completion contract binding required but missing".to_string());
     }
     if profile_behavior_failed {
-        for reason in &profile_behavior_probe.reasons {
-            report.push_profile_failure(reason.clone());
-        }
-        if let Some(path) = &profile_behavior_probe.evidence_path {
-            report.push_profile_failure(format!("profile behavior evidence: {path}"));
-        }
-    } else if repairable_missing_usage_example && cycle_index == 0 {
         for reason in &profile_behavior_probe.reasons {
             report.push_profile_failure(reason.clone());
         }
