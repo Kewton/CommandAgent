@@ -1,0 +1,35 @@
+case_id = "issue1610-contract-added-checks"
+source = "Issue #1610: final events record contract_added_checks for checks added by a user-supplied contract; older events omit the field"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events-with-field.jsonl = [
+  "\"event\":\"plan_final_contract\"",
+  "\"event\":\"ultra_final_acceptance\"",
+  "\"contract_added_checks\":[\"interaction_state\"]",
+  "\"event\":\"tui_command_stop\""
+]
+fixtures/events-without-field.jsonl = [
+  "\"event\":\"plan_final_contract\"",
+  "\"event\":\"ultra_final_acceptance\"",
+  "\"event\":\"tui_command_stop\""
+]

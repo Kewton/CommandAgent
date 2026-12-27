@@ -2,7 +2,8 @@ use super::build_observation::BuildObservation;
 use super::*;
 use crate::minimal_loop::interaction_probe::screen_only;
 use crate::planner::required_checks::{
-    RequiredCheckObservation, RequiredChecks, resolve_required_intent, testimony_performed, unmet,
+    ContractRequirement, RequiredCheckObservation, RequiredChecks, is_interaction_requirement,
+    resolve_required_checks_with_contract, resolve_required_intent, testimony_performed, unmet,
 };
 
 pub(super) fn browser_probe_required(
@@ -50,30 +51,7 @@ pub(super) fn interaction_gate_required(
     required_capabilities
         .iter()
         .chain(required_evidence.iter())
-        .any(|requirement| {
-            matches!(
-                requirement.as_str(),
-                "stateful_interaction"
-                    | "player_control"
-                    | "user_input_or_action"
-                    | "visible_state_change"
-                    | "persistence"
-                    | "adversary_or_challenge"
-                    | "progression_or_score"
-                    | "failure_or_collision_rule"
-                    | "browser_interaction"
-                    | "playable_ui"
-                    | "interactive_ui_source_evidence"
-                    | "visible_interactive_surface_evidence"
-                    | "user_input_handler_evidence"
-                    | "stateful_update_evidence"
-                    | "non_static_screen_evidence"
-                    | "persistence_evidence"
-                    | "challenge_or_adversary_evidence"
-                    | "score_or_progression_evidence"
-                    | "failure_or_collision_evidence"
-            )
-        })
+        .any(|requirement| is_interaction_requirement(requirement))
 }
 
 pub(super) fn acceptance_gate_telemetry_with_checks(
@@ -120,14 +98,26 @@ fn maybe_run_ultra_final_browser_probe(
     let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
     let screen_only = checks.browser_route() && !checks.interaction_state();
     let observation = screen_only::with_active(screen_only, || {
-        probe_browser_readiness_with_offline_and_interaction_options(
-            &config.workspace_root,
-            effective_profile,
-            requested_port.as_ref().map(|requested| requested.port),
-            Duration::from_secs(30),
-            config.offline,
-            interaction_options,
-        )
+        if checks.build() {
+            crate::minimal_loop::browser_probe::probe_browser_readiness_with_offline_and_interaction_options_and_build(
+                &config.workspace_root,
+                effective_profile,
+                requested_port.as_ref().map(|requested| requested.port),
+                Duration::from_secs(30),
+                config.offline,
+                interaction_options,
+                false,
+            )
+        } else {
+            probe_browser_readiness_with_offline_and_interaction_options(
+                &config.workspace_root,
+                effective_profile,
+                requested_port.as_ref().map(|requested| requested.port),
+                Duration::from_secs(30),
+                config.offline,
+                interaction_options,
+            )
+        }
     });
     emit_browser_probe_event(
         config,
@@ -181,25 +171,51 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     browser_probe
 }
 
-pub(super) fn resolved_required_checks(
+pub(crate) fn contract_requirement_for_bound(
+    bound: Option<&BoundCompletionContract>,
+) -> ContractRequirement {
+    bound
+        .map(|bound| ContractRequirement::from_bound_contract(&bound.contract, bound.generated))
+        .unwrap_or(ContractRequirement::None)
+}
+
+pub(crate) fn resolved_required_checks(
     config: &Config,
     runtime: &dyn ProfileRuntime,
     intent: &str,
     goal: &str,
-) -> (RequiredChecks, Option<String>) {
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    contract: &ContractRequirement,
+) -> (RequiredChecks, Option<String>, Vec<String>) {
     let resolved = resolve_required_intent(config, intent);
-    (
-        runtime.required_checks(&resolved.intent, goal),
-        resolved.reason,
-    )
+    let base = runtime.required_checks(&resolved.intent, goal);
+    let (checks, contract_added_checks) = resolve_required_checks_with_contract(
+        base,
+        required_capabilities,
+        required_evidence,
+        contract,
+    );
+    (checks, resolved.reason, contract_added_checks)
 }
 
 pub(super) fn resolved_required_checks_for_plan(
     config: &Config,
     runtime: &dyn ProfileRuntime,
     plan: &UltraPlan,
-) -> (RequiredChecks, Option<String>) {
-    resolved_required_checks(config, runtime, &plan.intent, &plan.goal)
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    contract: &ContractRequirement,
+) -> (RequiredChecks, Option<String>, Vec<String>) {
+    resolved_required_checks(
+        config,
+        runtime,
+        &plan.intent,
+        &plan.goal,
+        required_capabilities,
+        required_evidence,
+        contract,
+    )
 }
 
 pub(super) struct AcceptanceGateInputs<'a> {
@@ -508,17 +524,19 @@ impl AcceptanceRequiredChecks {
             &[],
             release_gate,
         );
-        let required_unmet =
-            if self.required_checks.browser_route() || self.required_checks.interaction_state() {
-                required_check_unmet(
-                    &self.required_checks,
-                    &telemetry,
-                    build_observation,
-                    self.testimony_status,
-                )
-            } else {
-                Vec::new()
-            };
+        let required_unmet = if self.required_checks.browser_route()
+            || self.required_checks.interaction_state()
+            || self.required_checks.build()
+        {
+            required_check_unmet(
+                &self.required_checks,
+                &telemetry,
+                build_observation,
+                self.testimony_status,
+            )
+        } else {
+            Vec::new()
+        };
         if !required_unmet.is_empty() {
             if release_gate.status == "pass" {
                 release_gate.status = "partial".to_string();
@@ -549,11 +567,20 @@ pub(crate) fn final_acceptance_gate_with_checks(
     runtime: &dyn ProfileRuntime,
     goal: &str,
     required_capabilities: &[String],
+    required_evidence: &[String],
+    contract: &ContractRequirement,
     acceptance: Option<&crate::minimal_loop::evidence::RuntimeAcceptanceReport>,
     check_browser_on_runtime_failure: bool,
 ) -> (ReleaseGateSummary, AcceptanceRequiredChecks) {
-    let resolved = resolve_required_intent(config, config.resolved_intent(goal));
-    let checks = runtime.required_checks(&resolved.intent, goal);
+    let (checks, recovery_reason, _) = resolved_required_checks(
+        config,
+        runtime,
+        &config.resolved_intent(goal),
+        goal,
+        required_capabilities,
+        required_evidence,
+        contract,
+    );
     let (gate, testimony_status) = final_acceptance_release_gate_with_checks_and_testimony(
         config,
         runtime,
@@ -563,7 +590,7 @@ pub(crate) fn final_acceptance_gate_with_checks(
             signal_text: goal,
             required_capabilities,
             required_checks: &checks,
-            recovery_reason: resolved.reason.as_deref(),
+            recovery_reason: recovery_reason.as_deref(),
         },
     );
     (
@@ -589,6 +616,8 @@ pub(crate) fn final_acceptance_release_gate_with_runtime(
         runtime,
         goal,
         required_capabilities,
+        &[],
+        &ContractRequirement::from_config(config),
         acceptance,
         check_browser_on_runtime_failure,
     )

@@ -234,6 +234,22 @@ only, while any interactive element on the opened screen keeps the run
 or screen evidence is also `partial` naming `required_check_not_run:browser_route`
 and the `/setup-interaction-probe` remediation.
 
+The card and verdict use the same contract requirement table: a configured
+contract (flag or environment, flag first) whose capabilities or evidence name
+an old interaction requirement adds `interaction_state`, and an unreadable
+contract keeps it on the card. The verdict uses the bound contract and may
+require more than the card, never less for the same contract. When it adds a
+check the card did not list, the result sheet shows `check added by the
+contract's requirements` (`契約の求めで増えた確かめ` in Japanese); direct
+`/plan-run` has no card and shows no such line.
+
+`/plan-run` runs the production build once more at the end of final
+verification when the profile's required table contains `build`; step builds do
+not count. The extra build can add up to about 2 minutes (`DEFAULT_VERIFY_TIMEOUT`
+120 s). A failed, interrupted, or timed-out build fails the run; a
+dependency-missing, blocked, or policy-rejected build leaves the run `partial`
+naming `required_check_not_run:build`.
+
 ## TUI notes
 
 - `/model`, `/provider`, and `/profile` persist only for the current REPL

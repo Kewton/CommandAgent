@@ -148,6 +148,19 @@ recovery では記録された元の intent（`create` または `fix`）を使�
 `recovery_original_intent_unavailable:invalid_record` を記録します。overlay profile は
 base profile の必須チェックを引き継ぎます。
 
+設定された契約の capability または evidence が旧 interaction 要件名を含む場合は、
+カードと verdict の両方で `interaction_state` を追加します。読めない契約はカードで
+`interaction_state` を残します。verdict は同じ契約に対してカードより多くを要求しても
+少なくはしません。カードにないチェックを追加した場合は、結果シートに
+`check added by the contract's requirements`（日本語: `契約の求めで増えた確かめ`）を
+表示します。直接の `/plan-run` にはカードがなく、この行は表示しません。
+
+`/plan-run` は必須チェック表に `build` がある場合、最終検証の最後に本番ビルドを
+もう一度実行します。step のビルドは数えません。追加ビルドには最大約2分かかる場合が
+あります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした最終ビルドは
+run を失敗にし、依存不足・blocked・policy rejected の最終ビルドは
+`required_check_not_run:build` を名指しした `partial` のままになります。
+
 ## フッター描画の問題
 
 固定 footer が出力に重なる、cursor の跡が残る、terminal multiplexer 内で乱れる場合は、今回の

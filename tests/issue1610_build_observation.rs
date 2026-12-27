@@ -129,6 +129,36 @@ fn write_page_reply() -> AssistantReply {
     }
 }
 
+fn tool_reply(tool_calls: Vec<ToolCall>) -> AssistantReply {
+    AssistantReply {
+        content: String::new(),
+        tool_calls,
+        prompt_tokens: None,
+        completion_tokens: None,
+    }
+}
+
+fn bash_reply(command: &str) -> AssistantReply {
+    tool_reply(vec![ToolCall::new("Bash", json!({"command": command}))])
+}
+
+fn write_broken_page_reply() -> AssistantReply {
+    tool_reply(vec![write_tool(
+        "src/app/page.tsx",
+        "// BROKEN_BUILD\nexport default function Page(){return <main>Broken</main>;}\n",
+    )])
+}
+
+fn write_readme_reply() -> AssistantReply {
+    tool_reply(vec![write_tool("README.md", "# notes\n")])
+}
+
+fn write_contract_file(root: &Path, name: &str, value: Value) -> PathBuf {
+    let path = root.join(name);
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    path
+}
+
 fn config(root: PathBuf) -> Config {
     let events_path = root.join(".anvil/runs/test/events.jsonl");
     std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
@@ -222,6 +252,22 @@ fn write_executable(path: &Path, content: &str) {
 }
 
 fn install_fake_npm(root: &Path, blocked_build: bool) {
+    install_fake_npm_for_steps(root, blocked_build, 1);
+}
+
+fn install_fake_npm_for_steps(root: &Path, blocked_build: bool, final_steps: usize) {
+    if blocked_build {
+        install_fake_npm_with_build(root, "echo 'blocked by test' >&2\nexit 1\n", final_steps);
+    } else {
+        install_fake_npm_with_build(root, default_fake_build_body(), final_steps);
+    }
+}
+
+fn default_fake_build_body() -> &'static str {
+    "echo build >> build-count.log\nif grep -q '\"event\":\"plan_step_completed\"' .anvil/runs/test/events.jsonl 2>/dev/null && grep -R \"BROKEN_BUILD\" src >/dev/null 2>&1; then\n  echo 'build failed: broken source' >&2\n  exit 1\nfi\necho 'fake build ok'\nexit 0\n"
+}
+
+fn install_fake_npm_with_build(root: &Path, build: &str, final_steps: usize) {
     let bin = root.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
     for package in ["next", "tailwindcss", "postcss", "autoprefixer"] {
@@ -229,21 +275,42 @@ fn install_fake_npm(root: &Path, blocked_build: bool) {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"), "{}").unwrap();
     }
-    let build = if blocked_build {
-        "echo 'blocked by test' >&2\nexit 1\n"
-    } else {
-        "echo 'fake build ok'\nexit 0\n"
-    };
+    let final_marker = format!(
+        "if [ -f .anvil/runs/test/events.jsonl ] && [ \"$(grep -c '\"event\":\"plan_step_completed\"' .anvil/runs/test/events.jsonl)\" -ge {final_steps} ]; then echo build >> final-build-count.log; fi\n"
+    );
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"build\" ]; then\n{build}fi\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"start\" ]; then\n  exec node server.js\nfi\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"dev\" ]; then\n  exec node server.js\nfi\nif [ \"$1\" = \"install\" ]; then\n  exit 0\nfi\necho \"unexpected fake npm args: $*\" >&2\nexit 2\n"
+        "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"build\" ]; then\n{final_marker}{build}fi\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"start\" ]; then\n  exec node server.js\nfi\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"dev\" ]; then\n  exec node server.js\nfi\nif [ \"$1\" = \"install\" ]; then\n  exit 0\nfi\necho \"unexpected fake npm args: $*\" >&2\nexit 2\n"
     );
     write_executable(&bin.join("npm"), &script);
-    write_executable(&bin.join("next"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &bin.join("next"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"build\" ]; then\n  {final_marker}  echo build >> build-count.log\n  if grep -R \"BROKEN_BUILD\" src >/dev/null 2>&1; then\n    echo 'build failed: broken source' >&2\n    exit 1\n  fi\nfi\nexit 0\n"
+        ),
+    );
+    write_executable(
+        &bin.join("npx"),
+        "#!/bin/sh\nif [ \"$1\" = \"next\" ] && [ \"$2\" = \"build\" ]; then\n  exec \"$(dirname \"$0\")/next\" build\nfi\nexec \"$@\"\n",
+    );
     std::fs::write(
         root.join("server.js"),
         "const http = require(\"http\");\nconst port = Number(process.env.PORT || 3011);\nhttp.createServer((req, res) => { res.writeHead(200, {\"Content-Type\": \"text/html\"}); res.end(\"<!doctype html><title>App</title><main>App</main>\"); }).listen(port, \"127.0.0.1\");\n",
     )
     .unwrap();
+}
+
+fn build_count(root: &Path) -> usize {
+    count_lines(&root.join("build-count.log"))
+}
+
+fn final_build_count(root: &Path) -> usize {
+    count_lines(&root.join("final-build-count.log"))
+}
+
+fn count_lines(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+        .unwrap_or(0)
 }
 
 fn install_fake_playwright(root: &Path) {
@@ -445,10 +512,12 @@ fn plan_run_entrance_build_browser_interaction_pass_is_full() {
     install_fake_npm(dir.path(), false);
     write_browser_evidence(dir.path(), &cfg);
     let goal = format!("{GOAL} on port {port}");
-    let plan = single_step_plan(&goal, vec!["npm run build".to_string()]);
+    let plan = single_step_plan(&goal, Vec::new());
     let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
     let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
     assert!(output.contains("plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 1);
+    assert_eq!(final_build_count(dir.path()), 1);
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "plan_final_contract");
     assert_full_without_build_reason(event);
@@ -459,7 +528,7 @@ fn ultra_plan_run_entrance_build_browser_interaction_pass_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
-    install_fake_npm(dir.path(), false);
+    install_fake_npm_for_steps(dir.path(), false, 2);
     install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let step_plan = single_step_plan(&goal, Vec::new());
@@ -484,6 +553,8 @@ fn ultra_plan_run_entrance_build_browser_interaction_pass_is_full() {
     );
     let output = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg).unwrap();
     assert!(output.contains("ultra-plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 1);
+    assert_eq!(final_build_count(dir.path()), 1);
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "ultra_final_acceptance");
     assert_full_without_build_reason(event);
@@ -494,7 +565,7 @@ fn create_request_entrance_build_browser_interaction_pass_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
-    install_fake_npm(dir.path(), false);
+    install_fake_npm_for_steps(dir.path(), false, 2);
     install_fake_playwright(dir.path());
     let goal = format!("{GOAL} on port {port}");
     let plan = ultra_plan(&goal);
@@ -521,13 +592,15 @@ fn create_request_entrance_build_browser_interaction_pass_is_full() {
     let command = format!("/ultra-plan-run --profile nextjs {goal}");
     let output = handle_command(&command, &cfg, &mut planner, &mut execution, &NOOP_UI).unwrap();
     assert!(output.contains("ultra-plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 1);
+    assert_eq!(final_build_count(dir.path()), 1);
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "ultra_final_acceptance");
     assert_full_without_build_reason(event);
 }
 
 #[test]
-fn plan_run_step_build_then_source_change_names_build_not_run() {
+fn plan_run_step_build_then_source_change_rebuilds_and_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
@@ -566,9 +639,11 @@ fn plan_run_step_build_then_source_change_names_build_not_run() {
     );
     let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
     assert!(output.contains("plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 2);
+    assert_eq!(final_build_count(dir.path()), 1);
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "plan_final_contract");
-    assert_build_not_run_reason(event);
+    assert_full_without_build_reason(event);
 }
 
 #[test]
@@ -618,7 +693,7 @@ fn plan_run_blocked_build_names_build_not_run() {
 }
 
 #[test]
-fn plan_run_without_build_record_names_build_not_run() {
+fn plan_run_without_step_build_runs_final_build_and_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
@@ -632,7 +707,459 @@ fn plan_run_without_build_record_names_build_not_run() {
     );
     let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
     assert!(output.contains("plan-run complete"), "{output}");
+    assert_eq!(final_build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert_full_without_build_reason(event);
+}
+
+#[test]
+fn plan_run_final_build_runs_exactly_once_for_contract_variants() {
+    for (label, commands) in [
+        ("contract_without_build", Some(Vec::<String>::new())),
+        (
+            "contract_with_npm_build",
+            Some(vec!["npm run build".to_string()]),
+        ),
+        (
+            "contract_with_npx_next_build",
+            Some(vec!["npx next build".to_string()]),
+        ),
+        ("no_contract", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
+        let mut cfg = config(dir.path().to_path_buf());
+        install_fake_npm(dir.path(), false);
+        write_browser_evidence(dir.path(), &cfg);
+        let goal = format!("{GOAL} on port {port}");
+        if let Some(commands) = commands {
+            let path = write_contract_file(
+                dir.path(),
+                "completion-contract.json",
+                json!({
+                    "required_paths": ["src/app/page.tsx"],
+                    "verify_commands": commands,
+                    "profile": "nextjs",
+                    "goal": goal,
+                    "required_capabilities": [],
+                    "required_evidence": ["implementation_artifact"],
+                    "verify_repair_cap": 2
+                }),
+            );
+            cfg.completion_contract_path = Some(path);
+        }
+        let plan = single_step_plan(&goal, Vec::new());
+        let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
+        let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
+        assert!(output.contains("plan-run complete"), "{label}: {output}");
+        assert_eq!(final_build_count(dir.path()), 1, "{label}");
+        let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+        let event = last_event(&events, "plan_final_contract");
+        assert_full_without_build_reason(event);
+    }
+}
+
+#[test]
+fn repl_plan_run_twice_with_editor_change_does_not_reuse_first_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = single_step_plan(&goal, vec!["npm run build".to_string()]);
+    let plan_json = serde_json::to_string(&plan).unwrap();
+    let command = format!("/plan-run {goal}");
+
+    let mut planner = ScriptedClient::new("planner", vec![AssistantReply::text(plan_json.clone())]);
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![AssistantReply::text("done"), write_files_reply(port)],
+    );
+    let output = handle_command(&command, &cfg, &mut planner, &mut execution, &NOOP_UI).unwrap();
+    assert!(output.contains("plan-run complete"), "{output}");
+    assert_eq!(final_build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let first = events
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "plan_final_contract")
+        .unwrap();
+    assert_eq!(
+        first["final_acceptance_status"], "full_success",
+        "{first:#?}"
+    );
+
+    std::fs::write(
+        dir.path().join("src/app/page.tsx"),
+        format!("{}// BROKEN_BUILD\n", page_source()),
+    )
+    .unwrap();
+    std::fs::write(cfg.eval_events_path.as_ref().unwrap(), "").unwrap();
+    let mut planner = ScriptedClient::new("planner", vec![AssistantReply::text(plan_json)]);
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![AssistantReply::text("done"), write_readme_reply()],
+    );
+    let result = handle_command(&command, &cfg, &mut planner, &mut execution, &NOOP_UI);
+    assert!(
+        result.is_err(),
+        "a second run that reuses the first build must not stay full"
+    );
+    assert_eq!(build_count(dir.path()), 4);
+    assert_eq!(final_build_count(dir.path()), 2);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let second = events
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "plan_final_contract")
+        .unwrap();
+    assert!(
+        second["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("build_verify_failed")),
+        "{second:#?}"
+    );
+    assert_ne!(second["final_acceptance_status"], "full_success");
+}
+
+#[test]
+fn plan_run_bash_sed_edit_after_step_build_fails_final_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = plan_step_plan(
+        &goal,
+        vec![
+            PlanStep {
+                id: "build-app".to_string(),
+                kind: "implement".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Create and build the app".to_string(),
+                expected_paths: nextjs_paths(),
+                verify: vec!["npm run build".to_string()],
+            },
+            PlanStep {
+                id: "break-app".to_string(),
+                kind: "setup".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Break the page with sed".to_string(),
+                expected_paths: Vec::new(),
+                verify: Vec::new(),
+            },
+        ],
+    );
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![
+            AssistantReply::text("done"),
+            bash_reply("sed -i '' 's/use client/BROKEN_BUILD/' src/app/page.tsx"),
+            AssistantReply::text("done"),
+            write_files_reply(port),
+        ],
+    );
+    let result = run_step_plan(&mut execution, &plan, &cfg);
+    assert!(
+        result.is_err(),
+        "the final build must see the Bash sed -i change"
+    );
+    assert_eq!(build_count(dir.path()), 2);
+    assert_eq!(final_build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert!(
+        event["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("build_verify_failed")),
+        "{event:#?}"
+    );
+}
+
+#[test]
+fn plan_run_editor_write_after_step_build_fails_final_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = plan_step_plan(
+        &goal,
+        vec![
+            PlanStep {
+                id: "build-app".to_string(),
+                kind: "implement".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Create and build the app".to_string(),
+                expected_paths: nextjs_paths(),
+                verify: vec!["npm run build".to_string()],
+            },
+            PlanStep {
+                id: "break-app".to_string(),
+                kind: "setup".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Break the page with the editor".to_string(),
+                expected_paths: Vec::new(),
+                verify: Vec::new(),
+            },
+        ],
+    );
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![
+            AssistantReply::text("done"),
+            write_broken_page_reply(),
+            AssistantReply::text("done"),
+            write_files_reply(port),
+        ],
+    );
+    let result = run_step_plan(&mut execution, &plan, &cfg);
+    assert!(
+        result.is_err(),
+        "the final build must see the editor change"
+    );
+    assert_eq!(build_count(dir.path()), 2);
+    assert_eq!(final_build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert!(
+        event["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("build_verify_failed")),
+        "{event:#?}"
+    );
+}
+
+#[test]
+fn plan_run_readme_change_after_step_build_reaches_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = plan_step_plan(
+        &goal,
+        vec![
+            PlanStep {
+                id: "build-app".to_string(),
+                kind: "implement".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Create and build the app".to_string(),
+                expected_paths: nextjs_paths(),
+                verify: vec!["npm run build".to_string()],
+            },
+            PlanStep {
+                id: "write-readme".to_string(),
+                kind: "setup".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Write README.md".to_string(),
+                expected_paths: Vec::new(),
+                verify: Vec::new(),
+            },
+        ],
+    );
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![
+            AssistantReply::text("done"),
+            write_readme_reply(),
+            AssistantReply::text("done"),
+            write_files_reply(port),
+        ],
+    );
+    let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
+    assert!(output.contains("plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 2);
+    assert_eq!(final_build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert_full_without_build_reason(event);
+}
+
+#[test]
+fn plan_run_dependency_missing_final_build_is_partial_and_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = single_step_plan(&goal, Vec::new());
+    let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
+    let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
+    assert!(output.contains("plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 0);
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "plan_final_contract");
     assert_build_not_run_reason(event);
+    assert_eq!(event["ok"], true, "{event:#?}");
+    assert!(
+        !event["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("build_verify_failed")),
+        "{event:#?}"
+    );
+}
+
+#[test]
+fn plan_run_blocked_final_build_is_partial_and_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), true);
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = single_step_plan(&goal, Vec::new());
+    let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
+    let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
+    assert!(output.contains("plan-run complete"), "{output}");
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert_build_not_run_reason(event);
+    assert_eq!(event["ok"], true, "{event:#?}");
+    assert!(
+        !event["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("build_verify_blocked")),
+        "{event:#?}"
+    );
+}
+
+#[test]
+fn plan_run_interrupted_final_build_is_not_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm_with_build(
+        dir.path(),
+        "echo build >> build-count.log\nkill -TERM $$\nsleep 1\nexit 143\n",
+        1,
+    );
+    write_browser_evidence(dir.path(), &cfg);
+    let goal = format!("{GOAL} on port {port}");
+    let plan = single_step_plan(&goal, Vec::new());
+    let mut execution = ScriptedClient::new("exec", vec![write_files_reply(port)]);
+    let result = run_step_plan(&mut execution, &plan, &cfg);
+    assert!(
+        result.is_err(),
+        "an interrupted final build must not be full"
+    );
+    assert_eq!(final_build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert_ne!(
+        event["final_acceptance_status"], "full_success",
+        "{event:#?}"
+    );
+    assert!(
+        event["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("build_verify_failed")),
+        "{event:#?}"
+    );
+}
+
+#[test]
+fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = 3011;
+    let mut cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    write_browser_evidence(dir.path(), &cfg);
+    let contract = write_contract_file(
+        dir.path(),
+        "completion-contract.json",
+        json!({
+            "required_paths": ["src/app/page.tsx"],
+            "verify_commands": [],
+            "profile": "nextjs",
+            "goal": "Create a static page",
+            "required_capabilities": ["stateful_interaction"],
+            "required_evidence": [],
+            "verify_repair_cap": 2
+        }),
+    );
+    cfg.completion_contract_path = Some(contract);
+    let goal = "Create a static page";
+    let plan = single_step_plan(goal, Vec::new());
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![AssistantReply::text("done"), write_files_reply(port)],
+    );
+    let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
+    assert!(output.contains("plan-run complete"), "{output}");
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert_eq!(
+        event["contract_added_checks"],
+        json!(["interaction_state"]),
+        "{event:#?}"
+    );
+    assert_eq!(
+        event["final_acceptance_status"], "full_success",
+        "{event:#?}"
+    );
+    assert_eq!(event["interaction_evidence_status"], "passed", "{event:#?}");
+}
+
+#[test]
+fn ultra_plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = 3011;
+    let mut cfg = config(dir.path().to_path_buf());
+    install_fake_npm_for_steps(dir.path(), false, 2);
+    install_fake_playwright(dir.path());
+    let contract = write_contract_file(
+        dir.path(),
+        "completion-contract.json",
+        json!({
+            "required_paths": ["src/app/page.tsx"],
+            "verify_commands": [],
+            "profile": "nextjs",
+            "goal": "Create a static page",
+            "required_capabilities": ["stateful_interaction"],
+            "required_evidence": [],
+            "verify_repair_cap": 2
+        }),
+    );
+    cfg.completion_contract_path = Some(contract);
+    let goal = "Create a static page";
+    let step_plan = single_step_plan(goal, Vec::new());
+    let step_json = serde_json::to_string(&step_plan).unwrap();
+    let finish_json = serde_json::to_string(&finish_step_plan(goal)).unwrap();
+    let plan = ultra_plan(goal);
+    let mut planner = ScriptedClient::new(
+        "planner",
+        vec![
+            AssistantReply::text(finish_json),
+            AssistantReply::text(step_json),
+        ],
+    );
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![
+            AssistantReply::text("done"),
+            write_page_reply(),
+            AssistantReply::text("done"),
+            write_files_reply(port),
+        ],
+    );
+    let output = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg).unwrap();
+    assert!(output.contains("ultra-plan-run complete"), "{output}");
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "ultra_final_acceptance");
+    assert_eq!(
+        event["contract_added_checks"],
+        json!(["interaction_state"]),
+        "{event:#?}"
+    );
+    assert_eq!(
+        event["final_acceptance_status"], "full_success",
+        "{event:#?}"
+    );
+    assert_eq!(event["interaction_evidence_status"], "passed", "{event:#?}");
 }

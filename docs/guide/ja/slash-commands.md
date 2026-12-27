@@ -214,6 +214,20 @@ Next.js create では既定で `build`、`browser_route`、`interaction_state`�
 Playwright や画面の証跡がない場合も `partial` で
 `required_check_not_run:browser_route` と `/setup-interaction-probe` の案内を表示します。
 
+カードと verdict は同じ契約要件の表を使います。設定された契約（flag が先、次に環境変数）の
+capability または evidence が旧 interaction 要件名を含む場合は `interaction_state` を追加し、
+読めない契約はカードで `interaction_state` を残します。verdict は bound 契約を使い、
+同じ契約に対してカードより多くのチェックを要求しても少なくはしません。カードにない
+チェックを追加した場合、結果シートは `check added by the contract's requirements`
+（日本語: `契約の求めで増えた確かめ`）を表示します。直接の `/plan-run` にはカードがなく、
+この行は表示しません。
+
+`/plan-run` は最終検証の最後に、profile の必須チェック表に `build` がある場合だけ
+本番ビルドをもう一度実行します。step のビルドは数えません。追加のビルドには最大約2分
+かかることがあります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした
+ビルドは run を失敗にします。依存不足・blocked・policy rejected のビルドは run を
+`partial` のまま `required_check_not_run:build` にします。
+
 ## TUI の注意点
 
 - `/model`、`/provider`、`/profile` は現在の REPL process 内だけで維持され、新しい Gate 1

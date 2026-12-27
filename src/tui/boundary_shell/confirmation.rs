@@ -7,10 +7,11 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::OllamaThink;
+use crate::config::{Config, OllamaThink};
 use crate::planner::pack::catalog::PackLocator;
 use crate::planner::pack::catalog::PackSource;
-use crate::planner::profile::ProfileRuntimeRegistry;
+use crate::planner::profile::{ProfileId, ProfileRuntimeRegistry};
+use crate::planner::required_checks::{ContractRequirement, resolve_required_checks_with_contract};
 
 use super::band_catalog::BandValue;
 use super::route::RouteCandidate;
@@ -134,7 +135,12 @@ impl ConfirmationIdentity {
         let workspace = workspace
             .canonicalize()
             .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
-        let contract_checks = contract_checks(route, &request);
+        let contract_checks = contract_checks(
+            &route.profile,
+            route.intent.as_str(),
+            &request,
+            &ContractRequirement::None,
+        );
         Ok(Self {
             request,
             workspace: workspace.to_string_lossy().into_owned(),
@@ -244,6 +250,21 @@ impl ConfirmationIdentity {
         })
     }
 
+    pub fn apply_card_contract_context(&mut self, context: Option<&super::GateOneContractContext>) {
+        if self.draft_manifest.is_some() {
+            return;
+        }
+        let Some(context) = context else {
+            return;
+        };
+        self.contract_checks = contract_checks(
+            &ProfileId::parse(&self.profile),
+            &self.intent,
+            &context.goal,
+            &context.requirement,
+        );
+    }
+
     pub fn card_hash(&self) -> anyhow::Result<String> {
         // Preserve schema-v1 admitted-pin hashes. The source is still explicit
         // in new records and is fixed indirectly by exact catalog admission;
@@ -336,10 +357,30 @@ struct LegacyConfirmationIdentity<'a> {
     pack: LegacyPackSelection<'a>,
 }
 
-fn contract_checks(route: &RouteCandidate, request: &str) -> Vec<String> {
-    ProfileRuntimeRegistry::resolve(&route.profile)
-        .required_checks(route.intent.as_str(), request)
+fn contract_checks(
+    profile: &ProfileId,
+    intent: &str,
+    goal: &str,
+    contract: &ContractRequirement,
+) -> Vec<String> {
+    let base = ProfileRuntimeRegistry::resolve(profile).required_checks(intent, goal);
+    let (capabilities, evidence): (&[String], &[String]) = match contract {
+        ContractRequirement::Known {
+            capabilities,
+            evidence,
+        } => (capabilities, evidence),
+        ContractRequirement::None | ContractRequirement::Unreadable => (&[], &[]),
+    };
+    resolve_required_checks_with_contract(base, capabilities, evidence, contract)
+        .0
         .into_ids()
+}
+
+pub fn card_goal_for_dispatch(config: &Config, profile: &str, request: &str) -> String {
+    let line = format!("/ultra-plan-run --profile {profile} {request}");
+    crate::tui::slash::parse_slash(&line, config)
+        .map(|parsed| parsed.goal)
+        .unwrap_or_else(|_| request.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

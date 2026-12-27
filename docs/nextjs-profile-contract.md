@@ -51,6 +51,24 @@ drops `interaction_state`. If the opened screen contains any interactive
 element, that case stays `partial` naming
 `required_check_not_run:interaction_state`.
 
+The same table decision adds `interaction_state` to a table that has
+`browser_route` when the merged required capabilities or required evidence
+(goal, profile promotion carry-over, and the bound contract) contain an old
+interaction requirement name (`stateful_interaction`, `user_input_or_action`,
+`visible_state_change`, `browser_interaction`, and the other names from the old
+interaction list). Contract evidence names count like capabilities. Tables
+without `browser_route` keep the existing capability/word fallback behavior
+unchanged. The Gate 1 card calls the same table function with the configured
+contract read through the same flag-then-environment loader as the verdict; an
+unreadable configured contract keeps `interaction_state` on the card. The
+verdict uses the bound contract and may require more checks than the card, but
+never less for the same contract. When the verdict adds a check the card did
+not list, the acceptance sheet shows the id with the reason `check added by
+the contract's requirements` (Japanese: `契約の求めで増えた確かめ`). Final
+`ultra_final_acceptance` and `plan_final_contract` events carry the added ids
+in `contract_added_checks`; older events without the field read without that
+line. Direct `/plan-run` has no card and does not show the line.
+
 ### Final closed static shapes
 
 `interaction_state` is dropped only when the whole request is exactly one of
@@ -92,6 +110,17 @@ CSS side-effect imports, relative-import closure, client-component
 requirements, and styling-toolchain coherence. The acceptance contract binds
 `build_command_or_dependency_missing_boundary`; a missing dependency boundary
 is an honest failure condition, not a substitute for a successful delivery.
+
+For `/plan-run`, the final verification runs the production build once more at
+the end when the profile's required-check table contains `build`; step builds
+never count as that final build. It uses the existing build-verifier lifecycle
+and records, and the extra build can add up to about 2 minutes
+(`DEFAULT_VERIFY_TIMEOUT` 120 s). A failed, interrupted, or timed-out final
+build fails the run and prevents `full`. A dependency-missing, blocked, or
+policy-rejected final build is not pushed as a command failure: the run stays
+`partial` naming `required_check_not_run:build` (and `/plan-run` still returns
+success), never `full`. Other profiles whose required table has no `build`
+never run this extra build.
 
 ### 3.2 Route and implementation evidence
 
@@ -212,13 +241,16 @@ missing visible state transition.
 ## 4. Existing assurance and honest failure
 
 The Gate 1 card lists the checks returned by the same profile
-`required_checks(intent, request)` decision. For an accepted final closed static
-shape the Next.js create card omits `interaction_state`, its `full` meaning says
-interaction is not required, and it shows the English/Japanese reason that the
-request is one of the final closed static shapes and that an opened screen with
-any interactive element keeps the run partial. Other profiles keep their own
-create and intent check lists; overlay profiles delegate `required_checks` to
-their base runtime, so a Next.js overlay keeps the same browser route gate.
+`required_checks(intent, request)` decision plus the contract requirement table
+rule. For an accepted final closed static shape the Next.js create card omits
+`interaction_state`, its `full` meaning says interaction is not required, and
+it shows the English/Japanese reason that the request is one of the final closed
+static shapes and that an opened screen with any interactive element keeps the
+run partial. A configured contract with an old interaction capability or
+evidence name adds `interaction_state` on both card and verdict; an unreadable
+contract keeps it on the card. Other profiles keep their own create and intent
+check lists; overlay profiles delegate `required_checks` to their base runtime,
+so a Next.js overlay keeps the same browser route gate.
 
 Required checks feed the shared `unmet(required, observations)` decision, which
 returns `required_check_not_run:<card id>` for every required id without an
@@ -230,8 +262,10 @@ be `full`. A required check that could not run cannot earn `full`: the result is
 when the interaction probe could not run. Recovery intent (`recover`) uses the
 recorded original intent when it is `create` or `fix`; a missing or invalid
 record falls back to `create` with a fixed recorded reason code in the existing
-release-gate reasons. No new event names or event JSON keys are added;
-`browser-screen.json` is a new internal evidence artifact.
+release-gate reasons. Event names stay unchanged; the one new event field is
+`contract_added_checks` on `ultra_final_acceptance` and `plan_final_contract`
+(older events omit it). `browser-screen.json` is a new internal evidence
+artifact.
 
 The runtime begins from the admitted Next.js profile's `full` base, but does
 not award it directly. Final assurance is earned only after:

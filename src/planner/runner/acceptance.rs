@@ -18,8 +18,8 @@ use super::{
     interaction_root_cause_repair_guidance, interaction_state_dimensions_changed_from_path,
     interaction_surface_fit_from_path, interaction_text_telemetry_from_path, json,
     merge_unique_strings, missing_final_artifacts, raw_bool_field_deep, raw_contract_hook_bool,
-    raw_string_array_field_deep, raw_text_field_deep, raw_u64_field_deep, raw_value_scopes,
-    recovery_scope_token, release_evidence_extra_dirs, release_gate_final_acceptance_status,
+    raw_string_array_field_deep, raw_text_field_deep, raw_u64_field_deep, recovery_scope_token,
+    release_evidence_extra_dirs, release_gate_final_acceptance_status,
     release_gate_has_interaction_probe_infrastructure_failure, release_gate_next_action,
     release_quality_completion_status, release_recovery_acceptance_layer, release_recovery_needed,
     resolve_profile_runtime, route_bound_unattached_ref_diagnostics, runtime_acceptance_status,
@@ -2075,7 +2075,7 @@ pub(super) fn compile_errors_from_release_evidence_path(path: &str) -> Vec<Compi
             .unwrap_or_default();
     };
     let mut errors = Vec::new();
-    for output in release_evidence_compile_output_path_fields(&value, evidence_path) {
+    for output in super::release_evidence_compile_output_path_fields(&value, evidence_path) {
         for error in build_verifier::parse_compile_errors(&output) {
             if !errors.contains(&error) {
                 errors.push(error);
@@ -2083,41 +2083,6 @@ pub(super) fn compile_errors_from_release_evidence_path(path: &str) -> Vec<Compi
         }
     }
     errors
-}
-
-pub(super) fn release_evidence_compile_output_path_fields(
-    value: &Value,
-    evidence_path: &Path,
-) -> Vec<build_verifier::FullCommandOutput> {
-    let mut out: Vec<build_verifier::FullCommandOutput> = Vec::new();
-    let base_dir = evidence_path.parent().unwrap_or_else(|| Path::new("."));
-    for scope in raw_value_scopes(value) {
-        for key in [
-            "build_output_path",
-            "full_output_path",
-            "output_path",
-            "stdout_path",
-            "stderr_path",
-        ] {
-            if let Some(raw_path) = scope.get(key).and_then(Value::as_str) {
-                let path = Path::new(raw_path);
-                let path = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    base_dir.join(path)
-                };
-                if let Ok(output) = build_verifier::FullCommandOutput::read_from_path(path)
-                    && !output.as_str().trim().is_empty()
-                    && !out
-                        .iter()
-                        .any(|existing| existing.as_str() == output.as_str())
-                {
-                    out.push(output);
-                }
-            }
-        }
-    }
-    out
 }
 
 pub(super) fn release_recovery_verify_commands(
@@ -2226,14 +2191,33 @@ pub(super) fn verify_plan_final_contract(
         &runtime.required_evidence(&plan.goal, &required_capabilities),
     );
     let missing_final_artifacts = missing_final_artifacts(&config.workspace_root, &required_paths);
+    let contract_requirement = super::contract_requirement_for_bound(bound_contract);
+    let (required_checks, _recovery_reason, contract_added_checks) =
+        super::resolved_required_checks(
+            config,
+            runtime,
+            &config.resolved_intent(&plan.goal),
+            &plan.goal,
+            &required_capabilities,
+            &required_evidence,
+            &contract_requirement,
+        );
     let mut external_build_lifecycles = Vec::new();
-    let external_report = bound_contract.map(|bound| {
+    let mut external_report = bound_contract.map(|bound| {
         let (report, lifecycles) = bound
             .contract
             .verify_with_goal_observed(&config.workspace_root, &plan.goal);
         external_build_lifecycles = lifecycles;
         report
     });
+    let build = super::observe_final_build(
+        config,
+        &config.profile,
+        &plan.goal,
+        &required_checks,
+        &mut external_report,
+        &external_build_lifecycles,
+    );
     let runtime_acceptance_required = !required_capabilities.is_empty()
         || !required_evidence.is_empty()
         || !required_obligations.is_empty();
@@ -2264,6 +2248,8 @@ pub(super) fn verify_plan_final_contract(
         runtime,
         &plan.goal,
         &required_capabilities,
+        &required_evidence,
+        &contract_requirement,
         runtime_acceptance.as_ref(),
         false,
     );
@@ -2313,7 +2299,6 @@ pub(super) fn verify_plan_final_contract(
         && runtime_ok
         && pack_checks_ok
         && !release_gate_failed;
-    let build = super::observe_build_for_config(config, &external_build_lifecycles);
     let required_unmet = required_state.apply(config, &plan.goal, &mut release_gate, build);
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),
@@ -2492,6 +2477,7 @@ pub(super) fn verify_plan_final_contract(
             "release_quality_completion": release_quality_completion,
             "release_gate_status": release_gate.status.clone(),
             "release_gate_reasons": release_gate.reasons.clone(),
+            "contract_added_checks": contract_added_checks,
             "profile_behavior_probe_status": profile_behavior_probe.event_status(),
             "profile_behavior_probe_reasons": profile_behavior_probe.reasons(),
             "profile_behavior_probe_evidence_path": profile_behavior_probe.evidence_path(),

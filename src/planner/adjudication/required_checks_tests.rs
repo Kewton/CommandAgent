@@ -399,11 +399,14 @@ fn recovery_intent_maps_to_original_intent_or_create_with_recorded_reason() {
         Some("recovery_original_intent_unavailable:missing")
     );
     let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
-    let (checks, reason) = super::super::create_required_checks::resolved_required_checks(
+    let (checks, reason, _) = super::super::create_required_checks::resolved_required_checks(
         &cfg,
         runtime,
         "recover",
         "Create a calculator app",
+        &[],
+        &[],
+        &crate::planner::required_checks::ContractRequirement::None,
     );
     assert!(checks.browser_route() && checks.interaction_state());
     assert_eq!(
@@ -452,12 +455,16 @@ fn recovery_intent_maps_to_original_intent_or_create_with_recorded_reason() {
     let fixed = resolve_required_intent(&fix_cfg, "recover");
     assert_eq!(fixed.intent, "fix");
     assert!(fixed.reason.is_none());
-    let (fix_checks, fix_reason) = super::super::create_required_checks::resolved_required_checks(
-        &fix_cfg,
-        runtime,
-        "recover",
-        "Create a calculator app",
-    );
+    let (fix_checks, fix_reason, _) =
+        super::super::create_required_checks::resolved_required_checks(
+            &fix_cfg,
+            runtime,
+            "recover",
+            "Create a calculator app",
+            &[],
+            &[],
+            &crate::planner::required_checks::ContractRequirement::None,
+        );
     assert!(!fix_checks.browser_route());
     assert!(fix_reason.is_none());
 }
@@ -477,11 +484,14 @@ fn plan_phase_text_does_not_change_required_checks() {
             prompt: "Add a quiz form with a toggle, counter and timer".to_string(),
         }],
     };
-    let (static_checks, _) =
+    let (static_checks, _, _) =
         super::super::create_required_checks::resolved_required_checks_for_plan(
             &cfg,
             runtime,
             &static_plan,
+            &[],
+            &[],
+            &crate::planner::required_checks::ContractRequirement::None,
         );
     assert!(static_checks.browser_route());
     assert!(!static_checks.interaction_state());
@@ -496,9 +506,15 @@ fn plan_phase_text_does_not_change_required_checks() {
             prompt: "Only build a static page with no interactive elements".to_string(),
         }],
     };
-    let (app_checks, _) = super::super::create_required_checks::resolved_required_checks_for_plan(
-        &cfg, runtime, &app_plan,
-    );
+    let (app_checks, _, _) =
+        super::super::create_required_checks::resolved_required_checks_for_plan(
+            &cfg,
+            runtime,
+            &app_plan,
+            &[],
+            &[],
+            &crate::planner::required_checks::ContractRequirement::None,
+        );
     assert!(app_checks.browser_route());
     assert!(app_checks.interaction_state());
 }
@@ -518,9 +534,15 @@ fn directive_or_auto_recovery_plan_intent_recover_resolves_original_intent() {
             prompt: "repair".to_string(),
         }],
     };
-    let (checks, reason) = super::super::create_required_checks::resolved_required_checks_for_plan(
-        &cfg, runtime, &plan,
-    );
+    let (checks, reason, _) =
+        super::super::create_required_checks::resolved_required_checks_for_plan(
+            &cfg,
+            runtime,
+            &plan,
+            &[],
+            &[],
+            &crate::planner::required_checks::ContractRequirement::None,
+        );
     assert!(checks.browser_route() && checks.interaction_state());
     assert_eq!(
         reason.as_deref(),
@@ -590,11 +612,14 @@ fn recovery_continuation_wordless_goal_starts_browser_checks() {
     interaction_probe::write_test_availability_override(dir.path(), false);
     let cfg = config(dir.path());
     let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
-    let (checks, reason) = super::super::create_required_checks::resolved_required_checks(
+    let (checks, reason, _) = super::super::create_required_checks::resolved_required_checks(
         &cfg,
         runtime,
         "recover",
         "Create a counter app",
+        &[],
+        &[],
+        &crate::planner::required_checks::ContractRequirement::None,
     );
     assert!(checks.browser_route() && checks.interaction_state());
     let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
@@ -867,22 +892,528 @@ fn unverified_screen_check_evidence_is_partial_naming_browser_route() {
 }
 
 #[test]
-fn p2_only_reduction_static_shape_with_phase_words_keeps_browser_only() {
+fn f17a6a5e_comparison_only_reduces_the_static_shape_phase_words_exception() {
+    let scenarios = [
+        ("create", "create", None),
+        ("fix", "fix", None),
+        ("recover-origin-create", "recover", Some("create")),
+        ("recover-origin-fix", "recover", Some("fix")),
+        ("recover-missing", "recover", Some("missing")),
+        ("recover-broken", "recover", Some("broken")),
+    ];
+    let phase_words = [
+        "",
+        "Verify in the browser",
+        "Draw on a canvas",
+        "Create a game",
+        "Add a save action",
+    ];
     let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
-    let goal = "Create a static page";
-    let phase = "Verify in the browser";
-    let signal = signal_text(goal, phase);
+    let mut reductions = Vec::new();
+    for (label, raw_intent, origin) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "contract.json",
+            r#"{"required_paths":[],"verify_commands":[]}"#,
+        );
+        let mut cfg = config(dir.path());
+        for static_request in [true, false] {
+            let goal = if static_request {
+                "Create a static page"
+            } else {
+                "Create a calculator app"
+            };
+            for contract_interaction in [false, true] {
+                for promotion_carryover in [false, true] {
+                    if contract_interaction {
+                        write(
+                            dir.path(),
+                            "contract.json",
+                            r#"{"required_paths":[],"verify_commands":[],"required_capabilities":["stateful_interaction"]}"#,
+                        );
+                        cfg.completion_contract_path = Some(dir.path().join("contract.json"));
+                    } else {
+                        write(
+                            dir.path(),
+                            "contract.json",
+                            r#"{"required_paths":[],"verify_commands":[]}"#,
+                        );
+                        cfg.completion_contract_path = None;
+                    }
+                    match origin {
+                        Some("create" | "fix") => write_inspection_record(
+                            dir.path(),
+                            if origin == Some("create") {
+                                "create"
+                            } else {
+                                "fix"
+                            },
+                        ),
+                        Some("broken") => write(
+                            dir.path(),
+                            ".commandagent/recovery-runtime/inspection-context.json",
+                            "{not json",
+                        ),
+                        Some("missing") => {
+                            let path = dir
+                                .path()
+                                .join(".commandagent/recovery-runtime/inspection-context.json");
+                            let _ = std::fs::remove_file(path);
+                        }
+                        _ => {}
+                    }
+                    let resolved_intent = resolve_required_intent(&cfg, raw_intent).intent;
+                    for phase in phase_words {
+                        let signal = signal_text(goal, phase);
+                        let mut merged_capabilities = runtime.required_capabilities(goal);
+                        if contract_interaction {
+                            merged_capabilities.push("stateful_interaction".to_string());
+                        }
+                        if promotion_carryover {
+                            merged_capabilities.push("stateful_interaction".to_string());
+                        }
+                        merged_capabilities.sort();
+                        merged_capabilities.dedup();
+                        let contract = if contract_interaction {
+                            crate::planner::required_checks::ContractRequirement::Known {
+                                capabilities: vec!["stateful_interaction".to_string()],
+                                evidence: Vec::new(),
+                            }
+                        } else {
+                            crate::planner::required_checks::ContractRequirement::None
+                        };
+                        let merged_evidence = runtime.required_evidence(goal, &merged_capabilities);
+                        let (checks, reason, added) =
+                            super::super::create_required_checks::resolved_required_checks(
+                                &cfg,
+                                runtime,
+                                raw_intent,
+                                goal,
+                                &merged_capabilities,
+                                &merged_evidence,
+                                &contract,
+                            );
+                        let expected_added =
+                            resolved_intent == "create" && static_request && contract_interaction;
+                        assert_eq!(
+                            added.contains(&"interaction_state".to_string()),
+                            expected_added,
+                            "{label} static={static_request} contract={contract_interaction} promotion={promotion_carryover} phase={phase:?} checks={checks:?} added={added:?}"
+                        );
+                        let gate =
+                            super::super::create_required_checks::final_acceptance_release_gate_with_checks(
+                                &cfg,
+                                runtime,
+                                Some(&passed_report()),
+                                true,
+                                super::super::create_required_checks::AcceptanceGateInputs {
+                                    signal_text: &signal,
+                                    required_capabilities: &merged_capabilities,
+                                    required_checks: &checks,
+                                    recovery_reason: reason.as_deref(),
+                                },
+                            );
+                        let new_browser = gate
+                            .reasons
+                            .iter()
+                            .any(|reason| reason == "required_check_not_run:browser_route");
+                        let new_interaction = gate
+                            .reasons
+                            .iter()
+                            .any(|reason| reason == "required_check_not_run:interaction_state");
+                        let (old_browser, old_interaction) =
+                            f17a6a5e_rule(runtime, &signal, &merged_capabilities);
+                        let browser_reduced = old_browser && !new_browser;
+                        let interaction_reduced = old_interaction && !new_interaction;
+                        let reduced = browser_reduced || interaction_reduced;
+                        let exception = resolved_intent == "create"
+                            && static_request
+                            && !phase.is_empty()
+                            && !contract_interaction
+                            && !promotion_carryover
+                            && old_browser;
+                        assert_eq!(
+                            reduced, exception,
+                            "{label} static={static_request} contract={contract_interaction} promotion={promotion_carryover} phase={phase:?} old=({old_browser},{old_interaction}) new=({new_browser},{new_interaction}) gate={gate:?} checks={checks:?}"
+                        );
+                        if reduced {
+                            reductions.push((
+                                label,
+                                static_request,
+                                contract_interaction,
+                                promotion_carryover,
+                                phase,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     assert!(
-        old_word_rule_required(runtime, &signal, goal),
-        "the old rule required browser and interaction for the phase words"
+        reductions.iter().all(
+            |(_, static_request, contract, promotion, phase)| *static_request
+                && !*contract
+                && !*promotion
+                && *phase != "Add a save action"
+        ),
+        "unexpected reduction: {reductions:?}"
     );
-    let checks = runtime.required_checks("create", goal);
-    let (browser, interaction) = effective_required_now(runtime, &checks, &signal, goal);
-    assert!(browser, "browser_route stays required");
-    assert!(!interaction, "interaction_state is the only reduction");
-    assert_eq!(checks.ids(), ["build", "browser_route", "T1_testimony"]);
+    assert!(
+        reductions
+            .iter()
+            .any(|(_, _, _, _, phase)| *phase == "Verify in the browser"),
+        "the named static-shape phase-words exception must appear: {reductions:?}"
+    );
 }
 
+fn f17a6a5e_rule(
+    runtime: &dyn ProfileRuntime,
+    signal_text: &str,
+    capabilities: &[String],
+) -> (bool, bool) {
+    let required = runtime.browser_release_gate_profile()
+        && (capabilities.iter().any(|capability| {
+            matches!(
+                capability.as_str(),
+                "stateful_interaction"
+                    | "player_control"
+                    | "user_input_or_action"
+                    | "visible_state_change"
+                    | "persistence"
+                    | "adversary_or_challenge"
+                    | "progression_or_score"
+                    | "failure_or_collision_rule"
+            )
+        }) || f17a6a5e_browser_probe_token(signal_text));
+    (required, required)
+}
+
+fn f17a6a5e_browser_probe_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let contains = |tokens: &[&str]| {
+        tokens.iter().any(|token| {
+            if token.chars().any(|ch| ch.is_ascii_alphabetic()) {
+                lower.contains(&token.to_ascii_lowercase())
+            } else {
+                text.contains(token)
+            }
+        })
+    };
+    const BROWSER: &[&str] = &["interactive", "keyboard", "browser", "操作", "入力"];
+    const GAME: &[&str] = &[
+        "game",
+        "playable",
+        "player",
+        "enemy",
+        "enemies",
+        "adversary",
+        "opponent",
+        "obstacle",
+        "collision",
+        "bullet",
+        "lives",
+        "game over",
+        "ゲーム",
+        "シューティング",
+    ];
+    const CANVAS: &[&str] = &["canvas", "キャンバス", "カンバス"];
+    contains(BROWSER) || contains(GAME) || contains(CANVAS)
+}
+
+#[test]
+fn contract_interaction_evidence_adds_interaction_state_on_table_and_gate() {
+    for evidence in [
+        "browser_interaction",
+        "playable_ui",
+        "interactive_ui_source_evidence",
+        "visible_interactive_surface_evidence",
+        "user_input_handler_evidence",
+        "stateful_update_evidence",
+        "non_static_screen_evidence",
+        "persistence_evidence",
+        "challenge_or_adversary_evidence",
+        "score_or_progression_evidence",
+        "failure_or_collision_evidence",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "contract.json",
+            &serde_json::to_string(&json!({
+                "required_paths": [],
+                "verify_commands": [],
+                "required_evidence": [evidence],
+            }))
+            .unwrap(),
+        );
+        let mut cfg = config(dir.path());
+        cfg.completion_contract_path = Some(dir.path().join("contract.json"));
+        let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+        let contract = crate::planner::required_checks::ContractRequirement::from_config(&cfg);
+        let goal = "Create a static page";
+        let merged_capabilities = runtime.required_capabilities(goal);
+        let merged_evidence = vec![evidence.to_string()];
+        let (checks, _, added) = super::super::create_required_checks::resolved_required_checks(
+            &cfg,
+            runtime,
+            "create",
+            goal,
+            &merged_capabilities,
+            &merged_evidence,
+            &contract,
+        );
+        assert!(checks.interaction_state(), "{evidence}: {checks:?}");
+        assert_eq!(added, vec!["interaction_state".to_string()], "{evidence}");
+        let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
+            &cfg,
+            runtime,
+            Some(&passed_report()),
+            true,
+            super::super::create_required_checks::AcceptanceGateInputs {
+                signal_text: goal,
+                required_capabilities: &merged_capabilities,
+                required_checks: &checks,
+                recovery_reason: None,
+            },
+        );
+        assert!(
+            gate.reasons
+                .iter()
+                .any(|reason| reason == "required_check_not_run:interaction_state"),
+            "{evidence}: {gate:?}"
+        );
+    }
+}
+
+#[test]
+fn promotion_carryover_adds_interaction_state_without_contract_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let objective = "Create a static page";
+    let capabilities = vec!["stateful_interaction".to_string()];
+    let (checks, _, added) = super::super::create_required_checks::resolved_required_checks(
+        &cfg,
+        runtime,
+        "create",
+        objective,
+        &capabilities,
+        &[],
+        &crate::planner::required_checks::ContractRequirement::None,
+    );
+    assert!(checks.interaction_state());
+    assert!(added.is_empty(), "{added:?}");
+}
+
+#[test]
+fn generated_contract_does_not_claim_added_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let capabilities = vec!["stateful_interaction".to_string()];
+    let contract = crate::planner::required_checks::ContractRequirement::from_bound_contract(
+        &crate::minimal_loop::completion::CompletionContract {
+            protected_paths: Vec::new(),
+            required_paths: Vec::new(),
+            verify_commands: Vec::new(),
+            fix_reproducer_command: None,
+            profile: Some(crate::planner::profile_descriptor::NEXTJS_PROFILE_ID.to_string()),
+            goal: None,
+            required_capabilities: capabilities.clone(),
+            deterministic_oracles: Vec::new(),
+            required_evidence: Vec::new(),
+            evidence_hint_tokens: Vec::new(),
+            required_obligations: Vec::new(),
+            deferred_verify_requirements: Vec::new(),
+            verify_repair_cap: 2,
+        },
+        true,
+    );
+    let (checks, _, added) = super::super::create_required_checks::resolved_required_checks(
+        &cfg,
+        runtime,
+        "create",
+        "Create a static page",
+        &capabilities,
+        &[],
+        &contract,
+    );
+    assert!(checks.interaction_state());
+    assert!(added.is_empty(), "{added:?}");
+}
+
+#[test]
+fn every_profile_with_build_requirement_has_a_production_build_in_preferred_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    for id in ProfileRuntimeRegistry::registered() {
+        let runtime = ProfileRuntimeRegistry::resolve(&id);
+        let name = id.as_str();
+        let checks = runtime.required_checks("create", "Create a calculator app");
+        if !checks.build() {
+            continue;
+        }
+        let preferred = runtime
+            .quality_expectations(dir.path(), "Create a calculator app")
+            .preferred_verify;
+        assert!(
+            preferred.iter().any(|command| {
+                crate::planner::profile::is_production_build_command(Some(name), command)
+            }),
+            "{name}: {preferred:?}"
+        );
+    }
+}
+
+fn card_identity_with_requirement(
+    root: &Path,
+    requirement: crate::planner::required_checks::ContractRequirement,
+    goal: &str,
+) -> crate::tui::boundary_shell::confirmation::ConfirmationIdentity {
+    let candidate = crate::tui::boundary_shell::route::RouteCandidate {
+        profile: ProfileId::Nextjs,
+        intent: crate::planner::adjudication::contract::IntentId::Create,
+        family: crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
+        bases: vec![crate::tui::boundary_shell::route::RouteBasis {
+            rule: "fixture",
+            observation: "fixture".to_string(),
+        }],
+        contract_ref: "docs/nextjs-profile-contract.md",
+    };
+    let band = crate::tui::boundary_shell::band_catalog::BandValue {
+        profile: crate::planner::profile_descriptor::NEXTJS_PROFILE_ID,
+        intent: crate::planner::adjudication::contract::IntentId::Create,
+        family: crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
+        full: 0,
+        denominator: 0,
+        display_rate: "未計測",
+        arm: "未計測",
+        measurement: "未計測",
+        source: "未計測",
+        full_meaning: "fixture full meaning",
+    };
+    let mut identity = crate::tui::boundary_shell::confirmation::ConfirmationIdentity::new(
+        "Create a static page".to_string(),
+        root,
+        &candidate,
+        &band,
+        crate::tui::boundary_shell::confirmation::ExecutionPins {
+            planner_provider: "ollama".to_string(),
+            planner_model: "planner".to_string(),
+            executor_provider: "ollama".to_string(),
+            executor_model: "executor".to_string(),
+            preset: "profile".to_string(),
+            think: None,
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
+        },
+        crate::tui::boundary_shell::confirmation::PackSelection::None,
+    )
+    .unwrap();
+    identity.apply_card_contract_context(Some(
+        &crate::tui::boundary_shell::GateOneContractContext {
+            requirement: requirement.clone(),
+            goal: goal.to_string(),
+        },
+    ));
+    let base = crate::planner::required_checks::RequiredChecks::new(
+        crate::planner::required_checks::required_checks_for(
+            crate::planner::profile_descriptor::NEXTJS_PROFILE_ID,
+            "create",
+            goal,
+        ),
+    );
+    let (capabilities, evidence): (&[String], &[String]) = match &requirement {
+        crate::planner::required_checks::ContractRequirement::Known {
+            capabilities,
+            evidence,
+        } => (capabilities, evidence),
+        _ => (&[], &[]),
+    };
+    let (verdict, _) = crate::planner::required_checks::resolve_required_checks_with_contract(
+        base,
+        capabilities,
+        evidence,
+        &requirement,
+    );
+    assert_eq!(identity.contract_checks, verdict.into_ids());
+    identity
+}
+
+fn env_contract_requirement_body() {
+    let cfg = config(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let requirement = crate::planner::required_checks::ContractRequirement::from_config(&cfg);
+    match &requirement {
+        crate::planner::required_checks::ContractRequirement::Known { capabilities, .. } => {
+            assert_eq!(capabilities, &vec!["stateful_interaction".to_string()])
+        }
+        other => panic!("expected env contract, got {other:?}"),
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let identity = card_identity_with_requirement(dir.path(), requirement, "Create a static page");
+    assert!(
+        identity
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    );
+}
+
+fn flag_contract_requirement_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("flag-contract.json");
+    write(
+        dir.path(),
+        "flag-contract.json",
+        r#"{"required_paths":[],"verify_commands":[],"required_capabilities":["user_input_or_action"]}"#,
+    );
+    let mut cfg = config(dir.path());
+    cfg.completion_contract_path = Some(flag);
+    let loaded = crate::minimal_loop::completion::CompletionContract::load_for_config(&cfg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.required_capabilities,
+        vec!["user_input_or_action".to_string()]
+    );
+    let requirement = crate::planner::required_checks::ContractRequirement::from_config(&cfg);
+    match &requirement {
+        crate::planner::required_checks::ContractRequirement::Known { capabilities, .. } => {
+            assert_eq!(capabilities, &vec!["user_input_or_action".to_string()])
+        }
+        other => panic!("expected flag contract, got {other:?}"),
+    }
+    let identity = card_identity_with_requirement(dir.path(), requirement, "Create a static page");
+    assert!(
+        identity
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    );
+}
+
+#[test]
+fn contract_requirement_reads_the_env_loader_without_a_flag() {
+    let scratch =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch/issue1610-env-contract.json");
+    if let Some(parent) = scratch.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &scratch,
+        r#"{"required_paths":[],"verify_commands":[],"required_capabilities":["stateful_interaction"]}"#,
+    )
+    .unwrap();
+    let scratch_text = scratch.to_string_lossy().to_string();
+    crate::cli_pack::tests::own_process::run_with_env(
+        "planner::runner::adjudication_create::testimony_partial_tests::required_checks_tests::contract_requirement_reads_the_env_loader_without_a_flag",
+        env_contract_requirement_body,
+        &[("COMMANDAGENT_COMPLETION_CONTRACT", &scratch_text)],
+        &[],
+    );
+    let _ = std::fs::remove_file(&scratch);
+}
 #[test]
 fn p2_only_reduction_static_shape_with_phase_words_interactive_screen_is_partial() {
     let dir = tempfile::tempdir().unwrap();
@@ -1170,9 +1701,15 @@ fn recover_from_fix_with_phase_browser_words_starts_browser_gate_without_changin
     };
     let resolved = resolve_required_intent(&cfg, "recover");
     assert_eq!(resolved.intent, "fix");
-    let (checks, reason) = super::super::create_required_checks::resolved_required_checks_for_plan(
-        &cfg, runtime, &plan,
-    );
+    let (checks, reason, _) =
+        super::super::create_required_checks::resolved_required_checks_for_plan(
+            &cfg,
+            runtime,
+            &plan,
+            &[],
+            &[],
+            &crate::planner::required_checks::ContractRequirement::None,
+        );
     assert!(reason.is_none());
     assert_eq!(
         checks.ids(),
@@ -1227,11 +1764,14 @@ fn recovery_record_reason_is_added_only_when_the_table_has_a_browser_check() {
         let mut cfg = config(dir.path());
         cfg.profile = name.to_string();
         let runtime = ProfileRuntimeRegistry::resolve(&profile_id);
-        let (checks, reason) = super::super::create_required_checks::resolved_required_checks(
+        let (checks, reason, _) = super::super::create_required_checks::resolved_required_checks(
             &cfg,
             runtime,
             "recover",
             "Create a thing",
+            &[],
+            &[],
+            &crate::planner::required_checks::ContractRequirement::None,
         );
         assert!(
             !checks.browser_route() && !checks.interaction_state(),
@@ -1285,4 +1825,26 @@ fn recovery_record_reason_is_added_only_when_the_table_has_a_browser_check() {
             .any(|reason| reason == "recovery_original_intent_unavailable:missing"),
         "{gate:?}"
     );
+}
+
+#[test]
+fn contract_requirement_flag_wins_over_env_for_card_and_verdict_loader() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/scratch/issue1610-env-competing-contract.json");
+    if let Some(parent) = scratch.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &scratch,
+        r#"{"required_paths":[],"verify_commands":[],"required_capabilities":["player_control"]}"#,
+    )
+    .unwrap();
+    let scratch_text = scratch.to_string_lossy().to_string();
+    crate::cli_pack::tests::own_process::run_with_env(
+        "planner::runner::adjudication_create::testimony_partial_tests::required_checks_tests::contract_requirement_flag_wins_over_env_for_card_and_verdict_loader",
+        flag_contract_requirement_body,
+        &[("COMMANDAGENT_COMPLETION_CONTRACT", &scratch_text)],
+        &[],
+    );
+    let _ = std::fs::remove_file(&scratch);
 }

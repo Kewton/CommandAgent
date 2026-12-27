@@ -163,6 +163,21 @@ if the record is missing or invalid it uses `create` and records
 `recovery_original_intent_unavailable:invalid_record` in the release-gate
 reasons. Overlay profiles keep their base profile's required checks.
 
+A configured contract whose capabilities or evidence name an old interaction
+requirement adds `interaction_state` on card and verdict; an unreadable contract
+keeps it on the card. The verdict may require more than the card, never less for
+the same contract; when it adds a check the card did not list, the result sheet
+shows `check added by the contract's requirements` (Japanese:
+`契約の求めで増えた確かめ`). Direct `/plan-run` has no card and shows no such
+line.
+
+`/plan-run` runs the production build once more at the end of final verification
+when the required table has `build`; step builds never count. The extra build
+can add up to about 2 minutes (`DEFAULT_VERIFY_TIMEOUT` 120 s). A failed,
+interrupted, or timed-out final build fails the run; a dependency-missing,
+blocked, or policy-rejected final build stays `partial` naming
+`required_check_not_run:build`.
+
 ## Footer rendering problems
 
 If the fixed footer overlaps output, leaves cursor artifacts, or behaves badly

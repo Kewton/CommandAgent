@@ -372,3 +372,403 @@ fn every_profile_with_a_browser_release_gate_returns_browser_route_for_create() 
         }
     }
 }
+
+fn contract_test_config(root: &Path) -> commandagent::config::Config {
+    let mut cfg = commandagent::config::Config::from_cli(
+        <commandagent::cli::Cli as clap::Parser>::parse_from(["commandagent", "--ux-demo"]),
+    )
+    .unwrap();
+    cfg.workspace_root = root.to_path_buf();
+    cfg.state_dir = root.join("state");
+    cfg.eval_events_path = Some(root.join("events.jsonl"));
+    cfg.profile = "nextjs".to_string();
+    cfg.profile_explicit = true;
+    cfg.completion_contract_path = None;
+    cfg
+}
+
+fn contract_json(capabilities: &[&str], evidence: &[&str]) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "required_paths": [],
+        "verify_commands": [],
+        "required_capabilities": capabilities,
+        "required_evidence": evidence,
+    }))
+    .unwrap()
+}
+
+fn apply_card_context(
+    identity: &mut ConfirmationIdentity,
+    requirement: commandagent::planner::required_checks::ContractRequirement,
+    goal: &str,
+) {
+    let context = commandagent::tui::boundary_shell::GateOneContractContext {
+        requirement,
+        goal: goal.to_string(),
+    };
+    identity.apply_card_contract_context(Some(&context));
+}
+
+fn write_jsonl(path: &Path, events: &[serde_json::Value]) {
+    let text = events
+        .iter()
+        .map(|event| serde_json::to_string(event).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(path, format!("{text}\n")).unwrap();
+}
+
+fn stop_event(assurance: &str, final_acceptance: &str, release_gate: &str) -> serde_json::Value {
+    serde_json::json!({
+        "event": "tui_command_stop",
+        "status": "completed",
+        "ok": true,
+        "effective_profile": "nextjs",
+        "assurance_level": assurance,
+        "assurance_reason": "",
+        "runtime_acceptance_status": "pass",
+        "final_acceptance_status": final_acceptance,
+        "release_gate_status": release_gate,
+    })
+}
+
+fn final_event_with_checks(
+    added: Option<&[&str]>,
+    final_acceptance: &str,
+    release_gate: &str,
+) -> serde_json::Value {
+    let mut event = serde_json::json!({
+        "event": "plan_final_contract",
+        "profile": "nextjs",
+        "final_acceptance_status": final_acceptance,
+        "release_gate_status": release_gate,
+    });
+    if let Some(added) = added {
+        event["contract_added_checks"] = serde_json::json!(added);
+    }
+    event
+}
+
+#[test]
+fn card_and_verdict_tables_match_for_static_option_variants() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg = contract_test_config(root);
+    let temp = tempfile::tempdir().unwrap();
+    for request in [
+        "Create a static page",
+        "Create a static page --style compact",
+        "Create a static page --prompt-layout legacy",
+        "Create a static page --profile nextjs",
+        "Create  a static page",
+    ] {
+        let dispatch = format!("/ultra-plan-run --profile nextjs {request}");
+        let verdict_goal = commandagent::tui::slash::parse_slash(&dispatch, &cfg)
+            .unwrap()
+            .goal;
+        let card_goal = commandagent::tui::boundary_shell::confirmation::card_goal_for_dispatch(
+            &cfg, "nextjs", request,
+        );
+        assert_eq!(card_goal, verdict_goal, "{request}");
+        let mut identity = nextjs_identity(temp.path(), request);
+        apply_card_context(
+            &mut identity,
+            commandagent::planner::required_checks::ContractRequirement::None,
+            &card_goal,
+        );
+        assert_eq!(
+            identity.contract_checks,
+            required_strings(&["build", "browser_route", "T1_testimony"]),
+            "{request}"
+        );
+        assert_eq!(
+            identity.contract_checks,
+            required_checks_for("nextjs", "create", &verdict_goal),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn contract_known_or_unreadable_changes_the_static_card() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let locator = PackLocator::new(root);
+    let temp = tempfile::tempdir().unwrap();
+    let contract_path = temp.path().join("contract.json");
+    std::fs::write(
+        &contract_path,
+        contract_json(&["stateful_interaction"], &[]),
+    )
+    .unwrap();
+    let mut cfg = contract_test_config(temp.path());
+    cfg.completion_contract_path = Some(contract_path.clone());
+    let known = commandagent::planner::required_checks::ContractRequirement::from_config(&cfg);
+    assert!(matches!(
+        known,
+        commandagent::planner::required_checks::ContractRequirement::Known { .. }
+    ));
+    let goal = commandagent::tui::boundary_shell::confirmation::card_goal_for_dispatch(
+        &cfg,
+        "nextjs",
+        "Create a static page",
+    );
+    let mut with_contract = nextjs_identity(temp.path(), "Create a static page");
+    apply_card_context(&mut with_contract, known.clone(), &goal);
+    assert!(
+        with_contract
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    );
+    let card = render_gate_one_with_locale(&with_contract, &locator, GateOneLocale::En).unwrap();
+    assert!(card.contains("- interaction_state —"), "{card}");
+    let base = commandagent::planner::required_checks::RequiredChecks::new(required_checks_for(
+        "nextjs", "create", &goal,
+    ));
+    let (verdict, added) =
+        commandagent::planner::required_checks::resolve_required_checks_with_contract(
+            base,
+            &["stateful_interaction".to_string()],
+            &[],
+            &known,
+        );
+    assert_eq!(verdict.into_ids(), with_contract.contract_checks);
+    assert_eq!(added, vec!["interaction_state".to_string()]);
+
+    std::fs::write(&contract_path, contract_json(&[], &["browser_interaction"])).unwrap();
+    let evidence_requirement =
+        commandagent::planner::required_checks::ContractRequirement::from_config(&cfg);
+    let mut evidence_contract = nextjs_identity(temp.path(), "Create a static page");
+    apply_card_context(&mut evidence_contract, evidence_requirement, &goal);
+    assert!(
+        evidence_contract
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state"),
+        "contract evidence names must count on the card"
+    );
+
+    let mut without_contract = nextjs_identity(temp.path(), "Create a static page");
+    apply_card_context(
+        &mut without_contract,
+        commandagent::planner::required_checks::ContractRequirement::None,
+        &goal,
+    );
+    assert!(
+        !without_contract
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    );
+
+    cfg.completion_contract_path = Some(temp.path().join("unreadable.json"));
+    std::fs::write(temp.path().join("unreadable.json"), "{not json").unwrap();
+    let unreadable = commandagent::planner::required_checks::ContractRequirement::from_config(&cfg);
+    assert_eq!(
+        unreadable,
+        commandagent::planner::required_checks::ContractRequirement::Unreadable
+    );
+    let mut unreadable_card = nextjs_identity(temp.path(), "Create a static page");
+    apply_card_context(&mut unreadable_card, unreadable, &goal);
+    assert!(
+        unreadable_card
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    );
+    let without =
+        render_gate_one_with_locale(&without_contract, &locator, GateOneLocale::En).unwrap();
+    let unreadable_text =
+        render_gate_one_with_locale(&unreadable_card, &locator, GateOneLocale::En).unwrap();
+    assert_ne!(without, unreadable_text);
+}
+
+#[test]
+fn contract_added_check_reason_is_shown_for_full_and_partial_results() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join(".commandagent")).unwrap();
+    std::fs::write(
+        temp.path().join(".commandagent/config.toml"),
+        "lang = \"en\"\n",
+    )
+    .unwrap();
+    let identity = nextjs_identity(temp.path(), "Create a static page");
+    let events = temp.path().join("events.jsonl");
+    for (assurance, final_status, gate, full) in [
+        ("full", "full_success", "pass", true),
+        ("partial", "partial", "partial", false),
+    ] {
+        write_jsonl(
+            &events,
+            &[
+                final_event_with_checks(Some(&["interaction_state"]), final_status, gate),
+                stop_event(assurance, final_status, gate),
+            ],
+        );
+        let sheet =
+            commandagent::tui::boundary_shell::sheet::generate(&identity, Some(&events), true)
+                .unwrap();
+        assert_eq!(sheet.full, full, "{assurance}: {}", sheet.markdown);
+        assert!(
+            sheet.markdown.contains("## Contract-added checks"),
+            "{assurance}: {}",
+            sheet.markdown
+        );
+        assert!(
+            sheet
+                .markdown
+                .contains("- interaction_state: check added by the contract's requirements"),
+            "{assurance}: {}",
+            sheet.markdown
+        );
+    }
+}
+
+#[test]
+fn contract_added_reason_subtracts_card_checks_and_uses_only_the_latest_run() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join(".commandagent")).unwrap();
+    std::fs::write(
+        temp.path().join(".commandagent/config.toml"),
+        "lang = \"en\"\n",
+    )
+    .unwrap();
+    let mut card_with_contract = nextjs_identity(temp.path(), "Create a static page");
+    apply_card_context(
+        &mut card_with_contract,
+        commandagent::planner::required_checks::ContractRequirement::Known {
+            capabilities: vec!["stateful_interaction".to_string()],
+            evidence: Vec::new(),
+        },
+        "Create a static page",
+    );
+    let events = temp.path().join("events.jsonl");
+    write_jsonl(
+        &events,
+        &[
+            final_event_with_checks(Some(&["interaction_state"]), "full_success", "pass"),
+            stop_event("full", "full_success", "pass"),
+        ],
+    );
+    let with_field = commandagent::tui::boundary_shell::sheet::generate(
+        &card_with_contract,
+        Some(&events),
+        true,
+    )
+    .unwrap();
+    write_jsonl(
+        &events,
+        &[
+            final_event_with_checks(None, "full_success", "pass"),
+            stop_event("full", "full_success", "pass"),
+        ],
+    );
+    let without_field = commandagent::tui::boundary_shell::sheet::generate(
+        &card_with_contract,
+        Some(&events),
+        true,
+    )
+    .unwrap();
+    assert!(!with_field.markdown.contains("Contract-added checks"));
+    assert_eq!(with_field.markdown, without_field.markdown);
+
+    let static_card = nextjs_identity(temp.path(), "Create a static page");
+    write_jsonl(
+        &events,
+        &[
+            final_event_with_checks(Some(&["interaction_state"]), "full_success", "pass"),
+            stop_event("full", "full_success", "pass"),
+            serde_json::json!({"event": "tui_command_start", "command": "/ultra-plan-run"}),
+            serde_json::json!({"event": "run_start"}),
+            final_event_with_checks(None, "full_success", "pass"),
+            stop_event("full", "full_success", "pass"),
+        ],
+    );
+    let second_run =
+        commandagent::tui::boundary_shell::sheet::generate(&static_card, Some(&events), true)
+            .unwrap();
+    assert!(
+        !second_run.markdown.contains("Contract-added checks"),
+        "{}",
+        second_run.markdown
+    );
+
+    write_jsonl(
+        &events,
+        &[
+            final_event_with_checks(None, "full_success", "pass"),
+            stop_event("full", "full_success", "pass"),
+            serde_json::json!({"event": "run_start"}),
+            final_event_with_checks(Some(&["interaction_state"]), "full_success", "pass"),
+            stop_event("full", "full_success", "pass"),
+        ],
+    );
+    let latest =
+        commandagent::tui::boundary_shell::sheet::generate(&static_card, Some(&events), true)
+            .unwrap();
+    assert!(
+        latest.markdown.contains("## Contract-added checks"),
+        "{}",
+        latest.markdown
+    );
+
+    std::fs::write(
+        temp.path().join(".commandagent/config.toml"),
+        "lang = \"ja\"\n",
+    )
+    .unwrap();
+    let ja = commandagent::tui::boundary_shell::sheet::generate(&static_card, Some(&events), true)
+        .unwrap();
+    assert!(
+        ja.markdown.contains("契約の求めで増えた確かめ"),
+        "{}",
+        ja.markdown
+    );
+}
+
+#[test]
+fn old_events_without_the_field_and_corpus_fixtures_still_read() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/apps/issue1610-contract-added-checks/fixtures");
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join(".commandagent")).unwrap();
+    std::fs::write(
+        temp.path().join(".commandagent/config.toml"),
+        "lang = \"en\"\n",
+    )
+    .unwrap();
+    let identity = nextjs_identity(temp.path(), "Create a static page");
+    for (file, expect_reason) in [
+        ("events-with-field.jsonl", true),
+        ("events-without-field.jsonl", false),
+    ] {
+        let path = fixture_root.join(file);
+        let events = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            events.contains("\"plan_final_contract\""),
+            "{file}: {events}"
+        );
+        assert!(
+            events.contains("\"ultra_final_acceptance\""),
+            "{file}: {events}"
+        );
+        let sheet =
+            commandagent::tui::boundary_shell::sheet::generate(&identity, Some(&path), true)
+                .unwrap();
+        assert!(sheet.full, "{file}: {}", sheet.markdown);
+        assert_eq!(
+            sheet.markdown.contains("## Contract-added checks"),
+            expect_reason,
+            "{file}: {}",
+            sheet.markdown
+        );
+        if expect_reason {
+            assert!(
+                sheet
+                    .markdown
+                    .contains("check added by the contract's requirements"),
+                "{file}: {}",
+                sheet.markdown
+            );
+        }
+    }
+}

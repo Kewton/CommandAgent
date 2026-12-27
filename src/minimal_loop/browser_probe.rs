@@ -149,12 +149,36 @@ pub fn probe_browser_readiness_with_offline_and_interaction_options(
     offline: bool,
     interaction_options: interaction_probe::BrowserInteractionProbeOptions,
 ) -> BrowserReadinessObservation {
+    probe_browser_readiness_with_offline_and_interaction_options_and_build(
+        root,
+        profile,
+        port,
+        timeout,
+        offline,
+        interaction_options,
+        true,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe options are explicit at the call boundary"
+)]
+pub fn probe_browser_readiness_with_offline_and_interaction_options_and_build(
+    root: &Path,
+    profile: &str,
+    port: Option<u16>,
+    timeout: Duration,
+    offline: bool,
+    interaction_options: interaction_probe::BrowserInteractionProbeOptions,
+    require_build: bool,
+) -> BrowserReadinessObservation {
     #[cfg(not(test))]
     let options = ProbeOptions {
         port,
         timeout,
         offline,
-        require_build: true,
+        require_build,
         command_override: None,
         interaction_options,
     };
@@ -163,7 +187,7 @@ pub fn probe_browser_readiness_with_offline_and_interaction_options(
         port,
         timeout,
         offline,
-        require_build: true,
+        require_build,
         command_override: None,
         interaction_options,
         dynamic_port: false,

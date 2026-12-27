@@ -36,8 +36,13 @@ use crate::planner::required_checks::RequiredChecks;
 mod build_observation;
 #[path = "create_required_checks.rs"]
 mod create_required_checks;
-pub(super) use build_observation::observe_build_for_config;
-pub(super) use create_required_checks::{cap_required, final_acceptance_gate_with_checks};
+pub(super) use build_observation::{
+    observe_final_build, release_evidence_compile_output_path_fields,
+};
+pub(super) use create_required_checks::{
+    cap_required, contract_requirement_for_bound, final_acceptance_gate_with_checks,
+    resolved_required_checks,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReleaseGateSummary {
@@ -419,8 +424,6 @@ pub(super) fn ultra_final_acceptance_report_inner(
     let effective_profile_id = ProfileId::parse(&plan.profile);
     let effective_profile = effective_profile_id.to_string();
     let runtime = ProfileRuntimeRegistry::resolve(&effective_profile_id);
-    let (required_checks, recovery_reason) =
-        create_required_checks::resolved_required_checks_for_plan(config, runtime, plan);
     let signal_text = ultra_plan_signal_text(plan);
     let mut required_paths = runtime.expected_scaffold_paths(&config.workspace_root, &plan.goal);
     let mut required_capabilities = runtime.required_capabilities(&plan.goal);
@@ -472,6 +475,17 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &mut required_evidence,
         &runtime.required_evidence(&plan.goal, &required_capabilities),
     );
+    let contract_requirement =
+        create_required_checks::contract_requirement_for_bound(bound_contract.as_ref());
+    let (required_checks, recovery_reason, contract_added_checks) =
+        create_required_checks::resolved_required_checks_for_plan(
+            config,
+            runtime,
+            plan,
+            &required_capabilities,
+            &required_evidence,
+            &contract_requirement,
+        );
     let missing = missing_final_artifacts(&config.workspace_root, &required_paths);
     let mut acceptance = verify_runtime_acceptance_with_browser_dirs_and_hints(
         &config.workspace_root,
@@ -502,13 +516,21 @@ pub(super) fn ultra_final_acceptance_report_inner(
         )
     };
     let mut external_build_lifecycles = Vec::new();
-    let external_report = bound_contract.as_ref().map(|bound| {
+    let mut external_report = bound_contract.as_ref().map(|bound| {
         let (report, lifecycles) = bound
             .contract
             .verify_with_goal_observed(&config.workspace_root, &plan.goal);
         external_build_lifecycles = lifecycles;
         report
     });
+    let final_build_observation = build_observation::observe_final_build(
+        config,
+        &effective_profile,
+        &plan.goal,
+        &required_checks,
+        &mut external_report,
+        &external_build_lifecycles,
+    );
     let contract_required = runtime.requires_completion_contract(
         &effective_profile_id,
         &plan.goal,
@@ -751,16 +773,14 @@ pub(super) fn ultra_final_acceptance_report_inner(
         Some(reason) => format!("declared verification failed: {reason}"),
         None => primary_reason,
     };
-    let build_observation = build_observation::observe_build(
-        &effective_profile,
-        &external_build_lifecycles,
-        config.eval_events_path.as_deref(),
-    );
-    let required_unmet = if required_checks.browser_route() || required_checks.interaction_state() {
+    let required_unmet = if required_checks.browser_route()
+        || required_checks.interaction_state()
+        || required_checks.build()
+    {
         create_required_checks::required_check_unmet(
             &required_checks,
             &gate_telemetry,
-            build_observation,
+            final_build_observation,
             testimony_status,
         )
     } else {
@@ -933,6 +953,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
             "inconclusive_reasons": acceptance.inconclusive_reasons.clone(),
             "release_gate_status": release_gate.status.clone(),
             "release_gate_reasons": release_gate.reasons.clone(),
+            "contract_added_checks": contract_added_checks,
             "profile_behavior_probe_status": profile_behavior_probe.status,
             "profile_behavior_probe_reasons": profile_behavior_probe.reasons.clone(),
             "profile_behavior_probe_evidence_path": profile_behavior_probe.evidence_path.clone().unwrap_or_default(),
@@ -1412,10 +1433,14 @@ pub(super) fn browser_release_gate_with_options(
                 if let Some(remediation) = interaction_probe_failure_remediation(&screen.path) {
                     reasons.push(remediation);
                 }
-                reasons.push(
-                    crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
-                        .to_string(),
-                );
+                if reason != "screen_check_unverified"
+                    || interaction_probe_unavailable_reason(&config.workspace_root).is_some()
+                {
+                    reasons.push(
+                        crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
+                            .to_string(),
+                    );
+                }
                 return ReleaseGateSummary {
                     status: "partial".to_string(),
                     reasons: dedup_strings(reasons),
