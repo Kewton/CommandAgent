@@ -60,9 +60,11 @@ struct SuppressedWrite {
     scope: String,
 }
 
+type EmittedRefusalKey = (Option<PathBuf>, PathBuf, String, &'static str);
+
 thread_local! {
     static TEST_EVENTS_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    static EMITTED: RefCell<BTreeSet<(Option<PathBuf>, PathBuf, String, &'static str)>> = const { RefCell::new(BTreeSet::new()) };
+    static EMITTED: RefCell<BTreeSet<EmittedRefusalKey>> = const { RefCell::new(BTreeSet::new()) };
     static SUPPRESSED: RefCell<Vec<SuppressedWrite>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -231,7 +233,7 @@ impl Refusal {
                 }),
             );
         }
-        format!("{}", refusal_text(&self.scope))
+        refusal_text(&self.scope).to_string()
     }
 }
 
@@ -899,13 +901,13 @@ mod tests {
         #[cfg(unix)]
         {
             std::fs::create_dir_all(root.join("src")).unwrap();
-            std::os::unix::fs::symlink(&root.join("src"), root.join(".commandagent-link")).unwrap();
+            std::os::unix::fs::symlink(root.join("src"), root.join(".commandagent-link")).unwrap();
             assert!(
                 !write_file(&root, &root.join(".commandagent-link/a.ts"), b"no", "test").unwrap()
             );
             let record = root.join(".commandagent/real");
             std::fs::create_dir_all(&record).unwrap();
-            std::os::unix::fs::symlink(&record, root.join("link")).unwrap();
+            std::os::unix::fs::symlink(record, root.join("link")).unwrap();
             assert!(!write_file(&root, &root.join("link/a.json"), b"no", "test").unwrap());
             std::os::unix::fs::symlink(root.join("src"), root.join(".commandagent/escape"))
                 .unwrap();

@@ -528,7 +528,7 @@ fn sync_source_tree(
             source,
             &target,
             "recovery_sync",
-            |source, target| copy_file(source, target),
+            copy_file,
         )?;
         if copied == crate::tools::host_write::MutationOutcome::Refused {
             return Err(refusal_error(
