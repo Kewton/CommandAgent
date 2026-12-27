@@ -27,14 +27,14 @@ registry; see the Gate 3/4 dedicated commands section below.
 | `/packs` | `/packs` | List compatible admitted and local packs with the same columns and ordering as `commandagent --packs` for the active profile and intent. |
 | `/pack` | `/pack <id@version>` | At Gate 4, select a compatible admitted exact-byte pack and return to a new Gate 1 card. |
 | `/runs` | `/runs` | List recent workspace runs and recovery availability. |
-| `/resume` | `/resume [run-id\|yaml-path]` | Typing this command directly in the REPL shows the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`. |
+| `/resume` | `/resume [run-id\|yaml-path]` | Prepare a recovery UltraPlan and resume it. Not run directly in the REPL: shows `Resume unavailable` with the reason when there is no resumable recovery (or the id/file is not found), otherwise the Gate 1 guidance. |
 | `/plan` | `/plan` | Show the active plan and current activity. |
 | `/plan-steps` | `/plan-steps <goal>` | Generate and save a step plan; prints its path. |
-| `/plan-run` | `/plan-run <goal>` | Typing this command directly in the REPL shows the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`. Plan entry points are headless `--plan-run` and the GUI. |
-| `/run-plan` | `/run-plan <path>` | Typing this command directly in the REPL shows the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`. Plan entry points are headless `--plan-run` (for this form, `--run-plan`) and the GUI. |
+| `/plan-run` | `/plan-run <goal>` | Generate and run a step plan. Not run directly in the REPL; use `--plan-run`. |
+| `/run-plan` | `/run-plan <path>` | Run an existing step-plan YAML file. Not run directly in the REPL; use `--run-plan`. |
 | `/ultra-plan` | `/ultra-plan <goal>` | Generate and save an UltraPlan; prints its path. |
-| `/ultra-plan-run` | `/ultra-plan-run <goal>` | Typing this command directly in the REPL shows the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`. Plan entry points are headless `--plan-run` (for UltraPlan, `--ultra-plan-run`) and the GUI. |
-| `/run-ultra-plan` | `/run-ultra-plan <path>` | Typing this command directly in the REPL shows the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`. Plan entry points are headless `--plan-run` (for this form, `--run-ultra-plan`) and the GUI. |
+| `/ultra-plan-run` | `/ultra-plan-run <goal>` | Generate and run an UltraPlan. Not run directly in the REPL; use `--ultra-plan-run`. |
+| `/run-ultra-plan` | `/run-ultra-plan <path>` | Run an existing UltraPlan YAML file. Not run directly in the REPL; use `--run-ultra-plan`. |
 | `/setup-interaction-probe` | `/setup-interaction-probe` | Install or validate the managed Playwright interaction readiness probe. |
 | `/model-probe` | `/model-probe` | Run the bounded model behavior probe battery. See [Model Behavior Probe](model-probe.md). |
 | `/exit` | `/exit or /quit` | Leave the TUI. |
@@ -42,14 +42,24 @@ registry; see the Gate 3/4 dedicated commands section below.
 
 Unknown slash commands are treated as input errors: the REPL suggests the
 nearest command when useful and does not start a task or create a run summary.
+
 Plain text creates a Gate 1 card but is not executed yet. Review the card, then
-enter `/confirm <hash>` with its printed hash or an admitted prefix to start the run. Typing
-a direct execution command such as `/ultra-plan-run <goal>`, `/plan-run <goal>`,
-`/run-plan <path>`, `/run-ultra-plan <path>`, or `/resume` directly in the REPL shows the
-Gate 1 guidance instead; to run, ask in plain text and confirm the Gate 1 card with
-`/confirm <hash>`. The plan entry points are headless `--plan-run` (with `--run-plan`,
-`--ultra-plan-run`, and `--run-ultra-plan`) and the GUI. Planning command failures are
-reported without leaving the REPL.
+enter `/confirm <hash>` with its printed hash or an admitted prefix to start the run.
+Typing `/plan-run`, `/run-plan`, `/ultra-plan-run`, `/run-ultra-plan`, or `/resume` directly
+in the REPL does not run it: `/resume` shows `Resume unavailable` with the reason when there
+is no resumable recovery (or the id/file is not found) and otherwise shows the Gate 1
+guidance, and the other four show the Gate 1 guidance. To run a new request, ask in plain
+text and confirm the Gate 1 card with `/confirm <hash>`; a plain-text request starts a new
+run and does not continue a plan or recovery, so run plan files with `--run-plan` or
+`--run-ultra-plan`. The run started by `/confirm` runs as `/ultra-plan-run`, and runs the
+Next.js busy-port and interaction-probe preflight when the effective profile is `nextjs`.
+Each execution command has one matching headless flag: `/plan-run` -> `--plan-run`,
+`/run-plan` -> `--run-plan`, `/ultra-plan-run` -> `--ultra-plan-run`, `/run-ultra-plan` ->
+`--run-ultra-plan`; the preflight runs only for `--plan-run` and `--ultra-plan-run`, not
+`--run-plan` or `--run-ultra-plan`. The GUI starts a first run as `--ultra-plan-run` and
+continuation or recovery as `--run-ultra-plan`; it does not open a user-chosen YAML, and
+the preflight runs only for the first run (`--ultra-plan-run`), not continuation or recovery
+(`--run-ultra-plan`). Planning command failures are reported without leaving the REPL.
 
 `/plan` follows the terminal glyph rules of the other TUI displays. The locale
 comes from `LC_ALL`, then `LANG`. In a UTF-8 locale the plan card and current
@@ -97,20 +107,15 @@ the goal:
 | `--style <STYLE>` | a style name | Overrides the configured style for this command. |
 | `--prompt-layout <stable\|legacy>` | `stable` or `legacy` | Overrides prompt section order for this command. |
 
-They are useful on commands that execute or generate plans. Typing `/plan-run` or
-`/ultra-plan-run` directly in the REPL shows the Gate 1 guidance; to run, ask in plain text
-and confirm the Gate 1 card with `/confirm <hash>`. The plan entry points are headless
-`--plan-run` and the GUI. They are parsed for all slash input, but discovery commands such
-as `/help` and `/status` return before applying them.
+They are useful on commands that execute or generate plans. They are parsed for all slash
+input, but discovery commands such as `/help` and `/status` return before applying them.
 
 ```text
 /plan-run --profile nextjs --style compact "Build an app on port 3011"
 /ultra-plan-run --prompt-layout stable Improve the current project
 ```
 
-Both example commands show only the Gate 1 guidance when typed directly in the REPL. To
-run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`; the plan entry
-points are headless `--plan-run` and the GUI.
+Typing these examples directly in the REPL shows only the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>` (headless: `--plan-run` and `--ultra-plan-run`).
 
 ## Gate 1 pack selection
 
@@ -179,9 +184,7 @@ commandagent> /plan-run "Create a CLI that
 ... validates configuration"
 ```
 
-Typing those direct execution commands at the REPL prompt shows the Gate 1 guidance. To
-run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>`; the plan entry
-points are headless `--plan-run` and the GUI.
+Typing these examples directly in the REPL shows only the Gate 1 guidance; to run, ask in plain text and confirm the Gate 1 card with `/confirm <hash>` (headless: `--plan-run` and `--ultra-plan-run`).
 
 Before the existing word parser runs, the editor removes each trailing
 continuation `\` and joins the lines with single spaces. The continuation
@@ -232,12 +235,11 @@ this routine and must be selected explicitly.
   most 4096 bytes. Backspace edits pending input.
 - Ctrl-C interrupts. Esc clears non-empty pending input; otherwise it
   interrupts. Repeating an interrupt force-finalizes.
-- The plan entry points are headless `--plan-run` (and `--run-plan`,
-  `--ultra-plan-run`, `--run-ultra-plan`) and the GUI; they run the Next.js busy-port
-  and interaction-probe preflight when the effective profile is `nextjs`. Typing
-  `/plan-run` or `/ultra-plan-run` directly in the REPL shows the Gate 1 guidance
-  instead.
-- `/resume` checks workspace drift before showing the Gate 1 guidance; typing it
-  directly in the REPL does not run the recovery. To run, ask in plain text and
-  confirm the Gate 1 card with `/confirm <hash>`.
+- `--plan-run` and `--ultra-plan-run` run the Next.js busy-port and interaction-probe
+  preflight when the effective profile is `nextjs`; `--run-plan` and `--run-ultra-plan`
+  do not. In the GUI the preflight runs only for the first run (`--ultra-plan-run`), not
+  continuation or recovery (`--run-ultra-plan`); the run started by `/confirm` runs as
+  `/ultra-plan-run` and does run the preflight.
+- `/resume` shows `Resume unavailable` with the reason when there is no resumable
+  recovery (or the id/file is not found); otherwise it shows the Gate 1 guidance.
 - `/exit` and `/quit` are recognized only as the complete trimmed input.

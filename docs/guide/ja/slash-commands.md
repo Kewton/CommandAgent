@@ -26,28 +26,39 @@
 | `/packs` | `/packs` | 実効 profile と intent に対し、`commandagent --packs` と同じ列・順序で compatible な admitted/local pack を一覧表示します。 |
 | `/pack` | `/pack <id@version>` | Gate 4 で compatible な admitted exact-byte pack を選び、新しい Gate 1 カードへ戻ります。 |
 | `/runs` | `/runs` | ワークスペースの最近の run と recovery 可否を一覧表示します。 |
-| `/resume` | `/resume [run-id\|yaml-path]` | REPL でこのコマンドを直接入力すると Gate 1 の案内が表示されます。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください。 |
+| `/resume` | `/resume [run-id\|yaml-path]` | recovery UltraPlan を準備して再開します。REPL では直接実行されず、再開可能な recovery がない場合（または id / ファイルが見つからない場合）は理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。 |
 | `/plan` | `/plan` | アクティブな plan と現在の activity を表示します。 |
 | `/plan-steps` | `/plan-steps <goal>` | step plan を生成・保存し、そのパスを表示します。 |
-| `/plan-run` | `/plan-run <goal>` | REPL でこのコマンドを直接入力すると Gate 1 の案内が表示されます。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください。plan の実行入口はヘッドレス `--plan-run` と GUI です。 |
-| `/run-plan` | `/run-plan <path>` | REPL でこのコマンドを直接入力すると Gate 1 の案内が表示されます。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください。plan の実行入口はヘッドレス `--plan-run`（この形式は `--run-plan`）と GUI です。 |
+| `/plan-run` | `/plan-run <goal>` | step plan を生成して実行します。REPL では直接実行されず、`--plan-run` を使います。 |
+| `/run-plan` | `/run-plan <path>` | 既存の step plan YAML ファイルを実行します。REPL では直接実行されず、`--run-plan` を使います。 |
 | `/ultra-plan` | `/ultra-plan <goal>` | UltraPlan を生成・保存し、そのパスを表示します。 |
-| `/ultra-plan-run` | `/ultra-plan-run <goal>` | REPL でこのコマンドを直接入力すると Gate 1 の案内が表示されます。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください。plan の実行入口はヘッドレス `--plan-run`（UltraPlan は `--ultra-plan-run`）と GUI です。 |
-| `/run-ultra-plan` | `/run-ultra-plan <path>` | REPL でこのコマンドを直接入力すると Gate 1 の案内が表示されます。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください。plan の実行入口はヘッドレス `--plan-run`（この形式は `--run-ultra-plan`）と GUI です。 |
+| `/ultra-plan-run` | `/ultra-plan-run <goal>` | UltraPlan を生成して実行します。REPL では直接実行されず、`--ultra-plan-run` を使います。 |
+| `/run-ultra-plan` | `/run-ultra-plan <path>` | 既存の UltraPlan YAML ファイルを実行します。REPL では直接実行されず、`--run-ultra-plan` を使います。 |
 | `/setup-interaction-probe` | `/setup-interaction-probe` | 管理対象の Playwright interaction readiness probe をインストールまたは検証します。 |
 | `/model-probe` | `/model-probe` | 限定的なモデル動作プローブ一式を実行します。[モデル動作プローブ](model-probe.md)も参照してください。 |
 | `/exit` | `/exit or /quit` | TUI を終了します。 |
 | `/quit` | `/exit or /quit` | `/exit` の別名として TUI を終了します。 |
 
 未知のスラッシュコマンドは入力エラーとして扱われ、候補がある場合は最も近いコマンドを案内します。
-タスクの開始や run summary の生成は行いません。スラッシュなしの平文は Gate 1 カードを
-作りますが、まだ実行しません。カードを確認し、表示された hash または許可された前方一致で
-`/confirm <hash>` を入力すると実行が始まります。`/ultra-plan-run <goal>`、`/plan-run <goal>`、
-`/run-plan <path>`、`/run-ultra-plan <path>`、`/resume` などの実行コマンドを REPL で直接入力した
-場合は、この Gate 1 の案内を表示します。実行するには平文で依頼し、Gate 1 カードを
-`/confirm <hash>` で確認してください。plan の実行入口はヘッドレス `--plan-run`
-（`--run-plan`、`--ultra-plan-run`、`--run-ultra-plan` を含む）と GUI です。
-plan コマンドの失敗は REPL を終了せずに報告されます。
+タスクの開始や run summary の生成は行いません。
+
+スラッシュなしの平文は Gate 1 カードを作りますが、まだ実行しません。カードを確認し、表示された
+hash または許可された前方一致で `/confirm <hash>` を入力すると実行が始まります。
+`/plan-run`、`/run-plan`、`/ultra-plan-run`、`/run-ultra-plan`、`/resume` を REPL で直接入力しても
+実行されません。`/resume` は再開可能な recovery がない場合（または id / ファイルが見つからない
+場合）は理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。ほかの
+4 コマンドも Gate 1 の案内を表示します。新しい依頼を実行するには平文で依頼し、Gate 1 カードを
+`/confirm <hash>` で確認してください。平文の依頼は新しい run を開始し、plan や recovery を継続
+しません。plan ファイルを実行するには `--run-plan` または `--run-ultra-plan` を使ってください。
+`/confirm` で始まる run は `/ultra-plan-run` として実行され、実効 profile が `nextjs` のとき
+Next.js の使用中ポートと interaction-probe preflight を実行します。各実行コマンドに対応する
+ヘッドレス flag は 1 つです: `/plan-run` -> `--plan-run`、`/run-plan` -> `--run-plan`、
+`/ultra-plan-run` -> `--ultra-plan-run`、`/run-ultra-plan` -> `--run-ultra-plan`。preflight は
+`--plan-run` と `--ultra-plan-run` だけが実行し、`--run-plan` と `--run-ultra-plan` は実行しません。
+GUI は初回 run を `--ultra-plan-run`、継続・recovery を `--run-ultra-plan` で開始し、ユーザー
+選択の YAML は開きません。preflight は GUI の初回 run（`--ultra-plan-run`）だけが実行し、
+継続・recovery（`--run-ultra-plan`）は実行しません。plan コマンドの失敗は REPL を終了せずに
+報告されます。
 
 `/plan` もほかの TUI 表示と同じ端末 glyph の規則に従います。locale は `LC_ALL`、次に `LANG`
 から決まります。UTF-8 の locale では plan カードと現在の activity に `✓`、`▶`、`○`、`→`、
@@ -89,20 +100,15 @@ directive には適用されず、この確認より前に directive が dispatc
 | `--style <STYLE>` | style 名 | このコマンドの設定済み style を上書きします。 |
 | `--prompt-layout <stable\|legacy>` | `stable` または `legacy` | このコマンドのプロンプトセクション順序を上書きします。 |
 
-plan を実行または生成するコマンドで有用です。`/plan-run` や `/ultra-plan-run` を REPL で
-直接入力すると Gate 1 の案内が表示されます。実行するには平文で依頼し、Gate 1 カードを
-`/confirm <hash>` で確認してください。plan の実行入口はヘッドレス `--plan-run` と GUI です。
-すべてのスラッシュ入力で構文解析されますが、`/help` や `/status` などの discovery コマンドは
-適用前に返ります。
+plan を実行または生成するコマンドで有用です。すべてのスラッシュ入力で構文解析されますが、
+`/help` や `/status` などの discovery コマンドは適用前に返ります。
 
 ```text
 /plan-run --profile nextjs --style compact "3011ポートでアプリを作成する"
 /ultra-plan-run --prompt-layout stable 現在のプロジェクトを改善する
 ```
 
-上記の例は、REPL で直接入力すると Gate 1 の案内のみを表示します。実行するには平文で依頼し、
-Gate 1 カードを `/confirm <hash>` で確認してください。plan の実行入口はヘッドレス
-`--plan-run` と GUI です。
+上記の例を REPL で直接入力すると Gate 1 の案内のみを表示します。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください（ヘッドレス: `--plan-run` と `--ultra-plan-run`）。
 
 ## Gate 1 の pack 選択
 
@@ -165,9 +171,7 @@ commandagent> /plan-run "Create a CLI that
 ... validates configuration"
 ```
 
-上記の実行コマンドを REPL プロンプトで直接入力すると Gate 1 の案内が表示されます。
-実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください。plan の
-実行入口はヘッドレス `--plan-run` と GUI です。
+上記の例を REPL で直接入力すると Gate 1 の案内のみを表示します。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください（ヘッドレス: `--plan-run` と `--ultra-plan-run`）。
 
 既存の単語パーサーへ渡す前に、エディターは継続用の末尾 `\` を削除し、各行を 1 個の空白で
 結合します。そのため、継続用バックスラッシュと改行は送信されるコマンドに含まれません。
@@ -214,11 +218,11 @@ preset の `profile` のいずれかがあれば、明示値が `generic` でも
   Backspace で保留中の入力を編集できます。
 - Ctrl-C は interrupt します。Esc は空でない保留入力を消去し、それ以外では interrupt します。
   interrupt を繰り返すと強制 finalize します。
-- plan の実行入口はヘッドレス `--plan-run`（`--run-plan`、`--ultra-plan-run`、`--run-ultra-plan`
-  を含む）と GUI で、実効 profile が `nextjs` の場合に Next.js の使用中ポートと
-  interaction-probe preflight を実行します。`/plan-run` や `/ultra-plan-run` を REPL で直接入力した
-  場合は Gate 1 の案内のみを表示します。
-- `/resume` は Gate 1 の案内を表示する前にワークスペースの drift を検査します。REPL で直接
-  入力しても recovery は実行されません。実行するには平文で依頼し、Gate 1 カードを
-  `/confirm <hash>` で確認してください。
+- `--plan-run` と `--ultra-plan-run` は、実効 profile が `nextjs` の場合に Next.js の使用中
+  ポートと interaction-probe preflight を実行しますが、`--run-plan` と `--run-ultra-plan` は
+  実行しません。GUI では初回 run（`--ultra-plan-run`）だけが preflight を実行し、継続・
+  recovery（`--run-ultra-plan`）は実行しません。`/confirm` で始まる run は `/ultra-plan-run`
+  として実行され、preflight を実行します。
+- `/resume` は再開可能な recovery がない場合（または id / ファイルが見つからない場合）は
+  理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。
 - `/exit` と `/quit` は、trim 後の入力全体と一致した場合だけ終了コマンドとして認識されます。
