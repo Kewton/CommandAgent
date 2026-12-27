@@ -89,9 +89,10 @@ and a once-matched example that stops matching are failed. A one-word line is
 not an invocation only when its fence has an info string that is not one of the
 five shell names (`text`, `json`, ...); in shell fences or no-info fences it is
 an invocation. `app wrote 3` in the same no-`$` fence is a documented P-2 limit:
-it is shown as `read as a command: file:line` in evidence and on screen, never
-silently full, and if run as a command exits non-zero it is not verified.
-Legacy `cli/main.py` keeps its old reader unchanged.
+it is recorded as `read as a command: file:line` in the event and
+`cli-assurance.json`; when the run ends full it is not shown on the final
+result screen or the GUI, and if run as a command exits non-zero it is not
+verified. Legacy `cli/main.py` keeps its old reader unchanged.
 
 For src layouts a comment right after a command is an output example when its
 body matches observed stdout; otherwise it is unverified partial
@@ -111,9 +112,10 @@ line shown); prose examples in a request outside fenced blocks cannot be read
 (documented limit). A line that merely has this project's name path as another
 command's argument (for example `$ time .venv/bin/app x`, `$ git clone
 https://github.com/me/app`, `$ ls src/app`, `mkdir -p src/app`, `cd src/app`,
-or a tree drawing `├── src/app`) does not stop full, but is never silently
-dropped: it is shown on the result screen and stored in evidence as `unverified
-line: README.md:<line>` (Japanese: 確かめていない行). The P-1 shell-fence limit
+or a tree drawing `├── src/app`) does not stop full, but it is recorded in the
+event and `cli-assurance.json` as `unverified line: README.md:<line>`
+(Japanese: 確かめていない行); when the run ends full it is not shown on the
+final result screen or the GUI. The P-1 shell-fence limit
 stays partial with a reason naming the README fence and how to reach full (write
 the output under the usage example, or put unrelated fences before it). Documented
 limits that stay partial: a `toml` fenced block containing `name = "app"`, and
@@ -123,8 +125,8 @@ to change.
 
 Documented invocation and output limits (never guessed into new readable forms):
 
-- `python3 -mapp.main x` (no space between `-m` and the module) is an unreadable
-  invocation, not a module form; write `python3 -m app.main x`.
+- `python3 -mapp.main x` (no space between `-m` and the module) is not read:
+  it shows nothing and the run can end full.
 - `cd src/app && python3 main.py x` is unreadable: the reader does not change
   directories and rejects shell control operators; use a workspace-root form.
 - `python3 src/app x` (a package directory instead of a program file) is
@@ -132,7 +134,9 @@ Documented invocation and output limits (never guessed into new readable forms):
 - A `$ ` line inside output whose first token has no command word, such as
   `$ 5.00`, is a documented limit: it is shown as an unverified line (together
   with the following lines) and the example is not verified (partial), never
-  silently full.
+  silently full. Other shapes whose first token contains a letter, such as
+  `$ 5M`, `$ 5.00USD` or `$ USD 5.00`, are read as another command: that line
+  and the lines after it are dropped and the run can end full with no display.
 
 A README output example error cannot be fixed within the same run (including
 recovery): same-run README edits fail with `cli_case_binding_changed`, so fix
