@@ -2927,6 +2927,7 @@ fn conformance_python_cli_missing_example_only_never_reaches_text_only_repair() 
     let output = result.unwrap_or_else(|err| panic!("text-only repair must not be reached: {err}"));
     assert!(output.contains("ultra-plan-run complete"), "{output}");
     assert!(output.contains("Final acceptance: partial"), "{output}");
+    assert!(!output.contains("Assurance: full"), "{output}");
     assert!(
         output.contains("add a `$ ` example and its output to README"),
         "{output}"
@@ -2944,7 +2945,14 @@ fn conformance_python_cli_missing_example_only_never_reaches_text_only_repair() 
     );
     let acceptance = latest_event_named(&events, "ultra_final_acceptance").unwrap();
     assert_eq!(acceptance["final_acceptance_status"], "partial");
+    assert_ne!(acceptance["final_acceptance_status"], "full_success");
     assert_eq!(acceptance["assurance_level"], "partial");
+    let reason = acceptance["primary_reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("cli_usage_example_missing:"), "{reason}");
+    assert!(
+        reason.contains("add a `$ ` example and its output to README"),
+        "{reason}"
+    );
 }
 
 #[test]
