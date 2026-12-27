@@ -44,7 +44,7 @@ mod moved {
         std::fs::write(
             &server,
             format!(
-                "const http=require(\"http\");const body={body};http.createServer((q,r)=>{{r.writeHead({status},{{\"Content-Type\":\"text/html\"}});r.end(body);}}).listen(Number(process.env.PORT||\"3011\"),\"127.0.0.1\");\n"
+                "const http=require(\"http\");const body={body};http.createServer((q,r)=>{{r.writeHead({status},{{\"Content-Type\":\"text/html\"}});r.end(body);}}).listen(Number(process.env.PORT),\"127.0.0.1\");\n"
             ),
         )
         .unwrap();

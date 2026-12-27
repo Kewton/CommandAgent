@@ -29,8 +29,9 @@ const GOAL: &str = "Create an interactive calculator app";
 static PROBE_3011_LOCK: Mutex<()> = Mutex::new(());
 
 /// The closed static request has no explicit port, so the plan-run probe uses
-/// the default 3011. Serialize that one fixed-port scene both inside this test
-/// process and across parallel test processes with an advisory lock file.
+/// the default 3011. Serialize that fixed-port scene with an in-process mutex
+/// and a machine-wide advisory lock file shared by every test process and
+/// worktree on this machine that uses 3011.
 struct Probe3011Guard {
     _thread: std::sync::MutexGuard<'static, ()>,
     _file: std::fs::File,
@@ -38,16 +39,17 @@ struct Probe3011Guard {
 
 fn acquire_probe_3011_guard() -> Probe3011Guard {
     use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
     let thread = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
-    std::fs::create_dir_all(&dir).unwrap();
+    let path = std::env::temp_dir().join("commandagent-issue1610-probe-3011.lock");
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("issue1610-probe-3011.lock"))
-        .unwrap();
+        .open(&path)
+        .unwrap_or_else(|err| panic!("could not open 3011 lock {}: {err}", path.display()));
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         // SAFETY: `file` is an open descriptor owned by this guard; flock only
         // uses its descriptor and keeps no pointer.
@@ -58,14 +60,32 @@ fn acquire_probe_3011_guard() -> Probe3011Guard {
         let err = std::io::Error::last_os_error();
         if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
         {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            if Instant::now() >= deadline {
+                panic!("could not get the 3011 lock within 120s; another test holds it");
+            }
+            std::thread::sleep(Duration::from_millis(25));
             continue;
         }
-        panic!("lock 3011 probe scene: {err}");
+        panic!("could not get the 3011 lock: {err}");
     }
     Probe3011Guard {
         _thread: thread,
         _file: file,
+    }
+}
+
+fn wait_for_port_3011_free() {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 3011)) {
+            drop(listener);
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("port 3011 is used by an external process; this test needs it free");
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1053,6 +1073,7 @@ fn plan_run_interrupted_final_build_is_not_full() {
 #[test]
 fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
     let _port_guard = acquire_probe_3011_guard();
+    wait_for_port_3011_free();
     let dir = tempfile::tempdir().unwrap();
     let port = 3011;
     let mut cfg = config(dir.path().to_path_buf());
@@ -1757,9 +1778,12 @@ fn port_in_use_browser_check_keeps_run_not_full_and_names_port_in_use_on_screen(
 
     let events = event_values(cfg.eval_events_path.as_ref().unwrap());
     let event = last_event(&events, "ultra_final_acceptance");
+    let error = result
+        .expect_err("port_in_use must not be full")
+        .to_string();
     assert!(
-        result.is_err(),
-        "port_in_use must not be full: result={result:?} event={event:#?}"
+        error.contains("port_in_use"),
+        "user-visible error did not name the port-in-use reason: {error}"
     );
     assert_ne!(
         event["final_acceptance_status"], "full_success",
@@ -1781,6 +1805,45 @@ fn port_in_use_browser_check_keeps_run_not_full_and_names_port_in_use_on_screen(
     assert!(
         summary.contains("port_in_use"),
         "screen/summary did not name the in-use port: {summary}"
+    );
+    drop(occupied);
+}
+
+#[test]
+fn plan_run_port_in_use_is_not_full_and_names_port_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm(dir.path(), false);
+    install_fake_playwright(dir.path());
+    let goal = format!("{GOAL} on port {port}");
+    let plan = single_step_plan(&goal, Vec::new());
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![AssistantReply::text("done"), write_files_reply(port)],
+    );
+
+    let output = run_step_plan(&mut execution, &plan, &cfg).unwrap();
+
+    assert!(output.contains("plan-run complete"), "{output}");
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "plan_final_contract");
+    assert_ne!(
+        event["final_acceptance_status"], "full_success",
+        "{event:#?}"
+    );
+    assert_eq!(
+        event["browser_readiness_status"], "unavailable:port_in_use",
+        "{event:#?}"
+    );
+    assert_eq!(event["release_gate_status"], "partial", "{event:#?}");
+    assert!(
+        event["release_gate_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| reason.as_str()
+                == Some("browser_readiness_or_interaction_evidence_required:port_in_use"))),
+        "{event:#?}"
     );
     drop(occupied);
 }

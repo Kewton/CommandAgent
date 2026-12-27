@@ -1897,6 +1897,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_final_acceptance_report_records_browser_probe_failure() {
+        let _probe_3011_guard = acquire_probe_3011_guard();
         let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
