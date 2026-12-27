@@ -9576,7 +9576,9 @@ mod tests {
             )
             .unwrap();
             assert!(full.contains(expected), "{locale:?}: {full}");
-            assert!(full.contains("/profile nextjs"), "{locale:?}: {full}");
+            assert!(full.contains("/profile <name>"), "{locale:?}: {full}");
+            assert!(full.contains("--profile <name>"), "{locale:?}: {full}");
+            assert!(!full.contains("/profile nextjs"), "{locale:?}: {full}");
             let compact =
                 crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
                     &identity,
@@ -9586,7 +9588,15 @@ mod tests {
                 )
                 .unwrap();
             assert!(compact.contains(expected), "{locale:?}: {compact}");
-            assert!(compact.contains("/profile nextjs"), "{locale:?}: {compact}");
+            assert!(compact.contains("/profile <name>"), "{locale:?}: {compact}");
+            assert!(
+                compact.contains("--profile <name>"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                !compact.contains("/profile nextjs"),
+                "{locale:?}: {compact}"
+            );
             assert!(
                 compact.lines().count() <= 15,
                 "{locale:?}: {} lines:\n{compact}",
@@ -9648,7 +9658,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            full.contains("The request words point to python-cli; the chosen profile is nextjs."),
+            full.contains(
+                "The request words (cli) point to python-cli; the chosen profile is nextjs."
+            ),
             "{full}"
         );
     }
@@ -9685,6 +9697,215 @@ mod tests {
             assert!(note.contains(expected), "{note}");
         }
         assert!(!note.contains("use --profile nextjs"), "{note}");
+    }
+
+    #[test]
+    fn explicit_profile_restart_steps_never_offer_workspace_contradicting_pairs() {
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            // Example A: Next.js workspace, explicit nextjs, request words point to data.
+            let nextjs = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(nextjs.path().join("app")).unwrap();
+            std::fs::write(nextjs.path().join("package.json"), "{}").unwrap();
+            std::fs::write(
+                nextjs.path().join("app/page.tsx"),
+                "export default function Page() { return null; }\n",
+            )
+            .unwrap();
+            let nextjs_config = general_repository_config(nextjs.path(), &["--profile", "nextjs"]);
+            let context = workspace_context(nextjs.path()).with_locale(locale);
+            let request = crate::tui::slash::parse_inline_request("CSV export").unwrap();
+            let planner = FixedPlanner::responding("");
+            let screen = route_gate_one_with_profile_and_note(
+                &nextjs_config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("empty answer with explicit nextjs");
+            assert_eq!(
+                printed_restart_steps(&screen),
+                vec![
+                    ("nextjs".to_string(), "create".to_string()),
+                    ("nextjs".to_string(), "fix".to_string())
+                ],
+                "{screen}"
+            );
+            for (profile, intent) in printed_restart_steps(&screen) {
+                let startup = general_repository_config(
+                    nextjs.path(),
+                    &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                );
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) =
+                    route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                        false
+                    })
+                    .unwrap_or_else(|refused| {
+                        panic!("example A {profile} {intent}: {refused}\n{screen}")
+                    });
+                let selected = proposal.selected.expect("example A card");
+                assert_eq!(selected.profile, ProfileId::parse(&profile));
+                assert_eq!(selected.intent.as_str(), intent.as_str());
+            }
+
+            // Example B: CLI workspace, explicit python-cli, request intent fix is unsupported.
+            let cli = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(cli.path().join("cli")).unwrap();
+            std::fs::write(cli.path().join("cli/main.py"), "print('ok')\n").unwrap();
+            let cli_config = general_repository_config(cli.path(), &["--profile", "python-cli"]);
+            let context = workspace_context(cli.path()).with_locale(locale);
+            let request = crate::tui::slash::parse_inline_request("Fix the csv export").unwrap();
+            let planner = FixedPlanner::responding("");
+            let screen = route_gate_one_with_profile_and_note(
+                &cli_config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("explicit python-cli with fix is unsupported");
+            assert_eq!(
+                printed_restart_steps(&screen),
+                vec![("python-cli".to_string(), "create".to_string())],
+                "{screen}"
+            );
+            for (profile, intent) in printed_restart_steps(&screen) {
+                let startup = general_repository_config(
+                    cli.path(),
+                    &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                );
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) =
+                    route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                        false
+                    })
+                    .unwrap_or_else(|refused| {
+                        panic!("example B {profile} {intent}: {refused}\n{screen}")
+                    });
+                let selected = proposal.selected.expect("example B card");
+                assert_eq!(selected.profile, ProfileId::parse(&profile));
+                assert_eq!(selected.intent.as_str(), intent.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn multi_profile_contradiction_without_intent_prints_restart_steps_with_intent() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Next.js CLI").unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("two profiles without an intent word refuse");
+        let steps = printed_restart_steps(&screen);
+        assert_eq!(
+            steps,
+            vec![
+                ("nextjs".to_string(), "create".to_string()),
+                ("nextjs".to_string(), "fix".to_string()),
+                ("python-cli".to_string(), "create".to_string())
+            ],
+            "{screen}"
+        );
+        assert!(!screen.contains("/profile "), "{screen}");
+        assert!(screen.contains("--intent create"), "{screen}");
+        for (profile, intent) in &steps {
+            let startup = general_repository_config(
+                root.path(),
+                &["--profile", profile.as_str(), "--intent", intent.as_str()],
+            );
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| panic!("{profile} {intent}: {refused}\n{screen}"));
+            let selected = proposal.selected.expect("restart card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.intent.as_str(), intent.as_str());
+        }
+    }
+
+    #[test]
+    fn refusal_reason_names_more_than_one_profile_and_workspace_request_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let request =
+            crate::tui::slash::parse_inline_request("Create a Next.js csv snapshot CLI").unwrap();
+        for (locale, expected, forbidden) in [
+            (
+                GateOneLocale::En,
+                "the request words point to more than one profile (data, ingest, nextjs, python-cli)",
+                "point to two profiles",
+            ),
+            (
+                GateOneLocale::Ja,
+                "依頼の語が複数の profile（data, ingest, nextjs, python-cli）を示して",
+                "2つの profile",
+            ),
+        ] {
+            let context = workspace_context(root.path()).with_locale(locale);
+            let planner = FixedPlanner::responding("");
+            let refused = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("four request profiles refuse");
+            assert!(refused.contains(expected), "{refused}");
+            assert!(!refused.contains(forbidden), "{refused}");
+        }
+
+        let nextjs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs.path().join("app")).unwrap();
+        std::fs::write(nextjs.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let nextjs_config = general_repository_config(nextjs.path(), &[]);
+        let request = crate::tui::slash::parse_inline_request("Create a CLI tool").unwrap();
+        for (locale, expected) in [
+            (
+                GateOneLocale::En,
+                "the request words point to python-cli, but the work folder looks like nextjs",
+            ),
+            (
+                GateOneLocale::Ja,
+                "依頼の語は python-cli を示していますが、作業フォルダは nextjs のようです",
+            ),
+        ] {
+            let context = workspace_context(nextjs.path()).with_locale(locale);
+            let planner = FixedPlanner::responding("");
+            let refused = route_gate_one_with_profile_and_note(
+                &nextjs_config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("workspace and request profiles conflict");
+            assert!(refused.contains(expected), "{refused}");
+            assert!(!refused.contains("explicit profile"), "{refused}");
+            assert!(!refused.contains("明示した profile"), "{refused}");
+        }
     }
 }
 

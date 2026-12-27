@@ -7349,7 +7349,7 @@ fn gate_one_request_profile_mismatch_note_appears_in_gui_card() {
     let card = proposal["card_markdown"].as_str().unwrap();
     assert!(
         card.contains(
-            "依頼の語は python-cli を示していますが、選ばれたプロファイルは nextjs です。"
+            "依頼の語（cli）は python-cli を示していますが、選ばれたプロファイルは nextjs です。"
         ),
         "{card}"
     );

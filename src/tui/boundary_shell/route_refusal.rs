@@ -94,8 +94,7 @@ pub struct RouteRefusal {
     pub classifier_length_retry: bool,
 }
 
-fn reason_text(refusal: &RouteRefusal, locale: GateOneLocale) -> &'static str {
-    let reason = refusal.reason;
+fn reason_text(reason: RouteRefusalReason, locale: GateOneLocale) -> &'static str {
     match (reason, locale) {
         (RouteRefusalReason::Empty, GateOneLocale::En) => "model answer was empty",
         (RouteRefusalReason::Empty, GateOneLocale::Ja) => "モデルの応答が空でした",
@@ -129,18 +128,8 @@ fn reason_text(refusal: &RouteRefusal, locale: GateOneLocale) -> &'static str {
         }
         (RouteRefusalReason::Cancelled, GateOneLocale::En) => "classification was cancelled",
         (RouteRefusalReason::Cancelled, GateOneLocale::Ja) => "分類がキャンセルされました",
-        (RouteRefusalReason::Contradiction, GateOneLocale::En)
-            if two_request_profiles_without_explicit(refusal) =>
-        {
-            "the request words point to two profiles; the request wording contradicts itself"
-        }
         (RouteRefusalReason::Contradiction, GateOneLocale::En) => {
             "explicit profile or intent contradicts the request or workspace"
-        }
-        (RouteRefusalReason::Contradiction, GateOneLocale::Ja)
-            if two_request_profiles_without_explicit(refusal) =>
-        {
-            "依頼の語が2つの profile を示しており、依頼の表現が矛盾しています"
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::Ja) => {
             "明示した profile / intent が依頼または作業フォルダと矛盾しています"
@@ -201,9 +190,74 @@ fn refusal_profile_evidence(refusal: &RouteRefusal) -> RefusalProfiles {
     profiles
 }
 
-fn two_request_profiles_without_explicit(refusal: &RouteRefusal) -> bool {
+fn contradiction_reason_text(refusal: &RouteRefusal, locale: GateOneLocale) -> Option<String> {
+    if refusal.reason != RouteRefusalReason::Contradiction {
+        return None;
+    }
     let profiles = refusal_profile_evidence(refusal);
-    profiles.explicit.is_none() && profiles.request.len() > 1
+    if profiles.explicit.is_some() {
+        return None;
+    }
+    if profiles.request.len() > 1 {
+        if profiles.request.len() == 2 {
+            return Some(match locale {
+                GateOneLocale::En => {
+                    "the request words point to two profiles; the request wording contradicts itself"
+                        .to_string()
+                }
+                GateOneLocale::Ja => {
+                    "依頼の語が2つの profile を示しており、依頼の表現が矛盾しています".to_string()
+                }
+            });
+        }
+        let names = profiles
+            .request
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(match locale {
+            GateOneLocale::En => format!(
+                "the request words point to more than one profile ({names}); the request wording contradicts itself"
+            ),
+            GateOneLocale::Ja => format!(
+                "依頼の語が複数の profile（{names}）を示しており、依頼の表現が矛盾しています"
+            ),
+        });
+    }
+    if !profiles.workspace.is_empty()
+        && !profiles.request.is_empty()
+        && profiles.workspace.is_disjoint(&profiles.request)
+    {
+        let workspace = profiles
+            .workspace
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let request = profiles
+            .request
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(match locale {
+            GateOneLocale::En => format!(
+                "the request words point to {request}, but the work folder looks like {workspace}; the request wording contradicts the work folder"
+            ),
+            GateOneLocale::Ja => format!(
+                "依頼の語は {request} を示していますが、作業フォルダは {workspace} のようです。依頼の表現は作業フォルダと矛盾しています"
+            ),
+        });
+    }
+    Some(match locale {
+        GateOneLocale::En => {
+            "the request or workspace wording contradicts the route wording".to_string()
+        }
+        GateOneLocale::Ja => {
+            "依頼または作業フォルダの表現がルートの表現と矛盾しています".to_string()
+        }
+    })
 }
 
 fn supported_candidate_profiles(refusal: &RouteRefusal) -> Vec<String> {
@@ -299,31 +353,35 @@ fn start_another_work_folder(
     }
 }
 
+enum RestartProfileScope {
+    All,
+    Only(BTreeSet<String>),
+}
+
 fn supported_restart_pairs(refusal: &RouteRefusal) -> Vec<(String, IntentId)> {
     let profiles = refusal_profile_evidence(refusal);
-    let allowed: Option<std::collections::BTreeSet<String>> = if let Some(explicit) =
-        &profiles.explicit
-    {
-        let workspace_ok = profiles.workspace.is_empty()
-            || profiles.workspace.iter().all(|profile| profile == explicit);
-        let request_ok = profiles.request.is_empty() || profiles.request.contains(explicit);
-        (workspace_ok && request_ok).then(|| std::collections::BTreeSet::from([explicit.clone()]))
+    let scope = if let Some(explicit) = &profiles.explicit {
+        let workspace_contradicts = profiles.workspace.iter().any(|profile| profile != explicit);
+        if workspace_contradicts {
+            RestartProfileScope::Only(BTreeSet::new())
+        } else {
+            RestartProfileScope::Only(BTreeSet::from([explicit.clone()]))
+        }
     } else if !profiles.workspace.is_empty() {
         if profiles.workspace.len() == 1 {
-            Some(profiles.workspace.clone())
+            RestartProfileScope::Only(profiles.workspace.clone())
         } else {
-            None
+            RestartProfileScope::Only(BTreeSet::new())
         }
     } else if !profiles.request.is_empty() {
-        Some(profiles.request.clone())
+        RestartProfileScope::Only(profiles.request.clone())
     } else {
-        None
+        RestartProfileScope::All
     };
     let mut pairs = Vec::new();
     for &(profile, intent) in super::unmeasured_route::UNMEASURED_PAIRS {
-        if allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(profile))
+        if let RestartProfileScope::Only(allowed) = &scope
+            && !allowed.contains(profile)
         {
             continue;
         }
@@ -386,6 +444,7 @@ fn next_step_text(
     workspace_match: Option<&str>,
     start_another_folder: bool,
     restart_pairs: &[(String, IntentId)],
+    intent_settled: bool,
 ) -> String {
     match (reason, locale) {
         (RouteRefusalReason::Empty | RouteRefusalReason::EmptyLength, GateOneLocale::En)
@@ -442,6 +501,22 @@ fn next_step_text(
             };
             format!(
                 "再び空になる場合は、ルート分類器の役割に思考しないモデルを選んでください。{next}"
+            )
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::En)
+            if !intent_settled && !restart_pairs.is_empty() =>
+        {
+            format!(
+                "Remove the conflicting wording, or restart with {} and resend.",
+                join_restart_pairs_en(restart_pairs)
+            )
+        }
+        (RouteRefusalReason::Contradiction, GateOneLocale::Ja)
+            if !intent_settled && !restart_pairs.is_empty() =>
+        {
+            format!(
+                "矛盾する語を除くか、起動時に {} を指定して再送してください。",
+                join_restart_pairs_ja(restart_pairs)
             )
         }
         (RouteRefusalReason::Contradiction, GateOneLocale::En)
@@ -562,7 +637,9 @@ pub fn render_route_refusal_with_thinking_advice(
         GateOneLocale::En => "Reason: ",
         GateOneLocale::Ja => "理由: ",
     };
-    lines.push(format!("{reason_label}{}", reason_text(refusal, locale)));
+    let reason = contradiction_reason_text(refusal, locale)
+        .unwrap_or_else(|| reason_text(refusal.reason, locale).to_string());
+    lines.push(format!("{reason_label}{reason}"));
     if refusal.classifier_length_retry {
         lines.push(retry_notice(locale).to_string());
     }
@@ -607,6 +684,7 @@ pub fn render_route_refusal_with_thinking_advice(
     let examples = profile_examples(refusal, &profiles, &supported, workspace_match.as_deref());
     let start_another_folder = start_another_work_folder(refusal, &profiles, &supported);
     let restart_pairs = supported_restart_pairs(refusal);
+    let intent_settled = refusal_intent(refusal).is_some();
     lines.push(format!(
         "{next_label}{}",
         next_step_text(
@@ -616,7 +694,8 @@ pub fn render_route_refusal_with_thinking_advice(
             &examples,
             workspace_match.as_deref(),
             start_another_folder,
-            &restart_pairs
+            &restart_pairs,
+            intent_settled
         )
     ));
     lines.join("\n")

@@ -397,12 +397,14 @@ pub(super) fn request_profile_mismatch_guidance(
     locale: GateOneLocale,
 ) -> Option<String> {
     let mut request_profiles = BTreeSet::new();
+    let mut request_words = BTreeSet::new();
     for basis in &identity.route_bases {
         let Some((rule, observation)) = basis.split_once('=') else {
             continue;
         };
-        if rule.starts_with("request.profile.") {
+        if let Some(kind) = rule.strip_prefix("request.profile.") {
             request_profiles.insert(super::route::canonical_profile_name(observation));
+            request_words.insert(kind.to_string());
         }
     }
     if request_profiles.is_empty() {
@@ -413,12 +415,13 @@ pub(super) fn request_profile_mismatch_guidance(
         return None;
     }
     let request_profiles = request_profiles.into_iter().collect::<Vec<_>>().join(", ");
+    let request_words = request_words.into_iter().collect::<Vec<_>>().join(", ");
     Some(match locale {
         GateOneLocale::En => format!(
-            "- Note: The request words point to {request_profiles}; the chosen profile is {chosen}."
+            "- Note: The request words ({request_words}) point to {request_profiles}; the chosen profile is {chosen}."
         ),
         GateOneLocale::Ja => format!(
-            "- 注: 依頼の語は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
+            "- 注: 依頼の語（{request_words}）は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
         ),
     })
 }
@@ -433,10 +436,10 @@ pub(super) fn model_profile_guidance(
         .find_map(|basis| basis.strip_prefix("model.profile="))?;
     Some(match locale {
         GateOneLocale::En => format!(
-            "- Note: the profile was chosen by the model; use --profile {profile} or rephrase the request if this is wrong. You can change it with /profile {profile} or --profile {profile}."
+            "- Note: the profile was chosen by the model; use --profile {profile} or rephrase the request if this is wrong. You can change it with /profile <name> or --profile <name>."
         ),
         GateOneLocale::Ja => format!(
-            "- 注: プロファイルはモデルが選びました。違う場合は --profile {profile} を指定するか、依頼を言い直してください。/profile {profile} または --profile {profile} で変更できます。"
+            "- 注: プロファイルはモデルが選びました。違う場合は --profile {profile} を指定するか、依頼を言い直してください。/profile <name> または --profile <name> で変更できます。"
         ),
     })
 }
@@ -1642,9 +1645,8 @@ inject:
             "explicit.profile=nextjs".to_string(),
         ];
         let en_line =
-            "- Note: The request words point to python-cli; the chosen profile is nextjs.";
-        let ja_line =
-            "- 注: 依頼の語は python-cli を示していますが、選ばれたプロファイルは nextjs です。";
+            "- Note: The request words (cli) point to python-cli; the chosen profile is nextjs.";
+        let ja_line = "- 注: 依頼の語（cli）は python-cli を示していますが、選ばれたプロファイルは nextjs です。";
         let en = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
         assert!(en.contains(en_line), "{en}");
         let ja = render_gate_one_with_locale(&identity, &locator, GateOneLocale::Ja).unwrap();
