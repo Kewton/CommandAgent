@@ -885,11 +885,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
         write_fake_npm_dependency_installer(dir.path());
         enable_browser_probe_test_override(dir.path());
         let _ = write_browser_probe_mock_command(dir.path(), "ok");
-        interaction_probe::write_test_availability_override(dir.path(), true);
-        interaction_probe::write_test_result_override(
-            dir.path(),
-            &interaction_state_changed_probe_result(),
-        );
+        write_interaction_probe_override(dir.path(), &interaction_state_changed_probe_result());
         let goal = "Build an interactive browser game on port 3011";
         let plan = two_phase_ultra_plan(goal, "generic");
         let mut planner = FakeClient::new(vec![
@@ -1501,11 +1497,7 @@ if __name__ == "__main__":
         enable_dev_server_probe_test_override(dir.path());
         test_transport::enable(dir.path());
         write_fake_nextjs_package_manager(dir.path(), false);
-        interaction_probe::write_test_availability_override(dir.path(), true);
-        interaction_probe::write_test_result_override(
-            dir.path(),
-            &recovery_not_observed_probe_result(),
-        );
+        write_interaction_probe_override(dir.path(), &recovery_not_observed_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -3531,11 +3523,7 @@ if __name__ == "__main__":
         enable_dev_server_probe_test_override(dir.path());
         test_transport::enable(dir.path());
         write_fake_nextjs_package_manager(dir.path(), false);
-        interaction_probe::write_test_availability_override(dir.path(), true);
-        interaction_probe::write_test_result_override(
-            dir.path(),
-            &interaction_state_changed_probe_result(),
-        );
+        write_interaction_probe_override(dir.path(), &interaction_state_changed_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -3660,11 +3648,7 @@ if __name__ == "__main__":
         let events = dir.path().join(".anvil/runs/order/events.jsonl");
         enable_dev_server_probe_test_override(dir.path());
         write_probe_nextjs_workspace(dir.path(), port, interactive_game_page_source());
-        interaction_probe::write_test_availability_override(dir.path(), true);
-        interaction_probe::write_test_result_override(
-            dir.path(),
-            &interaction_state_missing_probe_result(),
-        );
+        write_interaction_probe_override(dir.path(), &interaction_state_missing_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -4025,86 +4009,6 @@ export default function Page() {
                 .and_then(|items| items.first())
                 .and_then(Value::as_str),
             Some("failure_or_collision_evidence")
-        );
-    }
-
-    #[test]
-    fn generic_display_only_reading_cannot_satisfy_a_required_check() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
-        std::fs::write(
-            dir.path().join("src/app/page.tsx"),
-            "export default function Page(){return <main>Static text only</main>;}\n",
-        )
-        .unwrap();
-        let contract = dir.path().join("contract.json");
-        std::fs::write(
-            &contract,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "required_paths": ["src/app/page.tsx"],
-                "required_evidence": ["implementation_artifact", "user_input_handler_evidence"],
-                "verify_repair_cap": 1
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let run_dir = dir.path().join(".anvil/runs/display-only");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let pass: Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/corpus/apps/issue1610-contract-added-checks/fixtures/probe-pass.json"
-        )))
-        .unwrap();
-        std::fs::write(
-            run_dir.join("browser-interaction.json"),
-            serde_json::to_string_pretty(&pass).unwrap(),
-        )
-        .unwrap();
-        let events = run_dir.join("events.jsonl");
-        let mut cfg = config(dir.path().to_path_buf());
-        cfg.eval_events_path = Some(events.clone());
-        cfg.completion_contract_path = Some(contract);
-        let plan = UltraPlan {
-            goal: "Create contracted implementation".to_string(),
-            profile: "generic".to_string(),
-            style: "default".to_string(),
-            intent: "create".to_string(),
-            phases: vec![UltraPhase {
-                id: "final".to_string(),
-                prompt: "Final acceptance".to_string(),
-            }],
-        };
-        let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
-        assert!(!report.is_pass(), "{report:?}");
-        let ultra = latest_event(&events, "ultra_final_acceptance");
-        assert_eq!(
-            ultra
-                .get("evidence_arbitration_summary")
-                .and_then(Value::as_str),
-            Some("behavioral (probe ok)"),
-            "the event display reads the record"
-        );
-        assert_ne!(
-            ultra.get("final_acceptance_status").and_then(Value::as_str),
-            Some("full_success"),
-            "{ultra}"
-        );
-        assert_ne!(
-            ultra.get("assurance_level").and_then(Value::as_str),
-            Some("full"),
-            "{ultra}"
-        );
-        assert_ne!(
-            ultra.get("release_gate_status").and_then(Value::as_str),
-            Some("pass"),
-            "{ultra}"
-        );
-        assert_eq!(
-            ultra
-                .get("runtime_acceptance_passed")
-                .and_then(Value::as_bool),
-            Some(false),
-            "{ultra}"
         );
     }
 

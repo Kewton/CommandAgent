@@ -508,7 +508,7 @@ impl CompletionContract {
             &self.required_evidence,
             &self.required_obligations,
             &deferred_commands,
-            None,
+            crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
             &self.evidence_hint_tokens,
         )
     }

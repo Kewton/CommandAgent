@@ -4,7 +4,89 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::minimal_loop::evidence::{RuntimeAcceptanceReport, refresh_runtime_acceptance_report};
+use crate::minimal_loop::evidence::{
+    BrowserEvidenceKind, BrowserEvidenceSource, BrowserEvidenceStatus, BrowserInteractionEvidence,
+    RuntimeAcceptanceReport, classify_browser_evidence_json, refresh_runtime_acceptance_report,
+    string_array_field_values_deep, verify_runtime_acceptance_with_browser_source_and_hints,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalAcceptanceBrowserEvidence<'a> {
+    Checked(&'a Value),
+    NotChecked {
+        readiness_reason: &'static str,
+        interaction_reason: &'static str,
+    },
+}
+impl FinalAcceptanceBrowserEvidence<'static> {
+    pub const NOT_CHECKED: Self = Self::NotChecked {
+        readiness_reason: "browser_readiness_evidence_missing",
+        interaction_reason: "interaction_evidence_missing",
+    };
+}
+
+#[allow(clippy::too_many_arguments, reason = "public API keeps flat lists")]
+pub fn verify_runtime_acceptance_with_explicit_browser_source_and_hints(
+    root: &Path,
+    required_paths: &[String],
+    verify_commands: &[String],
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+    deferred_verify_requirements: &[String],
+    explicit_browser_evidence: FinalAcceptanceBrowserEvidence<'_>,
+    evidence_hint_tokens: &[String],
+) -> RuntimeAcceptanceReport {
+    verify_runtime_acceptance_with_browser_source_and_hints(
+        root,
+        required_paths,
+        verify_commands,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+        deferred_verify_requirements,
+        BrowserEvidenceSource::Explicit(explicit_browser_evidence),
+        evidence_hint_tokens,
+    )
+}
+
+pub(crate) fn explicit_browser_interaction_evidence(value: &Value) -> BrowserInteractionEvidence {
+    let interaction_evidence_status =
+        classify_browser_evidence_json(BrowserEvidenceKind::Interaction, value).as_status();
+    BrowserInteractionEvidence {
+        browser_readiness_status: "not_applicable".to_string(),
+        browser_readiness_evidence_path: String::new(),
+        interaction_evidence_status,
+        interaction_evidence_path: String::new(),
+    }
+}
+
+pub(crate) fn explicit_browser_state_dimension_scan_text(value: &Value) -> String {
+    interaction_value_state_dimensions(value)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn interaction_value_state_dimensions(value: &Value) -> Vec<String> {
+    if !value.is_object()
+        || classify_browser_evidence_json(BrowserEvidenceKind::Interaction, value)
+            != BrowserEvidenceStatus::Passed
+    {
+        return Vec::new();
+    }
+    let details = value
+        .get("browser_details")
+        .or_else(|| value.get("details"))
+        .filter(|value| value.is_object());
+    string_array_field_values_deep(value, details, "state_dimensions_changed")
+        .into_iter()
+        .map(|dimension| dimension.trim().to_string())
+        .filter(|dimension| !dimension.is_empty())
+        .collect()
+}
 
 const INTERACTION_EVIDENCE_NAMES: &[&str] = &[
     "browser-interaction.json",

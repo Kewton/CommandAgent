@@ -30,14 +30,12 @@ mod moved {
         )
         .0
     }
-
     fn enable_ultra_probe(root: &Path, interaction: &Value) {
         enable_browser_probe_test_override(root);
         let _ = write_browser_probe_mock_command(root, "ok");
         interaction_probe::write_test_availability_override(root, true);
         interaction_probe::write_test_result_override(root, interaction);
     }
-
     fn install_fake_http_npm(root: &Path, status: u16, body: &str) {
         let bin = root.join("node_modules/.bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -53,7 +51,6 @@ mod moved {
         let script = "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"build\" ]; then echo fake build ok; exit 0; fi\nif [ \"$1\" = \"run\" ] && { [ \"$2\" = \"dev\" ] || [ \"$2\" = \"start\" ]; }; then exec node fake-http-server.cjs; fi\nexit 2\n";
         crate::exec_fixture::stage(&bin.join("npm"), Some(script), "755");
     }
-
     fn enable_plan_http_probe(root: &Path, status: u16, body: &str, interaction: Option<&Value>) {
         install_fake_http_npm(root, status, body);
         enable_dev_server_probe_test_override(root);
@@ -62,7 +59,6 @@ mod moved {
             interaction_probe::write_test_result_override(root, value);
         }
     }
-
     fn probe_fixture() -> Value {
         serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -600,7 +596,6 @@ if __name__ == "__main__":
         assert!(recovery_text.contains("browser_readiness_missing"));
         assert!(recovery_text.contains("Preferred product-visible final-success check"));
     }
-
     #[test]
     fn plan_run_nextjs_browser_http_500_fails_final_contract() {
         let dir = tempfile::tempdir().unwrap();

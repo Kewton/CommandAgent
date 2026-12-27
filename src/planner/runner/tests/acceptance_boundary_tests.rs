@@ -93,7 +93,7 @@ fn nextjs_dev_route_probe_disabled_records_lifecycle_stages() {
     let events = dir.path().join("events.jsonl");
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let evidence_path = nextjs_dev_route_evidence_path(&cfg);
-    let evidence = run_nextjs_dev_route_probe(&cfg, &evidence_path);
+    let evidence = test_transport::run_nextjs_dev_route_probe(&cfg, &evidence_path);
     assert_eq!(
         evidence.get("status").and_then(Value::as_str),
         Some("unavailable")
@@ -870,11 +870,7 @@ fn overlay_only_restart_after_probe_success_is_partial_not_full() {
     write_probe_nextjs_workspace(dir.path(), port, overlay_only_restart_game_page_source());
     enable_browser_probe_test_override(dir.path());
     let _ = write_browser_probe_mock_command(dir.path(), "ok");
-    interaction_probe::write_test_availability_override(dir.path(), true);
-    interaction_probe::write_test_result_override(
-        dir.path(),
-        &recovery_not_observed_probe_result(),
-    );
+    write_interaction_probe_override(dir.path(), &recovery_not_observed_probe_result());
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let plan = single_final_acceptance_plan(port);
 

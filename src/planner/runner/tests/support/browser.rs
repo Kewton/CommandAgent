@@ -3,6 +3,11 @@ fn enable_browser_probe_test_override(root: &Path) {
     std::fs::write(root.join(".anvil/enable-browser-probe-tests"), "1").unwrap();
 }
 
+fn write_interaction_probe_override(root: &Path, interaction: &Value) {
+    interaction_probe::write_test_availability_override(root, true);
+    interaction_probe::write_test_result_override(root, interaction);
+}
+
 // The goal/package port stays logical: the mock child binds an OS-assigned port
 // and publishes it through the ready file, so the parent reads the real port
 // instead of racing for a number the helper has just freed.

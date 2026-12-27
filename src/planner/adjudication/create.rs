@@ -1,5 +1,3 @@
-#[cfg(test)]
-use super::compile_errors_from_release_evidence_path;
 #[allow(
     unused_imports,
     reason = "keeps the runner-level browser probe compatibility facade referenced"
@@ -45,17 +43,14 @@ mod browser_probe_value;
 mod build_observation;
 #[path = "create_required_checks.rs"]
 mod create_required_checks;
-#[cfg(test)]
-pub(super) use browser_probe_value::run_nextjs_dev_route_probe_with_interaction_options;
-#[cfg(test)]
-pub(super) use browser_probe_value::run_nextjs_dev_route_probe_with_runtime;
-#[cfg(test)]
-pub(super) use browser_probe_value::test_probe_value;
-#[cfg(test)]
-pub(super) use browser_probe_value::test_probe_value_with_browser_path;
 pub(super) use browser_probe_value::{
     FinalProbeValue, ProbeEvidenceRecord, browser_release_gate_from_value,
     run_nextjs_dev_route_probe_value_with_interaction_options,
+};
+#[cfg(test)]
+pub(super) use browser_probe_value::{
+    run_nextjs_dev_route_probe_with_interaction_options, run_nextjs_dev_route_probe_with_runtime,
+    test_probe_value, test_probe_value_with_browser_path,
 };
 pub(super) use build_observation::{
     observe_final_build, release_evidence_compile_output_path_fields,
@@ -523,7 +518,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &required_evidence,
         &required_obligations,
         &deferred_commands,
-        None,
+        crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
         &evidence_hint_tokens,
     );
     let profile_invariant_report =
@@ -1361,7 +1356,9 @@ pub(super) fn append_release_gate_observation_failures(
             .browser_readiness_status
             .contains("build_verifier_failed")
     {
-        compile_errors_from_release_evidence_path(&release_gate.browser_readiness_evidence_path)
+        super::compile_errors_from_release_evidence_path(
+            &release_gate.browser_readiness_evidence_path,
+        )
     } else {
         Vec::new()
     };

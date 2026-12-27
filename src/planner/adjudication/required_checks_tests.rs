@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use clap::Parser;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::super::{
@@ -15,6 +15,12 @@ use crate::minimal_loop::interaction_probe;
 use crate::planner::required_checks::{
     RequiredCheckObservation, resolve_required_intent, testimony_performed, unmet,
 };
+use crate::planner::runner::{
+    ultra_final_acceptance_report, ultra_final_acceptance_report_with_cycle,
+    verify_plan_final_contract,
+};
+use crate::planner::step_plan::{PlanStep, StepPlan};
+use crate::planner::ultra_plan::{UltraPhase, UltraPlan};
 
 fn config(root: &Path) -> Config {
     let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
@@ -838,7 +844,7 @@ fn clear_final_acceptance_browser_probe_evidence_removes_stale_screen_evidence()
     );
     let plan = crate::planner::ultra_plan::UltraPlan {
         goal: "Create an interactive calculator app".to_string(),
-        profile: "nextjs".to_string(),
+        profile: crate::planner::profile_descriptor::NEXTJS_PROFILE_ID.to_string(),
         style: "default".to_string(),
         intent: "create".to_string(),
         phases: Vec::new(),
@@ -920,6 +926,15 @@ fn snapshot_files(root: &Path, relatives: &[String]) -> Vec<(String, Vec<u8>)> {
             )
         })
         .collect()
+}
+
+fn latest_event_value(path: &Path, name: &str) -> serde_json::Value {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .rfind(|value: &serde_json::Value| value["event"] == name)
+        .unwrap_or_else(|| panic!("missing event {name} in {}", path.display()))
 }
 
 fn final_event_fields(path: &Path) -> (String, Vec<String>, String, String, String) {
@@ -2037,4 +2052,239 @@ fn summary_reader_treats_missing_and_empty_contract_added_checks_the_same() {
     let missing = render(&missing_text);
     let empty = render(&empty_text);
     assert_eq!(missing, empty);
+}
+
+#[test]
+fn browser_interaction_contract_without_probe_never_full_for_every_profile_and_entry() {
+    let profiles: Vec<String> = ProfileRuntimeRegistry::registered()
+        .map(|profile| profile.as_str().to_string())
+        .collect();
+    assert!(!profiles.is_empty());
+    for profile in &profiles {
+        for entry in ["plan-run", "ultra", "request-run", "recovery"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+            std::fs::write(
+                dir.path().join("src/app/page.tsx"),
+                "export default function Page(){return <main>App</main>;}\n",
+            )
+            .unwrap();
+            let contract = dir.path().join("contract.json");
+            std::fs::write(
+                &contract,
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "required_paths": ["src/app/page.tsx"],
+                    "required_capabilities": ["browser_interaction"],
+                    "verify_repair_cap": 1
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let events = dir.path().join(".anvil/runs/table/events.jsonl");
+            let mut cfg = config(dir.path());
+            cfg.profile = profile.clone();
+            cfg.eval_events_path = Some(events.clone());
+            cfg.completion_contract_path = Some(contract);
+            let plan = UltraPlan {
+                goal: "Create contracted implementation".to_string(),
+                profile: profile.clone(),
+                style: "default".to_string(),
+                intent: "create".to_string(),
+                phases: vec![UltraPhase {
+                    id: "final".to_string(),
+                    prompt: "Final acceptance".to_string(),
+                }],
+            };
+            let report = match entry {
+                "plan-run" => {
+                    let step = StepPlan {
+                        goal: plan.goal.clone(),
+                        steps: vec![PlanStep {
+                            id: "app".to_string(),
+                            kind: "implement".to_string(),
+                            expected_result: "pass".to_string(),
+                            instruction: "Create the app".to_string(),
+                            expected_paths: vec!["src/app/page.tsx".to_string()],
+                            verify: Vec::new(),
+                        }],
+                    };
+                    let _ = verify_plan_final_contract(&step, &[], &cfg, None);
+                    let event = latest_event_value(&events, "plan_final_contract");
+                    assert_ne!(
+                        event["final_acceptance_status"], "full_success",
+                        "{profile}/{entry}: {event}"
+                    );
+                    assert!(
+                        event["inconclusive_reasons"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|item| item
+                                .as_str()
+                                .is_some_and(|reason| reason
+                                    == "browser_readiness_unavailable:browser_readiness_evidence_missing"))),
+                        "{profile}/{entry}: {event}"
+                    );
+                    continue;
+                }
+                "ultra" => ultra_final_acceptance_report(&plan, &cfg).unwrap(),
+                "request-run" => ultra_final_acceptance_report_with_cycle(&plan, &cfg, 0).unwrap(),
+                "recovery" => crate::planner::runner::recovery_acceptance::final_acceptance_report(
+                    &plan, &cfg,
+                )
+                .unwrap(),
+                other => panic!("unknown entry {other}"),
+            };
+            assert!(!report.is_pass(), "{profile}/{entry}: {report:?}");
+            assert!(
+                report.profile_failures.iter().any(|reason| reason.contains(
+                    "inconclusive_acceptance:browser_readiness_unavailable:browser_readiness_evidence_missing"
+                )),
+                "{profile}/{entry}: {report:?}"
+            );
+            let event = latest_event_value(&events, "ultra_final_acceptance");
+            assert_ne!(
+                event["final_acceptance_status"], "full_success",
+                "{profile}/{entry}: {event}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_ultra_browser_interaction_contract_without_probe_is_not_full() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    std::fs::write(
+        dir.path().join("src/app/page.tsx"),
+        "export default function Page(){return <main>App</main>;}\n",
+    )
+    .unwrap();
+    let contract = dir.path().join("contract.json");
+    std::fs::write(
+        &contract,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "required_paths": ["src/app/page.tsx"],
+            "required_capabilities": ["browser_interaction"],
+            "verify_repair_cap": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let events = dir.path().join(".anvil/runs/browser-contract/events.jsonl");
+    let mut cfg = config(dir.path());
+    cfg.eval_events_path = Some(events.clone());
+    cfg.completion_contract_path = Some(contract);
+    let plan = UltraPlan {
+        goal: "Create contracted implementation".to_string(),
+        profile: "generic".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![UltraPhase {
+            id: "final".to_string(),
+            prompt: "Final acceptance".to_string(),
+        }],
+    };
+    let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
+    assert!(!report.is_pass(), "{report:?}");
+    assert!(
+        report.profile_failures.iter().any(|reason| reason.contains(
+            "inconclusive_acceptance:browser_readiness_unavailable:browser_readiness_evidence_missing"
+        )),
+        "{report:?}"
+    );
+    let ultra = latest_event_value(&events, "ultra_final_acceptance");
+    assert_eq!(
+        ultra.get("final_acceptance_status").and_then(Value::as_str),
+        Some("incomplete"),
+        "{ultra}"
+    );
+    assert!(
+        ultra
+            .get("inconclusive_reasons")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items
+                .iter()
+                .any(|item| item.as_str().is_some_and(|reason| reason
+                    == "browser_readiness_unavailable:browser_readiness_evidence_missing"))),
+        "{ultra}"
+    );
+}
+
+#[test]
+fn generic_display_only_reading_cannot_satisfy_a_required_check() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    std::fs::write(
+        dir.path().join("src/app/page.tsx"),
+        "export default function Page(){return <main>Static text only</main>;}\n",
+    )
+    .unwrap();
+    let contract = dir.path().join("contract.json");
+    std::fs::write(
+        &contract,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "required_paths": ["src/app/page.tsx"],
+            "required_evidence": ["implementation_artifact", "user_input_handler_evidence"],
+            "verify_repair_cap": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let run_dir = dir.path().join(".anvil/runs/display-only");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let pass: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/apps/issue1610-contract-added-checks/fixtures/probe-pass.json"
+    )))
+    .unwrap();
+    std::fs::write(
+        run_dir.join("browser-interaction.json"),
+        serde_json::to_string_pretty(&pass).unwrap(),
+    )
+    .unwrap();
+    let events = run_dir.join("events.jsonl");
+    let mut cfg = config(dir.path());
+    cfg.eval_events_path = Some(events.clone());
+    cfg.completion_contract_path = Some(contract);
+    let plan = UltraPlan {
+        goal: "Create contracted implementation".to_string(),
+        profile: "generic".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![UltraPhase {
+            id: "final".to_string(),
+            prompt: "Final acceptance".to_string(),
+        }],
+    };
+    let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
+    assert!(!report.is_pass(), "{report:?}");
+    let ultra = latest_event_value(&events, "ultra_final_acceptance");
+    assert_eq!(
+        ultra
+            .get("evidence_arbitration_summary")
+            .and_then(Value::as_str),
+        Some("behavioral (probe ok)"),
+        "the event display reads the record"
+    );
+    assert_ne!(
+        ultra.get("final_acceptance_status").and_then(Value::as_str),
+        Some("full_success"),
+        "{ultra}"
+    );
+    assert_ne!(
+        ultra.get("assurance_level").and_then(Value::as_str),
+        Some("full"),
+        "{ultra}"
+    );
+    assert_ne!(
+        ultra.get("release_gate_status").and_then(Value::as_str),
+        Some("pass"),
+        "{ultra}"
+    );
+    assert_eq!(
+        ultra
+            .get("runtime_acceptance_passed")
+            .and_then(Value::as_bool),
+        Some(false),
+        "{ultra}"
+    );
 }

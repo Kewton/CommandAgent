@@ -182,11 +182,7 @@ fn ultra_final_acceptance_uses_effective_profile_over_stale_config_profile() {
     let port = free_local_port();
     write_probe_nextjs_workspace(dir.path(), port, &contract_interactive_game_page_source());
     enable_dev_server_probe_test_override(dir.path());
-    interaction_probe::write_test_availability_override(dir.path(), true);
-    interaction_probe::write_test_result_override(
-        dir.path(),
-        &interaction_state_changed_probe_result(),
-    );
+    write_interaction_probe_override(dir.path(), &interaction_state_changed_probe_result());
     let plan = UltraPlan::deterministic(
         &explicit_port_goal("Create an interactive browser game", port),
         "next-js",
@@ -604,11 +600,7 @@ fn known_profile_run_never_reinfers_profile() {
     write_fake_npm_dependency_installer(dir.path());
     enable_browser_probe_test_override(dir.path());
     let _ = write_browser_probe_mock_command(dir.path(), "ok");
-    interaction_probe::write_test_availability_override(dir.path(), true);
-    interaction_probe::write_test_result_override(
-        dir.path(),
-        &interaction_state_changed_probe_result(),
-    );
+    write_interaction_probe_override(dir.path(), &interaction_state_changed_probe_result());
     let goal = "Build an interactive browser game on port 3011";
     let plan = two_phase_ultra_plan(goal, "nextjs");
     let mut planner = FakeClient::new(vec![

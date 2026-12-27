@@ -46,7 +46,6 @@ pub(super) mod test_transport;
 #[cfg(test)]
 pub(super) use test_transport::{
     inferred_required_capabilities, inferred_required_evidence, inferred_required_obligations,
-    run_nextjs_dev_route_probe,
 };
 pub(super) fn emit_browser_probe_event(
     config: &Config,
@@ -2223,7 +2222,7 @@ pub(super) fn verify_plan_final_contract(
             &required_evidence,
             &required_obligations,
             &deferred_commands,
-            None,
+            crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
             &evidence_hint_tokens,
         )
     });

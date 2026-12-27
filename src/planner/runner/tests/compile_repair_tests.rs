@@ -1093,33 +1093,17 @@ Type error: Cannot assign to 'playerX' because it is a constant.\n\n\
         "output_excerpt": "command failed: npm run build summary: Failed to compile. Type error: Cannot assign to 'playerX' because it is a constant.",
         "build_output_path": dir.path().join("browser-build-output.log").display().to_string()
     });
-    let readiness = dir
-        .path()
-        .join(".commandagent/evidence/browser-readiness.json");
-    std::fs::create_dir_all(readiness.parent().unwrap()).unwrap();
-    std::fs::write(
-        &readiness,
-        serde_json::to_string_pretty(&browser).unwrap(),
-    )
-    .unwrap();
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "nextjs".to_string();
     cfg.completion_contract_path = Some(contract);
-    let probe = test_probe_value_with_browser_path(
-        browser,
-        &readiness.display().to_string(),
-        false,
-    );
-    let checks = crate::planner::required_checks::RequiredChecks::new([
-        "browser_route",
-        "interaction_state",
-    ]);
+    let readiness = dir.path().join(".commandagent/evidence/browser-readiness.json");
+    std::fs::create_dir_all(readiness.parent().unwrap()).unwrap();
+    std::fs::write(&readiness, serde_json::to_string_pretty(&browser).unwrap()).unwrap();
+    let probe = test_probe_value_with_browser_path(browser, &readiness.display().to_string(), false);
+    let checks = crate::planner::required_checks::RequiredChecks::new(["browser_route", "interaction_state"]);
     let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
     assert_eq!(gate.status, "failed", "{gate:?}");
-    assert_eq!(
-        gate.browser_readiness_status,
-        "failed:build_verifier_failed"
-    );
+    assert_eq!(gate.browser_readiness_status, "failed:build_verifier_failed");
     assert!(
         gate.browser_readiness_evidence_path
             .ends_with("browser-readiness.json"),
