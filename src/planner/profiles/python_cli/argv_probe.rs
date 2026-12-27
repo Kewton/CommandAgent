@@ -2994,6 +2994,7 @@ fn summarize_without_observations(
             }
             ExampleResult::NotVerified => {
                 for unowned in &example.unowned_lines {
+                    summary.unverified_lines.push(unowned.clone());
                     summary.unverified_output_lines.push(unowned.clone());
                 }
                 if example.shell_next_fence {
@@ -3294,6 +3295,7 @@ fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
             }
             ExampleResult::NotVerified => {
                 for unowned in &example.unowned_lines {
+                    summary.unverified_lines.push(unowned.clone());
                     summary.unverified_output_lines.push(unowned.clone());
                 }
                 if !decision.expected_claim.is_empty() && decision.claim_matched {

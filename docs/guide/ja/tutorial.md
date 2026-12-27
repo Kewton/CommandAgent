@@ -289,6 +289,7 @@ session は結果詳細へリンクします。診断と artifact は **結果�
 | 起動時に `Model ID does not exist` | その ID が `ollama list` / プロバイダーのカタログに無い。 | 正確な ID を使う。[トラブルシューティング](troubleshooting.md#model-id-が存在しない)参照。 |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | 依頼ではなく `/ultra-plan-run` や `/plan-run` を直接入力した。 | 依頼を普通の文で入力してカードを確認し、`/confirm <hash>` を入力する。 |
 | `Assurance: static` の Gate 4 | 実行が自前の検証に到達する前に止まった。 | `summary.md` の `Stop reason` を読み、提示された復旧コマンドか修正した依頼を使う。 |
+| Python CLI の実行が README の使用例で失敗する | README の使用例または出力が無い・読み取れない・プログラムと一致しない。 | README の使用例は新しい run で修正する。同じ run 内の README 編集は `cli_case_binding_changed` で失敗する。 |
 | GUI: `Recovery required` のリース | 以前の委譲実行に終端イベントが無い。 | 読み取り専用の[リース復旧手順](../../user/gui-trial.md#workspace-lease-inspection-and-recovery)に従う。`.anvil/` を消さない。 |
 | GUI: `403 trial_origin_not_allowed` | サーバーが許可していないオリジンから到達した。 | `GUI_TRIAL_ALLOWED_ORIGINS` にブラウザの正確なオリジンを設定して再起動。 |
 

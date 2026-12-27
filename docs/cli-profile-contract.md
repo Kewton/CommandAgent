@@ -121,6 +121,23 @@ the `git clone` / `cd app` / `pip install .` sequence. Unreadable examples show
 their real reason (`file:line`, raw line, reason) so the screen can name the line
 to change.
 
+Documented invocation and output limits (never guessed into new readable forms):
+
+- `python3 -mapp.main x` (no space between `-m` and the module) is an unreadable
+  invocation, not a module form; write `python3 -m app.main x`.
+- `cd src/app && python3 main.py x` is unreadable: the reader does not change
+  directories and rejects shell control operators; use a workspace-root form.
+- `python3 src/app x` (a package directory instead of a program file) is
+  unreadable (`other file`); name the entry file (`python3 src/app/main.py x`).
+- A `$ ` line inside output whose first token has no command word, such as
+  `$ 5.00`, is a documented limit: it is shown as an unverified line (together
+  with the following lines) and the example is not verified (partial), never
+  silently full.
+
+A README output example error cannot be fixed within the same run (including
+recovery): same-run README edits fail with `cli_case_binding_changed`, so fix
+the example in a new run.
+
 Gate 1 の GUI カードでは ID を変えず、次の説明を併記する。
 
 - C1 — 実行動作: 通常のコマンドは成功し、不正な入力はエラーになる。

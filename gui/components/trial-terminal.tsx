@@ -619,19 +619,19 @@ function profileBehaviorProbeRecordedReason(finding: ProbeFinding): string {
 function translateProbeReason(reason: string): string {
   if (reason === "") return reason;
   if (reason.startsWith("required_check_not_run:")) {
-    return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。`;
+    return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。README の出力例は新しい run で修正してください（同じ run 内の編集は cli_case_binding_changed で失敗します）。`;
   }
   if (reason.startsWith("unverified examples:")) {
-    return `${reason}（未検証の使用例があります）`;
+    return `${reason}（未検証の使用例があります。README の出力例は新しい run で修正してください。同じ run 内の編集は cli_case_binding_changed で失敗します）`;
   }
   if (reason.startsWith("unverified line:")) {
     return `${reason}（確かめていない行）`;
   }
   if (reason.startsWith("read as a command:")) {
-    return `${reason}（コマンドとして読んだ行があります）`;
+    return `${reason}（コマンドとして読んだ行があります。README の出力例は新しい run で修正してください。同じ run 内の編集は cli_case_binding_changed で失敗します）`;
   }
   if (reason.includes(" fence did not match; write the output under the usage example, or put unrelated fences before the usage example")) {
-    return `${reason}（このフェンスは使用例の出力と一致しません。使用例の直下に出力を書くか、無関係なフェンスを使用例より前に置くと full にできます）`;
+    return `${reason}（このフェンスは使用例の出力と一致しません。使用例の直下に出力を書くか、無関係なフェンスを使用例より前に置くと full にできます。README の修正は新しい run で行ってください。同じ run 内の編集は cli_case_binding_changed で失敗します）`;
   }
   if (reason.includes(" cannot be read; ")) {
     return `${reason}（この README 行は読み取れません。理由を確認し、実行コマンドを \`$ \` 付きの独立したフェンスに書くなどして新しい run で直してください）`;
@@ -685,7 +685,7 @@ function translateAssuranceReason(reason: string | null | undefined): string | n
       return "汎用プロファイルには能力契約と動作検証がありません。";
     default:
       if (reason.startsWith("required_check_not_run:")) {
-        return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。`;
+        return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。README の出力例は新しい run で修正してください（同じ run 内の編集は cli_case_binding_changed で失敗します）。`;
       }
       if (reason.startsWith("unverified examples:") || reason.startsWith("unverified line:") || reason.startsWith("read as a command:") || reason.startsWith("lines read as headings:") || reason.startsWith("cli_case_binding_changed:") || reason.startsWith("failing line ") || reason.includes(" cannot be read; ") || reason.includes(" fence did not match; ")) {
         return translateProbeReason(reason);
