@@ -8202,6 +8202,80 @@ mod tests {
             assert_eq!(note, expected, "{locale:?}");
         }
     }
+
+    #[test]
+    fn library_name_only_request_is_not_refused_and_reaches_gate_one_card() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request(
+            "Add the click dependency and the console script entry",
+        )
+        .unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (proposal, pack) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                .expect("library-name-only request must not be refused");
+        assert_eq!(planner.calls(), 1, "the model chose the route");
+        let selected = proposal.selected.as_ref().expect("route to a Gate 1 card");
+        assert_eq!(selected.profile, ProfileId::Generic);
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        let card =
+            crate::tui::boundary_shell::presentation::render_gate_one(&identity, context.locator())
+                .unwrap();
+        assert!(card.contains("Gate 1"), "{card}");
+        assert!(card.contains("generic_execution_honesty"), "{card}");
+    }
+
+    #[test]
+    fn workspace_python_cli_evidence_applies_unchanged_to_library_name_only_request() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("cli")).unwrap();
+        std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request(
+            "Create a tool with the click dependency and the console script entry",
+        )
+        .unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                .expect("workspace evidence routes without refusal");
+        assert_eq!(
+            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "workspace evidence decides the unmeasured profile without the model"
+        );
+        let selected = proposal.selected.expect("unmeasured route");
+        assert_eq!(selected.profile, ProfileId::PythonCli);
+        assert_eq!(selected.intent, IntentId::Create);
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+        assert!(
+            selected
+                .bases
+                .iter()
+                .any(|basis| basis.rule == "workspace.cli_main"),
+            "{:?}",
+            selected.bases
+        );
+    }
 }
 
 #[cfg(test)]

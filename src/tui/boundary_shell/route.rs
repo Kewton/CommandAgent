@@ -310,6 +310,7 @@ pub(super) fn profile_evidence_profiles(observations: &[RouteBasis]) -> BTreeSet
     for basis in observations {
         match basis.rule {
             "explicit.profile"
+            | "request.profile.ingest"
             | "request.profile.snapshot"
             | "request.profile.cli"
             | "request.profile.nextjs"
@@ -512,8 +513,8 @@ fn observe_request(
             words_read,
         );
     }
-    insert_on_tokens(
-        &compact,
+    insert_on_profile_tokens(
+        &lower,
         &["snapshot", "スナップショット", "htmlから", "イベント一覧"],
         INGEST_PROFILE_ID,
         "request.profile.ingest",
@@ -522,8 +523,8 @@ fn observe_request(
         observations,
         words_read,
     );
-    insert_on_tokens(
-        &compact,
+    insert_on_profile_tokens(
+        &lower,
         &["cli", "コマンドライン", "--help"],
         PYTHON_CLI_PROFILE_ID,
         "request.profile.cli",
@@ -532,8 +533,8 @@ fn observe_request(
         observations,
         words_read,
     );
-    insert_on_tokens(
-        &compact,
+    insert_on_profile_tokens(
+        &lower,
         &["next.js", "nextjs", "webアプリ", "クイズ", "ゲーム"],
         NEXTJS_PROFILE_ID,
         "request.profile.nextjs",
@@ -542,8 +543,8 @@ fn observe_request(
         observations,
         words_read,
     );
-    insert_on_tokens(
-        &compact,
+    insert_on_profile_tokens(
+        &lower,
         &["csv", "tsv", "集計", "移動平均", "前月比"],
         DATA_PROFILE_ID,
         "request.profile.data",
@@ -639,6 +640,90 @@ fn observe_families(
         words_read.push(RouteWord {
             word: "table".to_string(),
             as_binding: "family:table".to_string(),
+        });
+    }
+}
+
+/// One rule for profile words: match on lowercased original text, allow whitespace between
+/// characters, and require a boundary only at an end that is an ASCII letter/digit (a following
+/// plural `s` is allowed; digits after an ASCII end are allowed; Japanese ends need none).
+fn profile_token_matches(text: &str, token: &str) -> bool {
+    let token = token.to_ascii_lowercase();
+    let chars = token.chars().collect::<Vec<_>>();
+    if chars.is_empty() {
+        return false;
+    }
+    let starts_alnum = chars[0].is_ascii_alphanumeric();
+    let ends_alnum = chars[chars.len() - 1].is_ascii_alphanumeric();
+    for (start, _) in text.char_indices() {
+        let mut rest = &text[start..];
+        let mut matched = true;
+        for (index, &want) in chars.iter().enumerate() {
+            if index > 0 {
+                rest = rest.trim_start();
+            }
+            let Some(next) = rest.chars().next() else {
+                matched = false;
+                break;
+            };
+            if next != want {
+                matched = false;
+                break;
+            }
+            rest = &rest[next.len_utf8()..];
+        }
+        if !matched {
+            continue;
+        }
+        if starts_alnum
+            && text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| prev.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if ends_alnum {
+            let after = rest.strip_prefix('s').unwrap_or(rest);
+            if after
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_alphabetic())
+            {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn insert_on_profile_tokens(
+    text: &str,
+    tokens: &[&str],
+    value: &str,
+    rule: &'static str,
+    as_kind: &str,
+    output: &mut BTreeSet<String>,
+    observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
+) {
+    let mut any = false;
+    for token in tokens
+        .iter()
+        .filter(|token| profile_token_matches(text, **token))
+    {
+        any = true;
+        words_read.push(RouteWord {
+            word: (*token).to_string(),
+            as_binding: format!("{as_kind}:{value}"),
+        });
+    }
+    if any {
+        output.insert(value.to_string());
+        observations.push(RouteBasis {
+            rule,
+            observation: value.to_string(),
         });
     }
 }
@@ -916,6 +1001,118 @@ mod tests {
                 .observations
                 .iter()
                 .all(|basis| basis.observation != TaskFamilyId::List.as_str())
+        );
+    }
+
+    fn route_observations(request: &str, workspace: &Path) -> DeterministicRouteResult {
+        deterministic_route(RouteRequest {
+            request,
+            workspace,
+            explicit: ExplicitRouteBinding::default(),
+        })
+    }
+
+    #[test]
+    fn r1_profile_words_keep_japanese_digits_and_mixed_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, profile) in [
+            ("2Dゲームを作って", "nextjs"),
+            ("HTMLゲームを作って", "nextjs"),
+            ("JSクイズアプリを作って", "nextjs"),
+            ("Pythonコマンドラインツール", "python-cli"),
+            ("KPI前月比を出して", "data"),
+            ("PDFスナップショットから", "ingest"),
+            (
+                "HTMLスナップショットからイベントのテーブル構造を作成してください",
+                "ingest",
+            ),
+        ] {
+            let result = route_observations(request, dir.path());
+            let profiles = profile_evidence_profiles(&result.observations);
+            assert_eq!(
+                profiles,
+                BTreeSet::from([profile.to_string()]),
+                "{request}: {:?}",
+                result.observations
+            );
+        }
+    }
+
+    #[test]
+    fn r1_word_boundary_accepts_spaced_plural_version_and_japanese_adjacent_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, profile) in [
+            ("CLIを実行", "python-cli"),
+            ("Use CLIs here", "python-cli"),
+            ("CLI化する", "python-cli"),
+            ("Next.jsアプリを作る", "nextjs"),
+            ("run cli.py", "python-cli"),
+            ("run my-cli", "python-cli"),
+            ("use argparse_cli", "python-cli"),
+            ("run --help", "python-cli"),
+            ("Build a Web アプリ", "nextjs"),
+            ("Create a Next js app", "nextjs"),
+            ("Make a page from HTML から data", "ingest"),
+            ("Show 移動 平均 report", "data"),
+            ("Build nextjs14 app", "nextjs"),
+            ("Build Next.js15 app", "nextjs"),
+            ("Use csv2json", "data"),
+            ("Read csvs", "data"),
+        ] {
+            let result = route_observations(request, dir.path());
+            let profiles = profile_evidence_profiles(&result.observations);
+            assert!(
+                profiles.contains(profile),
+                "{request}: expected {profile}, got {profiles:?} ({:?})",
+                result.observations
+            );
+        }
+    }
+
+    #[test]
+    fn r1_profile_words_do_not_match_inside_other_ascii_words() {
+        let dir = tempfile::tempdir().unwrap();
+        for request in [
+            "Create a click counter",
+            "Create a music player",
+            "Build a public page",
+            "Show traffic stats",
+            "Build a clinic app",
+            "Create a client app",
+            "Build a Vitamin C tracker",
+            "use mycli",
+        ] {
+            let result = route_observations(request, dir.path());
+            assert!(
+                !has_profile_evidence(&result.observations),
+                "{request}: {:?}",
+                result.observations
+            );
+        }
+    }
+
+    #[test]
+    fn r1_family_words_stay_out_of_scope_and_unmatched_profile_requests_are_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = route_observations("Create a summary", dir.path());
+        assert!(observed_families(&summary.observations).contains(&TaskFamilyId::Stats));
+        let library_only = route_observations(
+            "Add the click dependency and the console script entry",
+            dir.path(),
+        );
+        assert!(!has_profile_evidence(&library_only.observations));
+        let resolved = super::super::gate_one_route::resolve_gate_one_route(
+            &library_only,
+            None,
+            None,
+            super::super::gate_one_route::GateOneSurface::Repl,
+        );
+        assert!(
+            !matches!(
+                resolved,
+                super::super::gate_one_route::GateOneRouteResolution::Refused(_)
+            ),
+            "{resolved:?}"
         );
     }
 }
