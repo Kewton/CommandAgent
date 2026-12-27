@@ -703,6 +703,8 @@ struct ResolvedReadme {
     headings: Vec<String>,
 }
 
+type ResolvedTextBlock<'a> = (Vec<(usize, &'a str)>, bool, bool);
+
 fn resolved_location(source: &str, line: usize) -> String {
     format!("{source}:{line}")
 }
@@ -1328,7 +1330,7 @@ fn parse_resolved_text(
 ) -> ResolvedReadme {
     let raw = text.lines().collect::<Vec<_>>();
     let mut out = ResolvedReadme::default();
-    let mut blocks: Vec<(Vec<(usize, &str)>, bool, bool)> = Vec::new();
+    let mut blocks: Vec<ResolvedTextBlock<'_>> = Vec::new();
     let mut index = 0usize;
     let mut label_pending = false;
     while index < raw.len() {
@@ -1639,13 +1641,13 @@ fn parse_resolved_text(
                 last_was_blank = false;
                 continue;
             }
-            if let Some(current_index) = current {
-                if let Some(example) = out.examples.get_mut(current_index) {
-                    example.expected.push(line.trim_end().to_string());
-                    example.has_output_example = true;
-                    if block_label_seen || example.labeled_output {
-                        example.strict_expected = true;
-                    }
+            if let Some(current_index) = current
+                && let Some(example) = out.examples.get_mut(current_index)
+            {
+                example.expected.push(line.trim_end().to_string());
+                example.has_output_example = true;
+                if block_label_seen || example.labeled_output {
+                    example.strict_expected = true;
                 }
             }
             last_was_blank = false;
