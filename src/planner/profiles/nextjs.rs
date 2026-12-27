@@ -6,6 +6,7 @@ mod fix_reproducer;
 pub(crate) mod knowledge;
 pub(crate) mod package_script_check;
 pub(crate) mod recovery_authority;
+pub(crate) mod required_checks;
 mod repair_excerpts;
 mod response_shape;
 pub(crate) mod route_reachability;

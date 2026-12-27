@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport, ProfileId};
+use crate::planner::required_checks::{RequiredChecks, default_required_checks};
 
 /// Typed runtime surface derived from the E-5b dispatch inventory.
 ///
@@ -24,6 +25,10 @@ use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport, Profile
 /// inherited methods are the implementation surface, not adapter completion.
 pub trait ProfileRuntime: DomainProfile {
     fn profile_id(&self) -> ProfileId;
+
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        default_required_checks(self.profile_id().as_str(), intent, request)
+    }
 
     fn required_capabilities(&self, goal: &str) -> Vec<String> {
         self.infer_required_capabilities(goal)
