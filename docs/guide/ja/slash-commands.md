@@ -226,7 +226,9 @@ capability または evidence が旧 interaction 要件名を含む場合は `in
 本番ビルドをもう一度実行します。step のビルドは数えません。追加のビルドには最大約2分
 かかることがあります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした
 ビルドは run を失敗にします。依存不足・blocked・policy rejected のビルドは run を
-`partial` のまま `required_check_not_run:build` にします。
+`partial` のまま `required_check_not_run:build` にします。`/plan-run` では、実行された
+ビルドが依存不足（例: `Module not found`）で失敗した場合も not-run
+（`required_check_not_run:build`）の `partial` として報告され、`full` にはなりません。
 
 ## TUI の注意点
 

@@ -119,8 +119,10 @@ and records, and the extra build can add up to about 2 minutes
 build fails the run and prevents `full`. A dependency-missing, blocked, or
 policy-rejected final build is not pushed as a command failure: the run stays
 `partial` naming `required_check_not_run:build` (and `/plan-run` still returns
-success), never `full`. Other profiles whose required table has no `build`
-never run this extra build.
+success), never `full`. On `/plan-run`, a build that ran and failed with a
+missing dependency (for example `Module not found`) is reported as not-run
+(`required_check_not_run:build`) and stays `partial`, never `full`. Other
+profiles whose required table has no `build` never run this extra build.
 
 ### 3.2 Route and implementation evidence
 

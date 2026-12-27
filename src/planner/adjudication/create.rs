@@ -557,6 +557,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
             &required_checks,
             &required_capabilities,
             &required_evidence,
+            final_build_observation,
         )
     };
     let evidence_arbitration = final_acceptance_evidence_arbitration(

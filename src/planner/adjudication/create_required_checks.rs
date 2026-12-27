@@ -86,6 +86,7 @@ fn maybe_run_ultra_final_browser_probe(
     checks: &RequiredChecks,
     required_capabilities: &[String],
     interaction_options: BrowserInteractionProbeOptions,
+    final_build: BuildObservation,
 ) -> Option<BrowserReadinessObservation> {
     let phase_text = ultra_plan_phase_signal_text(plan);
     let signal_text = ultra_plan_signal_text(plan);
@@ -98,7 +99,7 @@ fn maybe_run_ultra_final_browser_probe(
     let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
     let screen_only = checks.browser_route() && !checks.interaction_state();
     let observation = screen_only::with_active(screen_only, || {
-        if checks.build() {
+        if matches!(final_build, BuildObservation::Passed) {
             crate::minimal_loop::browser_probe::probe_browser_readiness_with_offline_and_interaction_options_and_build(
                 &config.workspace_root,
                 effective_profile,
@@ -136,6 +137,7 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     checks: &RequiredChecks,
     required_capabilities: &[String],
     required_evidence: &[String],
+    final_build: BuildObservation,
 ) -> Option<BrowserReadinessObservation> {
     let phase_text = ultra_plan_phase_signal_text(plan);
     let signal_text = ultra_plan_signal_text(plan);
@@ -160,6 +162,7 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
         checks,
         required_capabilities,
         interaction_options,
+        final_build,
     );
     let _ = browser_release_gate_with_options(
         config,

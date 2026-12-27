@@ -248,7 +248,9 @@ verification when the profile's required table contains `build`; step builds do
 not count. The extra build can add up to about 2 minutes (`DEFAULT_VERIFY_TIMEOUT`
 120 s). A failed, interrupted, or timed-out build fails the run; a
 dependency-missing, blocked, or policy-rejected build leaves the run `partial`
-naming `required_check_not_run:build`.
+naming `required_check_not_run:build`. On `/plan-run`, a build that ran and
+failed with a missing dependency (for example `Module not found`) is reported as
+not-run (`required_check_not_run:build`) and stays `partial`, never `full`.
 
 ## TUI notes
 

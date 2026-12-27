@@ -561,7 +561,7 @@ fn ultra_plan_run_entrance_build_browser_interaction_pass_is_full() {
 }
 
 #[test]
-fn create_request_entrance_build_browser_interaction_pass_is_full() {
+fn create_request_after_confirmation_build_browser_interaction_pass_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let cfg = config(dir.path().to_path_buf());
@@ -1162,4 +1162,120 @@ fn ultra_plan_run_static_shape_with_interaction_contract_adds_interaction_state(
         "{event:#?}"
     );
     assert_eq!(event["interaction_evidence_status"], "passed", "{event:#?}");
+}
+
+#[test]
+fn ultra_plan_run_user_contract_without_build_failure_repairs_and_passing_build_is_full() {
+    let cases = [
+        (
+            "module_not_found",
+            "echo \"Module not found: Can't resolve 'date-fns'\" >&2\nexit 1\n",
+        ),
+        (
+            "cannot_find_module_next",
+            "echo \"Error: Cannot find module 'next'\" >&2\nexit 1\n",
+        ),
+        ("blocked", "echo 'blocked by test' >&2\nexit 1\n"),
+    ];
+    for (label, build_body) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_local_port();
+        let mut cfg = config(dir.path().to_path_buf());
+        install_fake_npm_with_build(dir.path(), build_body, 2);
+        install_fake_playwright(dir.path());
+        let goal = format!("{GOAL} on port {port}");
+        let contract = write_contract_file(
+            dir.path(),
+            "completion-contract.json",
+            json!({
+                "required_paths": ["src/app/page.tsx"],
+                "verify_commands": [],
+                "profile": "nextjs",
+                "goal": goal,
+                "required_capabilities": [],
+                "required_evidence": ["implementation_artifact"],
+                "verify_repair_cap": 2
+            }),
+        );
+        cfg.completion_contract_path = Some(contract);
+        let step_plan = single_step_plan(&goal, Vec::new());
+        let step_json = serde_json::to_string(&step_plan).unwrap();
+        let finish_json = serde_json::to_string(&finish_step_plan(&goal)).unwrap();
+        let plan = ultra_plan(&goal);
+        let mut planner = ScriptedClient::new(
+            "planner",
+            vec![
+                AssistantReply::text(finish_json),
+                AssistantReply::text(step_json),
+            ],
+        );
+        let mut execution = ScriptedClient::new(
+            "exec",
+            vec![
+                AssistantReply::text("done"),
+                write_page_reply(),
+                AssistantReply::text("done"),
+                write_files_reply(port),
+            ],
+        );
+        let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg);
+        assert!(
+            result.is_err(),
+            "{label}: a failing final build must fail and repair"
+        );
+        let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "final_acceptance_repair_start"),
+            "{label}: final repair did not start: {events:#?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
+    let mut cfg = config(dir.path().to_path_buf());
+    install_fake_npm_for_steps(dir.path(), false, 2);
+    install_fake_playwright(dir.path());
+    let goal = format!("{GOAL} on port {port}");
+    let contract = write_contract_file(
+        dir.path(),
+        "completion-contract.json",
+        json!({
+            "required_paths": ["src/app/page.tsx"],
+            "verify_commands": [],
+            "profile": "nextjs",
+            "goal": goal,
+            "required_capabilities": [],
+            "required_evidence": ["implementation_artifact"],
+            "verify_repair_cap": 2
+        }),
+    );
+    cfg.completion_contract_path = Some(contract);
+    let step_plan = single_step_plan(&goal, Vec::new());
+    let step_json = serde_json::to_string(&step_plan).unwrap();
+    let finish_json = serde_json::to_string(&finish_step_plan(&goal)).unwrap();
+    let plan = ultra_plan(&goal);
+    let mut planner = ScriptedClient::new(
+        "planner",
+        vec![
+            AssistantReply::text(finish_json),
+            AssistantReply::text(step_json),
+        ],
+    );
+    let mut execution = ScriptedClient::new(
+        "exec",
+        vec![
+            AssistantReply::text("done"),
+            write_page_reply(),
+            AssistantReply::text("done"),
+            write_files_reply(port),
+        ],
+    );
+    let output = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg).unwrap();
+    assert!(output.contains("ultra-plan-run complete"), "{output}");
+    assert_eq!(build_count(dir.path()), 1);
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "ultra_final_acceptance");
+    assert_full_without_build_reason(event);
 }
