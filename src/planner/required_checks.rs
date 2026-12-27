@@ -56,19 +56,14 @@ pub(crate) fn intent_required_checks(intent: &str) -> RequiredChecks {
 }
 
 pub(crate) fn default_required_checks(
-    profile_id: &str,
+    _profile_id: &str,
     intent: &str,
     _request: &str,
 ) -> RequiredChecks {
     if intent != "create" {
         return intent_required_checks(intent);
     }
-    match profile_id {
-        "data" => RequiredChecks::new(["E1", "E2", "E3", "E4"]),
-        "python-cli" => RequiredChecks::new(["C1", "C2", "C3", "C4"]),
-        "ingest" => RequiredChecks::new(["N1", "N2", "N3", "N4", "N5"]),
-        _ => RequiredChecks::new(["create_acceptance"]),
-    }
+    RequiredChecks::new(["create_acceptance"])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

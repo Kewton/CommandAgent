@@ -133,6 +133,16 @@ interaction probe:
 listed attribute cannot be detected by this selector; this is a known limit of
 the mechanical screen check.
 
+The screen-only probe has a fixed upper bound of 3 seconds with 100 ms polling.
+It reports an interactive element as present as soon as one is detected, and
+only reports an empty screen after the bound expires. `screen_rendered` is
+decided from visible text or a visible-size element (for example `img`, `svg`,
+`canvas`, or `button`), not from an empty root container's child count. If the
+content has not appeared or the rendered DOM has not stayed settled for 250 ms
+by the bound, the check is not verified: the evidence records
+`status: unavailable` with `failure_kind: screen_check_unverified`, and the gate
+stays `partial` naming `required_check_not_run:browser_route`, never `full`.
+
 A plain static screen passes with `browser_route` only and
 `interaction_evidence_status: not_applicable`. If the screen contains any
 interactive element, the gate stays `partial` and adds

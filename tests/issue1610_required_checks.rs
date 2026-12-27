@@ -203,6 +203,10 @@ fn card_lists_and_meaning_follow_the_single_required_checks_source() {
             card.contains(locale.full_meaning_text(FullMeaningKey::NextjsStaticPage)),
             "{locale:?}: {card}"
         );
+        if locale == GateOneLocale::Ja {
+            assert!(!card.contains("不合格"), "{card}");
+            assert!(card.contains("partial のまま"), "{card}");
+        }
     }
 
     for request in [

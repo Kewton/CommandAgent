@@ -34,7 +34,9 @@ use crate::planner::required_checks::RequiredChecks;
 
 #[path = "create_required_checks.rs"]
 mod create_required_checks;
-pub(super) use create_required_checks::{cap_required, final_acceptance_gate_with_checks};
+pub(super) use create_required_checks::{
+    build_for_config, cap_required, final_acceptance_gate_with_checks,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReleaseGateSummary {
@@ -197,19 +199,12 @@ pub(super) fn report_has_production_build_failure(report: &VerificationReport) -
 }
 
 fn ultra_browser_probe_runtime_enabled(config: &Config) -> bool {
-    #[cfg(test)]
-    {
-        config
+    !cfg!(test)
+        || config
             .workspace_root
             .join(".anvil")
             .join("enable-browser-probe-tests")
             .is_file()
-    }
-    #[cfg(not(test))]
-    {
-        let _ = config;
-        true
-    }
 }
 
 pub(super) fn external_contract_ok_after_runtime_arbitration(
@@ -425,6 +420,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
     let runtime = ProfileRuntimeRegistry::resolve(&effective_profile_id);
     let (required_checks, recovery_reason) =
         create_required_checks::resolved_required_checks_for_plan(config, runtime, plan);
+    let signal_text = ultra_plan_signal_text(plan);
     let mut required_paths = runtime.expected_scaffold_paths(&config.workspace_root, &plan.goal);
     let mut required_capabilities = runtime.required_capabilities(&plan.goal);
     let mut required_obligations =
@@ -553,7 +549,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
             Some(&acceptance),
             true,
             create_required_checks::AcceptanceGateInputs {
-                goal: &plan.goal,
+                signal_text: &signal_text,
                 required_capabilities: &required_capabilities,
                 required_checks: &required_checks,
                 recovery_reason: recovery_reason.as_deref(),
@@ -575,7 +571,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
     let gate_telemetry = create_required_checks::acceptance_gate_telemetry_with_checks(
         &effective_profile,
         &required_checks,
-        &plan.goal,
+        &signal_text,
         &required_capabilities,
         &required_evidence,
         &release_gate,
@@ -707,7 +703,6 @@ pub(super) fn ultra_final_acceptance_report_inner(
         merge_verification_report(&mut report, external_report);
         report.push_profile_failure(format!("external contract failed: {}", reason));
     }
-    let verification_passed_before_gate = report.is_pass();
     let append_release_observations = !report.is_pass() || release_gate.status == "failed";
     if release_gate.status == "failed" {
         report.push_profile_failure(format!(
@@ -752,11 +747,16 @@ pub(super) fn ultra_final_acceptance_report_inner(
         Some(reason) => format!("declared verification failed: {reason}"),
         None => primary_reason,
     };
+    let build_observation = create_required_checks::build_observation(
+        &effective_profile,
+        &verify_commands,
+        production_build_failed,
+    );
     let required_unmet = if required_checks.browser_route() || required_checks.interaction_state() {
         create_required_checks::required_check_unmet(
             &required_checks,
             &gate_telemetry,
-            verification_passed_before_gate,
+            build_observation,
             testimony_status,
         )
     } else {
@@ -1003,6 +1003,7 @@ pub(super) fn clear_final_acceptance_browser_probe_evidence(config: &Config) {
             "browser.json",
             "browser-readiness-evidence.json",
             "browser-interaction.json",
+            "browser-screen.json",
         ],
     ) {
         let _ = std::fs::remove_file(path);
@@ -1292,7 +1293,7 @@ pub(super) enum ReleaseEvidenceKind {
     BrowserScreen,
 }
 
-#[allow(dead_code, reason = "test-only browser release gate helper")]
+#[cfg(test)]
 pub(super) fn browser_release_gate(config: &Config) -> ReleaseGateSummary {
     let checks = RequiredChecks::new(["browser_route", "interaction_state"]);
     browser_release_gate_with_options(config, false, Default::default(), None, &checks)
@@ -1416,10 +1417,19 @@ pub(super) fn browser_release_gate_with_options(
                 };
             }
             ReleaseEvidenceStatus::Passed => {
-                let interactive = if screen.path.is_empty() {
-                    Vec::new()
-                } else {
-                    release_evidence_interactive_elements(&screen.path)
+                let Some(interactive) = release_evidence_interactive_elements(&screen.path) else {
+                    return ReleaseGateSummary {
+                        status: "partial".to_string(),
+                        reasons: dedup_strings(vec![
+                            "browser_readiness_or_interaction_evidence_required:browser_screen_evidence_unreadable"
+                                .to_string(),
+                            "required_check_not_run:browser_route".to_string(),
+                        ]),
+                        browser_readiness_status: browser_status,
+                        browser_readiness_evidence_path: browser.path,
+                        interaction_evidence_status: "not_applicable".to_string(),
+                        interaction_evidence_path: String::new(),
+                    };
                 };
                 if !interactive.is_empty() {
                     return ReleaseGateSummary {
@@ -1727,14 +1737,24 @@ pub(super) fn read_release_evidence(
         }
         let display = path.display().to_string();
         let Ok(text) = std::fs::read_to_string(&path) else {
+            let status = if kind == ReleaseEvidenceKind::BrowserScreen {
+                ReleaseEvidenceStatus::Unavailable("browser_screen_evidence_unreadable".to_string())
+            } else {
+                ReleaseEvidenceStatus::Failed("evidence_unreadable".to_string())
+            };
             return ReleaseEvidence {
-                status: ReleaseEvidenceStatus::Failed("evidence_unreadable".to_string()),
+                status,
                 path: display,
             };
         };
         let Ok(json) = serde_json::from_str::<Value>(&text) else {
+            let status = if kind == ReleaseEvidenceKind::BrowserScreen {
+                ReleaseEvidenceStatus::Unavailable("browser_screen_evidence_unreadable".to_string())
+            } else {
+                ReleaseEvidenceStatus::Failed("evidence_invalid_json".to_string())
+            };
             return ReleaseEvidence {
-                status: ReleaseEvidenceStatus::Failed("evidence_invalid_json".to_string()),
+                status,
                 path: display,
             };
         };
@@ -1875,14 +1895,10 @@ pub(super) fn classify_release_evidence_json(
     ReleaseEvidenceStatus::Unavailable("evidence_inconclusive".to_string())
 }
 
-pub(super) fn release_evidence_interactive_elements(path: &str) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .map(|value| {
-            crate::minimal_loop::interaction_probe::screen_only::interactive_elements(&value)
-        })
-        .unwrap_or_default()
+pub(super) fn release_evidence_interactive_elements(path: &str) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    crate::minimal_loop::interaction_probe::screen_only::interactive_elements(&value)
 }
 
 pub(super) fn explicit_release_evidence_failure(

@@ -1240,9 +1240,11 @@ if __name__ == "__main__":
         }]);
         let result = run_step_plan(&mut fake, &plan, &cfg).unwrap();
         assert_eq!(result, "plan-run complete: 1 steps");
+        // B3: the step plan has no verify command, so the required build check did not run.
         let event_text = std::fs::read_to_string(events).unwrap();
-        assert!(event_text.contains("\"release_gate_status\":\"pass\""));
-        assert!(event_text.contains("\"final_acceptance_status\":\"full_success\""));
+        assert!(event_text.contains("\"release_gate_status\":\"partial\""));
+        assert!(event_text.contains("\"final_acceptance_status\":\"partial\""));
+        assert!(event_text.contains("\"required_check_not_run:build\""));
         assert!(event_text.contains("\"browser_readiness_status\":\"passed\""));
         assert!(event_text.contains("\"interaction_evidence_status\":\"passed\""));
     }

@@ -7,7 +7,7 @@ use crate::planner::required_checks::{
 pub(super) fn browser_probe_required(
     runtime: &dyn ProfileRuntime,
     checks: &RequiredChecks,
-    goal: &str,
+    signal_text: &str,
     required_capabilities: &[String],
 ) -> bool {
     if !runtime.browser_release_gate_profile() {
@@ -16,7 +16,7 @@ pub(super) fn browser_probe_required(
     if checks.browser_route() || checks.interaction_state() {
         return true;
     }
-    legacy_browser_probe_required(goal, required_capabilities)
+    legacy_browser_probe_required(signal_text, required_capabilities)
 }
 
 fn legacy_browser_probe_required(goal: &str, required_capabilities: &[String]) -> bool {
@@ -78,13 +78,14 @@ pub(super) fn interaction_gate_required(
 pub(super) fn acceptance_gate_telemetry_with_checks(
     profile: &str,
     checks: &RequiredChecks,
-    goal: &str,
+    signal_text: &str,
     required_capabilities: &[String],
     required_evidence: &[String],
     release_gate: &ReleaseGateSummary,
 ) -> AcceptanceGateTelemetry {
     let runtime = resolve_profile_runtime(profile);
-    let browser_applicable = browser_probe_required(runtime, checks, goal, required_capabilities);
+    let browser_applicable =
+        browser_probe_required(runtime, checks, signal_text, required_capabilities);
     let interaction_applicable = browser_applicable
         && interaction_gate_required(checks, required_capabilities, required_evidence);
     AcceptanceGateTelemetry {
@@ -108,8 +109,9 @@ fn maybe_run_ultra_final_browser_probe(
     interaction_options: BrowserInteractionProbeOptions,
 ) -> Option<BrowserReadinessObservation> {
     let phase_text = ultra_plan_phase_signal_text(plan);
+    let signal_text = ultra_plan_signal_text(plan);
     let runtime = resolve_profile_runtime(effective_profile);
-    if !browser_probe_required(runtime, checks, &plan.goal, required_capabilities)
+    if !browser_probe_required(runtime, checks, &signal_text, required_capabilities)
         || !ultra_browser_probe_runtime_enabled(config)
     {
         return None;
@@ -147,7 +149,7 @@ pub(super) fn run_ultra_final_browser_checks_before_arbitration(
     let phase_text = ultra_plan_phase_signal_text(plan);
     let signal_text = ultra_plan_signal_text(plan);
     let runtime = resolve_profile_runtime(effective_profile);
-    if !browser_probe_required(runtime, checks, &plan.goal, required_capabilities) {
+    if !browser_probe_required(runtime, checks, &signal_text, required_capabilities) {
         return None;
     }
     let requested_port = effective_requested_port(runtime, &plan.goal, Some(&phase_text));
@@ -200,7 +202,7 @@ pub(super) fn resolved_required_checks_for_plan(
 }
 
 pub(super) struct AcceptanceGateInputs<'a> {
-    pub(super) goal: &'a str,
+    pub(super) signal_text: &'a str,
     pub(super) required_capabilities: &'a [String],
     pub(super) required_checks: &'a RequiredChecks,
     pub(super) recovery_reason: Option<&'a str>,
@@ -232,7 +234,7 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
     inputs: AcceptanceGateInputs<'_>,
 ) -> (ReleaseGateSummary, Option<&'static str>) {
     let AcceptanceGateInputs {
-        goal,
+        signal_text,
         required_capabilities,
         required_checks,
         recovery_reason,
@@ -242,9 +244,9 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         .unwrap_or_default();
     let interaction_options =
         browser_interaction_probe_options(required_capabilities, &acceptance_required_evidence);
-    let requested_port = effective_requested_port(runtime, goal, None);
+    let requested_port = effective_requested_port(runtime, signal_text, None);
     let requires_browser =
-        browser_probe_required(runtime, required_checks, goal, required_capabilities);
+        browser_probe_required(runtime, required_checks, signal_text, required_capabilities);
     let Some(report) = acceptance else {
         return (
             ReleaseGateSummary {
@@ -265,7 +267,7 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         {
             let mut gate = browser_release_gate_with_options(
                 config,
-                requires_canvas_surface(goal, required_capabilities),
+                requires_canvas_surface(signal_text, required_capabilities),
                 interaction_options,
                 requested_port.as_ref().map(|requested| requested.port),
                 required_checks,
@@ -289,7 +291,7 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
         let mut gate = if requires_browser {
             browser_release_gate_with_options(
                 config,
-                requires_canvas_surface(goal, required_capabilities),
+                requires_canvas_surface(signal_text, required_capabilities),
                 interaction_options,
                 requested_port.as_ref().map(|requested| requested.port),
                 required_checks,
@@ -315,7 +317,7 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
     } else if requires_browser {
         browser_release_gate_with_options(
             config,
-            requires_canvas_surface(goal, required_capabilities),
+            requires_canvas_surface(signal_text, required_capabilities),
             interaction_options,
             requested_port.as_ref().map(|requested| requested.port),
             required_checks,
@@ -335,7 +337,9 @@ pub(super) fn final_acceptance_release_gate_with_checks_and_testimony(
     } else {
         (gate, None)
     };
-    if let Some(reason) = recovery_reason {
+    if let Some(reason) = recovery_reason
+        && (required_checks.browser_route() || required_checks.interaction_state())
+    {
         gate.reasons = dedup_strings(
             gate.reasons
                 .iter()
@@ -394,6 +398,54 @@ fn apply_final_testimony_check(
     (gate, status)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildObservation {
+    NotRun,
+    Passed,
+    Failed,
+}
+
+impl BuildObservation {
+    fn ran(self) -> bool {
+        !matches!(self, Self::NotRun)
+    }
+}
+
+pub(crate) fn build_observation_for_report(
+    profile: &str,
+    verify_commands: &[String],
+    report: Option<&VerificationReport>,
+) -> BuildObservation {
+    let build_failed = report.is_some_and(report_has_production_build_failure);
+    build_observation(profile, verify_commands, build_failed)
+}
+
+pub(crate) fn build_for_config(
+    config: &Config,
+    verify_commands: &[String],
+    report: Option<&VerificationReport>,
+) -> BuildObservation {
+    build_observation_for_report(&config.profile, verify_commands, report)
+}
+
+pub(crate) fn build_observation(
+    profile: &str,
+    verify_commands: &[String],
+    build_failed: bool,
+) -> BuildObservation {
+    if build_failed {
+        return BuildObservation::Failed;
+    }
+    if verify_commands
+        .iter()
+        .any(|command| crate::planner::profile::is_production_build_command(Some(profile), command))
+    {
+        BuildObservation::Passed
+    } else {
+        BuildObservation::NotRun
+    }
+}
+
 fn gate_check_performed(applicable: bool, execution_status: &str) -> bool {
     applicable && matches!(execution_status, "performed" | "performed_failed")
 }
@@ -401,10 +453,10 @@ fn gate_check_performed(applicable: bool, execution_status: &str) -> bool {
 pub(super) fn required_check_unmet(
     required: &RequiredChecks,
     gate_telemetry: &AcceptanceGateTelemetry,
-    verification_passed: bool,
+    build_observation: BuildObservation,
     testimony_status: Option<&str>,
 ) -> Vec<String> {
-    let build_performed = required.build() && verification_passed;
+    let build_performed = required.build() && build_observation.ran();
     let browser_performed = required.browser_route()
         && gate_check_performed(
             gate_telemetry.browser_readiness_applicable,
@@ -493,7 +545,7 @@ impl AcceptanceRequiredChecks {
         config: &Config,
         goal: &str,
         release_gate: &mut ReleaseGateSummary,
-        verification_passed: bool,
+        build_observation: BuildObservation,
     ) -> Vec<String> {
         let telemetry = acceptance_gate_telemetry_with_checks(
             &config.profile,
@@ -508,7 +560,7 @@ impl AcceptanceRequiredChecks {
                 required_check_unmet(
                     &self.required_checks,
                     &telemetry,
-                    verification_passed,
+                    build_observation,
                     self.testimony_status,
                 )
             } else {
@@ -555,7 +607,7 @@ pub(crate) fn final_acceptance_gate_with_checks(
         acceptance,
         check_browser_on_runtime_failure,
         AcceptanceGateInputs {
-            goal,
+            signal_text: goal,
             required_capabilities,
             required_checks: &checks,
             recovery_reason: resolved.reason.as_deref(),

@@ -2310,7 +2310,8 @@ pub(super) fn verify_plan_final_contract(
         && runtime_ok
         && pack_checks_ok
         && !release_gate_failed;
-    let required_unmet = required_state.apply(config, &plan.goal, &mut release_gate, ok);
+    let build = super::build_for_config(config, &verify_commands, external_report.as_ref());
+    let required_unmet = required_state.apply(config, &plan.goal, &mut release_gate, build);
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),
         ok,

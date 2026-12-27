@@ -24,6 +24,10 @@ const SERVER_CHECK_TIMEOUT_MS = 5000;
 const RENDER_POLL_INTERVAL_MS = 250;
 const MARKER_POLL_INTERVAL_MS = 80;
 const RENDER_SETTLE_MS = 120;
+const SCREEN_CHECK_WAIT_MS = 3000;
+const SCREEN_CHECK_POLL_MS = 100;
+const SCREEN_CHECK_SETTLE_MS = 250;
+const SCREEN_VISIBLE_SELECTOR = "img, svg, canvas, video, picture, iframe, object, embed, input, button, select, textarea, summary, [role], [data-anvil-action], [data-anvil-state], [contenteditable]";
 const RECOVERY_ATTEMPT_MS = 2500;
 const RECOVERY_EFFECT_WINDOW_MS = 700;
 const RECOVERY_QUIET_MS = 450;
@@ -224,6 +228,29 @@ async function surfaceFitSnapshot(page) {
       rect_height_px: Math.round(rect.height)
     };
   }, INTERACTIVE_ELEMENTS_SELECTOR);
+}
+
+async function screenSnapshot(page) {
+  return await page.evaluate(({ selector, visibleSelector }) => {
+    const interactive = Array.from(document.querySelectorAll(selector)).slice(0, 20).map((el) => {
+      const tag = el.tagName ? el.tagName.toLowerCase() : "element";
+      const action = el.getAttribute ? el.getAttribute("data-anvil-action") : "";
+      return action ? `${tag}[data-anvil-action=${action}]` : tag;
+    });
+    const body = document.body;
+    const text = body && body.innerText ? body.innerText.trim() : "";
+    const visibleElement = (el) => {
+      if (!el || !el.getBoundingClientRect) return false;
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : { display: "block", visibility: "visible", opacity: "1" };
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity || "1") <= 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const visibleSized = Array.from(document.querySelectorAll(visibleSelector)).some(visibleElement);
+    const rendered = !!body && (text.length > 0 || visibleSized);
+    const signature = body ? String(body.innerHTML || "") : "";
+    return { interactive, rendered, signature };
+  }, { selector: INTERACTIVE_ELEMENTS_SELECTOR, visibleSelector: SCREEN_VISIBLE_SELECTOR });
 }
 
 async function recordCanvasSnapshot(page, name) {
@@ -1455,28 +1482,75 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
     await measuredNavigation(page, url);
     if (screenOnly) {
       mark("screen_check");
-      const screen = await page.evaluate((selector) => {
-        const elements = Array.from(document.querySelectorAll(selector)).slice(0, 20).map((el) => {
-          const tag = el.tagName ? el.tagName.toLowerCase() : "element";
-          const action = el.getAttribute ? el.getAttribute("data-anvil-action") : "";
-          return action ? `${tag}[data-anvil-action=${action}]` : tag;
+      const startedAt = Date.now();
+      const deadline = startedAt + SCREEN_CHECK_WAIT_MS;
+      let last = { interactive: [], rendered: false, signature: "" };
+      let lastKey = JSON.stringify(last);
+      let lastChangeAt = startedAt;
+      let present = null;
+      while (true) {
+        const snapshot = await screenSnapshot(page);
+        const key = JSON.stringify({
+          interactive: snapshot.interactive,
+          rendered: snapshot.rendered,
+          signature: snapshot.signature,
         });
-        const body = document.body;
-        const text = body && body.innerText ? body.innerText.trim() : "";
-        return { interactive: elements, rendered: !!body && (text.length > 0 || body.children.length > 0) };
-      }, INTERACTIVE_ELEMENTS_SELECTOR);
-      if (screen.rendered) steps.push("screen_rendered");
+        if (key !== lastKey) {
+          last = snapshot;
+          lastKey = key;
+          lastChangeAt = Date.now();
+        }
+        if (snapshot.rendered && snapshot.interactive.length > 0) {
+          present = snapshot;
+          break;
+        }
+        const now = Date.now();
+        if (now >= deadline) break;
+        await page.waitForTimeout(Math.min(SCREEN_CHECK_POLL_MS, Math.max(0, deadline - now)));
+      }
+      const now = Date.now();
+      if (present) {
+        steps.push("screen_rendered");
+        write({
+          ok: true,
+          status: "passed",
+          screen_rendered: true,
+          interactive_elements: present.interactive,
+          steps,
+          failure_kind: "",
+          remediation: "",
+        });
+        await browser.close();
+        process.exit(0);
+      }
+      const settled = now - lastChangeAt >= SCREEN_CHECK_SETTLE_MS;
+      if (last.rendered && settled) {
+        steps.push("screen_rendered");
+        write({
+          ok: true,
+          status: "passed",
+          screen_rendered: true,
+          interactive_elements: last.interactive,
+          steps,
+          failure_kind: "",
+          remediation: "",
+        });
+        await browser.close();
+        process.exit(0);
+      }
+      if (last.rendered) steps.push("screen_rendered");
+      steps.push("screen_check_unverified");
       write({
-        ok: screen.rendered,
-        status: screen.rendered ? "passed" : "failed",
-        screen_rendered: screen.rendered,
-        interactive_elements: screen.interactive,
+        ok: false,
+        status: "unavailable",
+        screen_rendered: last.rendered,
+        interactive_elements: last.interactive,
         steps,
-        failure_kind: screen.rendered ? "" : "browser_route_not_rendered",
+        failure_kind: "screen_check_unverified",
         remediation: "",
       });
       await browser.close();
-      process.exit(screen.rendered ? 0 : 1);
+      process.exit(1);
     }
     mark("surface_wait");
     const surface = page.locator(INTERACTIVE_ELEMENTS_SELECTOR).first();

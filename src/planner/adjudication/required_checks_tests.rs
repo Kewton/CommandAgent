@@ -5,9 +5,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::super::{
-    Config, ProfileId, ProfileRuntimeRegistry, ReleaseEvidenceKind, ReleaseEvidenceStatus,
-    RequiredChecks, RuntimeAcceptanceReport, browser_release_gate_with_options,
-    classify_release_evidence_json, read_release_evidence,
+    Config, ProfileId, ProfileRuntime, ProfileRuntimeRegistry, ReleaseEvidenceKind,
+    ReleaseEvidenceStatus, RequiredChecks, RuntimeAcceptanceReport, VerificationReport,
+    browser_release_gate_with_options, classify_release_evidence_json, read_release_evidence,
 };
 use crate::cli::Cli;
 use crate::minimal_loop::interaction_probe;
@@ -262,7 +262,7 @@ fn wordless_create_without_playwright_is_partial_naming_both_checks_and_setup() 
         Some(&passed_report()),
         true,
         super::super::create_required_checks::AcceptanceGateInputs {
-            goal: "Create a calculator app",
+            signal_text: "Create a calculator app",
             required_capabilities: &[],
             required_checks: &checks,
             recovery_reason: None,
@@ -372,12 +372,16 @@ fn required_check_unmet_treats_t1_claims_absent_as_performed() {
     let unmet_reasons = super::super::create_required_checks::required_check_unmet(
         &checks,
         &telemetry,
-        true,
+        super::super::create_required_checks::BuildObservation::Passed,
         Some("claims_absent"),
     );
     assert!(unmet_reasons.is_empty(), "{unmet_reasons:?}");
-    let missing_testimony =
-        super::super::create_required_checks::required_check_unmet(&checks, &telemetry, true, None);
+    let missing_testimony = super::super::create_required_checks::required_check_unmet(
+        &checks,
+        &telemetry,
+        super::super::create_required_checks::BuildObservation::Passed,
+        None,
+    );
     assert_eq!(
         missing_testimony,
         vec!["required_check_not_run:T1_testimony".to_string()]
@@ -599,7 +603,7 @@ fn recovery_continuation_wordless_goal_starts_browser_checks() {
         Some(&passed_report()),
         true,
         super::super::create_required_checks::AcceptanceGateInputs {
-            goal: "Create a counter app",
+            signal_text: "Create a counter app",
             required_capabilities: &[],
             required_checks: &checks,
             recovery_reason: reason.as_deref(),
@@ -759,4 +763,531 @@ fn static_goal_profile_checks_pass_with_screen_only_evidence() {
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.browser_readiness_status, "passed");
     assert_eq!(gate.interaction_evidence_status, "not_applicable");
+}
+
+#[test]
+fn clear_final_acceptance_browser_probe_evidence_removes_stale_screen_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    write(dir.path(), "browser-screen.json", &screen_evidence(&[]));
+    write(
+        dir.path(),
+        ".anvil/evidence/browser-screen.json",
+        &screen_evidence(&[]),
+    );
+    assert!(dir.path().join("browser-screen.json").is_file());
+    super::super::clear_final_acceptance_browser_probe_evidence(&cfg);
+    assert!(!dir.path().join("browser-screen.json").exists());
+    assert!(
+        !dir.path()
+            .join(".anvil/evidence/browser-screen.json")
+            .exists()
+    );
+}
+
+#[test]
+fn static_screen_unreadable_missing_key_or_wrong_type_is_partial_naming_browser_route() {
+    let mut cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "missing_key",
+            br#"{"ok":true,"status":"passed","screen_rendered":true}"#.to_vec(),
+        ),
+        (
+            "wrong_type",
+            br#"{"ok":true,"status":"passed","screen_rendered":true,"interactive_elements":"button"}"#
+                .to_vec(),
+        ),
+        (
+            "wrong_item_type",
+            br#"{"ok":true,"status":"passed","screen_rendered":true,"interactive_elements":["button",1]}"#
+                .to_vec(),
+        ),
+        ("invalid_json", b"{not json".to_vec()),
+        ("unreadable_utf8", vec![0xff, 0xfe, 0x00]),
+    ];
+    cases.push(("missing_file", Vec::new()));
+    for (label, content) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "browser-readiness.json",
+            r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
+        );
+        if label != "missing_file" {
+            let path = dir.path().join("browser-screen.json");
+            std::fs::write(&path, content).unwrap();
+        }
+        let cfg = config(dir.path());
+        assert_eq!(
+            super::super::release_evidence_interactive_elements(
+                &dir.path().join("browser-screen.json").display().to_string()
+            ),
+            None,
+            "{label}"
+        );
+        let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
+        let gate =
+            browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+        assert_eq!(gate.status, "partial", "{label}: {gate:?}");
+        assert!(
+            gate.reasons
+                .contains(&"required_check_not_run:browser_route".to_string()),
+            "{label}: {gate:?}"
+        );
+    }
+}
+
+#[test]
+fn unverified_screen_check_evidence_is_partial_naming_browser_route() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "browser-readiness.json",
+        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
+    );
+    write(
+        dir.path(),
+        "browser-screen.json",
+        r#"{"ok":false,"status":"unavailable","screen_rendered":true,"interactive_elements":[],"steps":["screen_check_unverified"],"failure_kind":"screen_check_unverified","remediation":""}"#,
+    );
+    let cfg = config(dir.path());
+    let checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
+    let gate = browser_release_gate_with_options(&cfg, false, Default::default(), None, &checks);
+    assert_eq!(gate.status, "partial", "{gate:?}");
+    assert!(
+        gate.reasons
+            .contains(&"required_check_not_run:browser_route".to_string()),
+        "{gate:?}"
+    );
+}
+
+#[test]
+fn build_observation_tracks_build_execution_not_overall_verification() {
+    use super::super::create_required_checks::{
+        BuildObservation, acceptance_gate_telemetry_with_checks, build_observation,
+        build_observation_for_report, required_check_unmet,
+    };
+    let commands = vec!["npm run build".to_string()];
+    let other_failure = VerificationReport::missing_path("promised.txt");
+    let profile = crate::planner::profile_descriptor::NEXTJS_PROFILE_ID;
+    assert_eq!(
+        build_observation_for_report(profile, &commands, Some(&other_failure)),
+        BuildObservation::Passed
+    );
+    assert_eq!(
+        build_observation_for_report(profile, &[], Some(&other_failure)),
+        BuildObservation::NotRun
+    );
+    let build_failure = VerificationReport::command_failed("npm run build", "build_verify_failed");
+    assert_eq!(
+        build_observation_for_report(profile, &commands, Some(&build_failure)),
+        BuildObservation::Failed
+    );
+    assert_eq!(
+        build_observation(profile, &commands, false),
+        BuildObservation::Passed
+    );
+    let checks = RequiredChecks::new(["build"]);
+    let gate = super::super::ReleaseGateSummary {
+        status: "pass".to_string(),
+        reasons: Vec::new(),
+        browser_readiness_status: "performed".to_string(),
+        browser_readiness_evidence_path: String::new(),
+        interaction_evidence_status: "not_applicable".to_string(),
+        interaction_evidence_path: String::new(),
+    };
+    let telemetry = acceptance_gate_telemetry_with_checks(
+        crate::planner::profile_descriptor::NEXTJS_PROFILE_ID,
+        &checks,
+        "Create a calculator app",
+        &[],
+        &[],
+        &gate,
+    );
+    assert!(required_check_unmet(&checks, &telemetry, BuildObservation::Passed, None).is_empty());
+    assert!(required_check_unmet(&checks, &telemetry, BuildObservation::Failed, None).is_empty());
+    assert_eq!(
+        required_check_unmet(&checks, &telemetry, BuildObservation::NotRun, None),
+        vec!["required_check_not_run:build".to_string()]
+    );
+}
+
+fn old_word_rule_required(runtime: &dyn ProfileRuntime, signal_text: &str, goal: &str) -> bool {
+    runtime.browser_release_gate_profile()
+        && (runtime
+            .required_capabilities(goal)
+            .iter()
+            .any(|capability| {
+                matches!(
+                    capability.as_str(),
+                    "stateful_interaction"
+                        | "player_control"
+                        | "user_input_or_action"
+                        | "visible_state_change"
+                        | "persistence"
+                        | "adversary_or_challenge"
+                        | "progression_or_score"
+                        | "failure_or_collision_rule"
+                )
+            })
+            || crate::planner::signals::contains_browser_probe_token(signal_text))
+}
+
+fn signal_text(goal: &str, phase: &str) -> String {
+    if phase.is_empty() {
+        goal.to_string()
+    } else {
+        format!("{goal}\n{phase}")
+    }
+}
+
+fn effective_required_now(
+    runtime: &dyn ProfileRuntime,
+    checks: &RequiredChecks,
+    signal: &str,
+    goal: &str,
+) -> (bool, bool) {
+    let capabilities = runtime.required_capabilities(goal);
+    let browser = checks.browser_route()
+        || super::super::create_required_checks::browser_probe_required(
+            runtime,
+            checks,
+            signal,
+            &capabilities,
+        );
+    let interaction = checks.interaction_state()
+        || (!checks.browser_route() && !checks.interaction_state() && browser);
+    (browser, interaction)
+}
+
+fn write_inspection_record(root: &Path, original_intent: &str) {
+    let contract_path = root.join("contract.json");
+    let bytes = std::fs::read(&contract_path).unwrap();
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    write(
+        root,
+        ".commandagent/recovery-runtime/inspection-context.json",
+        &serde_json::to_string(&json!({
+            "version": 1,
+            "original_intent": original_intent,
+            "original_goal": "Repair the page",
+            "diagnostics": "",
+            "contract_sha256": hash,
+            "instruction": "",
+            "read_paths": [],
+            "scoped_reads": false,
+            "read_ranges": []
+        }))
+        .unwrap(),
+    );
+}
+
+#[test]
+fn every_old_word_rule_request_stays_required_across_intents_and_recovery_origins() {
+    let word_rule_requests = [
+        ("Create an interactive page", ""),
+        ("Build a browser dashboard", ""),
+        ("Add keyboard shortcuts", ""),
+        ("操作できるページを作って", ""),
+        ("入力できる画面を作って", ""),
+        ("Create a canvas drawing app", ""),
+        ("キャンバスに描画するアプリ", ""),
+        ("カンバスを使うページ", ""),
+        ("Create a game", ""),
+        ("Create a playable page", ""),
+        ("Add a player", ""),
+        ("Add an enemy", ""),
+        ("Add enemies", ""),
+        ("Add an adversary", ""),
+        ("Add an opponent", ""),
+        ("Add an obstacle", ""),
+        ("Add collision detection", ""),
+        ("Add a bullet", ""),
+        ("Show lives", ""),
+        ("Show game over", ""),
+        ("ゲームを作って", ""),
+        ("シューティングを作って", ""),
+        ("Create a page with localstorage", ""),
+        ("Create a page with local storage", ""),
+        ("Create a page with storage", ""),
+        ("Create a page that persists", ""),
+        ("Show saved items", ""),
+        ("Add a save action", ""),
+        ("ローカルストレージを使う", ""),
+        ("保存できるページ", ""),
+        ("永続化するページ", ""),
+        ("永続するページ", ""),
+        ("jsonファイルを出すページ", ""),
+        ("Create a page with a button", ""),
+        ("Create a form", ""),
+        ("Add keyboard support", ""),
+        ("Add an input field", ""),
+        ("Add interactive controls", ""),
+        ("Show a score", ""),
+        ("Create a todo list", ""),
+        ("Render markdown", ""),
+        ("Add a note", ""),
+        ("Add notes", ""),
+        ("Add an editor", ""),
+        ("Add edit controls", ""),
+        ("Add delete controls", ""),
+        ("Add a filter", ""),
+        ("Add preview", ""),
+        ("操作を追加", ""),
+        ("追加できるページ", ""),
+        ("完了できるページ", ""),
+        ("削除できるページ", ""),
+        ("フィルタできるページ", ""),
+        ("編集できるページ", ""),
+        ("一覧できるページ", ""),
+        ("プレビューできるページ", ""),
+        ("入力できるページ", ""),
+        ("Create a canvas-based interactive browser game", ""),
+        ("Create a persistent todo app", ""),
+        ("Repair the page", "keyboard input in the browser form"),
+    ];
+    let wordless_requests = [
+        "Create a quiz app",
+        "Create a calculator app",
+        "Create a counter app",
+        "Create a weather dashboard",
+        "Create a Pomodoro timer",
+        "Create a kanban board",
+        "Create an expense tracker",
+        "Create a survey app",
+        "Create an inventory table",
+        "Create a static Quiz page",
+        "Create a quiz app, not a static page",
+        "Create a static page for pricing",
+        "Create a static about page",
+        "静的なページにフォームを置いて",
+        "電卓アプリを作ってください",
+        "天気ダッシュボードを作成してください",
+        "カウンターを作ってください",
+        "家計簿アプリを作ってください",
+    ];
+    let scenarios = [
+        ("create", "create", None, "create", None::<&str>),
+        ("fix", "fix", None, "fix", None::<&str>),
+        (
+            "recover-origin-create",
+            "recover",
+            Some("create"),
+            "create",
+            None,
+        ),
+        ("recover-origin-fix", "recover", Some("fix"), "fix", None),
+        (
+            "recover-missing",
+            "recover",
+            Some("missing"),
+            "create",
+            Some("recovery_original_intent_unavailable:missing"),
+        ),
+        (
+            "recover-broken",
+            "recover",
+            Some("broken"),
+            "create",
+            Some("recovery_original_intent_unavailable:invalid_record"),
+        ),
+    ];
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    for (label, intent, record, expected_intent, expected_reason) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = match record {
+            Some(origin @ ("create" | "fix")) => {
+                write(
+                    dir.path(),
+                    "contract.json",
+                    r#"{"required_paths":[],"verify_commands":[]}"#,
+                );
+                let mut cfg = config(dir.path());
+                cfg.completion_contract_path = Some(dir.path().join("contract.json"));
+                write_inspection_record(dir.path(), origin);
+                cfg
+            }
+            Some("broken") => {
+                write(
+                    dir.path(),
+                    ".commandagent/recovery-runtime/inspection-context.json",
+                    "{not json",
+                );
+                config(dir.path())
+            }
+            _ => config(dir.path()),
+        };
+        let resolved = resolve_required_intent(&cfg, intent);
+        assert_eq!(resolved.intent, expected_intent, "{label}");
+        assert_eq!(resolved.reason.as_deref(), expected_reason, "{label}");
+        for (goal, phase) in word_rule_requests {
+            let signal = signal_text(goal, phase);
+            assert!(
+                old_word_rule_required(runtime, &signal, goal),
+                "{label} old rule must require {goal}"
+            );
+            let checks = runtime.required_checks(&resolved.intent, goal);
+            let (browser, interaction) = effective_required_now(runtime, &checks, &signal, goal);
+            assert!(browser, "{label}: browser required for {goal}");
+            assert!(interaction, "{label}: interaction required for {goal}");
+        }
+        for goal in wordless_requests {
+            let signal = signal_text(goal, "");
+            assert!(
+                !old_word_rule_required(runtime, &signal, goal),
+                "{label} expected old rule without requirement for {goal}"
+            );
+            if resolved.intent == "create" {
+                let checks = runtime.required_checks(&resolved.intent, goal);
+                let (browser, interaction) =
+                    effective_required_now(runtime, &checks, &signal, goal);
+                assert!(browser, "{label}: browser required for wordless {goal}");
+                assert!(
+                    interaction,
+                    "{label}: interaction required for wordless {goal}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recover_from_fix_with_phase_browser_words_starts_browser_gate_without_changing_fix_table() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "contract.json",
+        r#"{"required_paths":[],"verify_commands":[]}"#,
+    );
+    let mut cfg = config(dir.path());
+    cfg.completion_contract_path = Some(dir.path().join("contract.json"));
+    write_inspection_record(dir.path(), "fix");
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let plan = crate::planner::ultra_plan::UltraPlan {
+        goal: "Repair the page".to_string(),
+        profile: crate::planner::profile_descriptor::NEXTJS_PROFILE_ID.to_string(),
+        style: "default".to_string(),
+        intent: "recover".to_string(),
+        phases: vec![crate::planner::ultra_plan::UltraPhase {
+            id: "repair".to_string(),
+            prompt: "keyboard input in the browser form".to_string(),
+        }],
+    };
+    let resolved = resolve_required_intent(&cfg, "recover");
+    assert_eq!(resolved.intent, "fix");
+    let (checks, reason) = super::super::create_required_checks::resolved_required_checks_for_plan(
+        &cfg, runtime, &plan,
+    );
+    assert!(reason.is_none());
+    assert_eq!(
+        checks.ids(),
+        ["before_fails", "after_passes", "no_regression"]
+    );
+    let signal = super::super::ultra_plan_signal_text(&plan);
+    let capabilities = runtime.required_capabilities(&plan.goal);
+    assert!(
+        super::super::create_required_checks::browser_probe_required(
+            runtime,
+            &checks,
+            &signal,
+            &capabilities
+        )
+    );
+    let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
+        &cfg,
+        runtime,
+        Some(&passed_report()),
+        true,
+        super::super::create_required_checks::AcceptanceGateInputs {
+            signal_text: &signal,
+            required_capabilities: &capabilities,
+            required_checks: &checks,
+            recovery_reason: reason.as_deref(),
+        },
+    );
+    assert_eq!(gate.status, "partial", "{gate:?}");
+    assert!(
+        gate.reasons
+            .iter()
+            .any(|reason| reason == "required_check_not_run:browser_route"),
+        "{gate:?}"
+    );
+    assert!(
+        gate.reasons
+            .iter()
+            .any(|reason| reason == "required_check_not_run:interaction_state"),
+        "{gate:?}"
+    );
+}
+
+#[test]
+fn recovery_record_reason_is_added_only_when_the_table_has_a_browser_check() {
+    for (profile_id, name) in [
+        (ProfileId::PythonCli, "python-cli"),
+        (ProfileId::Data, "data"),
+        (ProfileId::Ingest, "ingest"),
+        (ProfileId::Generic, "generic"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.profile = name.to_string();
+        let runtime = ProfileRuntimeRegistry::resolve(&profile_id);
+        let (checks, reason) = super::super::create_required_checks::resolved_required_checks(
+            &cfg,
+            runtime,
+            "recover",
+            "Create a thing",
+        );
+        assert!(
+            !checks.browser_route() && !checks.interaction_state(),
+            "{name}: {checks:?}"
+        );
+        assert_eq!(
+            reason.as_deref(),
+            Some("recovery_original_intent_unavailable:missing"),
+            "{name}"
+        );
+        let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
+            &cfg,
+            runtime,
+            Some(&passed_report()),
+            true,
+            super::super::create_required_checks::AcceptanceGateInputs {
+                signal_text: "Create a thing",
+                required_capabilities: &[],
+                required_checks: &checks,
+                recovery_reason: reason.as_deref(),
+            },
+        );
+        assert!(
+            !gate
+                .reasons
+                .iter()
+                .any(|reason| reason == "recovery_original_intent_unavailable:missing"),
+            "{name}: {gate:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let static_checks = RequiredChecks::new(["build", "browser_route", "T1_testimony"]);
+    let gate = super::super::create_required_checks::final_acceptance_release_gate_with_checks(
+        &cfg,
+        runtime,
+        Some(&passed_report()),
+        true,
+        super::super::create_required_checks::AcceptanceGateInputs {
+            signal_text: "Create a static page",
+            required_capabilities: &[],
+            required_checks: &static_checks,
+            recovery_reason: Some("recovery_original_intent_unavailable:missing"),
+        },
+    );
+    assert!(
+        gate.reasons
+            .iter()
+            .any(|reason| reason == "recovery_original_intent_unavailable:missing"),
+        "{gate:?}"
+    );
 }

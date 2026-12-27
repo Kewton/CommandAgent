@@ -77,6 +77,7 @@ fn static_shapes_are_closed_and_any_tail_keeps_interaction() {
         "Create a static about page",
         "Create a static page for pricing",
         "Create a static page about the team",
+        "Create a static Next.js page",
         "静的なページではなく、クイズを作って",
         "静的なページをやめて、計算できるようにして",
         "静的なページを作って、次にクイズを作って",
