@@ -105,3 +105,87 @@ fn read_only_refuses_compile_rollback_without_recording_restored_paths() {
         "{events}"
     );
 }
+
+fn complete_nextjs_app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"},"devDependencies":{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0"},"scripts":{"build":"next build","dev":"next dev -p 3011"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/app/page.tsx"),
+        "export default function Page(){return null;}",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/app/layout.tsx"),
+        "export default function Layout({children}:{children:React.ReactNode}){return children;}",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn read_only_refuses_manifest_coherence_and_keeps_user_package_json_byte_identical() {
+    use crate::planner::profiles::nextjs::repair_manifest_coherence;
+    use crate::tools::allow_policy::{AllowTarget, install};
+    use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+    let dir = complete_nextjs_app();
+    let package = dir.path().join("package.json");
+    let user_package =
+        r#"{"name":"user-web","scripts":{"build":"node build.js","dev":"next dev -p 4010"}}"#;
+    std::fs::write(&package, user_package).unwrap();
+    let events = dir.path().join(".commandagent/events.jsonl");
+    let _events = TestEventsGuard::enter(&events);
+    reset_for_tests();
+    let _read_only = install(false, &[AllowTarget::Read]);
+    assert!(!repair_manifest_coherence(dir.path(), "port 4010").unwrap());
+    assert_eq!(std::fs::read_to_string(&package).unwrap(), user_package);
+    let text = std::fs::read_to_string(&events).unwrap_or_default();
+    assert!(
+        text.contains(r#""event":"host_write_suppressed""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""path":"package.json""#), "{text}");
+    assert!(text.contains(r#""trigger":"manifest_repair""#), "{text}");
+    drop(_read_only);
+
+    let _write = install(false, &[AllowTarget::Read, AllowTarget::Write]);
+    assert!(repair_manifest_coherence(dir.path(), "port 4010").unwrap());
+    let repaired = std::fs::read_to_string(&package).unwrap();
+    assert_ne!(repaired, user_package);
+    assert!(repaired.contains("next dev -p 4010"), "{repaired}");
+    assert!(repaired.contains("next build"), "{repaired}");
+}
+
+#[test]
+fn read_only_refuses_nested_web_package_repair_and_keeps_bytes() {
+    use crate::planner::profiles::nextjs::repair_manifest_coherence;
+    use crate::tools::allow_policy::{AllowTarget, install};
+    use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(web.join("src/app")).unwrap();
+    let user_package = r#"{"name":"nested-web","scripts":{"dev":"next dev -p 4010"}}"#;
+    std::fs::write(web.join("package.json"), user_package).unwrap();
+    let events = dir.path().join(".commandagent/events.jsonl");
+    let _events = TestEventsGuard::enter(&events);
+    reset_for_tests();
+    let _read_only = install(false, &[AllowTarget::Read]);
+    assert!(!repair_manifest_coherence(dir.path(), "port 4010").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(web.join("package.json")).unwrap(),
+        user_package
+    );
+    let text = std::fs::read_to_string(&events).unwrap_or_default();
+    assert!(
+        text.contains(r#""event":"host_write_suppressed""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""path":"web/package.json""#), "{text}");
+    assert!(text.contains(r#""trigger":"manifest_repair""#), "{text}");
+}

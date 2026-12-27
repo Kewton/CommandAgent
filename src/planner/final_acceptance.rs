@@ -6,11 +6,12 @@ mod artifact_diagnostics;
 mod artifact_repair_paths;
 #[path = "final_acceptance/compile_rollback_verification.rs"]
 mod compile_rollback_verification;
+#[path = "final_acceptance/host_write_rollback.rs"]
+pub(crate) mod host_write_rollback;
 #[path = "final_acceptance/issue1541_program_location_tests.rs"]
 mod issue1541_program_location_tests;
 #[path = "final_acceptance/issue1551_tests.rs"]
 mod issue1551_tests;
-#[cfg(test)]
 #[path = "final_acceptance/issue1609_tests.rs"]
 mod issue1609_tests;
 #[path = "runner/recovery_probe_context.rs"]
@@ -771,12 +772,7 @@ pub(super) fn try_final_acceptance_compile_regeneration(
     let regeneration = match regeneration {
         Ok(outcome) => outcome,
         Err(err) => {
-            let _ = crate::tools::host_write::write_file(
-                &config.workspace_root,
-                &target_abs,
-                &before_content,
-                "compile_regeneration_restore",
-            );
+            host_write_rollback::restore_regeneration_target(config, &target_abs, &before_content);
             emit_compile_regeneration_event(
                 config,
                 None,
@@ -841,12 +837,7 @@ pub(super) fn try_final_acceptance_compile_regeneration(
         *acceptance_report = regenerated_report;
         return Ok(true);
     }
-    let _ = crate::tools::host_write::write_file(
-        &config.workspace_root,
-        &target_abs,
-        &before_content,
-        "compile_regeneration_restore",
-    );
+    host_write_rollback::restore_regeneration_target(config, &target_abs, &before_content);
     emit_compile_regeneration_event(
         config,
         None,
@@ -977,62 +968,15 @@ pub(super) fn try_compile_rollback_after_repair_exhaustion(
         }
         snapshot_paths.push(snapshot);
     }
-    if crate::tools::host_write::host_writes_refused() {
-        let mut any_refused = false;
-        for (rel, snapshot) in failing_paths.iter().zip(snapshot_paths.iter()) {
-            let Some(destination) = writable_workspace_source_path(&config.workspace_root, rel)
-            else {
-                emit_compile_rollback_skipped(
-                    config,
-                    &failing_paths,
-                    exhausted_reason,
-                    &format!("restore_path_rejected:{rel}"),
-                );
-                return Ok(None);
-            };
-            let content = std::fs::read(snapshot)?;
-            let already_satisfied = std::fs::read(&destination)
-                .ok()
-                .is_some_and(|existing| existing == content);
-            if !crate::tools::host_write::permit_unless(
-                &config.workspace_root,
-                &destination,
-                crate::tools::host_write::Operation::Write,
-                "compile_rollback",
-                already_satisfied,
-            ) {
-                any_refused = true;
-            }
-        }
-        if any_refused {
-            return Ok(None);
-        }
-    }
-    let mut restored_paths = Vec::new();
-    let mut origins = Vec::new();
-    for (rel, snapshot) in failing_paths.iter().zip(snapshot_paths.iter()) {
-        let Some(destination) = writable_workspace_source_path(&config.workspace_root, rel) else {
-            emit_compile_rollback_skipped(
-                config,
-                &failing_paths,
-                exhausted_reason,
-                &format!("restore_path_rejected:{rel}"),
-            );
-            return Ok(None);
-        };
-        let content = std::fs::read(snapshot)?;
-        let outcome = crate::tools::host_write::write_file_status(
-            &config.workspace_root,
-            &destination,
-            &content,
-            "compile_rollback",
-        )?;
-        if outcome != crate::tools::host_write::MutationOutcome::Applied {
-            return Ok(None);
-        }
-        restored_paths.push(rel.clone());
-        origins.push(workspace_relative_handoff_path(snapshot));
-    }
+    let Some((restored_paths, origins)) = host_write_rollback::restore_paths(
+        config,
+        &failing_paths,
+        &snapshot_paths,
+        exhausted_reason,
+    )?
+    else {
+        return Ok(None);
+    };
     let static_report = resolve_profile_runtime(profile).verify_final(&config.workspace_root, goal);
     let build = compile_rollback_verification::run(config, profile, phase_id, report);
     if !static_report.is_pass() || !build.passed {

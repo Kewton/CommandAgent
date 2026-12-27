@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,15 +17,29 @@ mod exec_fixture;
 
 const MODEL: &str = "issue-1609-model";
 
-static SCRATCH_COUNTER: AtomicUsize = AtomicUsize::new(0);
+struct ScratchWorkspace {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
 
-fn scratch_workspace(label: &str) -> PathBuf {
+impl std::ops::Deref for ScratchWorkspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn scratch_workspace(label: &str) -> ScratchWorkspace {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch/issue1609-host-writes");
-    let sequence = SCRATCH_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = base.join(format!("{label}-{}-{sequence}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("home")).unwrap();
-    dir
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(label)
+        .tempdir_in(&base)
+        .expect("scratch workspace");
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    ScratchWorkspace { _dir: dir, root }
 }
 
 struct Server {
@@ -595,7 +609,7 @@ fn file_is_executable(path: &Path) -> bool {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o111 != 0
 }
 
-fn run_python_workspace(label: &str, mode: &str, allow: &str) -> (PathBuf, Run) {
+fn run_python_workspace(label: &str, mode: &str, allow: &str) -> (ScratchWorkspace, Run) {
     let workspace = scratch_workspace(label);
     prepare_python_workspace(&workspace, mode);
     let plan_path = workspace.join("ultra-plan.yaml");
