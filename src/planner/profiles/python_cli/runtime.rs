@@ -1,13 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{argv_probe, help_binding, manifest};
+use super::PythonCliProfile;
+use super::argv_probe::{self, Invocation};
+use super::help_binding;
+use super::launch_form;
+use super::manifest;
+use super::program_location;
+use crate::config::Config;
 use crate::planner::capability_catalog::{
     CliCapability, CliCheckKind, ProbeCapability, ResolvedCapability,
+};
+use crate::planner::profile::DomainProfile;
+use crate::planner::profile_behavior::BehaviorProbeContext;
+use crate::planner::required_checks::{
+    RequiredCheckObservation, RequiredChecks, testimony_performed, unmet,
 };
 
 pub const EVIDENCE_PATH: &str = "evidence/cli-assurance.json";
@@ -70,6 +81,18 @@ pub struct CliCheckSummary {
 }
 
 pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
+    let context = BehaviorProbeContext {
+        freeze_binding: true,
+        ..BehaviorProbeContext::default()
+    };
+    run_manifest_checks_with(root, "", &context)
+}
+
+pub(crate) fn run_manifest_checks_with(
+    root: &Path,
+    goal: &str,
+    context: &BehaviorProbeContext,
+) -> anyhow::Result<CliCheckSummary> {
     let adapters = adapters()?;
     let probe_adapter = adapter(&adapters, CliCheckKind::Probe)?;
     ensure_same_inputs(&adapters, &probe_adapter)?;
@@ -79,18 +102,56 @@ pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
         .map(String::as_str)
         .collect::<Vec<_>>();
     let timeout = Duration::from_secs(probe_adapter.timeout_seconds.into());
-    let probe = argv_probe::run(
-        root,
-        argv_probe::Config::new(&probe_adapter.entry, &usage).with_timeout(timeout),
-    )?;
+    let legacy = root.join("cli/main.py").is_file();
+    if legacy {
+        return run_legacy_manifest_checks(root, goal, context, &probe_adapter, &usage, timeout);
+    }
+    let mut freeze_binding = context.freeze_binding;
+    if context.recovery {
+        match recovery_binding_decision(root, context) {
+            RecoveryBindingDecision::UseExisting => freeze_binding = true,
+            RecoveryBindingDecision::FreezeFirstFinalCheck => freeze_binding = true,
+            RecoveryBindingDecision::NotFull(reason) => {
+                return write_not_full_recovery_summary(root, reason);
+            }
+        }
+    }
+    let location = program_location::resolve(root, goal).map_err(|error| anyhow!("{error}"))?;
+    let console_scripts = launch_form::console_scripts_for(root, &location);
+    let config = argv_probe::Config::resolved(
+        location,
+        console_scripts,
+        &probe_adapter.usage_paths,
+        timeout,
+        context.run_key.clone(),
+        freeze_binding,
+        program_location::request_goal(goal)
+            .unwrap_or(goal)
+            .to_string(),
+    );
+    let probe = argv_probe::run(root, config)?;
+    let invocation = Invocation {
+        entry: PathBuf::from(&probe.binding.entry),
+        launch_form: probe.binding.launch_form,
+        console_script: probe.binding.console_script.clone(),
+    };
+    let normal_args = probe
+        .binding
+        .cases
+        .first()
+        .map(|case| case.args.clone())
+        .unwrap_or_default();
     let mut reasons = probe.failure_kinds.clone();
+    if !probe.binding_intact {
+        reasons.push(
+            "cli_case_binding_changed: a frozen README output example was changed or removed; README errors cannot be fixed within the same run, start a new run".to_string(),
+        );
+        if let Some(source) = probe.binding.cases.first().map(|case| case.source.as_str()) {
+            reasons.push(format_failing_source_line(root, source));
+        }
+    }
     let c2 = if probe.binding.cases.len() >= argv_probe::REQUIRED_BOUND_CASES {
-        let help = help_binding::run(
-            root,
-            Path::new(&probe_adapter.entry),
-            &probe.binding.cases[0].args,
-            timeout,
-        )?;
+        let help = help_binding::run_with_invocation(root, &invocation, &normal_args, timeout)?;
         reasons.extend(help.failure_kinds);
         match help.status.as_str() {
             "pass" => CheckStatus::Pass,
@@ -98,9 +159,178 @@ pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
             _ => CheckStatus::Failed,
         }
     } else {
-        // The frozen binding has no usable normal invocation, so the help probe has
-        // no argv to run. Skip execution and classify C2 as failed instead of
-        // indexing past the end of `binding.cases`.
+        reasons.push("cli_case_binding:cases_missing".to_string());
+        CheckStatus::Failed
+    };
+    let claims_failed = probe.output_claims.iter().any(|claim| !claim.matched);
+    let mut c3 = if probe.output_claims.is_empty() {
+        CheckStatus::ClaimsAbsent
+    } else if claims_failed {
+        CheckStatus::Failed
+    } else {
+        CheckStatus::Pass
+    };
+    if claims_failed {
+        reasons.push("cli_output_claims:observed_stdout_mismatch".to_string());
+    }
+    let unverified_output = &probe.resolved_unverified_output_lines;
+    let unverified_usage = &probe.resolved_unverified_usage_only_lines;
+    if !unverified_output.is_empty() {
+        if c3 == CheckStatus::Pass {
+            c3 = CheckStatus::ClaimsAbsent;
+        }
+        if c3 != CheckStatus::Failed {
+            reasons.push("required_check_not_run:C3".to_string());
+        }
+        reasons.push(unverified_examples_note(
+            unverified_output,
+            unverified_usage,
+        ));
+    } else if !unverified_usage.is_empty() {
+        reasons.push(unverified_examples_note(&[], unverified_usage));
+    }
+    if !probe.resolved_heading_lines.is_empty() {
+        reasons.push(format!(
+            "lines read as headings: {}",
+            join_line_numbers(&probe.resolved_heading_lines)
+        ));
+    }
+    let mut checks = BTreeMap::new();
+    for spec in manifest::required_check_specs() {
+        let not_run = probe
+            .failure_kinds
+            .iter()
+            .any(|kind| kind == &format!("required_check_not_run:{}", spec.card_id));
+        let status = if not_run {
+            CheckStatus::NotExecuted
+        } else {
+            match spec.card_id {
+                "C1" => status(probe.c1_ok),
+                "C2" => c2,
+                "C3" => c3,
+                "C4" => status(probe.c4_ok),
+                _ => CheckStatus::NotExecuted,
+            }
+        };
+        checks.insert(spec.evidence_id.to_string(), status);
+    }
+    append_unmet_reasons(&mut reasons, &checks);
+    let evidence = EvidenceState {
+        probe_attempted: true,
+        binding_intact: probe.binding_intact,
+        checks,
+    };
+    let assurance = classify(&evidence);
+    reasons.sort();
+    reasons.dedup();
+    let summary = CliCheckSummary {
+        status: assurance.as_str().to_string(),
+        assurance,
+        evidence,
+        reasons,
+    };
+    argv_probe::write_json(
+        root,
+        &argv_probe::evidence_relative(root, "cli-assurance.json"),
+        &summary,
+    )?;
+    Ok(summary)
+}
+
+fn write_not_full_recovery_summary(root: &Path, reason: String) -> anyhow::Result<CliCheckSummary> {
+    let mut checks = BTreeMap::new();
+    for spec in manifest::required_check_specs() {
+        checks.insert(spec.evidence_id.to_string(), CheckStatus::NotExecuted);
+    }
+    let mut reasons = vec![reason];
+    append_unmet_reasons(&mut reasons, &checks);
+    reasons.sort();
+    reasons.dedup();
+    let summary = CliCheckSummary {
+        status: CliAssurance::Failed.as_str().to_string(),
+        assurance: CliAssurance::Failed,
+        evidence: EvidenceState {
+            probe_attempted: true,
+            binding_intact: false,
+            checks,
+        },
+        reasons,
+    };
+    argv_probe::write_json(
+        root,
+        &argv_probe::evidence_relative(root, "cli-assurance.json"),
+        &summary,
+    )?;
+    Ok(summary)
+}
+
+fn status_word(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Pass => "passed",
+        CheckStatus::ClaimsAbsent => "claims_absent",
+        CheckStatus::Failed => "failed",
+        CheckStatus::NotExecuted => "not_executed",
+    }
+}
+
+fn append_unmet_reasons(reasons: &mut Vec<String>, checks: &BTreeMap<String, CheckStatus>) {
+    let specs = manifest::required_check_specs();
+    let required = RequiredChecks::new(specs.iter().map(|spec| spec.card_id));
+    let observations = specs
+        .iter()
+        .map(|spec| {
+            let performed = testimony_performed(status_word(
+                checks
+                    .get(spec.evidence_id)
+                    .copied()
+                    .unwrap_or(CheckStatus::NotExecuted),
+            ));
+            RequiredCheckObservation::new(spec.card_id, true, performed)
+        })
+        .collect::<Vec<_>>();
+    reasons.extend(unmet(&required, &observations));
+}
+
+fn format_failing_source_line(root: &Path, source: &str) -> String {
+    let Some((relative, line)) = source.rsplit_once(':') else {
+        return format!("failing line: {source}");
+    };
+    let Ok(number) = line.parse::<usize>() else {
+        return format!("failing line: {source}");
+    };
+    let text = std::fs::read_to_string(root.join(relative))
+        .ok()
+        .and_then(|contents| {
+            contents
+                .lines()
+                .nth(number.saturating_sub(1))
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    format!("failing line {source}: {text}")
+}
+
+fn run_legacy_manifest_checks(
+    root: &Path,
+    _goal: &str,
+    _context: &BehaviorProbeContext,
+    probe_adapter: &CliCapability,
+    usage: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<CliCheckSummary> {
+    let config = argv_probe::Config::new(probe_adapter.entry.clone(), usage).with_timeout(timeout);
+    let probe = argv_probe::run(root, config)?;
+    let mut reasons = probe.failure_kinds.clone();
+    let entry = Path::new(&probe.binding.entry);
+    let c2 = if probe.binding.cases.len() >= argv_probe::REQUIRED_BOUND_CASES {
+        let help = help_binding::run(root, entry, &probe.binding.cases[0].args, timeout)?;
+        reasons.extend(help.failure_kinds);
+        match help.status.as_str() {
+            "pass" => CheckStatus::Pass,
+            "claims_absent" => CheckStatus::ClaimsAbsent,
+            _ => CheckStatus::Failed,
+        }
+    } else {
         reasons.push("cli_case_binding:cases_missing".to_string());
         CheckStatus::Failed
     };
@@ -111,20 +341,27 @@ pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
     } else {
         CheckStatus::Failed
     };
-    let evidence = EvidenceState {
-        probe_attempted: true,
-        binding_intact: probe.binding_intact,
-        checks: BTreeMap::from([
-            (C1.to_string(), status(probe.c1_ok)),
-            (C2.to_string(), c2),
-            (C3.to_string(), claims),
-            (C4.to_string(), status(probe.c4_ok)),
-        ]),
-    };
-    let assurance = classify(&evidence);
     if claims == CheckStatus::Failed {
         reasons.push("cli_output_claims:observed_stdout_mismatch".to_string());
     }
+    let mut checks = BTreeMap::new();
+    for spec in manifest::required_check_specs() {
+        let status = match spec.card_id {
+            "C1" => status(probe.c1_ok),
+            "C2" => c2,
+            "C3" => claims,
+            "C4" => status(probe.c4_ok),
+            _ => CheckStatus::NotExecuted,
+        };
+        checks.insert(spec.evidence_id.to_string(), status);
+    }
+    append_unmet_reasons(&mut reasons, &checks);
+    let evidence = EvidenceState {
+        probe_attempted: true,
+        binding_intact: probe.binding_intact,
+        checks,
+    };
+    let assurance = classify(&evidence);
     reasons.sort();
     reasons.dedup();
     let summary = CliCheckSummary {
@@ -133,22 +370,117 @@ pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
         evidence,
         reasons,
     };
-    argv_probe::write_json(root, EVIDENCE_PATH, &summary)?;
+    argv_probe::write_json(
+        root,
+        &argv_probe::evidence_relative(root, "cli-assurance.json"),
+        &summary,
+    )?;
     Ok(summary)
+}
+
+pub(crate) fn run_python_cli_probe(
+    profile: &PythonCliProfile,
+    root: &Path,
+    goal: &str,
+    required_capabilities: &[String],
+    offline: bool,
+    context: &BehaviorProbeContext,
+) -> anyhow::Result<crate::planner::profile::ProfileBehaviorProbeReport> {
+    let canonical_relative = argv_probe::evidence_relative(root, "cli-assurance.json");
+    if root.join("cli/main.py").is_file() {
+        let summary = run_manifest_checks_with(root, goal, context)?;
+        return Ok(crate::planner::profile::ProfileBehaviorProbeReport {
+            status: summary.assurance.behavior_status(),
+            reasons: summary.reasons,
+            evidence_path: Some(canonical_relative),
+        });
+    }
+    let c1_result = run_manifest_checks_with(root, goal, context);
+    let simpler = profile.behavior_probe(root, goal, required_capabilities, offline);
+    let (status, reasons, evidence_path) = match (c1_result, simpler) {
+        (Ok(summary), Ok(simpler)) => {
+            let mut reasons = summary.reasons.clone();
+            reasons.extend(simpler.reasons.clone());
+            reasons.sort();
+            reasons.dedup();
+            let status = if summary.assurance == CliAssurance::Full && simpler.status == "pass" {
+                "pass"
+            } else if summary.assurance == CliAssurance::Failed || simpler.status == "failed" {
+                "failed"
+            } else if summary.assurance == CliAssurance::Partial || simpler.status == "partial" {
+                "partial"
+            } else {
+                "static"
+            };
+            (status, reasons, Some(canonical_relative))
+        }
+        (Err(error), Ok(simpler)) => {
+            let mut reasons = vec![format!("required_check_not_run:C1: {error}")];
+            reasons.extend(simpler.reasons);
+            ("failed", reasons, None)
+        }
+        (Ok(summary), Err(error)) => {
+            let mut reasons = summary.reasons;
+            reasons.push(format!("python_cli_behavior_probe_error: {error}"));
+            ("failed", reasons, Some(canonical_relative))
+        }
+        (Err(error), Err(simpler_error)) => (
+            "failed",
+            vec![
+                format!("required_check_not_run:C1: {error}"),
+                format!("python_cli_behavior_probe_error: {simpler_error}"),
+            ],
+            None,
+        ),
+    };
+    Ok(crate::planner::profile::ProfileBehaviorProbeReport {
+        status,
+        reasons,
+        evidence_path,
+    })
+}
+
+pub(crate) fn unverified_examples_note(
+    output_lines: &[usize],
+    usage_only_lines: &[usize],
+) -> String {
+    let mut lines = output_lines
+        .iter()
+        .chain(usage_only_lines.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    lines.dedup();
+    format!(
+        "unverified examples: {} ({})",
+        lines.len(),
+        join_line_numbers(&lines)
+    )
+}
+
+fn join_line_numbers(lines: &[usize]) -> String {
+    lines
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub fn classify(evidence: &EvidenceState) -> CliAssurance {
     if !evidence.probe_attempted {
         return CliAssurance::Static;
     }
-    let get = |id| {
+    let get = |evidence_id: &str| {
         evidence
             .checks
-            .get(id)
+            .get(evidence_id)
             .copied()
             .unwrap_or(CheckStatus::NotExecuted)
     };
-    let statuses = [get(C1), get(C2), get(C3), get(C4)];
+    let statuses = manifest::required_check_specs()
+        .iter()
+        .map(|spec| get(spec.evidence_id))
+        .collect::<Vec<_>>();
     if !evidence.binding_intact
         || statuses
             .iter()
@@ -159,9 +491,6 @@ pub fn classify(evidence: &EvidenceState) -> CliAssurance {
     if statuses.iter().all(|status| *status == CheckStatus::Pass) {
         return CliAssurance::Full;
     }
-    // Contract §4: a measured C3 claims-absent outcome is partial when the
-    // executable probe, help binding, and rerun checks succeeded. C2 may also
-    // be claims-absent, preserving the pre-existing no-claims projection.
     if get(C1) == CheckStatus::Pass
         && get(C4) == CheckStatus::Pass
         && matches!(get(C2), CheckStatus::Pass | CheckStatus::ClaimsAbsent)
@@ -170,6 +499,18 @@ pub fn classify(evidence: &EvidenceState) -> CliAssurance {
         return CliAssurance::Partial;
     }
     CliAssurance::Failed
+}
+
+pub(crate) fn first_not_run_reason(evidence: &EvidenceState) -> Option<&'static str> {
+    manifest::required_check_specs().iter().find_map(|spec| {
+        (evidence
+            .checks
+            .get(spec.evidence_id)
+            .copied()
+            .unwrap_or(CheckStatus::NotExecuted)
+            == CheckStatus::NotExecuted)
+            .then_some(spec.not_run_reason)
+    })
 }
 
 fn status(ok: bool) -> CheckStatus {
@@ -217,6 +558,179 @@ fn ensure_same_inputs(adapters: &[CliCapability], expected: &CliCapability) -> a
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Run identity and auto-recovery binding policy (A2, B2, code-add1)
+// ---------------------------------------------------------------------------
+
+const FINAL_CHECK_EVENT_NAMES: &[&str] = &[
+    "profile_behavior_probe",
+    "plan_final_contract",
+    "ultra_final_acceptance",
+    "ultra_final_acceptance_failed",
+    "final_acceptance_cycle_complete",
+    "final_acceptance_cycle_summary",
+    "final_acceptance_deterministic_remedies",
+    "final_acceptance_repair_start",
+    "final_acceptance_repair_complete",
+    "final_acceptance_repair_failed",
+    "final_acceptance_repair_exhausted",
+    "final_acceptance_repair_no_source_change",
+];
+
+pub(crate) fn run_key_for_config(config: &Config) -> Option<String> {
+    config
+        .eval_events_path
+        .as_deref()
+        .and_then(run_key_for_events_file)
+}
+
+pub(crate) fn run_key_for_events_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut offset = 0usize;
+    let mut ordinal = 0usize;
+    let mut last = None;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let trimmed = line
+            .strip_suffix(b"\n")
+            .unwrap_or(line)
+            .strip_suffix(b"\r")
+            .unwrap_or_else(|| line.strip_suffix(b"\n").unwrap_or(line));
+        if trimmed.iter().all(u8::is_ascii_whitespace) {
+            offset += line.len();
+            continue;
+        }
+        let value = serde_json::from_slice::<serde_json::Value>(trimmed).ok()?;
+        if value.get("event").and_then(serde_json::Value::as_str) == Some("run_start") {
+            ordinal += 1;
+            last = Some(format!("run_start:{ordinal}:{offset}"));
+        }
+        offset += line.len();
+    }
+    last
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FinalCheckState {
+    Unknown,
+    NoFinalCheck,
+    Ran,
+}
+
+fn final_check_state(path: Option<&Path>, run_key: Option<&str>) -> FinalCheckState {
+    let (Some(path), Some(run_key)) = (path, run_key) else {
+        return FinalCheckState::Unknown;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return FinalCheckState::Unknown;
+    };
+    let mut offset = 0usize;
+    let mut ordinal = 0usize;
+    let mut current_key = None;
+    let mut after_run_start = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if trimmed.iter().all(u8::is_ascii_whitespace) {
+            offset += line.len();
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+            return FinalCheckState::Unknown;
+        };
+        if value.get("event").and_then(serde_json::Value::as_str) == Some("run_start") {
+            ordinal += 1;
+            current_key = Some(format!("run_start:{ordinal}:{offset}"));
+            after_run_start.clear();
+            after_run_start.push(value);
+        } else if current_key.is_some() {
+            after_run_start.push(value);
+        }
+        offset += line.len();
+    }
+    if current_key.as_deref() != Some(run_key) {
+        return FinalCheckState::Unknown;
+    }
+    let ran = after_run_start.iter().any(|event| {
+        let name = event.get("event").and_then(serde_json::Value::as_str);
+        if name.is_some_and(|name| {
+            FINAL_CHECK_EVENT_NAMES.contains(&name)
+                || name.starts_with("final_acceptance")
+                || name.starts_with("plan_final")
+                || name.starts_with("ultra_final")
+                || name == "profile_behavior_probe"
+        }) {
+            return true;
+        }
+        name == Some("completion_contract_bound")
+            && matches!(
+                event
+                    .get("session_scope")
+                    .and_then(serde_json::Value::as_str),
+                Some("plan-run" | "ultra-plan-run")
+            )
+    });
+    if ran {
+        FinalCheckState::Ran
+    } else {
+        FinalCheckState::NoFinalCheck
+    }
+}
+
+// Single small function for the recovery "missing record" split decision.
+fn missing_recovery_binding_decision(
+    root: &Path,
+    events_path: Option<&Path>,
+    run_key: Option<&str>,
+) -> RecoveryBindingDecision {
+    let _ = root;
+    match final_check_state(events_path, run_key) {
+        FinalCheckState::NoFinalCheck => RecoveryBindingDecision::FreezeFirstFinalCheck,
+        FinalCheckState::Ran => RecoveryBindingDecision::NotFull(
+            "required_check_not_run:C1: cli_case_binding_missing_during_recovery".to_string(),
+        ),
+        FinalCheckState::Unknown => RecoveryBindingDecision::NotFull(
+            "required_check_not_run:C1: cli_case_binding_recovery_events_unknown".to_string(),
+        ),
+    }
+}
+
+enum RecoveryBindingDecision {
+    UseExisting,
+    FreezeFirstFinalCheck,
+    NotFull(String),
+}
+
+fn recovery_binding_decision(
+    root: &Path,
+    context: &BehaviorProbeContext,
+) -> RecoveryBindingDecision {
+    let path = argv_probe::evidence_dir(root).join("cli-case-binding.json");
+    let existing = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<argv_probe::CaseBinding>(&bytes).ok())
+        .filter(|binding| {
+            context
+                .run_key
+                .as_deref()
+                .is_some_and(|key| binding.run_key.as_deref() == Some(key))
+        });
+    if existing.is_some() {
+        return match final_check_state(context.events_path.as_deref(), context.run_key.as_deref()) {
+            FinalCheckState::Unknown => RecoveryBindingDecision::NotFull(
+                "required_check_not_run:C1: cli_case_binding_recovery_events_unknown".to_string(),
+            ),
+            FinalCheckState::NoFinalCheck | FinalCheckState::Ran => {
+                RecoveryBindingDecision::UseExisting
+            }
+        };
+    }
+    missing_recovery_binding_decision(
+        root,
+        context.events_path.as_deref(),
+        context.run_key.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +770,482 @@ mod tests {
         assert!(
             !dir.path().join(super::help_binding::EVIDENCE_PATH).exists(),
             "help binding must be skipped for an unusable frozen binding"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue1616_tests {
+    use super::*;
+    use crate::planner::profiles::python_cli::PythonCliProfile;
+
+    const FULL_SCRIPT: &str = r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser(prog="app")
+parser.add_argument("--name", default="app")
+parser.add_argument("items", nargs="*")
+args = parser.parse_args()
+data = " ".join(args.items).strip() or sys.stdin.read().strip()
+print(f"{args.name}:{data}")
+"#;
+
+    const FULL_README: &str =
+        "# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n";
+
+    fn src_workspace(package: &str, script: &str, readme: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(format!("src/{package}"))).unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            format!(
+                "[project]\nname = \"{package}\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"{package}.main:main\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(format!("src/{package}/main.py")), script).unwrap();
+        std::fs::write(dir.path().join("README.md"), readme).unwrap();
+        dir
+    }
+
+    fn events_with(root: &Path, lines: &[&str]) -> PathBuf {
+        let path = root.join(".commandagent/runs/test/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn context(
+        run_key: Option<String>,
+        freeze_binding: bool,
+        recovery: bool,
+        events_path: Option<PathBuf>,
+    ) -> BehaviorProbeContext {
+        BehaviorProbeContext {
+            run_key,
+            freeze_binding,
+            recovery,
+            events_path,
+        }
+    }
+
+    #[test]
+    fn legacy_cli_main_full_keeps_c1_c4_only_and_legacy_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+        std::fs::write(
+            dir.path().join("cli/main.py"),
+            "import argparse\np=argparse.ArgumentParser(prog='legacy')\np.parse_args()\nprint('legacy: ok')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# legacy\n\n```console\n$ python3 cli/main.py\nlegacy: ok\n```\n",
+        )
+        .unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events);
+        let report = run_python_cli_probe(
+            &PythonCliProfile,
+            dir.path(),
+            "create a CLI",
+            &[],
+            false,
+            &context(key, true, false, Some(events)),
+        )
+        .unwrap();
+
+        assert_eq!(report.status, "pass", "{report:?}");
+        assert_eq!(report.reasons, Vec::<String>::new());
+        assert_eq!(
+            report.evidence_path.as_deref(),
+            Some("evidence/cli-assurance.json")
+        );
+        for name in [
+            "cli-case-binding.json",
+            "cli-probe.json",
+            "help-binding.json",
+            "cli-assurance.json",
+        ] {
+            assert!(dir.path().join("evidence").join(name).is_file(), "{name}");
+        }
+        assert!(!dir.path().join(".commandagent/evidence").exists());
+        let binding =
+            std::fs::read_to_string(dir.path().join("evidence/cli-case-binding.json")).unwrap();
+        assert!(!binding.contains("launch_form"));
+        assert!(!binding.contains("console_script"));
+        assert!(!binding.contains("run_key"));
+    }
+
+    #[test]
+    fn run_key_uses_run_start_identity_and_two_runs_do_not_share_binding() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key1 = run_key_for_events_file(&events).unwrap();
+        let summary1 = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key1.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(summary1.assurance, CliAssurance::Full, "{summary1:?}");
+        let binding_path = dir
+            .path()
+            .join(".commandagent/evidence/cli-case-binding.json");
+        let stored: crate::planner::profiles::python_cli::argv_probe::CaseBinding =
+            serde_json::from_slice(&std::fs::read(&binding_path).unwrap()).unwrap();
+        assert_eq!(stored.run_key.as_deref(), Some(key1.as_str()));
+
+        // Same run key and a rewritten output example is a binding violation.
+        let changed = FULL_README.replace("app:hello", "app:changed");
+        std::fs::write(dir.path().join("README.md"), &changed).unwrap();
+        let same_run = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key1.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(same_run.assurance, CliAssurance::Failed, "{same_run:?}");
+        assert!(
+            same_run
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed"))
+        );
+
+        // A second run reusing the same events file gets a different key and
+        // does not share the old frozen binding.
+        let new_readme = FULL_README
+            .replace("main.py hello", "main.py world")
+            .replace("app:hello", "app:world");
+        std::fs::write(dir.path().join("README.md"), new_readme).unwrap();
+        let mut text = std::fs::read_to_string(&events).unwrap();
+        text.push_str("{\"event\":\"run_start\"}\n");
+        std::fs::write(&events, text).unwrap();
+        let key2 = run_key_for_events_file(&events).unwrap();
+        assert_ne!(key1, key2);
+        let summary2 = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key2.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(summary2.assurance, CliAssurance::Full, "{summary2:?}");
+        let stored: crate::planner::profiles::python_cli::argv_probe::CaseBinding =
+            serde_json::from_slice(&std::fs::read(&binding_path).unwrap()).unwrap();
+        assert_eq!(stored.run_key.as_deref(), Some(key2.as_str()));
+    }
+
+    #[test]
+    fn keyless_resolved_probe_does_not_persist_binding() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(None, true, false, None),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert!(
+            !dir.path()
+                .join(".commandagent/evidence/cli-case-binding.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn recovery_before_first_final_check_freezes_and_allows_full() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"step_verify_failure\",\"status\":\"failed\"}",
+            ],
+        );
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, true, Some(events)),
+        )
+        .unwrap();
+
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        let stored: crate::planner::profiles::python_cli::argv_probe::CaseBinding =
+            serde_json::from_slice(
+                &std::fs::read(
+                    dir.path()
+                        .join(".commandagent/evidence/cli-case-binding.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(stored.run_key.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn recovery_after_final_check_with_missing_unreadable_or_foreign_events_is_not_full() {
+        for (name, lines, delete_binding, corrupt_binding) in [
+            (
+                "final-check-ran",
+                vec![
+                    "{\"event\":\"run_start\"}",
+                    "{\"event\":\"profile_behavior_probe\"}",
+                ],
+                true,
+                false,
+            ),
+            (
+                "interrupted-final-check",
+                vec![
+                    "{\"event\":\"run_start\"}",
+                    "{\"event\":\"final_acceptance_repair_start\"}",
+                ],
+                true,
+                false,
+            ),
+            (
+                "truncated-events",
+                vec![
+                    "{\"event\":\"run_start\"}",
+                    "{\"event\":\"profile_behavior_probe\"",
+                ],
+                true,
+                false,
+            ),
+            (
+                "unreadable-record",
+                vec![
+                    "{\"event\":\"run_start\"}",
+                    "{\"event\":\"profile_behavior_probe\"}",
+                ],
+                false,
+                true,
+            ),
+        ] {
+            let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+            let events = events_with(dir.path(), &lines);
+            let key = "run_start:1:0".to_string();
+            // Freeze a valid record first when the case is about corruption.
+            let _ = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key.clone()), true, false, Some(events.clone())),
+            );
+            let binding_path = dir
+                .path()
+                .join(".commandagent/evidence/cli-case-binding.json");
+            if delete_binding {
+                let _ = std::fs::remove_file(&binding_path);
+            }
+            if corrupt_binding {
+                std::fs::write(&binding_path, b"{not-json").unwrap();
+            }
+            let summary = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key), true, true, Some(events)),
+            )
+            .unwrap();
+            assert_eq!(
+                summary.assurance,
+                CliAssurance::Failed,
+                "{name}: {summary:?}"
+            );
+            assert!(
+                summary
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.starts_with("required_check_not_run:C1")),
+                "{name}: {summary:?}"
+            );
+        }
+
+        // Events that only belong to another run are unknown.
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &["{\"event\":\"run_start\"}", "{\"event\":\"run_start\"}"],
+        );
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some("run_start:1:0".to_string()), true, true, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Failed, "{summary:?}");
+    }
+
+    #[test]
+    fn recovery_uses_existing_binding_and_rejects_loosened_readme_but_allows_additions() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"profile_behavior_probe\"}",
+            ],
+        );
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+
+        // Adding a new output example is allowed within the same run.
+        let added =
+            format!("{FULL_README}\n```console\n$ python3 src/app/main.py world\napp:world\n```\n");
+        std::fs::write(dir.path().join("README.md"), added).unwrap();
+        let recovered = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, true, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(recovered.assurance, CliAssurance::Full, "{recovered:?}");
+
+        // Loosening/rewriting the frozen expected output is not allowed.
+        std::fs::write(
+            dir.path().join("README.md"),
+            FULL_README.replace("app:hello", "app:loosened"),
+        )
+        .unwrap();
+        let recovered = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, true, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(recovered.assurance, CliAssurance::Failed, "{recovered:?}");
+        assert!(
+            recovered
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed"))
+        );
+    }
+
+    #[test]
+    fn request_output_example_blocks_wrong_program_with_matching_readme() {
+        let dir = src_workspace(
+            "app",
+            "import argparse\np=argparse.ArgumentParser()\np.parse_args()\nprint('wrong')\n",
+            "# app\n\n```console\n$ python3 src/app/main.py\nwrong\n```\n",
+        );
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let request = "Create a CLI:\n\n```console\n$ python3 src/app/main.py\nright\n```\n";
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            request,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_ne!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert!(
+            summary.evidence.checks.get(C3) == Some(&CheckStatus::Failed),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn request_unreadable_output_example_is_partial_with_line_shown() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let request =
+            "Create a CLI:\n\n```console\n$ python3 src/app/main.py < missing.txt\nexpected\n```\n";
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            request,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Partial, "{summary:?}");
+        assert!(
+            summary
+                .reasons
+                .contains(&"required_check_not_run:C3".to_string())
+        );
+        assert!(
+            summary
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("unverified examples: 1 (")),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn main_module_and_console_script_forms_pass_combined_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/myapp")).unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"myapp\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmyapp = \"myapp.__main__:main\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/myapp/__main__.py"),
+            r#"import argparse
+import sys
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="myapp")
+    parser.parse_args()
+    data = sys.stdin.read().strip()
+    print(f"hello:{data}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# myapp\n\n```console\n$ printf 'x\\n' | python3 src/myapp/__main__.py\nhello:x\n```\n\n```console\n$ printf 'x\\n' | python3 -m myapp\nhello:x\n```\n\n```console\n$ printf 'x\\n' | PYTHONPATH=src python3 -m myapp.__main__\nhello:x\n```\n\n```console\n$ printf 'x\\n' | myapp\nhello:x\n```\n",
+        )
+        .unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let report = run_python_cli_probe(
+            &PythonCliProfile,
+            dir.path(),
+            "Create a myapp CLI",
+            &[],
+            false,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(report.status, "pass", "{report:?}");
+        assert_eq!(report.reasons, Vec::<String>::new());
+        let _ = [CheckStatus::Pass];
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "Create a myapp CLI",
+            &context(None, false, false, None),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        let probe: crate::planner::profiles::python_cli::argv_probe::Report =
+            serde_json::from_slice(
+                &std::fs::read(dir.path().join(".commandagent/evidence/cli-probe.json")).unwrap(),
+            )
+            .unwrap();
+        assert!(probe.output_claims.len() >= 4, "{probe:?}");
+        assert!(
+            probe.output_claims.iter().all(|claim| claim.matched),
+            "{probe:?}"
         );
     }
 }

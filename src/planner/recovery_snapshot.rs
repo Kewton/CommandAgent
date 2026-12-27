@@ -160,12 +160,14 @@ pub(crate) fn prepare_treatment(
     snapshot: &RecoveryBoundarySnapshot,
     recovery_attempt: u8,
 ) -> anyhow::Result<PathBuf> {
+    let run_key = recovery_run_key(root);
     prepare_runtime_workspace(
         root,
         snapshot,
         PathBuf::from(format!(
             ".commandagent/recovery-treatments/attempt-{recovery_attempt}/workspace"
         )),
+        run_key.as_deref(),
     )
 }
 
@@ -174,12 +176,14 @@ pub(crate) fn prepare_preflight_observation(
     snapshot: &RecoveryBoundarySnapshot,
     observation_attempt: u8,
 ) -> anyhow::Result<PathBuf> {
+    let run_key = recovery_run_key(root);
     prepare_runtime_workspace(
         root,
         snapshot,
         PathBuf::from(format!(
             ".commandagent/recovery-observations/attempt-{observation_attempt}/workspace"
         )),
+        run_key.as_deref(),
     )
 }
 
@@ -187,6 +191,7 @@ fn prepare_runtime_workspace(
     root: &Path,
     snapshot: &RecoveryBoundarySnapshot,
     relative: PathBuf,
+    run_key: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let root = root
         .canonicalize()
@@ -197,6 +202,7 @@ fn prepare_runtime_workspace(
         bail!("Recovery treatment workspace already exists");
     }
     copy_source_tree(&snapshot_root, &treatment)?;
+    carry_cli_case_binding(&root, &treatment, run_key)?;
     for runtime in [
         "node_modules",
         ".goal-verify-tools",
@@ -632,6 +638,136 @@ fn excluded(relative: &Path) -> bool {
                 .and_then(|extension| extension.to_str()),
             Some("pyc" | "pyo" | "gcda" | "gcno" | "profraw")
         )
+}
+
+const RECOVERY_CARRY_EVIDENCE: &str = ".commandagent/recovery-runtime/cli-case-binding-carry.json";
+
+fn recovery_run_key(root: &Path) -> Option<String> {
+    let mut candidates = Vec::new();
+    collect_event_files(root, root, 0, &mut candidates);
+    candidates.sort_by(|left, right| {
+        let left_modified = left
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let right_modified = right
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        left_modified
+            .cmp(&right_modified)
+            .then_with(|| left.cmp(right))
+    });
+    let events = candidates.pop()?;
+    crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
+}
+
+fn collect_event_files(root: &Path, directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if matches!(
+                name.as_ref(),
+                ".git"
+                    | ".venv"
+                    | "venv"
+                    | "node_modules"
+                    | "target"
+                    | "__pycache__"
+                    | "recovery-boundaries"
+                    | "recovery-treatments"
+                    | "recovery-observations"
+            ) {
+                continue;
+            }
+            collect_event_files(root, &path, depth + 1, out);
+        } else if file_type.is_file() && name == "events.jsonl" {
+            out.push(path);
+        }
+    }
+}
+
+fn carry_cli_case_binding(
+    source_root: &Path,
+    treatment: &Path,
+    run_key: Option<&str>,
+) -> anyhow::Result<()> {
+    if source_root.join("cli/main.py").is_file() {
+        // The legacy cli/main.py layout keeps its existing recovery behavior.
+        return Ok(());
+    }
+    const RELATIVE: &str = ".commandagent/evidence/cli-case-binding.json";
+    let source = source_root.join(RELATIVE);
+    let target = treatment.join(RELATIVE);
+    let mut outcome = "missing";
+    let mut detail: Option<String> = None;
+    let mut bytes_to_carry: Option<Vec<u8>> = None;
+    match std::fs::read(&source) {
+        Ok(bytes) => match serde_json::from_slice::<
+            crate::planner::profiles::python_cli::argv_probe::CaseBinding,
+        >(&bytes)
+        {
+            Ok(binding) => match run_key {
+                None => outcome = "no_run_key",
+                Some(key) if binding.run_key.as_deref() != Some(key) => {
+                    outcome = "run_key_mismatch";
+                    detail = Some(format!("record run_key does not match current run {key}"));
+                }
+                Some(_) => {
+                    outcome = "carried";
+                    bytes_to_carry = Some(bytes);
+                }
+            },
+            Err(error) => {
+                outcome = "unreadable";
+                detail = Some(error.to_string());
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            outcome = "unreadable";
+            detail = Some(error.to_string());
+        }
+    }
+    if let Some(bytes) = bytes_to_carry {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, bytes)?;
+    } else if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    let record_path = treatment.join(RECOVERY_CARRY_EVIDENCE);
+    if let Some(parent) = record_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let record = serde_json::json!({
+        "relative": RELATIVE,
+        "outcome": outcome,
+        "detail": detail,
+        "run_key": run_key,
+        "source": source.to_string_lossy(),
+        "carried": outcome == "carried",
+    });
+    std::fs::write(
+        record_path,
+        format!("{}\n", serde_json::to_string_pretty(&record)?),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1231,5 +1367,113 @@ mod tests {
             let _guard = test_hooks::fail_sync_source_tree_copy_for_workspace(dir1.path());
         }
         assert!(!test_hooks::should_fail_sync_copy(dir1.path()));
+    }
+    fn write_cli_recovery_binding(root: &Path, run_key: &str) {
+        let dir = root.join(".commandagent/evidence");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cli-case-binding.json"),
+            serde_json::json!({
+                "entry": "src/app/main.py",
+                "cases": [
+                    {"id": "normal", "args": [], "expected_stdout": ["app:hello"], "source": "README.md:4"},
+                    {"id": "invalid", "args": ["--anvil-invalid-probe"], "expected_stdout": [], "source": "contract:deterministic-invalid-option"}
+                ],
+                "run_key": run_key
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prepare_treatment_carries_cli_binding_for_the_same_run_and_records_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        std::fs::write(dir.path().join("src/app/main.py"), "print('ok')\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/events.jsonl"),
+            "{\"event\":\"run_start\"}\n",
+        )
+        .unwrap();
+        write_cli_recovery_binding(dir.path(), "run_start:1:0");
+        let captured = capture_for_transaction(dir.path(), 1).unwrap();
+        let treatment = prepare_treatment(dir.path(), &captured, 1).unwrap();
+
+        let carried = treatment.join(".commandagent/evidence/cli-case-binding.json");
+        assert!(carried.is_file());
+        assert_eq!(
+            std::fs::read(&carried).unwrap(),
+            std::fs::read(
+                dir.path()
+                    .join(".commandagent/evidence/cli-case-binding.json")
+            )
+            .unwrap()
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(treatment.join(RECOVERY_CARRY_EVIDENCE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["outcome"], "carried");
+        assert_eq!(record["carried"], true);
+        assert_eq!(record["run_key"], "run_start:1:0");
+    }
+
+    #[test]
+    fn prepare_treatment_does_not_carry_cli_binding_from_another_run_or_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        std::fs::write(dir.path().join("src/app/main.py"), "print('ok')\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/events.jsonl"),
+            "{\"event\":\"run_start\"}\n{\"event\":\"run_start\"}\n",
+        )
+        .unwrap();
+        write_cli_recovery_binding(dir.path(), "run_start:1:0");
+        let captured = capture_for_transaction(dir.path(), 1).unwrap();
+        let treatment = prepare_treatment(dir.path(), &captured, 1).unwrap();
+
+        assert!(
+            !treatment
+                .join(".commandagent/evidence/cli-case-binding.json")
+                .exists()
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(treatment.join(RECOVERY_CARRY_EVIDENCE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["outcome"], "run_key_mismatch");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), "pass\n").unwrap();
+        let captured = capture_for_transaction(dir.path(), 1).unwrap();
+        let treatment = prepare_treatment(dir.path(), &captured, 1).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(treatment.join(RECOVERY_CARRY_EVIDENCE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["outcome"], "missing");
+    }
+
+    #[test]
+    fn prepare_treatment_leaves_legacy_cli_main_evidence_copy_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+        std::fs::write(dir.path().join("cli/main.py"), "print('ok')\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+        std::fs::write(
+            dir.path().join("evidence/cli-case-binding.json"),
+            r#"{"entry":"cli/main.py","cases":[]}"#,
+        )
+        .unwrap();
+        let captured = capture_for_transaction(dir.path(), 1).unwrap();
+        let treatment = prepare_treatment(dir.path(), &captured, 1).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(treatment.join("evidence/cli-case-binding.json")).unwrap(),
+            r#"{"entry":"cli/main.py","cases":[]}"#
+        );
     }
 }

@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -5,6 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use super::launch_form::{self, LaunchForm};
+use super::program_location::ProgramLocation;
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
 use crate::evidence_envelope::EvidenceFamily;
 use crate::minimal_loop::pipeline_probe::{StreamCapture, capture_stream, join_capture};
@@ -12,6 +15,48 @@ use crate::minimal_loop::verifier_env;
 
 pub const CASE_BINDING_PATH: &str = "evidence/cli-case-binding.json";
 pub const EVIDENCE_PATH: &str = "evidence/cli-probe.json";
+
+/// Evidence lives under `evidence/` for the legacy `cli/main.py` layout and
+/// under `.commandagent/evidence/` for src layouts. Readers check both.
+pub(crate) fn evidence_dir(root: &Path) -> PathBuf {
+    if root.join("cli/main.py").is_file() {
+        root.join("evidence")
+    } else {
+        crate::runtime_paths::evidence_dir(root)
+    }
+}
+
+pub(crate) fn evidence_relative(root: &Path, name: &str) -> String {
+    if root.join("cli/main.py").is_file() {
+        format!("evidence/{name}")
+    } else {
+        format!(".commandagent/evidence/{name}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Invocation {
+    pub(crate) entry: PathBuf,
+    pub(crate) launch_form: LaunchForm,
+    pub(crate) console_script: Option<String>,
+}
+
+impl Invocation {
+    pub(crate) fn legacy(entry: impl Into<PathBuf>) -> Self {
+        Self {
+            entry: entry.into(),
+            launch_form: LaunchForm::DirectPath,
+            console_script: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReaderLayout {
+    #[default]
+    LegacyCliMain,
+    Resolved,
+}
 /// A frozen binding must keep the normal/rerun case plus the invalid case. A
 /// shorter (for example `cases: []`) file is a binding failure, not a reason to
 /// index past the end of the vector.
@@ -23,14 +68,51 @@ pub struct Config {
     entry: PathBuf,
     usage_paths: Vec<PathBuf>,
     timeout: Duration,
+    layout: ReaderLayout,
+    location: Option<ProgramLocation>,
+    console_scripts: Vec<String>,
+    run_key: Option<String>,
+    freeze_binding: bool,
+    request_text: String,
 }
 
 impl Config {
     pub fn new(entry: impl Into<PathBuf>, usage_paths: &[&str]) -> Self {
+        let entry = entry.into();
         Self {
-            entry: entry.into(),
+            entry,
             usage_paths: usage_paths.iter().map(PathBuf::from).collect(),
             timeout: Duration::from_secs(5),
+            layout: ReaderLayout::LegacyCliMain,
+            location: None,
+            console_scripts: Vec::new(),
+            run_key: None,
+            freeze_binding: false,
+            request_text: String::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "resolved probe inputs")]
+    pub(crate) fn resolved(
+        location: ProgramLocation,
+        console_scripts: Vec<String>,
+        usage_paths: &[String],
+        timeout: Duration,
+        run_key: Option<String>,
+        freeze_binding: bool,
+        request_text: String,
+    ) -> Self {
+        let entry = PathBuf::from(&location.entrypoint);
+        Self {
+            entry,
+            usage_paths: usage_paths.iter().map(PathBuf::from).collect(),
+            timeout,
+            layout: ReaderLayout::Resolved,
+            location: Some(location),
+            console_scripts,
+            run_key,
+            freeze_binding,
+            request_text,
         }
     }
 
@@ -52,6 +134,16 @@ pub struct BoundCase {
 pub struct CaseBinding {
     pub entry: String,
     pub cases: Vec<BoundCase>,
+    #[serde(default, skip_serializing_if = "is_default_launch_form")]
+    pub(crate) launch_form: LaunchForm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) console_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_key: Option<String>,
+}
+
+fn is_default_launch_form(form: &LaunchForm) -> bool {
+    *form == LaunchForm::DirectPath
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,9 +178,22 @@ pub struct Report {
     pub observations: Vec<Observation>,
     pub output_claims: Vec<OutputClaimBinding>,
     pub failure_kinds: Vec<String>,
+    #[serde(skip)]
+    pub(crate) resolved_unverified_output_lines: Vec<usize>,
+    #[serde(skip)]
+    pub(crate) resolved_unverified_usage_only_lines: Vec<usize>,
+    #[serde(skip)]
+    pub(crate) resolved_heading_lines: Vec<usize>,
 }
 
 pub fn run(root: &Path, config: Config) -> anyhow::Result<Report> {
+    if config.layout == ReaderLayout::Resolved {
+        return run_resolved(root, &config);
+    }
+    run_legacy(root, config)
+}
+
+fn run_legacy(root: &Path, config: Config) -> anyhow::Result<Report> {
     validate_config(root, &config)?;
     let candidate = bind_cases(root, &config)?;
     let (binding, binding_intact) = freeze_binding(root, &candidate)?;
@@ -164,8 +269,11 @@ pub fn run(root: &Path, config: Config) -> anyhow::Result<Report> {
         observations,
         output_claims,
         failure_kinds,
+        resolved_unverified_output_lines: Vec::new(),
+        resolved_unverified_usage_only_lines: Vec::new(),
+        resolved_heading_lines: Vec::new(),
     };
-    write_json(root, EVIDENCE_PATH, &report)?;
+    write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
     Ok(report)
 }
 
@@ -202,6 +310,9 @@ fn bind_cases(root: &Path, config: &Config) -> anyhow::Result<CaseBinding> {
                 source: "contract:deterministic-invalid-option".to_string(),
             },
         ],
+        launch_form: LaunchForm::DirectPath,
+        console_script: None,
+        run_key: None,
     })
 }
 
@@ -524,6 +635,1289 @@ fn is_output_label(line: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedComment {
+    line: usize,
+    body: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedExample {
+    line: usize,
+    source: String,
+    invocation: Option<Invocation>,
+    args: Vec<String>,
+    stdin: Option<String>,
+    expected: Vec<String>,
+    comments: Vec<ResolvedComment>,
+    unreadable: Option<String>,
+    has_output_example: bool,
+}
+
+#[derive(Debug, Default)]
+struct ResolvedReadme {
+    examples: Vec<ResolvedExample>,
+    headings: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct RTok {
+    text: String,
+    quoted: bool,
+    op: Option<char>,
+}
+
+fn split_resolved_comment(line: &str) -> (String, Option<String>) {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = line[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        if let Some(q) = quote {
+            if q == '"' && escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i = next;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '#' if i == 0
+                || line[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace) =>
+            {
+                let comment = line[next..].trim().to_string();
+                return (line[..i].trim_end().to_string(), Some(comment));
+            }
+            _ => {}
+        }
+        i = next;
+    }
+    (line.to_string(), None)
+}
+
+fn lex_resolved_line(line: &str) -> Result<Vec<RTok>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quoted_any = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+    let flush = |cur: &mut String, quoted_any: &mut bool, tokens: &mut Vec<RTok>| {
+        if !cur.is_empty() || *quoted_any {
+            tokens.push(RTok {
+                text: std::mem::take(cur),
+                quoted: *quoted_any,
+                op: None,
+            });
+        }
+        *quoted_any = false;
+    };
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && escaped {
+                cur.push(ch);
+                escaped = false;
+                continue;
+            }
+            if q == '"' && ch == '\\' {
+                match chars.peek().copied() {
+                    Some('"') | Some('\\') => {
+                        cur.push(chars.next().unwrap());
+                    }
+                    Some('$') | Some('`') => return Err("shell expansion".to_string()),
+                    Some(other) => {
+                        cur.push('\\');
+                        cur.push(other);
+                        chars.next();
+                    }
+                    None => cur.push('\\'),
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+                continue;
+            }
+            if q == '"' && matches!(ch, '$' | '`') {
+                return Err("shell expansion".to_string());
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                quoted_any = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                } else {
+                    return Err("dangling escape".to_string());
+                }
+            }
+            c if c.is_whitespace() => flush(&mut cur, &mut quoted_any, &mut tokens),
+            '|' | '<' | '>' | ';' | '&' => {
+                if ch == '|' && chars.peek() == Some(&'|') {
+                    return Err("shell operator".to_string());
+                }
+                if ch == '&' && chars.peek() == Some(&'&') {
+                    return Err("shell operator".to_string());
+                }
+                if matches!(ch, '>' | ';' | '&') {
+                    return Err(format!("shell operator {ch}"));
+                }
+                flush(&mut cur, &mut quoted_any, &mut tokens);
+                tokens.push(RTok {
+                    text: ch.to_string(),
+                    quoted: false,
+                    op: Some(ch),
+                });
+            }
+            '`' | '$' | '*' | '?' => return Err("shell expansion/glob".to_string()),
+            _ => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote".to_string());
+    }
+    flush(&mut cur, &mut quoted_any, &mut tokens);
+    Ok(tokens)
+}
+
+fn decode_cli_escapes(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match next {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '\\' => out.push('\\'),
+            '0' => out.push('\0'),
+            'x' => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    if let Some(c) = chars.peek().copied() {
+                        if c.is_ascii_hexdigit() {
+                            hex.push(c);
+                            chars.next();
+                        }
+                    }
+                }
+                if hex.len() == 2 {
+                    if let Ok(value) = u8::from_str_radix(&hex, 16) {
+                        out.push(value as char);
+                        continue;
+                    }
+                }
+                out.push_str("\\x");
+                out.push_str(&hex);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn resolved_pipe_stdin(root: &Path, words: &[String]) -> Result<String, String> {
+    let Some(first) = words.first() else {
+        return Err("empty pipe source".to_string());
+    };
+    if first == "cat" {
+        let files = &words[1..];
+        if files.is_empty() {
+            return Err("cat without file".to_string());
+        }
+        let mut out = String::new();
+        for file in files {
+            let path = Path::new(file);
+            if path.is_absolute() || file.split('/').any(|part| part == "..") {
+                return Err("pipe file outside workspace".to_string());
+            }
+            let resolved = crate::tools::path_guard::resolve_existing(root, file)
+                .map_err(|_| format!("pipe file missing: {file}"))?;
+            out.push_str(
+                &std::fs::read_to_string(resolved)
+                    .map_err(|_| format!("pipe file unreadable: {file}"))?,
+            );
+        }
+        return Ok(out);
+    }
+    if first == "printf" {
+        let Some(format) = words.get(1) else {
+            return Err("printf without format".to_string());
+        };
+        let mut args = words[2..].iter();
+        let mut out = String::new();
+        let mut chars = format.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '%' {
+                out.push(ch);
+                continue;
+            }
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some('s') => {
+                    chars.next();
+                    out.push_str(args.next().map(String::as_str).unwrap_or(""));
+                }
+                Some(_) | None => return Err("unsupported printf format".to_string()),
+            }
+        }
+        return Ok(decode_cli_escapes(&out));
+    }
+    if first == "echo" {
+        let mut newline = true;
+        let mut escapes = false;
+        let mut index = 1;
+        while let Some(flag) = words.get(index) {
+            if !matches!(flag.as_str(), "-n" | "-e" | "-ne" | "-en") {
+                break;
+            }
+            if flag.contains('n') {
+                newline = false;
+            }
+            if flag.contains('e') {
+                escapes = true;
+            }
+            index += 1;
+        }
+        let mut text = words[index..].join(" ");
+        if escapes {
+            text = decode_cli_escapes(&text);
+        }
+        if newline {
+            text.push('\n');
+        }
+        return Ok(text);
+    }
+    Err("unsupported pipe source".to_string())
+}
+
+fn resolved_placeholder_value(root: &Path, name: &str) -> Option<String> {
+    let data = root.join("data");
+    let mut samples = std::fs::read_dir(data)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| {
+            entry
+                .path()
+                .strip_prefix(root)
+                .ok()
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+        })
+        .collect::<Vec<_>>();
+    samples.sort();
+    if samples.is_empty() {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("column") || lower.contains("csv") {
+        let sample = samples
+            .iter()
+            .find(|sample| sample.ends_with(".csv"))
+            .unwrap_or(&samples[0]);
+        let text = std::fs::read_to_string(root.join(sample)).ok()?;
+        let header = text.lines().next()?;
+        return header
+            .split(',')
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if ["pattern", "search", "query", "string"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        let sample = samples
+            .iter()
+            .find(|sample| sample.ends_with(".txt"))
+            .unwrap_or(&samples[0]);
+        let text = std::fs::read_to_string(root.join(sample)).ok()?;
+        let value = text
+            .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-')))
+            .find(|value| !value.is_empty())?;
+        return Some(value.to_string());
+    }
+    Some(samples[0].clone())
+}
+
+fn normalize_resolved_args(root: &Path, tokens: &[RTok]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut optional = false;
+    for token in tokens {
+        if token.quoted {
+            out.push(token.text.clone());
+            continue;
+        }
+        let word = token.text.as_str();
+        let opens = word.matches('[').count();
+        let closes = word.matches(']').count();
+        if optional || opens > 0 {
+            if opens > 1 || closes > 1 || (optional && opens > 0) {
+                return Err("ambiguous optional notation".to_string());
+            }
+            optional = closes == 0;
+            continue;
+        }
+        if closes > 0 {
+            return Err("unmatched optional notation".to_string());
+        }
+        if word.starts_with('<') && word.ends_with('>') && word.len() > 2 {
+            let value = resolved_placeholder_value(root, &word[1..word.len() - 1])
+                .ok_or_else(|| format!("unresolved placeholder {word}"))?;
+            out.push(value);
+            continue;
+        }
+        if word.contains(['<', '>', '[', ']']) {
+            return Err(format!("unsupported notation {word}"));
+        }
+        out.push(word.to_string());
+    }
+    if optional {
+        return Err("unterminated optional group".to_string());
+    }
+    Ok(out)
+}
+
+fn mentions_resolved_invocation(
+    line: &str,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+) -> bool {
+    let clean = split_resolved_comment(line).0;
+    let entry = location.entrypoint.trim_start_matches("./");
+    let module = launch_form::module_of(&location.entrypoint);
+    let package = location.package.as_str();
+    clean
+        .split(|ch: char| {
+            !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\' | ':'))
+        })
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            let word = word.trim_matches(['\'', '"']).trim_start_matches("./");
+            word == entry
+                || word == module
+                || word == package
+                || console_scripts.iter().any(|script| script == word)
+        })
+}
+
+fn looks_like_command_word(line: &str, console_scripts: &[String]) -> bool {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let clean = split_resolved_comment(trimmed).0;
+    let mut words = clean.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    if first.contains('=') && first.contains("PYTHONPATH") {
+        return true;
+    }
+    matches!(
+        first,
+        "python" | "python3" | "printf" | "echo" | "cat" | "pip"
+    ) || console_scripts.iter().any(|script| script == first)
+        || clean.contains('|')
+        || clean.contains('<')
+}
+
+fn is_resolved_command_candidate(
+    line: &str,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+) -> bool {
+    mentions_resolved_invocation(line, location, console_scripts)
+        && looks_like_command_word(line, console_scripts)
+}
+
+fn parse_resolved_command(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    source_label: &str,
+    line_no: usize,
+    raw_line: &str,
+) -> Result<(ResolvedExample, Option<String>), String> {
+    let trimmed = raw_line.trim();
+    let code = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
+    let (code, inline_comment) = split_resolved_comment(code);
+    let tokens = lex_resolved_line(&code)?;
+    let mut pipe_at = None;
+    let mut redir_at = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if token.op == Some('|') {
+            if pipe_at.is_some() {
+                return Err("unsupported pipeline".to_string());
+            }
+            pipe_at = Some(index);
+        } else if token.op == Some('<') {
+            if redir_at.is_some() {
+                return Err("multiple redirections".to_string());
+            }
+            redir_at = Some(index);
+        }
+    }
+    if pipe_at.is_some() && redir_at.is_some() {
+        return Err("unsupported pipeline with redirection".to_string());
+    }
+    let mut stdin_text = None;
+    let mut command_tokens = tokens.clone();
+    if let Some(index) = redir_at {
+        if index + 1 >= command_tokens.len() {
+            return Err("redirection missing file".to_string());
+        }
+        let file = command_tokens[index + 1].text.clone();
+        command_tokens.drain(index..index + 2);
+        let path = Path::new(&file);
+        if path.is_absolute() || file.split('/').any(|part| part == "..") {
+            return Err("redirection outside workspace".to_string());
+        }
+        let resolved = crate::tools::path_guard::resolve_existing(root, &file)
+            .map_err(|_| format!("redirection file missing: {file}"))?;
+        stdin_text = Some(
+            std::fs::read_to_string(resolved)
+                .map_err(|_| format!("redirection file unreadable: {file}"))?,
+        );
+    }
+    if let Some(index) = pipe_at {
+        let left = tokens[..index]
+            .iter()
+            .map(|token| token.text.clone())
+            .collect::<Vec<_>>();
+        stdin_text = Some(resolved_pipe_stdin(root, &left)?);
+        command_tokens = tokens[index + 1..].to_vec();
+    }
+    if command_tokens.iter().any(|token| token.op.is_some()) {
+        return Err("unsupported shell control operator".to_string());
+    }
+    let mut index = 0usize;
+    let mut env_prefix = false;
+    while index < command_tokens.len() {
+        let text = &command_tokens[index].text;
+        let quoted = command_tokens[index].quoted;
+        if quoted || !text.contains('=') {
+            break;
+        }
+        let Some((name, value)) = text.split_once('=') else {
+            break;
+        };
+        if !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            break;
+        }
+        if name != "PYTHONPATH" || !matches!(value, "src" | "./src") {
+            return Err(format!("unsupported env {name}"));
+        }
+        env_prefix = true;
+        index += 1;
+    }
+    let command_start = index;
+    let classify_line = command_tokens[command_start..]
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut form = launch_form::classify_line(&classify_line, location, console_scripts)
+        .ok_or_else(|| "unsupported CLI invocation form".to_string())?;
+    if env_prefix {
+        form = match form {
+            LaunchForm::DirectPath => LaunchForm::EnvDirectPath,
+            LaunchForm::Module => LaunchForm::EnvModule,
+            other => other,
+        };
+    }
+    let mut console_script = None;
+    let mut index = command_start;
+    if form == LaunchForm::ConsoleScript {
+        let script = command_tokens
+            .get(index)
+            .map(|token| token.text.clone())
+            .ok_or_else(|| "console script missing".to_string())?;
+        if !console_scripts.iter().any(|name| name == &script) {
+            return Err("unknown console script".to_string());
+        }
+        console_script = Some(script);
+        index += 1;
+    } else if matches!(form, LaunchForm::Module | LaunchForm::EnvModule) {
+        // skip python flags, -m, module
+        index += 1;
+        while index < command_tokens.len() && command_tokens[index].text.starts_with('-') {
+            let flag = command_tokens[index].text.clone();
+            index += 1;
+            if flag == "-m" {
+                break;
+            }
+            if flag.starts_with("-c") {
+                return Err("python -c".to_string());
+            }
+        }
+        if index >= command_tokens.len() {
+            return Err("module missing".to_string());
+        }
+        index += 1;
+    } else {
+        // python flags and path
+        index += 1;
+        while index < command_tokens.len() && command_tokens[index].text.starts_with('-') {
+            let flag = command_tokens[index].text.clone();
+            if flag.starts_with("-c") {
+                return Err("python -c".to_string());
+            }
+            if !matches!(flag.as_str(), "-B" | "-u" | "-O") {
+                return Err(format!("unsupported python flag {flag}"));
+            }
+            index += 1;
+        }
+        if index >= command_tokens.len() {
+            return Err("program path missing".to_string());
+        }
+        let target = command_tokens[index]
+            .text
+            .trim_matches(['\'', '"'])
+            .trim_start_matches("./")
+            .replace('\\', "/");
+        if target != location.entrypoint {
+            return Err("other file".to_string());
+        }
+        index += 1;
+    }
+    let args = normalize_resolved_args(root, &command_tokens[index..])?;
+    let invocation = Invocation {
+        entry: PathBuf::from(&location.entrypoint),
+        launch_form: form,
+        console_script,
+    };
+    let example = ResolvedExample {
+        line: line_no,
+        source: source_label.to_string(),
+        invocation: Some(invocation),
+        args,
+        stdin: stdin_text,
+        expected: Vec::new(),
+        comments: Vec::new(),
+        unreadable: None,
+        has_output_example: false,
+    };
+    Ok((example, inline_comment))
+}
+
+fn logical_resolved_lines(body: &[(usize, &str)]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < body.len() {
+        let line_no = body[index].0;
+        let mut merged = body[index].1.to_string();
+        while !merged.trim_start().starts_with('#') && merged.trim_end().ends_with('\\') {
+            let trimmed = merged.trim_end();
+            merged = trimmed[..trimmed.len() - 1].to_string();
+            index += 1;
+            if index >= body.len() {
+                break;
+            }
+            merged.push_str(body[index].1);
+        }
+        out.push((line_no, merged));
+        index += 1;
+    }
+    out
+}
+
+fn parse_resolved_text(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    text: &str,
+    source_label: &str,
+) -> ResolvedReadme {
+    let raw = text.lines().collect::<Vec<_>>();
+    let mut out = ResolvedReadme::default();
+    let mut blocks: Vec<(Vec<(usize, &str)>, bool)> = Vec::new();
+    let mut index = 0usize;
+    while index < raw.len() {
+        let trimmed = raw[index].trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = if trimmed.starts_with("```") { '`' } else { '~' };
+            let run = trimmed.chars().take_while(|ch| *ch == marker).count();
+            let mut end = index + 1;
+            while end < raw.len() {
+                let candidate = raw[end].trim();
+                if candidate.starts_with(marker)
+                    && candidate.chars().take_while(|ch| *ch == marker).count() >= run
+                    && candidate.chars().all(|ch| ch == marker)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if end >= raw.len() {
+                break;
+            }
+            let body = raw[index + 1..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, line)| (index + 2 + offset, *line))
+                .collect::<Vec<_>>();
+            blocks.push((body, true));
+            index = end + 1;
+            continue;
+        }
+        if trimmed.starts_with("$ ") {
+            blocks.push((vec![(index + 1, raw[index])], false));
+        }
+        index += 1;
+    }
+    let mut pending_last: Option<usize> = None;
+    for (body, fenced) in blocks {
+        let logical = logical_resolved_lines(&body);
+        let had_command_in_block = logical
+            .iter()
+            .any(|(_, line)| is_resolved_command_candidate(line.trim(), location, console_scripts));
+        if !had_command_in_block {
+            if let Some(pending) = pending_last {
+                for (_, line) in &logical {
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() || is_output_label(trimmed) {
+                        continue;
+                    }
+                    if let Some(example) = out.examples.get_mut(pending) {
+                        example.expected.push(trimmed.to_string());
+                        example.has_output_example = true;
+                    }
+                }
+                pending_last = None;
+            }
+            continue;
+        }
+        let mut current: Option<usize> = None;
+        let mut last_was_blank = true;
+        for (line_no, line) in &logical {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                last_was_blank = true;
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                if let Some(current_index) = current {
+                    let next_non_empty = logical
+                        .iter()
+                        .skip_while(|(number, _)| *number <= *line_no)
+                        .find(|(_, next)| !next.trim().is_empty());
+                    let next_is_immediate_command =
+                        next_non_empty.is_some_and(|(next_no, next)| {
+                            *next_no == *line_no + 1
+                                && is_resolved_command_candidate(
+                                    next.trim(),
+                                    location,
+                                    console_scripts,
+                                )
+                        });
+                    if last_was_blank && fenced && next_is_immediate_command {
+                        out.headings.push(*line_no);
+                    } else {
+                        let body_text = trimmed
+                            .strip_prefix("# ")
+                            .unwrap_or_else(|| trimmed.strip_prefix('#').unwrap_or(trimmed))
+                            .trim()
+                            .to_string();
+                        if let Some(example) = out.examples.get_mut(current_index) {
+                            example.comments.push(ResolvedComment {
+                                line: *line_no,
+                                body: body_text,
+                            });
+                            if example.unreadable.is_some() {
+                                example.has_output_example = true;
+                            }
+                        }
+                    }
+                }
+                last_was_blank = false;
+                continue;
+            }
+            if is_resolved_command_candidate(trimmed, location, console_scripts) {
+                let parsed = parse_resolved_command(
+                    root,
+                    location,
+                    console_scripts,
+                    source_label,
+                    *line_no,
+                    line,
+                );
+                match parsed {
+                    Ok((mut example, inline_comment)) => {
+                        if let Some(comment) = inline_comment {
+                            example.comments.push(ResolvedComment {
+                                line: *line_no,
+                                body: comment,
+                            });
+                        }
+                        out.examples.push(example);
+                        current = Some(out.examples.len() - 1);
+                        pending_last = current;
+                    }
+                    Err(reason) => {
+                        let mut example = ResolvedExample {
+                            line: *line_no,
+                            source: source_label.to_string(),
+                            invocation: None,
+                            args: Vec::new(),
+                            stdin: None,
+                            expected: Vec::new(),
+                            comments: Vec::new(),
+                            unreadable: Some(reason),
+                            has_output_example: false,
+                        };
+                        let (_, inline_comment) = split_resolved_comment(
+                            line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
+                        );
+                        if let Some(comment) = inline_comment {
+                            example.comments.push(ResolvedComment {
+                                line: *line_no,
+                                body: comment,
+                            });
+                            example.has_output_example = true;
+                        }
+                        out.examples.push(example);
+                        current = Some(out.examples.len() - 1);
+                        pending_last = current;
+                    }
+                }
+                last_was_blank = false;
+                continue;
+            }
+            if let Some(current_index) = current {
+                if let Some(example) = out.examples.get_mut(current_index) {
+                    example.expected.push(line.trim_end().to_string());
+                    example.has_output_example = true;
+                }
+            } else if fenced && mentions_resolved_invocation(trimmed, location, console_scripts) {
+                let mut example = ResolvedExample {
+                    line: *line_no,
+                    source: source_label.to_string(),
+                    invocation: None,
+                    args: Vec::new(),
+                    stdin: None,
+                    expected: Vec::new(),
+                    comments: Vec::new(),
+                    unreadable: Some("unclassified invocation line".to_string()),
+                    has_output_example: false,
+                };
+                let (_, inline_comment) = split_resolved_comment(
+                    line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
+                );
+                if let Some(comment) = inline_comment {
+                    example.comments.push(ResolvedComment {
+                        line: *line_no,
+                        body: comment,
+                    });
+                    example.has_output_example = true;
+                }
+                out.examples.push(example);
+                current = Some(out.examples.len() - 1);
+                pending_last = current;
+            }
+            last_was_blank = false;
+        }
+    }
+    out
+}
+
+fn parse_resolved_readme(
+    root: &Path,
+    config: &Config,
+    location: &ProgramLocation,
+) -> ResolvedReadme {
+    let mut out = ResolvedReadme::default();
+    for usage_path in &config.usage_paths {
+        let relative = usage_path.to_string_lossy().replace('\\', "/");
+        let Some(path) = crate::tools::path_guard::resolve_existing(root, &relative).ok() else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let parsed = parse_resolved_text(root, location, &config.console_scripts, &text, &relative);
+        out.examples.extend(parsed.examples);
+        out.headings.extend(parsed.headings);
+    }
+    out
+}
+
+fn resolved_request_examples(
+    root: &Path,
+    location: &ProgramLocation,
+    console_scripts: &[String],
+    request_text: &str,
+) -> Vec<ResolvedExample> {
+    // Only closed fences are read; prose examples outside fences are not
+    // readable (documented limit). Lines inside a fence that invoke this
+    // program are parsed with the same shell-free reader as README examples.
+    let raw = request_text.lines().collect::<Vec<_>>();
+    let mut examples: Vec<ResolvedExample> = Vec::new();
+    let mut index = 0usize;
+    while index < raw.len() {
+        let trimmed = raw[index].trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = if trimmed.starts_with("```") { '`' } else { '~' };
+            let run = trimmed.chars().take_while(|ch| *ch == marker).count();
+            let mut end = index + 1;
+            while end < raw.len() {
+                let candidate = raw[end].trim();
+                if candidate.starts_with(marker)
+                    && candidate.chars().take_while(|ch| *ch == marker).count() >= run
+                    && candidate.chars().all(|ch| ch == marker)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if end >= raw.len() {
+                break;
+            }
+            let body = raw[index + 1..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, line)| (index + 2 + offset, *line))
+                .collect::<Vec<_>>();
+            let logical = logical_resolved_lines(&body);
+            let had_command = logical.iter().any(|(_, line)| {
+                is_resolved_command_candidate(line.trim(), location, console_scripts)
+            });
+            if had_command {
+                let mut current: Option<usize> = None;
+                for (line_no, line) in &logical {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed.starts_with('#') {
+                        if let Some(current_index) = current
+                            && let Some(example) = examples.get_mut(current_index)
+                        {
+                            let body_text = trimmed
+                                .strip_prefix("# ")
+                                .unwrap_or_else(|| trimmed.strip_prefix('#').unwrap_or(trimmed))
+                                .trim()
+                                .to_string();
+                            example.comments.push(ResolvedComment {
+                                line: *line_no,
+                                body: body_text,
+                            });
+                            if example.unreadable.is_some() {
+                                example.has_output_example = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if is_resolved_command_candidate(trimmed, location, console_scripts) {
+                        match parse_resolved_command(
+                            root,
+                            location,
+                            console_scripts,
+                            "request",
+                            *line_no,
+                            line,
+                        ) {
+                            Ok((mut example, inline_comment)) => {
+                                if let Some(comment) = inline_comment {
+                                    example.comments.push(ResolvedComment {
+                                        line: *line_no,
+                                        body: comment,
+                                    });
+                                }
+                                examples.push(example);
+                                current = Some(examples.len() - 1);
+                            }
+                            Err(reason) => {
+                                let mut example = ResolvedExample {
+                                    line: *line_no,
+                                    source: "request".to_string(),
+                                    invocation: None,
+                                    args: Vec::new(),
+                                    stdin: None,
+                                    expected: Vec::new(),
+                                    comments: Vec::new(),
+                                    unreadable: Some(reason),
+                                    has_output_example: false,
+                                };
+                                let (_, inline_comment) = split_resolved_comment(
+                                    line.trim().strip_prefix("$ ").unwrap_or(line.trim()).trim(),
+                                );
+                                if let Some(comment) = inline_comment {
+                                    example.comments.push(ResolvedComment {
+                                        line: *line_no,
+                                        body: comment,
+                                    });
+                                    example.has_output_example = true;
+                                }
+                                examples.push(example);
+                                current = Some(examples.len() - 1);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(current_index) = current
+                        && let Some(example) = examples.get_mut(current_index)
+                    {
+                        example.expected.push(line.trim_end().to_string());
+                        example.has_output_example = true;
+                    }
+                }
+            }
+            index = end + 1;
+            continue;
+        }
+        index += 1;
+    }
+    examples
+}
+
+fn invocation_matches(
+    invocation: &Invocation,
+    entry: &str,
+    launch_form: LaunchForm,
+    console_script: Option<&str>,
+) -> bool {
+    invocation.entry.to_string_lossy().replace('\\', "/") == entry
+        && invocation.launch_form == launch_form
+        && invocation.console_script.as_deref() == console_script
+}
+
+fn example_matches_frozen(example: &ResolvedExample, frozen: &CaseBinding) -> bool {
+    let Some(invocation) = example.invocation.as_ref() else {
+        return false;
+    };
+    let Some(normal) = frozen.cases.first() else {
+        return false;
+    };
+    if example.args != normal.args {
+        return false;
+    }
+    if !invocation_matches(
+        invocation,
+        &frozen.entry,
+        frozen.launch_form,
+        frozen.console_script.as_deref(),
+    ) {
+        return false;
+    }
+    normal
+        .expected_stdout
+        .iter()
+        .all(|line| example.expected.iter().any(|current| current == line))
+}
+
+fn freeze_resolved_binding(
+    root: &Path,
+    candidate: &CaseBinding,
+    readme: &ResolvedReadme,
+    run_key: Option<&str>,
+) -> anyhow::Result<(CaseBinding, bool)> {
+    let Some(current_key) = run_key.filter(|key| !key.is_empty()) else {
+        // Keyless probes neither persist nor compare a frozen binding.
+        return Ok((candidate.clone(), true));
+    };
+    let path = evidence_dir(root).join("cli-case-binding.json");
+    let relative = evidence_relative(root, "cli-case-binding.json");
+    if path.exists() {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(frozen) = serde_json::from_slice::<CaseBinding>(&bytes)
+            && frozen.run_key.as_deref() == Some(current_key)
+        {
+            let still_present = readme
+                .examples
+                .iter()
+                .any(|example| example_matches_frozen(example, &frozen));
+            if !still_present {
+                return Ok((frozen, false));
+            }
+            return Ok((frozen, true));
+        }
+    }
+    let mut stored = candidate.clone();
+    stored.run_key = Some(current_key.to_string());
+    write_json(root, &relative, &stored)?;
+    Ok((stored, true))
+}
+
+fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Report> {
+    validate_config(root, config)?;
+    let location = config
+        .location
+        .as_ref()
+        .context("resolved CLI probe is missing its program location")?;
+    let mut readme = parse_resolved_readme(root, config, location);
+    let request_examples = resolved_request_examples(
+        root,
+        location,
+        &config.console_scripts,
+        &config.request_text,
+    );
+    readme.examples.extend(request_examples);
+    let readable_indices = readme
+        .examples
+        .iter()
+        .enumerate()
+        .filter(|(_, example)| example.unreadable.is_none() && example.invocation.is_some())
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let normal_index = readable_indices.first().copied();
+    let entry = location.entrypoint.clone();
+    let Some(normal_index) = normal_index else {
+        let mut unverified_output_lines = Vec::new();
+        let mut unverified_usage_only_lines = Vec::new();
+        for example in &readme.examples {
+            if example.unreadable.is_none() {
+                continue;
+            }
+            if example.has_output_example || !example.comments.is_empty() {
+                unverified_output_lines.push(example.line);
+                unverified_output_lines.extend(example.comments.iter().map(|comment| comment.line));
+            } else {
+                unverified_usage_only_lines.push(example.line);
+            }
+        }
+        unverified_output_lines.sort_unstable();
+        unverified_output_lines.dedup();
+        unverified_usage_only_lines.sort_unstable();
+        unverified_usage_only_lines.dedup();
+        let binding = CaseBinding {
+            entry,
+            cases: Vec::new(),
+            launch_form: LaunchForm::DirectPath,
+            console_script: None,
+            run_key: if config.freeze_binding {
+                config.run_key.clone()
+            } else {
+                None
+            },
+        };
+        let failure_kinds = vec![
+            "cli_case_binding:cases_missing".to_string(),
+            "required_check_not_run:C1".to_string(),
+            "required_check_not_run:C2".to_string(),
+            "required_check_not_run:C3".to_string(),
+            "required_check_not_run:C4".to_string(),
+        ];
+        let report = Report {
+            capability_id: "cli_probe".to_string(),
+            status: "failed".to_string(),
+            ok: false,
+            binding_intact: false,
+            c1_ok: false,
+            c4_ok: false,
+            binding,
+            observations: Vec::new(),
+            output_claims: Vec::new(),
+            failure_kinds,
+            resolved_unverified_output_lines: unverified_output_lines,
+            resolved_unverified_usage_only_lines: unverified_usage_only_lines,
+            resolved_heading_lines: readme.headings.clone(),
+        };
+        write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
+        return Ok(report);
+    };
+    let normal_example = readme.examples[normal_index].clone();
+    let normal_invocation = normal_example
+        .invocation
+        .clone()
+        .context("normal example invocation missing")?;
+    let candidate = CaseBinding {
+        entry: entry.clone(),
+        cases: vec![
+            BoundCase {
+                id: "normal".to_string(),
+                args: normal_example.args.clone(),
+                expected_stdout: normal_example.expected.clone(),
+                source: format!("{}:{}", normal_example.source, normal_example.line),
+            },
+            BoundCase {
+                id: "invalid".to_string(),
+                args: vec![INVALID_OPTION.to_string()],
+                expected_stdout: Vec::new(),
+                source: "contract:deterministic-invalid-option".to_string(),
+            },
+        ],
+        launch_form: normal_invocation.launch_form,
+        console_script: normal_invocation.console_script.clone(),
+        run_key: if config.freeze_binding {
+            config.run_key.clone()
+        } else {
+            None
+        },
+    };
+    let (binding, binding_intact) = if config.freeze_binding {
+        freeze_resolved_binding(root, &candidate, &readme, config.run_key.as_deref())?
+    } else {
+        (candidate, true)
+    };
+    let binding_invocation = Invocation {
+        entry: PathBuf::from(&binding.entry),
+        launch_form: binding.launch_form,
+        console_script: binding.console_script.clone(),
+    };
+    let normal_args = binding
+        .cases
+        .first()
+        .map(|case| case.args.clone())
+        .unwrap_or_default();
+    let normal_stdin = readme
+        .examples
+        .iter()
+        .find(|example| example.unreadable.is_none() && example.args == normal_args)
+        .and_then(|example| example.stdin.clone());
+    let mut observations = Vec::new();
+    if binding_intact && binding.cases.len() >= REQUIRED_BOUND_CASES {
+        observations.push(observe_invocation(
+            root,
+            &binding_invocation,
+            &binding.cases[0].args,
+            normal_stdin.as_deref(),
+            config.timeout,
+            "normal",
+        )?);
+        observations.push(observe_invocation(
+            root,
+            &binding_invocation,
+            &binding.cases[1].args,
+            normal_stdin.as_deref(),
+            config.timeout,
+            "invalid",
+        )?);
+        observations.push(observe_invocation(
+            root,
+            &binding_invocation,
+            &binding.cases[0].args,
+            normal_stdin.as_deref(),
+            config.timeout,
+            "normal-rerun",
+        )?);
+    }
+    let c1_ok = observations.len() == 3
+        && observations[0].exit_code == Some(0)
+        && observations[1].exit_code.is_some_and(|code| code != 0);
+    let c4_ok = observations.len() == 3 && equivalent(&observations[0], &observations[2]);
+    let mut output_claims = Vec::new();
+    let mut unverified_output_lines = Vec::new();
+    let mut unverified_usage_only_lines = Vec::new();
+    for (index, example) in readme.examples.iter().enumerate() {
+        if example.unreadable.is_some() {
+            if example.has_output_example || !example.comments.is_empty() {
+                unverified_output_lines.push(example.line);
+                unverified_output_lines.extend(example.comments.iter().map(|comment| comment.line));
+            } else {
+                unverified_usage_only_lines.push(example.line);
+            }
+            continue;
+        }
+        let Some(invocation) = example.invocation.as_ref() else {
+            continue;
+        };
+        let observation = if index == normal_index && !observations.is_empty() {
+            observations[0].clone()
+        } else {
+            observe_invocation(
+                root,
+                invocation,
+                &example.args,
+                example.stdin.as_deref(),
+                config.timeout,
+                &format!("output-claim-{}", index + 1),
+            )?
+        };
+        let stdout_lines = observation
+            .stdout
+            .text
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect::<Vec<_>>();
+        let mut expected = example.expected.clone();
+        for comment in &example.comments {
+            if observation.exit_code == Some(0)
+                && stdout_lines.iter().any(|line| line == &comment.body)
+            {
+                expected.push(comment.body.clone());
+            } else {
+                unverified_output_lines.push(comment.line);
+            }
+        }
+        if expected.is_empty() {
+            continue;
+        }
+        let matched = expected
+            .iter()
+            .all(|claim| stdout_lines.iter().any(|line| line == claim));
+        output_claims.push(OutputClaimBinding {
+            claim: expected.join("\n"),
+            matched,
+            nearest_miss: (!matched).then(|| observation.stdout.text.clone()),
+            source: Some(format!("{}:{}", example.source, example.line)),
+            observation: Some(observation),
+        });
+    }
+    unverified_output_lines.sort_unstable();
+    unverified_output_lines.dedup();
+    unverified_usage_only_lines.sort_unstable();
+    unverified_usage_only_lines.dedup();
+    let mut failure_kinds = Vec::new();
+    if !binding_intact {
+        failure_kinds.push("cli_case_binding_changed".to_string());
+    }
+    if !c1_ok {
+        failure_kinds.push("cli_probe_polarity_violation".to_string());
+    }
+    if !c4_ok {
+        failure_kinds.push("cli_rerun_mismatch".to_string());
+    }
+    let claims_failed = output_claims.iter().any(|claim| !claim.matched);
+    let ok = failure_kinds.is_empty() && !claims_failed && unverified_output_lines.is_empty();
+    let status = if ok { "pass" } else { "failed" };
+    let report = Report {
+        capability_id: "cli_probe".to_string(),
+        status: status.to_string(),
+        ok,
+        binding_intact,
+        c1_ok,
+        c4_ok,
+        binding,
+        observations,
+        output_claims,
+        failure_kinds,
+        resolved_unverified_output_lines: unverified_output_lines,
+        resolved_unverified_usage_only_lines: unverified_usage_only_lines,
+        resolved_heading_lines: readme.headings.clone(),
+    };
+    write_json(root, &evidence_relative(root, "cli-probe.json"), &report)?;
+    Ok(report)
+}
+
 fn freeze_binding(root: &Path, candidate: &CaseBinding) -> anyhow::Result<(CaseBinding, bool)> {
     let path = root.join(CASE_BINDING_PATH);
     if path.exists() {
@@ -545,16 +1939,116 @@ pub(super) fn observe(
     timeout: Duration,
     case_id: &str,
 ) -> anyhow::Result<Observation> {
-    let mut command = verifier_env::normalized_command_at_root("python3", root);
+    observe_invocation(
+        root,
+        &Invocation::legacy(entry.to_path_buf()),
+        args,
+        None,
+        timeout,
+        case_id,
+    )
+}
+
+fn module_for_entry(entry: &Path) -> String {
+    let text = entry.to_string_lossy().replace('\\', "/");
+    if let Some(package) = text
+        .strip_prefix("src/")
+        .and_then(|tail| tail.strip_suffix("/__main__.py"))
+    {
+        return package.replace('/', ".");
+    }
+    launch_form::module_of(&text)
+}
+
+fn console_shim(root: &Path, name: &str) -> anyhow::Result<String> {
+    let (module, function) = launch_form::console_script_entry(root, name)
+        .with_context(|| format!("console script `{name}` has no module:function target"))?;
+    let dir = evidence_dir(root).join("console-scripts");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let src = root.join("src");
+    let body = format!(
+        "import importlib, sys\npath = {}\nif path not in sys.path: sys.path.insert(0, path)\nmod = importlib.import_module({})\nfn = getattr(mod, {})\nsys.exit(fn())\n",
+        serde_json::to_string(&src.to_string_lossy())?,
+        serde_json::to_string(&module)?,
+        serde_json::to_string(&function)?,
+    );
+    std::fs::write(&path, body)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+pub(super) fn observe_invocation(
+    root: &Path,
+    invocation: &Invocation,
+    args: &[String],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+    case_id: &str,
+) -> anyhow::Result<Observation> {
+    let mut command = match invocation.launch_form {
+        LaunchForm::DirectPath => {
+            let mut command = verifier_env::normalized_command_at_root("python3", root);
+            command.arg("-B").arg(&invocation.entry).args(args);
+            command
+        }
+        LaunchForm::EnvDirectPath => {
+            // bounded_process applies a fixed child environment allowlist that
+            // does not pass PYTHONPATH through, so insert the src root inside
+            // the interpreter without invoking a shell.
+            const SCRIPT: &str = "import runpy,sys\nsrc, entry = sys.argv[1], sys.argv[2]\nsys.path.insert(0, src)\nsys.argv = [entry] + sys.argv[3:]\nrunpy.run_path(entry, run_name='__main__')\n";
+            let mut command = verifier_env::normalized_command_at_root("python3", root);
+            command
+                .arg("-B")
+                .arg("-c")
+                .arg(SCRIPT)
+                .arg(root.join("src"))
+                .arg(invocation.entry.to_string_lossy().as_ref())
+                .args(args);
+            command
+        }
+        LaunchForm::Module | LaunchForm::EnvModule => {
+            const SCRIPT: &str = "import runpy,sys\nsrc, module = sys.argv[1], sys.argv[2]\nsys.path.insert(0, src)\nsys.argv = [module] + sys.argv[3:]\nrunpy.run_module(module, run_name='__main__', alter_sys=True)\n";
+            let module = module_for_entry(&invocation.entry);
+            let mut command = verifier_env::normalized_command_at_root("python3", root);
+            command
+                .arg("-B")
+                .arg("-c")
+                .arg(SCRIPT)
+                .arg(root.join("src"))
+                .arg(module)
+                .args(args);
+            command
+        }
+        LaunchForm::ConsoleScript => {
+            let name = invocation
+                .console_script
+                .as_deref()
+                .context("console script invocation is missing its name")?;
+            let shim = console_shim(root, name)?;
+            let mut command = verifier_env::normalized_command_at_root("python3", root);
+            command
+                .env("PYTHONPATH", root.join("src"))
+                .arg("-B")
+                .arg(shim)
+                .args(args);
+            command
+        }
+    };
     command
-        .arg("-B")
-        .arg(entry)
-        .args(args)
         .current_dir(root)
-        .stdin(Stdio::null())
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = bounded_process::spawn_child(&mut command)?;
+    if let Some(text) = stdin_text {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+    }
     let stdout = capture_stream(
         child.stdout.take().context("CLI stdout pipe missing")?,
         24_000,
@@ -815,6 +2309,265 @@ mod tests {
                 .output_claims
                 .iter()
                 .all(|claim| claim.observation.is_some())
+        );
+    }
+}
+
+#[cfg(test)]
+mod resolved_reader_tests {
+    use super::*;
+    use crate::planner::profiles::python_cli::program_location::ProgramLocation;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn workspace(readme: &str, script: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        std::fs::write(dir.path().join("src/app/main.py"), script).unwrap();
+        std::fs::write(dir.path().join("README.md"), readme).unwrap();
+        dir
+    }
+
+    fn config(run_key: Option<&str>, freeze_binding: bool, request: &str) -> Config {
+        Config::resolved(
+            ProgramLocation {
+                package: "app".to_string(),
+                entrypoint: "src/app/main.py".to_string(),
+            },
+            vec!["app".to_string()],
+            &["README.md".to_string()],
+            TEST_TIMEOUT,
+            run_key.map(str::to_string),
+            freeze_binding,
+            request.to_string(),
+        )
+    }
+
+    fn run_report(root: &Path) -> Report {
+        run(root, config(Some("run_start:1:0"), true, "")).unwrap()
+    }
+
+    const COUNT_SCRIPT: &str = r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser(prog="app")
+parser.add_argument("items", nargs="*")
+args = parser.parse_args()
+if args.items:
+    print(f"count={len(args.items)}")
+else:
+    print(f"lines={len([line for line in sys.stdin.read().splitlines() if line])}")
+"#;
+
+    const COUNT_README: &str = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n";
+
+    #[test]
+    fn a3_comment_after_whitespace_is_not_an_argument_and_matching_comment_is_output() {
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello # count=1\n```\n",
+            COUNT_SCRIPT,
+        );
+
+        let report = run_report(dir.path());
+
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.binding.cases[0].args, vec!["hello"]);
+        assert_eq!(report.output_claims.len(), 1);
+        assert!(report.output_claims[0].matched);
+    }
+
+    #[test]
+    fn nonmatching_comment_is_unverified_partial_never_failed() {
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py hello # count=9\n```\n",
+            COUNT_SCRIPT,
+        );
+
+        let report = run_report(dir.path());
+
+        assert!(
+            !report
+                .failure_kinds
+                .contains(&"cli_output_claims:observed_stdout_mismatch".to_string())
+        );
+        assert!(report.output_claims.iter().all(|claim| claim.matched));
+        assert_eq!(
+            report.resolved_unverified_output_lines,
+            vec![4],
+            "{report:?}"
+        );
+        assert_eq!(report.binding.cases[0].args, vec!["hello"]);
+    }
+
+    #[test]
+    fn heading_comment_needs_blank_before_and_next_command_and_is_recorded() {
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py a\n\n# Next example\n$ python3 src/app/main.py a b\ncount=2\n```\n",
+            COUNT_SCRIPT,
+        );
+
+        let report = run_report(dir.path());
+
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.resolved_heading_lines, vec![6]);
+        assert!(report.resolved_unverified_output_lines.is_empty());
+        assert_eq!(report.output_claims.len(), 1);
+        assert!(report.output_claims[0].matched);
+    }
+
+    #[test]
+    fn comment_with_only_one_heading_condition_is_unverified_not_heading() {
+        for readme in [
+            "# app\n\n```console\n$ python3 src/app/main.py a\n# Next example\n$ python3 src/app/main.py a b\ncount=2\n```\n",
+            "# app\n\n```console\n$ python3 src/app/main.py a\n\n# Next example\n```\n",
+        ] {
+            let dir = workspace(readme, COUNT_SCRIPT);
+            let report = run_report(dir.path());
+            assert!(report.resolved_heading_lines.is_empty(), "{report:?}");
+            assert!(
+                !report.resolved_unverified_output_lines.is_empty(),
+                "{report:?}"
+            );
+            assert!(
+                report.output_claims.iter().all(|claim| claim.matched),
+                "{report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_usage_only_does_not_stop_ok_but_unreadable_output_example_is_unverified() {
+        let usage_only = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n$ python3 src/app/main.py < missing.txt\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(usage_only.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(
+            report.resolved_unverified_usage_only_lines,
+            vec![6],
+            "{report:?}"
+        );
+        assert!(report.resolved_unverified_output_lines.is_empty());
+
+        let with_output = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n$ python3 src/app/main.py < missing.txt\ncount=2\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(with_output.path());
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(
+            report.resolved_unverified_output_lines,
+            vec![6],
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn comment_after_unreadable_command_counts_as_unreadable_output_example() {
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n$ python3 src/app/main.py < missing.txt\n# count=2\n```\n",
+            COUNT_SCRIPT,
+        );
+
+        let report = run_report(dir.path());
+
+        assert!(
+            report.resolved_unverified_output_lines.contains(&6),
+            "{report:?}"
+        );
+        assert!(
+            report.resolved_unverified_usage_only_lines.is_empty(),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn other_commands_in_same_fence_are_not_counted() {
+        let dir = workspace(
+            "# app\n\n```console\npip install .\n$ python3 src/app/main.py a b\ncount=2\n```\n",
+            COUNT_SCRIPT,
+        );
+
+        let report = run_report(dir.path());
+
+        assert!(report.ok, "{report:?}");
+        assert!(report.resolved_unverified_output_lines.is_empty());
+        assert!(report.resolved_unverified_usage_only_lines.is_empty());
+    }
+
+    #[test]
+    fn supported_shell_free_shapes_are_read() {
+        let cases = [
+            "# app\n\n```console\n$ cat data/input.txt | python3 src/app/main.py\nlines=2\n```\n",
+            "# app\n\n```console\n$ python3 src/app/main.py < data/input.txt\nlines=2\n```\n",
+            "# app\n\n```console\n$ printf 'a\\nb\\n' | python3 src/app/main.py\nlines=2\n```\n",
+            "# app\n\n```console\n$ echo -e 'a\\nb' | python3 src/app/main.py\nlines=2\n```\n",
+            "# app\n\n```console\n$ python3 src/app/main.py \\\n  a b\ncount=2\n```\n",
+            "# app\n\n```console\n$ python3 src/app/main.py a\n$ python3 src/app/main.py a b\n\ncount=2\n```\n",
+        ];
+        for readme in cases {
+            let dir = workspace(readme, COUNT_SCRIPT);
+            std::fs::create_dir_all(dir.path().join("data")).unwrap();
+            std::fs::write(dir.path().join("data/input.txt"), "a\nb\n").unwrap();
+            let report = run_report(dir.path());
+            assert!(report.ok, "readme={readme:?} report={report:?}");
+            assert_eq!(report.output_claims.len(), 1, "{readme:?}");
+            assert!(report.output_claims[0].matched, "{readme:?}");
+        }
+    }
+
+    #[test]
+    fn output_blocks_after_labels_or_other_fences_attach_to_the_command() {
+        for readme in [
+            "# app\n\n```sh\npython3 src/app/main.py a b\n```\n\nThis prints:\n\n```text\ncount=2\n```\n",
+            "# app\n\n```sh\npython3 src/app/main.py a b\n```\n\nResult:\n\n~~~\ncount=2\n~~~\n",
+            "# app\n\n```sh\npython3 src/app/main.py a b\n```\n\n出力:\n\n```\ncount=2\n```\n",
+        ] {
+            let dir = workspace(readme, COUNT_SCRIPT);
+            let report = run_report(dir.path());
+            assert!(report.ok, "readme={readme:?} report={report:?}");
+            assert_eq!(report.output_claims.len(), 1);
+            assert!(report.output_claims[0].matched);
+        }
+    }
+
+    #[test]
+    fn unsupported_pipeline_and_quoted_brackets() {
+        let two_pipes = workspace(
+            "# app\n\n```console\n$ printf 'a\\n' | cat | python3 src/app/main.py\nlines=1\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(two_pipes.path());
+        assert_eq!(
+            report.resolved_unverified_output_lines,
+            vec![4],
+            "{report:?}"
+        );
+
+        let quoted = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py '[x]'\ncount=1\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(quoted.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.binding.cases[0].args, vec!["[x]"]);
+    }
+
+    #[test]
+    fn keyless_runs_do_not_persist_or_compare_binding() {
+        let dir = workspace(COUNT_README, COUNT_SCRIPT);
+        let report = run(dir.path(), config(None, true, "")).unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(
+            !dir.path()
+                .join(".commandagent/evidence/cli-case-binding.json")
+                .exists()
         );
     }
 }

@@ -123,7 +123,7 @@ sections are always the same:
 | Section (Japanese / English) | Meaning |
 | --- | --- |
 | 実行する内容 / What will run | The request, the resolved intent/profile/family, and the contract it is bound to. |
-| 必須チェック / Required checks | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict. |
+| 必須チェック / Required checks | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict; full also requires recorded C1–C4 evidence and the simpler behaviour probe not failed. |
 | 類似実行の結果 / Similar run results | How many comparable recorded runs passed all checks, and the evidence path. |
 | ファイルへのアクセス / File access | The only directory the run may change, and the scope granted for this confirmed run (such as `read,write,bash:verify`). |
 | モデルとプリセット / Models and presets | Planner/executor models, preset, and any pinned verification pack. |

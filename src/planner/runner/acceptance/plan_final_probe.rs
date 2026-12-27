@@ -3,6 +3,7 @@ use crate::minimal_loop::evidence::RuntimeAcceptanceReport;
 
 pub(super) struct PlanFinalProbe {
     report: Option<ProfileBehaviorProbeReport>,
+    cli_assurance: Option<(String, String)>,
 }
 
 impl PlanFinalProbe {
@@ -13,18 +14,32 @@ impl PlanFinalProbe {
         goal: &str,
         required_capabilities: &[String],
     ) -> Self {
-        let report = (config.resolved_intent(goal) == "create"
-            && runtime.plan_final_behavior_probe_required(profile_id))
-        .then(|| {
-            run_profile_behavior_probe(
-                config,
-                profile_id.as_str(),
-                goal,
-                required_capabilities,
-                &VerificationReport::pass(),
-            )
-        });
-        Self { report }
+        let resolved_intent = crate::planner::required_checks::resolve_required_intent(
+            config,
+            config.resolved_intent(goal),
+        );
+        let intent_is_create = resolved_intent.intent == "create";
+        let _intent_reason = resolved_intent.reason;
+        let report = (intent_is_create && runtime.plan_final_behavior_probe_required(profile_id))
+            .then(|| {
+                run_profile_behavior_probe(
+                    config,
+                    profile_id.as_str(),
+                    goal,
+                    required_capabilities,
+                    &VerificationReport::pass(),
+                )
+            });
+        let cli_assurance =
+            matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli).then(|| {
+                let (assurance, reason) =
+                    crate::completion_metadata::cli::completion_assurance(&config.workspace_root);
+                (assurance.as_str().to_string(), reason.to_string())
+            });
+        Self {
+            report,
+            cli_assurance,
+        }
     }
 
     pub(super) fn bind_release_gate(&self, release_gate: &mut ReleaseGateSummary) {
@@ -80,6 +95,9 @@ impl PlanFinalProbe {
         root: &Path,
         base: (&'static str, &'static str),
     ) -> (String, String) {
+        if let Some((assurance, reason)) = &self.cli_assurance {
+            return (assurance.clone(), reason.clone());
+        }
         match self.report.as_ref() {
             Some(report) if report.status != "pass" => {
                 let (assurance, reason) =

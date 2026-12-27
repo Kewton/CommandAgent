@@ -14,7 +14,7 @@ goal = "{goal}"
 
 [[plan.phases]]
 id = "cli-scaffold"
-prompt = "Create pyproject.toml, exactly one src/<package>/main.py entrypoint, and one README or usage document for: {goal}. Derive <package> from an explicit requested Python filename (for example greet.py becomes src/greet/main.py); otherwise preserve the existing project identity or use src/app/main.py. Do not create a second default package. Put the representative python3 invocation of the actual entrypoint and its expected stdout in one fenced example before validation. The first invocation must use concrete arguments from bundled sample data, for example `python3 src/app/main.py data/sample.csv --column amount`; replace the entrypoint and example values with the actual package, sample path, and field or pattern. Do not use `<...>` placeholder notation such as `<CSV_FILE>` or `<COLUMN>` there because an unresolved placeholder cannot be frozen as executable argv."
+prompt = "Create pyproject.toml, exactly one src/<package>/main.py (or src/<package>/__main__.py) entrypoint, and one README or usage document for: {goal}. Derive <package> from an explicit requested Python filename (for example greet.py becomes src/greet/main.py); otherwise preserve the existing project identity or use src/app/main.py. Accepted invocation forms are python3 src/<package>/main.py, python3 src/<package>/__main__.py, python3 -m <package>.main or -m <package>, PYTHONPATH=src forms, and a [project.scripts] console script declared in pyproject.toml. Do not create a second default package. Put the representative invocation of the actual entrypoint and its expected stdout in one fenced example before validation. The first invocation must use concrete arguments from bundled sample data, for example `python3 src/app/main.py data/sample.csv --column amount`; replace the entrypoint and example values with the actual package, sample path, and field or pattern. Do not use `<...>` placeholder notation such as `<CSV_FILE>` or `<COLUMN>` there because an unresolved placeholder cannot be frozen as executable argv. For src layouts C1-C4 and the simpler behaviour probe both run; cli/main.py keeps the existing C1-C4-only behavior."
 
 [[plan.phases]]
 id = "cli-implementation"
@@ -22,7 +22,7 @@ prompt = "Implement the requested deterministic Python 3 CLI in the single goal-
 
 [[plan.phases]]
 id = "cli-validation"
-prompt = "Run the manifest-bound C1 cli probe, C2 help binding, C3 output-claim binding, and C4 rerun consistency checks. Do not shrink or replace the frozen usage-derived case set."
+prompt = "Run the manifest-bound C1 cli probe, C2 help binding, C3 output-claim binding, and C4 rerun consistency checks. Do not shrink or replace the frozen usage-derived case set. A frozen output example may only be added to, not rewritten or removed, within the same run (including auto-recovery); a README error needs a new run. Unreadable request output examples and README lines carrying output examples make C3 partial with required_check_not_run:C3 and line numbers; usage-only unreadable lines are listed as unverified examples without stopping full."
 
 [step_templates.scaffold]
 phase = ["CLI scaffold", "README", "usage"]
@@ -91,15 +91,15 @@ triggers = [{ condition = "always" }]
 [guidance.variants.generation.messages]
 determinism = "The CLI must not depend on time, randomness, or network state; the same bound argv must reproduce exit code, stdout, and stderr."
 parser = "Derive --help from argparse or an equivalent standard parser so help text and accepted options share one runtime implementation."
-package_identity = "Create exactly one src/<package>/main.py entrypoint. Derive <package> from an explicit requested .py filename, preserve an existing project identity when present, or use app; never create a second fallback package."
-concrete_usage = "Write the first README usage as an executable concrete sample command using the actual goal-derived entrypoint, for example `python3 src/app/main.py data/sample.csv --column amount`, using the actual bundled sample path and a real field or pattern. A `<...>` placeholder form is not bindable executable argv."
+package_identity = "Create exactly one src/<package>/main.py or src/<package>/__main__.py entrypoint. Derive <package> from an explicit requested .py filename, preserve an existing project identity when present, or use app; never create a second fallback package."
+concrete_usage = "Write the first README usage as an executable concrete sample command using the actual goal-derived entrypoint (main.py, __main__.py, python3 -m <module>, PYTHONPATH=src, or a declared [project.scripts] console script), for example `python3 src/app/main.py data/sample.csv --column amount`, using the actual bundled sample path and a real field or pattern. Put expected stdout lines after the command; an unreadable line carrying an output example gives C3 partial, while a usage-only unreadable line is listed as unverified examples. A `#` after whitespace outside quotes starts a comment: a comment after a command that matches observed stdout is an output example, otherwise it is unverified (never failed); a comment with a blank line before and the next command right after is recorded as a line read as a heading. A `<...>` placeholder form is not bindable executable argv."
 
 [guidance.variants.contract]
 triggers = [{ condition = "check_failure", values = ["cli_probe", "help_binding", "cli_output_claims", "cli_rerun_consistency"] }]
 
 [guidance.variants.contract.messages]
-binding = "The normal case is the first safe Python invocation mechanically extracted from README.md then USAGE.md; it must contain concrete bundled-sample arguments such as `python3 cli/main.py data/sample.csv --column amount`, not `<...>` placeholders. The invalid case is always --anvil-invalid-probe. Frozen cases may not be replaced."
-claims = "Every stdout line shown after the bound usage command must occur in the observed normal stdout."
+binding = "The normal case is the first safe Python invocation mechanically extracted from README.md then USAGE.md (direct path, __main__.py, module, PYTHONPATH=src, or declared console script); it must contain concrete bundled-sample arguments such as `python3 cli/main.py data/sample.csv --column amount` or `python3 src/app/main.py data/sample.csv --column amount`, not `<...>` placeholders. The invalid case is always --anvil-invalid-probe. Frozen cases may not be replaced or rewritten within the same run; auto-recovery carries the same run-scoped binding. Adding examples/output claims is allowed."
+claims = "Every stdout line shown after the bound usage command must occur in the observed normal stdout. Every line inside a fence that contains the project invocation form is read, unreadable, comment/output-example, or recorded as a heading; lines for other commands such as pip install . are not counted. For src layouts, C1-C4 and the simpler behaviour probe both run, and full requires all C1-C4 checks passed and the simpler probe not failed; cli/main.py keeps C1-C4 only. CLIs that the simpler probe cannot pass (for example kinds tracked by #1618 such as CSV aggregates without required columns) stay non-full and are documented as a known limit."
 
 [[checks.c1]]
 id = "cli_probe"

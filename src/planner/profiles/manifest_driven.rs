@@ -24,7 +24,7 @@ use crate::planner::profile::{
     ProfileFixReproducerSuggestion, ProfileHookSnapshotTarget, ProfileId,
     ProfileQualityExpectations, ProfileSnapshot,
 };
-use crate::planner::profile_behavior::ProfileRuntime;
+use crate::planner::profile_behavior::{BehaviorProbeContext, ProfileRuntime};
 use crate::planner::profile_descriptor::ProfileDescriptor;
 use crate::planner::profile_manifest::overlay::LoadedOverlay;
 use crate::planner::profile_manifest::{
@@ -842,6 +842,7 @@ impl ProfileRuntime for ManifestDrivenProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         match self.base_runtime() {
             Some(base) => base.run_behavior_probe(
@@ -850,6 +851,7 @@ impl ProfileRuntime for ManifestDrivenProfile {
                 goal,
                 required_capabilities,
                 offline,
+                context,
             ),
             None => self.behavior_probe(root, goal, required_capabilities, offline),
         }

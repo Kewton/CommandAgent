@@ -561,7 +561,22 @@ fn requested_fields<'a>(injection: &'a Injection, defaults: &'a [&'a str]) -> BT
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(root: &Path, relative: &str) -> anyhow::Result<T> {
-    let path = crate::tools::path_guard::resolve_existing(root, relative)
+    let commandagent_relative = relative
+        .strip_prefix("evidence/")
+        .map(|name| format!(".commandagent/evidence/{name}"));
+    let (preferred, fallback) = match commandagent_relative {
+        Some(alt) if root.join("cli/main.py").is_file() => (relative.to_string(), alt),
+        Some(alt) => (alt, relative.to_string()),
+        None => (relative.to_string(), String::new()),
+    };
+    let path = crate::tools::path_guard::resolve_existing(root, &preferred)
+        .or_else(|error| {
+            if fallback.is_empty() {
+                Err(error)
+            } else {
+                crate::tools::path_guard::resolve_existing(root, &fallback)
+            }
+        })
         .with_context(|| format!("pack source `{relative}` is unavailable"))?;
     if crate::tools::sensitive_path::path_is_sensitive(root, &path) {
         bail!(

@@ -196,7 +196,7 @@
               "name": "Write",
               "arguments": {
                 "path": "src/csv_stats/main.py",
-                "content": "#!/usr/bin/env python3\nimport csv\nimport sys\nfrom pathlib import Path\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\ndef main() -> None:\n    if len(sys.argv) != 2:\n        print(\"usage: csv-stats <file>\", file=sys.stderr)\n        raise SystemExit(2)\n    path = Path(sys.argv[1])\n    if not path.is_file():\n        print(f\"missing file: {path}\", file=sys.stderr)\n        raise SystemExit(1)\n    with path.open(newline=\"\") as handle:\n        rows = list(csv.DictReader(handle))\n    numeric = {}\n    for column in (rows[0].keys() if rows else []):\n        values = []\n        for row in rows:\n            try:\n                values.append(float(row[column]))\n            except ValueError:\n                pass\n        if values:\n            numeric[column] = (sum(values), sum(values) / len(values), max(values), min(values))\n    if not numeric:\n        print(\"no numeric columns\", file=sys.stderr)\n        raise SystemExit(1)\n    print(\"column | sum | average | max | min\")\n    for column in sorted(numeric):\n        total, average, maximum, minimum = numeric[column]\n        print(f\"{column} | {fmt(total)} | {fmt(average)} | {fmt(maximum)} | {fmt(minimum)}\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                "content": "#!/usr/bin/env python3\nimport argparse\nimport csv\nimport sys\nfrom pathlib import Path\n\n\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(\n        prog=\"csv-stats\",\n        description=\"Print sum, average, max, and min for numeric CSV columns.\",\n    )\n    parser.add_argument(\"csv_file\", nargs=\"?\", help=\"CSV path; stdin when omitted\")\n    parser.add_argument(\"--column\", help=\"limit output to one column\")\n    args = parser.parse_args()\n    text = Path(args.csv_file).read_text(encoding=\"utf-8\") if args.csv_file else sys.stdin.read()\n    rows = list(csv.reader(text.splitlines()))\n    header = rows[0] if rows else []\n    data = rows[1:] if len(rows) > 1 else []\n    columns = [args.column] if args.column else header\n    print(\"column | sum | average | max | min\")\n    emitted = 0\n    for column in columns:\n        if column not in header:\n            continue\n        index = header.index(column)\n        values = []\n        for row in data:\n            if index >= len(row):\n                continue\n            try:\n                values.append(float(row[index]))\n            except ValueError:\n                continue\n        if not values:\n            continue\n        total = sum(values)\n        print(f\"{column} | {fmt(total)} | {fmt(total / len(values))} | {fmt(max(values))} | {fmt(min(values))}\")\n        emitted += 1\n    if emitted == 0:\n        print(f\"header={','.join(header)}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
               }
             }
           ]
@@ -209,7 +209,7 @@
               "name": "Write",
               "arguments": {
                 "path": "src/csv_stats/main.py",
-                "content": "#!/usr/bin/env python3\nimport csv\nimport sys\nfrom pathlib import Path\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\ndef main() -> None:\n    if len(sys.argv) != 2:\n        print(\"usage: csv-stats <file>\", file=sys.stderr)\n        raise SystemExit(2)\n    path = Path(sys.argv[1])\n    if not path.is_file():\n        print(f\"missing file: {path}\", file=sys.stderr)\n        raise SystemExit(1)\n    with path.open(newline=\"\") as handle:\n        rows = list(csv.DictReader(handle))\n    numeric = {}\n    for column in (rows[0].keys() if rows else []):\n        values = []\n        for row in rows:\n            try:\n                values.append(float(row[column]))\n            except ValueError:\n                pass\n        if values:\n            numeric[column] = (sum(values), sum(values) / len(values), max(values), min(values))\n    if not numeric:\n        print(\"no numeric columns\", file=sys.stderr)\n        raise SystemExit(1)\n    print(\"column | sum | average | max | min\")\n    for column in sorted(numeric):\n        total, average, maximum, minimum = numeric[column]\n        print(f\"{column} | {fmt(total)} | {fmt(average)} | {fmt(maximum)} | {fmt(minimum)}\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                "content": "#!/usr/bin/env python3\nimport argparse\nimport csv\nimport sys\nfrom pathlib import Path\n\n\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(\n        prog=\"csv-stats\",\n        description=\"Print sum, average, max, and min for numeric CSV columns.\",\n    )\n    parser.add_argument(\"csv_file\", nargs=\"?\", help=\"CSV path; stdin when omitted\")\n    parser.add_argument(\"--column\", help=\"limit output to one column\")\n    args = parser.parse_args()\n    text = Path(args.csv_file).read_text(encoding=\"utf-8\") if args.csv_file else sys.stdin.read()\n    rows = list(csv.reader(text.splitlines()))\n    header = rows[0] if rows else []\n    data = rows[1:] if len(rows) > 1 else []\n    columns = [args.column] if args.column else header\n    print(\"column | sum | average | max | min\")\n    emitted = 0\n    for column in columns:\n        if column not in header:\n            continue\n        index = header.index(column)\n        values = []\n        for row in data:\n            if index >= len(row):\n                continue\n            try:\n                values.append(float(row[index]))\n            except ValueError:\n                continue\n        if not values:\n            continue\n        total = sum(values)\n        print(f\"{column} | {fmt(total)} | {fmt(total / len(values))} | {fmt(max(values))} | {fmt(min(values))}\")\n        emitted += 1\n    if emitted == 0:\n        print(f\"header={','.join(header)}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
               }
             },
             {
@@ -218,6 +218,22 @@
               "arguments": {
                 "path": "docs/usage.md",
                 "content": "csv-stats <file>\n"
+              }
+            },
+            {
+              "id": "overlay-write-readme",
+              "name": "Write",
+              "arguments": {
+                "path": "README.md",
+                "content": "# csv-stats\n\n## Usage\n\n```console\n$ python3 src/csv_stats/main.py data/sample.csv\ncolumn | sum | average | max | min\namount | 375 | 125 | 175 | 80\n```\n"
+              }
+            },
+            {
+              "id": "overlay-write-sample",
+              "name": "Write",
+              "arguments": {
+                "path": "data/sample.csv",
+                "content": "name,amount\nalpha,120\nbeta,80\ngamma,175\n"
               }
             }
           ]
@@ -288,7 +304,7 @@
               "name": "Write",
               "arguments": {
                 "path": "src/csv_stats/main.py",
-                "content": "#!/usr/bin/env python3\nimport csv\nimport sys\nfrom pathlib import Path\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\ndef main() -> None:\n    if len(sys.argv) != 2:\n        print(\"usage: csv-stats <file>\", file=sys.stderr)\n        raise SystemExit(2)\n    path = Path(sys.argv[1])\n    if not path.is_file():\n        print(f\"missing file: {path}\", file=sys.stderr)\n        raise SystemExit(1)\n    with path.open(newline=\"\") as handle:\n        rows = list(csv.DictReader(handle))\n    numeric = {}\n    for column in (rows[0].keys() if rows else []):\n        values = []\n        for row in rows:\n            try:\n                values.append(float(row[column]))\n            except ValueError:\n                pass\n        if values:\n            numeric[column] = (sum(values), sum(values) / len(values), max(values), min(values))\n    if not numeric:\n        print(\"no numeric columns\", file=sys.stderr)\n        raise SystemExit(1)\n    print(\"column | sum | average | max | min\")\n    for column in sorted(numeric):\n        total, average, maximum, minimum = numeric[column]\n        print(f\"{column} | {fmt(total)} | {fmt(average)} | {fmt(maximum)} | {fmt(minimum)}\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                "content": "#!/usr/bin/env python3\nimport argparse\nimport csv\nimport sys\nfrom pathlib import Path\n\n\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(\n        prog=\"csv-stats\",\n        description=\"Print sum, average, max, and min for numeric CSV columns.\",\n    )\n    parser.add_argument(\"csv_file\", nargs=\"?\", help=\"CSV path; stdin when omitted\")\n    parser.add_argument(\"--column\", help=\"limit output to one column\")\n    args = parser.parse_args()\n    text = Path(args.csv_file).read_text(encoding=\"utf-8\") if args.csv_file else sys.stdin.read()\n    rows = list(csv.reader(text.splitlines()))\n    header = rows[0] if rows else []\n    data = rows[1:] if len(rows) > 1 else []\n    columns = [args.column] if args.column else header\n    print(\"column | sum | average | max | min\")\n    emitted = 0\n    for column in columns:\n        if column not in header:\n            continue\n        index = header.index(column)\n        values = []\n        for row in data:\n            if index >= len(row):\n                continue\n            try:\n                values.append(float(row[index]))\n            except ValueError:\n                continue\n        if not values:\n            continue\n        total = sum(values)\n        print(f\"{column} | {fmt(total)} | {fmt(total / len(values))} | {fmt(max(values))} | {fmt(min(values))}\")\n        emitted += 1\n    if emitted == 0:\n        print(f\"header={','.join(header)}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
               }
             }
           ]
@@ -301,7 +317,7 @@
               "name": "Write",
               "arguments": {
                 "path": "src/csv_stats/main.py",
-                "content": "#!/usr/bin/env python3\nimport csv\nimport sys\nfrom pathlib import Path\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\ndef main() -> None:\n    if len(sys.argv) != 2:\n        print(\"usage: csv-stats <file>\", file=sys.stderr)\n        raise SystemExit(2)\n    path = Path(sys.argv[1])\n    if not path.is_file():\n        print(f\"missing file: {path}\", file=sys.stderr)\n        raise SystemExit(1)\n    with path.open(newline=\"\") as handle:\n        rows = list(csv.DictReader(handle))\n    numeric = {}\n    for column in (rows[0].keys() if rows else []):\n        values = []\n        for row in rows:\n            try:\n                values.append(float(row[column]))\n            except ValueError:\n                pass\n        if values:\n            numeric[column] = (sum(values), sum(values) / len(values), max(values), min(values))\n    if not numeric:\n        print(\"no numeric columns\", file=sys.stderr)\n        raise SystemExit(1)\n    print(\"column | sum | average | max | min\")\n    for column in sorted(numeric):\n        total, average, maximum, minimum = numeric[column]\n        print(f\"{column} | {fmt(total)} | {fmt(average)} | {fmt(maximum)} | {fmt(minimum)}\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                "content": "#!/usr/bin/env python3\nimport argparse\nimport csv\nimport sys\nfrom pathlib import Path\n\n\ndef fmt(value: float) -> str:\n    if value.is_integer():\n        return str(int(value))\n    return f\"{value:.3f}\".rstrip(\"0\").rstrip(\".\")\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(\n        prog=\"csv-stats\",\n        description=\"Print sum, average, max, and min for numeric CSV columns.\",\n    )\n    parser.add_argument(\"csv_file\", nargs=\"?\", help=\"CSV path; stdin when omitted\")\n    parser.add_argument(\"--column\", help=\"limit output to one column\")\n    args = parser.parse_args()\n    text = Path(args.csv_file).read_text(encoding=\"utf-8\") if args.csv_file else sys.stdin.read()\n    rows = list(csv.reader(text.splitlines()))\n    header = rows[0] if rows else []\n    data = rows[1:] if len(rows) > 1 else []\n    columns = [args.column] if args.column else header\n    print(\"column | sum | average | max | min\")\n    emitted = 0\n    for column in columns:\n        if column not in header:\n            continue\n        index = header.index(column)\n        values = []\n        for row in data:\n            if index >= len(row):\n                continue\n            try:\n                values.append(float(row[index]))\n            except ValueError:\n                continue\n        if not values:\n            continue\n        total = sum(values)\n        print(f\"{column} | {fmt(total)} | {fmt(total / len(values))} | {fmt(max(values))} | {fmt(min(values))}\")\n        emitted += 1\n    if emitted == 0:\n        print(f\"header={','.join(header)}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
               }
             },
             {
@@ -309,7 +325,15 @@
               "name": "Write",
               "arguments": {
                 "path": "README.md",
-                "content": "csv-stats <file>\n"
+                "content": "# csv-stats\n\n## Usage\n\n```console\n$ python3 src/csv_stats/main.py data/sample.csv\ncolumn | sum | average | max | min\namount | 375 | 125 | 175 | 80\n```\n"
+              }
+            },
+            {
+              "id": "admitted-write-sample",
+              "name": "Write",
+              "arguments": {
+                "path": "data/sample.csv",
+                "content": "name,amount\nalpha,120\nbeta,80\ngamma,175\n"
               }
             }
           ]

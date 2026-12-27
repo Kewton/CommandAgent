@@ -9,7 +9,7 @@ use crate::minimal_loop::dependency_setup::{
 };
 use crate::minimal_loop::evidence::required_evidence_for_capability;
 use crate::planner::adjudication::contract::{ProbeOutcome, is_fix_intent};
-use crate::planner::profile_behavior::ProfileRuntime;
+use crate::planner::profile_behavior::{BehaviorProbeContext, ProfileRuntime};
 use crate::planner::required_checks::{RequiredChecks, intent_required_checks};
 use crate::planner::signals;
 use crate::planner::step_plan::{PlanStep, StepPlan};
@@ -748,12 +748,8 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         ProfileId::PythonCli
     }
 
-    fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
-        if intent == "create" {
-            RequiredChecks::new(["C1", "C2", "C3", "C4"])
-        } else {
-            intent_required_checks(intent)
-        }
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        crate::planner::profiles::python_cli::manifest::required_checks(intent, request)
     }
 
     fn plan_final_behavior_probe_required(&self, _profile_id: &ProfileId) -> bool {
@@ -767,18 +763,16 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
-        if !root.join("cli/main.py").is_file() {
-            return self.behavior_probe(root, goal, required_capabilities, offline);
-        }
-        let summary = crate::planner::profiles::python_cli::runtime::run_manifest_checks(root)?;
-        Ok(ProfileBehaviorProbeReport {
-            status: summary.assurance.behavior_status(),
-            reasons: summary.reasons,
-            evidence_path: Some(
-                crate::planner::profiles::python_cli::runtime::EVIDENCE_PATH.to_string(),
-            ),
-        })
+        crate::planner::profiles::python_cli::runtime::run_python_cli_probe(
+            self,
+            root,
+            goal,
+            required_capabilities,
+            offline,
+            context,
+        )
     }
 
     fn apply_completion_snapshot(
@@ -1102,15 +1096,20 @@ impl ProfileRuntime for GenericProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         if profile_id == &ProfileId::Cli {
-            let summary = crate::planner::profiles::python_cli::runtime::run_manifest_checks(root)?;
+            let summary = crate::planner::profiles::python_cli::runtime::run_manifest_checks_with(
+                root, goal, context,
+            )?;
+            let relative = crate::planner::profiles::python_cli::argv_probe::evidence_relative(
+                root,
+                "cli-assurance.json",
+            );
             return Ok(ProfileBehaviorProbeReport {
                 status: summary.assurance.behavior_status(),
                 reasons: summary.reasons,
-                evidence_path: Some(
-                    crate::planner::profiles::python_cli::runtime::EVIDENCE_PATH.to_string(),
-                ),
+                evidence_path: Some(relative),
             });
         }
         self.behavior_probe(root, goal, required_capabilities, offline)

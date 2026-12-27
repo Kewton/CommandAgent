@@ -75,6 +75,8 @@ impl std::ops::Deref for Workspace {
 }
 
 /// The recorded G1 cli-q workspace; the compatibility shim is optional.
+const CLI_README: &str = "# csv-stats\n\n## Usage\n\n```console\n$ python3 src/csv_stats/main.py fixture.csv\ncolumn  sum  mean     max  min\n```\n";
+
 fn workspace(shim: bool) -> Workspace {
     let corpus = corpus();
     let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
@@ -82,6 +84,7 @@ fn workspace(shim: bool) -> Workspace {
     if shim {
         write_files(dir.path(), &corpus["shim"]);
     }
+    std::fs::write(dir.path().join("README.md"), CLI_README).unwrap();
     stage_entrypoint(dir.path(), &entrypoint_contents(&corpus, shim));
     Workspace { _sandbox, dir }
 }

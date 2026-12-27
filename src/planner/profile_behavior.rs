@@ -1,7 +1,17 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport, ProfileId};
 use crate::planner::required_checks::{RequiredChecks, default_required_checks};
+
+/// Per-probe run context. The run key identifies the current run's run_start
+/// event; mid-run verifiers pass the default (no freeze, no key).
+#[derive(Debug, Clone, Default)]
+pub struct BehaviorProbeContext {
+    pub run_key: Option<String>,
+    pub freeze_binding: bool,
+    pub recovery: bool,
+    pub events_path: Option<PathBuf>,
+}
 
 /// Typed runtime surface derived from the E-5b dispatch inventory.
 ///
@@ -199,6 +209,7 @@ pub trait ProfileRuntime: DomainProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        _context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         self.behavior_probe(root, goal, required_capabilities, offline)
     }

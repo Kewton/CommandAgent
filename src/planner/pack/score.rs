@@ -421,10 +421,28 @@ fn evidence_binding(id: &str) -> Option<(&'static str, Option<&str>)> {
 }
 
 fn observe_evidence(root: &Path, relative: &str, check: Option<&str>) -> Observation {
-    let path = root.join(relative);
-    let state = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    let layout_relative = if root.join("cli/main.py").is_file() {
+        relative.to_string()
+    } else if let Some(name) = relative.strip_prefix("evidence/") {
+        format!(".commandagent/evidence/{name}")
+    } else {
+        relative.to_string()
+    };
+    let mut candidates = vec![root.join(&layout_relative)];
+    if layout_relative != relative {
+        candidates.push(root.join(relative));
+    }
+    if let Some(name) = relative.strip_prefix("evidence/") {
+        candidates.push(root.join(".commandagent/evidence").join(name));
+        candidates.push(root.join("evidence").join(name));
+    }
+    let state = candidates
+        .into_iter()
+        .find_map(|path| {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        })
         .map(|document| {
             if let Some(check) = check {
                 document

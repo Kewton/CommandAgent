@@ -1,9 +1,11 @@
 import json
 import shutil
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
+import band_aggregate
 import calibration_corpus
 
 MEASURED_ELEV_003 = (
@@ -183,6 +185,53 @@ class CalibrationCorpusTests(unittest.TestCase):
                 for line in (store / "c2/records.jsonl").read_text().splitlines()
             ]
             self.assertEqual(saved, rows)
+
+    def test_historical_cli_evidence_aggregation_is_unchanged_and_new_location_works(
+        self,
+    ):
+        names = (
+            "cli-case-binding.json",
+            "cli-probe.json",
+            "help-binding.json",
+            "cli-assurance.json",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "artifacts" / "filter_cloud_001"
+            legacy = artifact / "evidence"
+            legacy.mkdir(parents=True)
+            for name in names:
+                (legacy / name).write_text("{}", encoding="utf-8")
+            record = types.SimpleNamespace(
+                evidence_dir=legacy,
+                evidence_report=None,
+                run_name="filter_cloud_001",
+            )
+            self.assertEqual(
+                band_aggregate.cli_evidence_dirs(record),
+                (legacy, artifact / ".commandagent" / "evidence"),
+            )
+            self.assertTrue(band_aggregate.cli_evidence_attested(record, 1))
+            (legacy / "cli-assurance.json").unlink()
+            self.assertFalse(band_aggregate.cli_evidence_attested(record, 1))
+
+            current = artifact / ".commandagent" / "evidence"
+            current.mkdir(parents=True)
+            for name in names:
+                (current / name).write_text("{}", encoding="utf-8")
+            empty_legacy = artifact / "empty-evidence"
+            empty_legacy.mkdir()
+            record = types.SimpleNamespace(
+                evidence_dir=empty_legacy,
+                evidence_report=None,
+                run_name="filter_cloud_001",
+            )
+            self.assertTrue(band_aggregate.cli_evidence_attested(record, 1))
+
+        rows = list(calibration_corpus.records(MEASURED_ELEV_003))
+        self.assertEqual(
+            [(row["kind"], row["judgement"], row["claim"]) for row in rows],
+            [("c2", "violation", "--anvil-invalid-probe")],
+        )
 
     def test_workspace_and_artifact_copies_are_one_logical_record(self):
         with tempfile.TemporaryDirectory() as tmp:

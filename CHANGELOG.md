@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- python-cli: C1–C4 now run for the accepted layouts (`cli/main.py` unchanged, plus `src/<package>/main.py`, `src/<package>/__main__.py`, module and `[project.scripts]` console entry points) and `full` requires recorded evidence that all C1–C4 ran and passed together with the simpler behaviour probe not failed. Any check that did not run prevents full and names `required_check_not_run:<card id>`; README reading is shell-free with structural comment/output rules, unreadable examples are shown, frozen bindings are run-scoped (same run for auto-recovery), and evidence is read from both `evidence/` and `.commandagent/evidence/`. Request output examples are checked too, and CLI kinds the simpler probe cannot pass stay non-full as a documented limit tracked in #1618. (#1616)
+
 ## [0.1.27] - 2026-12-26
 
 ### Changed

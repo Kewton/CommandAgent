@@ -39,10 +39,13 @@ app = "app.main:main"
 "#;
 
 const VALID_CLI: &str = r#"#!/usr/bin/env python3
+import argparse
 import sys
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(prog="app")
+    parser.parse_args()
     data = sys.stdin.read().strip() or "empty"
     print(f"app: {data}")
     return 0
@@ -51,6 +54,8 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 "#;
+
+const README: &str = "# app\n\n## Usage\n\n```console\n$ printf 'hello\\n' | python3 src/app/main.py\napp: hello\n```\n";
 
 const BROKEN_CLI: &str = "def main(:\n    pass\n";
 
@@ -288,7 +293,10 @@ fn run_intermediate_scenario(
     );
     let mut execution = ScriptedClient::new(
         vec![
-            tool_reply(vec![write_call("pyproject.toml", PYPROJECT)]),
+            tool_reply(vec![
+                write_call("pyproject.toml", PYPROJECT),
+                write_call("README.md", README),
+            ]),
             AssistantReply::text("verification complete"),
         ],
         vec![tool_reply(vec![write_call(
@@ -343,6 +351,7 @@ fn run_final_acceptance_scenario() -> (
             tool_reply(vec![
                 write_call("pyproject.toml", PYPROJECT),
                 write_call("src/app/main.py", VALID_CLI),
+                write_call("README.md", README),
             ]),
             tool_reply(vec![bash_call("rm src/app/main.py")]),
         ],
@@ -922,6 +931,7 @@ fn issue1599_python_cli_overlay_through_manifest_driven_completes_repair() {
             tool_reply(vec![
                 write_call("pyproject.toml", PYPROJECT),
                 write_call("docs/usage.md", "Run `python3 -m app.main`.\n"),
+                write_call("README.md", README),
             ]),
             AssistantReply::text("verification complete"),
         ],

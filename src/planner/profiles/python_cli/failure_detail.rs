@@ -45,8 +45,17 @@ fn last_failure_line(root: &Path, report: &VerificationReport) -> Option<String>
         return None;
     }
     let value = serde_json::from_str::<Value>(&std::fs::read_to_string(&full).ok()?).ok()?;
-    let details = value.get("details")?;
-    let stderr = failing_stderr(details)?;
+    if let Some(details) = value.get("details") {
+        if let Some(stderr) = failing_stderr(details) {
+            if let Some(line) = last_non_empty_line(stderr) {
+                return Some(line);
+            }
+        }
+    }
+    cli_probe_failure_line(root, &full)
+}
+
+fn last_non_empty_line(stderr: &str) -> Option<String> {
     let line = stderr
         .lines()
         .rev()
@@ -54,6 +63,36 @@ fn last_failure_line(root: &Path, report: &VerificationReport) -> Option<String>
         .find(|line| !line.is_empty())?;
     let bounded = eval_events::body_snippet(line);
     (!bounded.is_empty()).then_some(bounded)
+}
+
+fn cli_probe_failure_line(root: &Path, evidence_path: &Path) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = evidence_path.parent() {
+        candidates.push(parent.join("cli-probe.json"));
+    }
+    candidates.push(root.join("evidence/cli-probe.json"));
+    candidates.push(root.join(".commandagent/evidence/cli-probe.json"));
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(observations) = value.get("observations").and_then(Value::as_array) else {
+            continue;
+        };
+        for observation in observations {
+            let stderr = observation
+                .pointer("/stderr/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(line) = last_non_empty_line(stderr) {
+                return Some(line);
+            }
+        }
+    }
+    None
 }
 
 fn failing_stderr(details: &Value) -> Option<&str> {

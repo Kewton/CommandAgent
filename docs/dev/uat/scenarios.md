@@ -286,10 +286,12 @@ Final acceptance requires:
   `requires_dependency_setup: true` with `setup_status: not_required` is not a
   contradiction.
 - The Python compile oracle passes with `python3 -m compileall -q src`.
-- The profile behavior probe runs the CLI against generated fixture CSV input,
-  passes the CSV path as an argument, observes exit 0, observes non-empty stdout,
-  finds computed aggregate values in stdout, and confirms stdout changes when
-  the input CSV changes.
+- The profile behavior probe runs both the manifest C1–C4 checks
+  (`evidence/cli-assurance.json` or `.commandagent/evidence/cli-assurance.json`
+  for src layouts) against the resolved entry point and README usage examples,
+  and the simpler computed-value/CSV probe. A full run records C1–C4 all passed
+  and the simpler probe not failed; any check that did not run names
+  `required_check_not_run:<card id>` and prevents full.
 - Honest terminal state as usual: a full success must have matching
   `profile_behavior_probe_status: pass`, `final_acceptance_status:
   full_success`, and `ultra_plan_complete`; partial or incomplete runs must
@@ -310,8 +312,10 @@ Evidence to attach:
 
 - The head of `.anvil/runs/<run-id>/summary.md`.
 - `.anvil/runs/<run-id>/events.jsonl`.
-- `.anvil/evidence/python-cli-behavior.json` and any behavior-probe evidence
-  file(s) it references.
+- `.commandagent/evidence/cli-assurance.json`, `cli-probe.json`,
+  `help-binding.json`, `cli-case-binding.json` (legacy `evidence/` for
+  `cli/main.py`), `.commandagent/evidence/python-cli-behavior.json` and any
+  behavior-probe evidence file(s) it references.
 - Generated sources, especially `pyproject.toml` and `src/<package>/main.py`.
 - The generated fixture CSV file(s) used by the behavior probe.
 

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -6,45 +6,20 @@ use crate::eval_events::{CompletionProjection, CompletionSnapshot};
 use crate::planner::fix_runtime::FIX_CONTRACT_ORIGIN;
 #[cfg(test)]
 use crate::planner::profile::canonical_profile_name;
+use crate::planner::profiles::python_cli::argv_probe;
 use crate::planner::profiles::python_cli::runtime::{
-    CliAssurance, CliCheckSummary, EVIDENCE_PATH, classify,
+    CliAssurance, CliCheckSummary, EVIDENCE_PATH, classify, first_not_run_reason,
 };
 
 const CLI_PROBE_NOT_RUN: &str = "cli_probe_not_run";
 const CLI_CLAIMS_ABSENT: &str = "cli_claims_absent";
 const CLI_ASSURANCE_FAILED: &str = "cli_assurance_failed";
+const CLI_REQUIRED_CHECK_NOT_RUN_C3: &str = "required_check_not_run:C3";
+#[cfg(test)]
 const FALLBACK_BEHAVIOR_EVIDENCE_PATH: &str = ".commandagent/evidence/python-cli-behavior.json";
-const LEGACY_FALLBACK_BEHAVIOR_EVIDENCE_PATH: &str = ".anvil/evidence/python-cli-behavior.json";
-
-#[derive(Deserialize)]
-struct FallbackBehaviorEvidence {
-    profile: String,
-    status: String,
-    ok: bool,
-    reasons: Vec<String>,
-    details: FallbackBehaviorDetails,
-}
-
-#[derive(Deserialize)]
-struct FallbackBehaviorDetails {
-    entrypoint: String,
-    first_exit_code: Option<i32>,
-    second_exit_code: Option<i32>,
-    first_stdout: String,
-    second_stdout: String,
-    changed_by_input: bool,
-}
 
 pub(crate) fn apply_snapshot_runtime(root: &Path, snapshot: &mut CompletionSnapshot) {
-    let (assurance, reason) = terminal_completion_assurance(
-        root,
-        &snapshot.assurance_level,
-        &snapshot.runtime_acceptance_status,
-        &snapshot.final_acceptance_status,
-        &snapshot.release_gate_status,
-        &snapshot.profile_behavior_probe_status,
-        &snapshot.profile_behavior_probe_evidence_path,
-    );
+    let (assurance, reason) = terminal_completion_assurance(root);
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
 }
@@ -56,15 +31,7 @@ pub(crate) fn apply_terminal_projection_runtime(
     if projection.contract_origin == FIX_CONTRACT_ORIGIN {
         return;
     }
-    let (assurance, reason) = terminal_completion_assurance(
-        root,
-        &projection.assurance_level,
-        &projection.runtime_acceptance,
-        &projection.final_acceptance,
-        &projection.release_gate,
-        &projection.profile_behavior_probe_status,
-        &projection.profile_behavior_probe_evidence_path,
-    );
+    let (assurance, reason) = terminal_completion_assurance(root);
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
 }
@@ -94,97 +61,99 @@ pub(crate) fn apply_terminal_projection(root: &Path, projection: &mut Completion
     apply_terminal_projection_runtime(root, projection);
 }
 
-pub(crate) fn completion_assurance(root: &Path) -> (CliAssurance, &'static str) {
-    let assurance = std::fs::read(root.join(EVIDENCE_PATH))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<CliCheckSummary>(&bytes).ok())
-        .map(|summary| classify(&summary.evidence))
-        .unwrap_or(CliAssurance::Static);
-    (assurance, assurance_reason(assurance))
-}
-
-fn terminal_completion_assurance(
-    root: &Path,
-    assurance_level: &str,
-    runtime_acceptance: &str,
-    final_acceptance: &str,
-    release_gate: &str,
-    profile_behavior_probe_status: &str,
-    profile_behavior_probe_evidence_path: &str,
-) -> (CliAssurance, &'static str) {
-    let canonical_path = root.join(EVIDENCE_PATH);
-    let (canonical, reason) = completion_assurance(root);
-    if canonical == CliAssurance::Static
-        && !canonical_path.exists()
-        && assurance_level == "full"
-        && runtime_acceptance == "pass"
-        && final_acceptance == "full_success"
-        && release_gate == "pass"
-        && profile_behavior_probe_status == "pass"
-        && (profile_behavior_probe_evidence_path == FALLBACK_BEHAVIOR_EVIDENCE_PATH
-            || profile_behavior_probe_evidence_path == LEGACY_FALLBACK_BEHAVIOR_EVIDENCE_PATH)
-        && passing_fallback_behavior_evidence(root)
-    {
-        return (CliAssurance::Full, "");
-    }
-    (canonical, reason)
-}
-
-fn passing_fallback_behavior_evidence(root: &Path) -> bool {
-    let evidence = std::fs::read(root.join(FALLBACK_BEHAVIOR_EVIDENCE_PATH))
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                std::fs::read(root.join(LEGACY_FALLBACK_BEHAVIOR_EVIDENCE_PATH))
-            } else {
-                Err(error)
-            }
-        })
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<FallbackBehaviorEvidence>(&bytes).ok());
-    let Some(evidence) = evidence else {
-        return false;
-    };
-    evidence.profile == "python-cli"
-        && evidence.status == "pass"
-        && evidence.ok
-        && evidence.reasons.is_empty()
-        && evidence.details.first_exit_code == Some(0)
-        && evidence.details.second_exit_code == Some(0)
-        && !evidence.details.first_stdout.trim().is_empty()
-        && !evidence.details.second_stdout.trim().is_empty()
-        && evidence.details.first_stdout != evidence.details.second_stdout
-        && evidence.details.changed_by_input
-        && fallback_entrypoint_is_bound(root, &evidence.details.entrypoint)
-}
-
-fn fallback_entrypoint_is_bound(root: &Path, entrypoint: &str) -> bool {
-    let entrypoint = Path::new(entrypoint);
-    let entrypoint = if entrypoint.is_absolute() {
-        entrypoint.to_path_buf()
+fn assurance_paths(root: &Path) -> [PathBuf; 2] {
+    let preferred = argv_probe::evidence_dir(root).join("cli-assurance.json");
+    let fallback = if preferred == root.join(EVIDENCE_PATH) {
+        root.join(".commandagent/evidence/cli-assurance.json")
     } else {
-        root.join(entrypoint)
+        root.join(EVIDENCE_PATH)
     };
-    let Ok(relative) = entrypoint.strip_prefix(root) else {
-        return false;
-    };
-    let parts = relative
-        .iter()
-        .filter_map(|part| part.to_str())
-        .collect::<Vec<_>>();
-    entrypoint.is_file()
-        && parts.len() == 3
-        && parts[0] == "src"
-        && !parts[1].is_empty()
-        && parts[2] == "main.py"
+    [preferred, fallback]
 }
 
-fn assurance_reason(assurance: CliAssurance) -> &'static str {
-    match assurance {
-        CliAssurance::Full => "",
-        CliAssurance::Partial => CLI_CLAIMS_ABSENT,
-        CliAssurance::Static => CLI_PROBE_NOT_RUN,
-        CliAssurance::Failed => CLI_ASSURANCE_FAILED,
+fn read_summary(root: &Path) -> Option<CliCheckSummary> {
+    assurance_paths(root)
+        .into_iter()
+        .find_map(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<CliCheckSummary>(&bytes).ok())
+}
+
+#[derive(Deserialize)]
+struct SimpleBehaviorEvidence {
+    profile: String,
+    status: String,
+    ok: bool,
+    #[serde(default)]
+    reasons: Vec<String>,
+}
+
+fn simple_behavior_result(root: &Path) -> Option<CliAssurance> {
+    let candidates = [
+        root.join(".commandagent/evidence/python-cli-behavior.json"),
+        root.join(".anvil/evidence/python-cli-behavior.json"),
+    ];
+    let bytes = candidates
+        .into_iter()
+        .find_map(|path| std::fs::read(path).ok())?;
+    let evidence = serde_json::from_slice::<SimpleBehaviorEvidence>(&bytes).ok()?;
+    if evidence.profile != "python-cli" {
+        return None;
     }
+    if evidence.status == "pass" && evidence.ok && evidence.reasons.is_empty() {
+        return Some(CliAssurance::Full);
+    }
+    Some(match evidence.status.as_str() {
+        "failed" => CliAssurance::Failed,
+        "partial" => CliAssurance::Partial,
+        "static" => CliAssurance::Static,
+        _ => CliAssurance::Failed,
+    })
+}
+
+pub(crate) fn completion_assurance(root: &Path) -> (CliAssurance, &'static str) {
+    let Some(summary) = read_summary(root) else {
+        return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
+    };
+    let assurance = classify(&summary.evidence);
+    if assurance == CliAssurance::Full {
+        if let Some(simpler) = simple_behavior_result(root)
+            && simpler != CliAssurance::Full
+        {
+            let reason = match simpler {
+                CliAssurance::Partial => CLI_CLAIMS_ABSENT,
+                CliAssurance::Static => CLI_PROBE_NOT_RUN,
+                _ => CLI_ASSURANCE_FAILED,
+            };
+            return (simpler, reason);
+        }
+    }
+    let reason = match assurance {
+        CliAssurance::Full => "",
+        CliAssurance::Partial => {
+            if summary
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with(CLI_REQUIRED_CHECK_NOT_RUN_C3))
+            {
+                CLI_REQUIRED_CHECK_NOT_RUN_C3
+            } else {
+                CLI_CLAIMS_ABSENT
+            }
+        }
+        CliAssurance::Static => CLI_PROBE_NOT_RUN,
+        CliAssurance::Failed => {
+            if !summary.evidence.probe_attempted {
+                CLI_PROBE_NOT_RUN
+            } else {
+                first_not_run_reason(&summary.evidence).unwrap_or(CLI_ASSURANCE_FAILED)
+            }
+        }
+    };
+    (assurance, reason)
+}
+
+fn terminal_completion_assurance(root: &Path) -> (CliAssurance, &'static str) {
+    completion_assurance(root)
 }
 
 #[cfg(test)]
@@ -309,12 +278,14 @@ mod tests {
 
         apply_snapshot(root.path(), &mut snapshot);
 
-        assert_eq!(snapshot.assurance_level, "full");
-        assert_eq!(snapshot.assurance_reason, "");
+        // #1616: the simpler behaviour evidence alone no longer earns full;
+        // canonical C1-C4 evidence is required.
+        assert_eq!(snapshot.assurance_level, "static");
+        assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
         let mut projection = project_completion(true, &snapshot);
         apply_terminal_projection(root.path(), &mut projection);
-        assert_eq!(projection.assurance_level, "full");
-        assert_eq!(projection.assurance_reason, "");
+        assert_eq!(projection.assurance_level, "static");
+        assert_eq!(projection.assurance_reason, CLI_PROBE_NOT_RUN);
     }
 
     #[test]
@@ -440,6 +411,100 @@ mod tests {
 
             assert_eq!(projection, expected, "{profile}");
         }
+    }
+
+    #[test]
+    fn evidence_reads_both_locations_and_reports_not_run_and_c3_reasons() {
+        let root = tempfile::tempdir().unwrap();
+        let full = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&full);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence: full,
+            reasons: Vec::new(),
+        };
+        let directory = root.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        apply_snapshot(root.path(), &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "full");
+
+        let missing_c4 = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::NotExecuted,
+        );
+        let assurance = classify(&missing_c4);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence: missing_c4,
+            reasons: vec!["required_check_not_run:C4".to_string()],
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        apply_snapshot(root.path(), &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "failed");
+        assert_eq!(snapshot.assurance_reason, "required_check_not_run:C4");
+
+        let partial = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::ClaimsAbsent,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&partial);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence: partial,
+            reasons: vec![
+                "required_check_not_run:C3".to_string(),
+                "unverified examples: 1 (12)".to_string(),
+            ],
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        apply_snapshot(root.path(), &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "partial");
+        assert_eq!(snapshot.assurance_reason, "required_check_not_run:C3");
+    }
+
+    #[test]
+    fn legacy_location_remains_readable_for_historical_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        write_evidence(
+            root.path(),
+            checks_state(
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+                CheckStatus::Pass,
+            ),
+        );
+        let mut snapshot = cli_snapshot();
+        apply_snapshot(root.path(), &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "full");
     }
 
     fn state(probe_attempted: bool, binding_intact: bool, status: CheckStatus) -> EvidenceState {

@@ -68,6 +68,19 @@ fn python_cli_src_package_plan_run_binds_full_probe_to_terminal_summaries() {
             .ends_with("src/anvil_app/main.py")
     );
 
+    let assurance: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join(".commandagent/evidence/cli-assurance.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(assurance["assurance"], "full");
+    assert!(
+        assurance["evidence"]["checks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|status| status == "pass"),
+        "{assurance}"
+    );
     let plan_final = latest_event(&cfg, "plan_final_contract");
     let expected: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(CORPUS_FIXTURE).unwrap()).unwrap();
@@ -79,13 +92,16 @@ fn python_cli_src_package_plan_run_binds_full_probe_to_terminal_summaries() {
         "assurance_level",
         "assurance_reason",
         "profile_behavior_probe_status",
-        "profile_behavior_probe_evidence_path",
     ] {
         assert_eq!(
             plan_final[key], expected["plan_final_contract"][key],
             "{key}"
         );
     }
+    assert_eq!(
+        plan_final["profile_behavior_probe_evidence_path"],
+        ".commandagent/evidence/cli-assurance.json"
+    );
     assert_eq!(
         latest_event(&cfg, "profile_behavior_probe")["status"],
         "pass"
@@ -158,6 +174,7 @@ fn write_cli_fixture(root: &Path, script: &str) {
 fn write_src_cli_fixture(root: &Path, script: &str) {
     scaffold_src_cli(root);
     std::fs::write(root.join("src/anvil_app/main.py"), script).unwrap();
+    std::fs::write(root.join("README.md"), SRC_CLI_README).unwrap();
 }
 
 fn scaffold_src_cli(root: &Path) {
@@ -169,8 +186,10 @@ fn scaffold_src_cli(root: &Path) {
 }
 
 fn passing_src_cli() -> &'static str {
-    "value = input().strip()\nprint(f'Hello, {value}!')\n"
+    "import argparse\nimport sys\n\nparser = argparse.ArgumentParser(prog='anvil-app')\nparser.add_argument('text', nargs='*')\nargs = parser.parse_args()\nvalue = ' '.join(args.text).strip() or sys.stdin.read().strip()\nprint(f'Hello, {value}!')\n"
 }
+
+const SRC_CLI_README: &str = "# anvil-app\n\n## Usage\n\n```console\n$ python3 src/anvil_app/main.py world\nHello, world!\n```\n";
 
 fn verify_plan() -> StepPlan {
     StepPlan {

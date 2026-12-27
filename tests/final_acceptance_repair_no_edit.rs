@@ -39,20 +39,28 @@ const BROKEN_CLI: &str = r#"def fail(n):
 fail(20)
 "#;
 
-const VALID_CLI: &str = r#"import sys
+const VALID_CLI: &str = r#"import argparse
+import sys
 
+parser = argparse.ArgumentParser(prog="app")
+parser.parse_args()
 data = sys.stdin.read().strip() or "empty"
 print(f"app: {data}")
 "#;
 
-const HELPER_CLI: &str = r#"import sys
+const HELPER_CLI: &str = r#"import argparse
+import sys
 import helper
 
+parser = argparse.ArgumentParser(prog="app")
+parser.parse_args()
 if not helper.OK:
     raise SystemExit(1)
 data = sys.stdin.read().strip() or "empty"
 print(f"app: {data}")
 "#;
+
+const README: &str = "# app\n\n## Usage\n\n```console\n$ printf 'hello\\n' | python3 src/app/main.py\napp: hello\n```\n";
 const HELPER_FIX_COMMAND: &str = "cp fix/valid.txt src/app/helper.py";
 
 fn config(root: PathBuf, events: PathBuf) -> Config {
@@ -328,6 +336,7 @@ fn run_flow_with(
     let mut initial_writes = vec![
         write_call("pyproject.toml", PYPROJECT),
         write_call("src/app/main.py", main_cli),
+        write_call("README.md", README),
     ];
     if let Some((helper_source, fix_source)) = helper {
         initial_writes.push(write_call("src/app/helper.py", helper_source));

@@ -76,7 +76,7 @@ if __name__ == "__main__":
 "#;
 
 const USAGE_README: &str =
-    "# Line filter\n\n```console\n$ python3 src/app/main.py --pattern ell\nfiltered:hello\n```\n";
+    "# Line filter\n\n```console\n$ python3 src/app/main.py --pattern ell\nfiltered:\n```\n";
 
 fn corpus_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

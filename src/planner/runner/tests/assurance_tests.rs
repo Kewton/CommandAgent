@@ -355,10 +355,12 @@ csv-stats = "anvil_app.main:main"
             &entrypoint,
             Some(
                 r#"#!/usr/bin/env python3
-import sys
+import argparse
 
 def main() -> None:
-    _path = sys.argv[1] if len(sys.argv) > 1 else ""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path", nargs="?")
+    parser.parse_args()
     print("csv processed")
 
 if __name__ == "__main__":
@@ -367,6 +369,11 @@ if __name__ == "__main__":
             ),
             "755",
         );
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n## Usage\n\n```console\n$ python3 src/anvil_app/main.py data.csv\ncsv processed\n```\n",
+        )
+        .unwrap();
         let plan = UltraPlan {
             goal: "Build a Python CLI that reads a CSV file path argument and prints sum, average, max, and min for numeric columns.".to_string(),
             profile: "python-cli".to_string(),
@@ -441,7 +448,7 @@ if __name__ == "__main__":
             release_gate_reasons.iter().any(|reason| {
                 reason.as_str().is_some_and(|reason| {
                     reason.contains(
-                        "profile_behavior_probe_evidence:.commandagent/evidence/python-cli-behavior.json",
+                        "profile_behavior_probe_evidence:.commandagent/evidence/cli-assurance.json",
                     )
                 })
             }),

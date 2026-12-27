@@ -1095,6 +1095,16 @@ SyntaxError: invalid syntax
             .unwrap_or_else(|| fallback_root.path().to_path_buf());
         let paths = vec!["pyproject.toml".to_string(), "src/app/main.py".to_string()];
         complete_scaffold(&root, &paths).unwrap();
+        std::fs::write(
+            root.join("src/app/main.py"),
+            "import argparse\nimport sys\n\np = argparse.ArgumentParser(prog='app')\np.add_argument('text', nargs='*')\na = p.parse_args()\nvalue = ' '.join(a.text).strip() or sys.stdin.read().strip() or 'ready'\nprint('app: ' + value)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("README.md"),
+            "# app\n\n## Usage\n\n```console\n$ python3 src/app/main.py hello\napp: hello\n```\n",
+        )
+        .unwrap();
         let invariant = verify_invariant_contract(&root, None);
         assert!(invariant.is_pass(), "{invariant:?}");
         let compile = compile_report(&root);

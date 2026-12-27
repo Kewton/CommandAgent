@@ -558,6 +558,7 @@ function reasonSummary(session: PolledSession): string {
   }
   const assurance = assuranceSummary(session.assurance);
   const probeFailure = failedProfileBehaviorProbe(session.failure_diagnostics);
+  const probePartial = partialProfileBehaviorProbe(session.failure_diagnostics);
   const translatedReason = translateAssuranceReason(session.assurance_reason);
   const assuranceReason =
     probeFailure !== null
@@ -567,7 +568,11 @@ function reasonSummary(session: PolledSession): string {
         translatedReason === null
         ? profileBehaviorProbeFailureReason(probeFailure)
         : `${profileBehaviorProbeFailureReason(probeFailure)} ${translatedReason}`
-      : translatedReason;
+      : probePartial !== null
+        ? [translatedReason, profileBehaviorProbeRecordedReason(probePartial)]
+            .filter((reason): reason is string => reason !== null && reason.trim() !== "")
+            .join(" ")
+        : translatedReason;
   const stopReason = translateStopReason(session.stop_reason);
   if (stopReason !== null && assuranceReason !== null) {
     return `${stopReason} ${assurance} ${assuranceReason}`;
@@ -587,12 +592,54 @@ function failedProfileBehaviorProbe(
   ) ?? null;
 }
 
+function partialProfileBehaviorProbe(
+  diagnostics: FailureDiagnostics | null | undefined,
+): ProbeFinding | null {
+  return diagnostics?.probe_findings.find(
+    (finding) =>
+      finding.name === "profile_behavior_probe" &&
+      ["partial", "static"].includes((finding.status ?? "").trim().toLowerCase()) &&
+      finding.reasons.length > 0,
+  ) ?? null;
+}
+
 function isFailedProbeStatus(status: string | null): boolean {
   return status !== null && status.trim().toLowerCase() === "failed";
 }
 
+function profileBehaviorProbeRecordedReason(finding: ProbeFinding): string {
+  const reasons = finding.reasons
+    .map((reason) => translateProbeReason(reason.trim()))
+    .filter((reason) => reason !== "");
+  const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
+  return `動作プローブの記録: ${why}`;
+}
+
+
+function translateProbeReason(reason: string): string {
+  if (reason === "") return reason;
+  if (reason.startsWith("required_check_not_run:")) {
+    return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。`;
+  }
+  if (reason.startsWith("unverified examples:")) {
+    return `${reason}（未検証の使用例があります）`;
+  }
+  if (reason.startsWith("lines read as headings:")) {
+    return `${reason}（見出しとして読んだ行があります）`;
+  }
+  if (reason.startsWith("cli_case_binding_changed:")) {
+    return `${reason}（同一実行内では README の出力例を修正できません。新しい run を開始してください）`;
+  }
+  if (reason.startsWith("failing line ")) {
+    return `${reason}（失敗した行を確認し、新しい run で修正してください）`;
+  }
+  return reason;
+}
+
 function profileBehaviorProbeFailureReason(finding: ProbeFinding): string {
-  const reasons = finding.reasons.map((reason) => reason.trim()).filter((reason) => reason !== "");
+  const reasons = finding.reasons
+    .map((reason) => translateProbeReason(reason.trim()))
+    .filter((reason) => reason !== "");
   const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
   const evidence = finding.evidence_path?.trim();
   return `独立した動作プローブは実行され、失敗しました。理由: ${why}${evidence ? `（証跡: ${evidence}）` : ""}`;
@@ -625,6 +672,12 @@ function translateAssuranceReason(reason: string | null | undefined): string | n
     case "generic profile — no capability contract, no behavioral verification":
       return "汎用プロファイルには能力契約と動作検証がありません。";
     default:
+      if (reason.startsWith("required_check_not_run:")) {
+        return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。`;
+      }
+      if (reason.startsWith("unverified examples:") || reason.startsWith("lines read as headings:") || reason.startsWith("cli_case_binding_changed:") || reason.startsWith("failing line ")) {
+        return translateProbeReason(reason);
+      }
       if (reason.startsWith("missing_required_evidence:")) {
         return `必須証跡が不足しています（${reason.slice("missing_required_evidence:".length)}）。`;
       }

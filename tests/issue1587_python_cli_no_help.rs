@@ -189,16 +189,22 @@ fn write_call(path: &str, content: &str) -> ToolCall {
     ToolCall::new("Write", json!({"path": path, "content": content}))
 }
 
-#[test]
-fn issue1587_real_run_partial_probe_never_becomes_full() {
+fn run_issue1587_real_run(
+    main_cli: &str,
+    readme: &str,
+) -> (
+    tempfile::TempDir,
+    anyhow::Result<String>,
+    Vec<Value>,
+    PathBuf,
+) {
     let dir = tempfile::tempdir().unwrap();
     let events_path = dir.path().join(".commandagent/runs/issue1587/events.jsonl");
     std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
     let cfg = config(dir.path().to_path_buf(), events_path.clone());
-    let main_cli = fixture("fixtures/working_no_help_cli.py");
     let scaffold_plan = r#"{"goal":"Scaffold Python CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/app/main.py for a Python CLI","expected_paths":["pyproject.toml","src/app/main.py"],"verify":[]}]}"#;
     let deps_plan = r#"{"goal":"Prepare Python CLI dependencies","steps":[{"id":"deps","kind":"verify","expected_result":"pass","instruction":"Verify syntax","expected_paths":["pyproject.toml","src/app/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
-    let implement_plan = r#"{"goal":"Implement Python CLI behavior","steps":[{"id":"implement","kind":"implement","expected_result":"pass","instruction":"Implement the file counting CLI","expected_paths":["src/app/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
+    let implement_plan = r#"{"goal":"Implement Python CLI behavior","steps":[{"id":"implement","kind":"implement","expected_result":"pass","instruction":"Implement the CLI","expected_paths":["src/app/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
     let mut planner = ScriptedClient::new(
         vec![
             AssistantReply::text(scaffold_plan),
@@ -211,12 +217,14 @@ fn issue1587_real_run_partial_probe_never_becomes_full() {
         vec![
             tool_reply(vec![
                 write_call("pyproject.toml", PYPROJECT),
-                write_call("src/app/main.py", &main_cli),
+                write_call("src/app/main.py", main_cli),
+                write_call("README.md", readme),
+                write_call("data/sample.txt", "hello world\n"),
             ]),
             AssistantReply::text("dependency verification complete"),
-            tool_reply(vec![write_call("src/app/main.py", &main_cli)]),
+            tool_reply(vec![write_call("src/app/main.py", main_cli)]),
         ],
-        tool_reply(vec![write_call("src/app/main.py", &main_cli)]),
+        tool_reply(vec![write_call("src/app/main.py", main_cli)]),
     );
     let plan = UltraPlan {
         goal: GOAL.to_string(),
@@ -251,6 +259,62 @@ fn issue1587_real_run_partial_probe_never_becomes_full() {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect::<Vec<_>>();
+    (dir, result, events, events_path)
+}
+
+#[test]
+fn issue1587_real_run_partial_probe_never_becomes_full() {
+    let main_cli = fixture("fixtures/working_no_help_cli.py");
+    let readme =
+        "# app\n\n## Usage\n\n```console\n$ python3 src/app/main.py data/sample.txt\n1 2 12\n```\n";
+    let (_dir, result, events, events_path) = run_issue1587_real_run(&main_cli, readme);
+    assert!(result.is_err(), "{result:?}\n{events:#?}");
+    let acceptance = events
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "ultra_final_acceptance")
+        .unwrap_or_else(|| panic!("missing ultra_final_acceptance: {events:#?}"));
+    assert_eq!(acceptance["profile_behavior_probe_status"], "failed");
+    assert_ne!(acceptance["assurance_level"], "full", "{acceptance}");
+    assert_eq!(
+        acceptance["final_acceptance_status"], "incomplete",
+        "{acceptance}"
+    );
+    assert_eq!(acceptance["release_gate_status"], "failed", "{acceptance}");
+    assert_eq!(
+        acceptance["runtime_acceptance_status"], "failed",
+        "{acceptance}"
+    );
+
+    let snapshot = commandagent::eval_events::latest_completion_snapshot(Some(&events_path));
+    let projection = commandagent::eval_events::project_completion(true, &snapshot);
+    assert_eq!(projection.profile_behavior_probe_status, "failed");
+    assert_ne!(projection.assurance_level, "full");
+    assert_eq!(projection.final_acceptance, "incomplete");
+    assert_eq!(projection.release_gate, "failed");
+}
+
+#[test]
+fn issue1587_real_run_simpler_probe_partial_never_becomes_full() {
+    let main_cli = r#"#!/usr/bin/env python3
+import argparse
+import sys
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("--mode", required=True, choices=["only"])
+    args = parser.parse_args()
+    data = sys.stdin.read().strip() or "empty"
+    print(f"app({args.mode}): {data}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+    let readme = "# app\n\n## Usage\n\n```console\n$ printf 'hello\\n' | python3 src/app/main.py --mode only\napp(only): hello\n```\n";
+    let (_dir, result, events, events_path) = run_issue1587_real_run(main_cli, readme);
     assert!(result.is_ok(), "{result:?}\n{events:#?}");
     let acceptance = events
         .iter()
@@ -259,20 +323,41 @@ fn issue1587_real_run_partial_probe_never_becomes_full() {
         .unwrap_or_else(|| panic!("missing ultra_final_acceptance: {events:#?}"));
     assert_eq!(acceptance["profile_behavior_probe_status"], "partial");
     assert_ne!(acceptance["assurance_level"], "full", "{acceptance}");
-    assert_eq!(
-        acceptance["final_acceptance_status"], "partial",
-        "{acceptance}"
+    let assurance = events
+        .iter()
+        .find(|event| event["event"] == "profile_behavior_probe")
+        .unwrap_or_else(|| panic!("missing profile_behavior_probe: {events:#?}"));
+    assert_eq!(assurance["status"], "partial");
+    let workspace = events_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let canonical: Value = serde_json::from_slice(
+        &std::fs::read(workspace.join(".commandagent/evidence/cli-assurance.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(canonical["assurance"], "full");
+    assert!(
+        canonical["evidence"]["checks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|status| status == "pass"),
+        "{canonical}"
     );
-    assert_eq!(acceptance["release_gate_status"], "partial", "{acceptance}");
-    assert_eq!(
-        acceptance["runtime_acceptance_status"], "partial",
-        "{acceptance}"
-    );
-
+    let simpler: Value = serde_json::from_slice(
+        &std::fs::read(workspace.join(".commandagent/evidence/python-cli-behavior.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(simpler["status"], "partial");
+    assert_eq!(simpler["details"]["not_checked_reason"], "single_choice");
     let snapshot = commandagent::eval_events::latest_completion_snapshot(Some(&events_path));
     let projection = commandagent::eval_events::project_completion(true, &snapshot);
     assert_eq!(projection.profile_behavior_probe_status, "partial");
     assert_ne!(projection.assurance_level, "full");
-    assert_eq!(projection.final_acceptance, "partial");
-    assert_eq!(projection.release_gate, "partial");
 }

@@ -29,6 +29,7 @@ use super::{
 };
 use super::{DEV_SERVER_LIFECYCLE_STAGES, ReleaseRecoveryHandoffSummary};
 use crate::planner::adjudication::final_outcome::final_acceptance_status_for_outcome;
+use crate::planner::profile_behavior::BehaviorProbeContext;
 use crate::planner::profile_contract_observations::{non_recovery_failure_kind, registered_probe};
 use std::io::{Read, Write};
 
@@ -262,31 +263,64 @@ pub(super) fn run_profile_behavior_probe(
         return ProfileBehaviorProbeReport::pass();
     }
     let profile_id = ProfileId::parse(profile);
-    if let Some(report) = registered_probe(config, &profile_id) {
-        emit_probe_event(config, profile, &report);
-        return report;
+    let is_cli_profile = matches!(profile_id, ProfileId::PythonCli | ProfileId::Cli);
+    let registered = registered_probe(config, &profile_id);
+    if let Some(report) = registered.as_ref()
+        && !is_cli_profile
+    {
+        emit_probe_event(config, profile, report);
+        return report.clone();
     }
-    match resolve_profile_runtime(profile).run_behavior_probe(
+    let recovery = crate::planner::recovery_inspection::has_origin(config).unwrap_or(false)
+        || config
+            .completion_contract_path
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().contains("recovery-runtime"));
+    let context = BehaviorProbeContext {
+        run_key: crate::planner::profiles::python_cli::runtime::run_key_for_config(config),
+        freeze_binding: true,
+        recovery,
+        events_path: config.eval_events_path.clone(),
+    };
+    let runtime_report = match resolve_profile_runtime(profile).run_behavior_probe(
         &profile_id,
         &config.workspace_root,
         goal,
         required_capabilities,
         config.offline,
+        &context,
     ) {
-        Ok(report) => {
-            emit_probe_event(config, profile, &report);
-            report
+        Ok(report) => report,
+        Err(err) => ProfileBehaviorProbeReport {
+            status: "failed",
+            reasons: vec![format!("profile_behavior_probe_error: {err}")],
+            evidence_path: None,
+        },
+    };
+    let report = if let Some(registered) = registered {
+        let mut reasons = registered.reasons.clone();
+        reasons.extend(runtime_report.reasons.clone());
+        reasons.sort();
+        reasons.dedup();
+        let status = if registered.status == "failed" || runtime_report.status == "failed" {
+            "failed"
+        } else if registered.status == "pass" && runtime_report.status == "pass" {
+            "pass"
+        } else if registered.status == "partial" || runtime_report.status == "partial" {
+            "partial"
+        } else {
+            "static"
+        };
+        ProfileBehaviorProbeReport {
+            status,
+            reasons,
+            evidence_path: runtime_report.evidence_path.or(registered.evidence_path),
         }
-        Err(err) => {
-            let report = ProfileBehaviorProbeReport {
-                status: "failed",
-                reasons: vec![format!("profile_behavior_probe_error: {err}")],
-                evidence_path: None,
-            };
-            emit_probe_event(config, profile, &report);
-            report
-        }
-    }
+    } else {
+        runtime_report
+    };
+    emit_probe_event(config, profile, &report);
+    report
 }
 
 pub(super) fn runtime_acceptance_repair_guidance(

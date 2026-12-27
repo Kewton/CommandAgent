@@ -6,6 +6,8 @@
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::planner::profile::canonical_profile_name;
 use crate::planner::repair::RepairContext;
 use crate::planner::verify::VerificationReport;
@@ -32,7 +34,8 @@ impl LaunchProgram {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum LaunchForm {
     /// The direct program path accepted before #1559.
     DirectPath,
@@ -44,6 +47,12 @@ pub(crate) enum LaunchForm {
     EnvModule,
     /// A console script that `pyproject.toml` maps to the resolved module.
     ConsoleScript,
+}
+
+impl Default for LaunchForm {
+    fn default() -> Self {
+        Self::DirectPath
+    }
 }
 
 impl LaunchForm {
@@ -153,11 +162,18 @@ pub(crate) fn classify_line(
     };
     if module_form {
         let module = target.trim_matches(['`', '\'', '"']);
-        return (module == module_of(&location.entrypoint)).then_some(if environment {
-            LaunchForm::EnvModule
-        } else {
-            LaunchForm::Module
-        });
+        let entry_module = module_of(&location.entrypoint);
+        let package_main = location.entrypoint.replace('\\', "/");
+        let package_module = package_main
+            .strip_prefix("src/")
+            .and_then(|tail| tail.strip_suffix("/__main__.py"));
+        return (module == entry_module || package_module == Some(module)).then_some(
+            if environment {
+                LaunchForm::EnvModule
+            } else {
+                LaunchForm::Module
+            },
+        );
     }
     if normalized_path(target) == normalized_path(&location.entrypoint) {
         return Some(if environment {
@@ -227,6 +243,43 @@ pub(crate) fn console_scripts_for(root: &Path, location: &ProgramLocation) -> Ve
         }
     }
     scripts
+}
+
+/// Resolve one declared `[project.scripts]` name to its `(module, function)`
+/// target structurally. Only the first colon separates module and callable;
+/// optional extras are ignored.
+pub(crate) fn console_script_entry(root: &Path, name: &str) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(root.join("pyproject.toml")).ok()?;
+    let mut in_scripts = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_scripts = trimmed.split('#').next().unwrap_or("").trim() == "[project.scripts]";
+            continue;
+        }
+        if !in_scripts || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, value) = trimmed.split_once('=')?;
+        let key = key.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+        if key != name {
+            continue;
+        }
+        let value = value
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|ch| ch == '"' || ch == '\'');
+        let (module, function) = value.split_once(':')?;
+        let module = module.trim();
+        let function = function.trim().split('[').next()?.trim();
+        if module.is_empty() || function.is_empty() {
+            return None;
+        }
+        return Some((module.to_string(), function.to_string()));
+    }
+    None
 }
 
 pub(crate) fn append_guidance(

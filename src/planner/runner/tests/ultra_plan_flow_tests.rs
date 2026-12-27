@@ -1031,18 +1031,37 @@ name = "text-tool"
 version = "0.1.0"
 "#;
         let main_py = r#"#!/usr/bin/env python3
+import argparse
 import sys
 
 def main() -> None:
-    text = sys.stdin.read().strip()
+    parser = argparse.ArgumentParser(prog="text-tool")
+    parser.add_argument("text", nargs="*")
+    args = parser.parse_args()
+    text = " ".join(args.text).strip() or sys.stdin.read().strip()
     print(f"transformed:{text.upper()}:{len(text)}")
 
 if __name__ == "__main__":
     main()
 "#;
+        let readme = "# text-tool\n\n## Usage\n\n```console\n$ printf 'abc\\n' | python3 src/text_tool/main.py\ntransformed:ABC:3\n```\n";
         let mut execution = FakeClient::new(vec![
             write_reply("pyproject.toml", pyproject),
-            write_reply("src/text_tool/main.py", main_py),
+            AssistantReply {
+                content: String::new(),
+                tool_calls: vec![
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"src/text_tool/main.py","content":main_py}),
+                    ),
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"README.md","content":readme}),
+                    ),
+                ],
+                prompt_tokens: None,
+                completion_tokens: None,
+            },
         ]);
 
         let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg).unwrap();
@@ -2980,6 +2999,7 @@ version = "0.1.0"
 csv-stats = "csv_stats.main:main"
 "#;
         let valid_cli = r#"#!/usr/bin/env python3
+import argparse
 import csv
 import sys
 from pathlib import Path
@@ -2988,10 +3008,13 @@ def fmt(value: float) -> str:
         return str(int(value))
     return f"{value:.3f}".rstrip("0").rstrip(".")
 def main() -> None:
-    if len(sys.argv) != 2:
+    parser = argparse.ArgumentParser(prog="csv-stats")
+    parser.add_argument("file", nargs="?")
+    args = parser.parse_args()
+    if not args.file:
         print("usage: csv-stats <file>", file=sys.stderr)
         raise SystemExit(2)
-    path = Path(sys.argv[1])
+    path = Path(args.file)
     if not path.is_file():
         print(f"missing file: {path}", file=sys.stderr)
         raise SystemExit(1)
@@ -3018,6 +3041,8 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 "#;
+        let readme = "# csv-stats\n\n## Usage\n\n```console\n$ python3 src/csv_stats/main.py data/sample.csv\ncolumn | sum | average | max | min\namount | 375 | 125 | 175 | 80\n```\n";
+        let sample = "name,amount\nalpha,120\nbeta,80\ngamma,175\n";
         let invalid_cli = r#"#!/usr/bin/env python3
 import sys
 
@@ -3039,6 +3064,14 @@ if __name__ == "__main__":
                     crate::state::ToolCall::new(
                         "Write",
                         serde_json::json!({"path":"src/csv_stats/main.py","content":valid_cli}),
+                    ),
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"README.md","content":readme}),
+                    ),
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"data/sample.csv","content":sample}),
                     ),
                 ],
                 prompt_tokens: None,
