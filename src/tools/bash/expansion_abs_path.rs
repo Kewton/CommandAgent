@@ -365,16 +365,17 @@ impl<'a> Analyzer<'a> {
             if self.simple.saw_find && matches!(word, "-exec" | "-execdir") {
                 self.simple.find_exec = true;
             }
-            if self.simple.command_word_pending && !assignment {
+            if is_command_introducer(word) {
+                self.simple.command_word_pending = true;
+                if word == "function" {
+                    self.simple.expect_function_name = true;
+                }
+                if matches!(word, "time" | "command" | "builtin") {
+                    self.simple.option_prefix = true;
+                }
+            } else if self.simple.command_word_pending && !assignment {
                 if self.simple.expect_function_name {
                     self.simple.expect_function_name = false;
-                } else if is_command_introducer(word) {
-                    if word == "function" {
-                        self.simple.expect_function_name = true;
-                    }
-                    if matches!(word, "time" | "command" | "builtin") {
-                        self.simple.option_prefix = true;
-                    }
                 } else if self.simple.option_prefix && word.starts_with('-') {
                     if word == "--" {
                         self.simple.option_prefix = false;
@@ -709,6 +710,7 @@ impl<'a> Analyzer<'a> {
             }
             '&' if self.is_redirect_ampersand() => {
                 self.flush_word(position);
+                self.reset_command_position_after_and_redirect(position);
                 self.index += 1;
             }
             '\n' | ';' | '|' | '&' => {
@@ -842,6 +844,7 @@ impl<'a> Analyzer<'a> {
             }
             '&' if self.is_redirect_ampersand() => {
                 self.flush_word(position);
+                self.reset_command_position_after_and_redirect(position);
                 self.index += 1;
             }
             '\n' | ';' | '|' | '&' | '(' | ')' => {
@@ -920,6 +923,7 @@ impl<'a> Analyzer<'a> {
             }
             '&' if self.is_redirect_ampersand() => {
                 self.flush_word(position);
+                self.reset_command_position_after_and_redirect(position);
                 self.index += 1;
             }
             '\n' | ';' | '|' | '&' | '(' | ')' => {
@@ -982,13 +986,24 @@ impl<'a> Analyzer<'a> {
             self.flush_word(position);
         }
         let next = self.next_char();
-        if ch != '<' || next != Some('(') {
-            self.simple.redirect_target_pending = true;
-        }
-        if ch == '>' && next == Some('|') {
-            self.index += 2;
-        } else {
+        let next2 = self.chars.get(self.index + 2).map(|(_, ch)| *ch);
+        if ch == '<' && next == Some('(') {
             self.index += 1;
+            return;
+        }
+        let advance = match (ch, next, next2) {
+            ('<', Some('<'), Some('-')) | ('<', Some('<'), Some('<')) => 3,
+            ('<', Some('<' | '>' | '&'), _) | ('>', Some('>' | '|' | '&'), _) => 2,
+            _ => 1,
+        };
+        self.simple.redirect_target_pending = true;
+        self.index += advance;
+    }
+
+    fn reset_command_position_after_and_redirect(&mut self, position: usize) {
+        if is_and_redirect_start_at(self.line, position) {
+            self.simple.command_word_pending = true;
+            self.simple.option_prefix = false;
         }
     }
 
@@ -1062,6 +1077,16 @@ fn is_redirect_fd_prefix(word: &str) -> bool {
     };
     (first == '_' || first.is_ascii_alphabetic())
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn is_and_redirect_start_at(line: &str, position: usize) -> bool {
+    let previous = line
+        .get(..position)
+        .and_then(|prefix| prefix.chars().next_back());
+    let next = line
+        .get(position + 1..)
+        .and_then(|rest| rest.chars().next());
+    next == Some('>') && !matches!(previous, Some('<' | '>'))
 }
 
 const LONG_NAMES: [&str; 5] = [

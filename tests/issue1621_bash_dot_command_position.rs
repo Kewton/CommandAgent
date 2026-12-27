@@ -106,6 +106,7 @@ fn shell_dot_command_stays_refused_in_command_position() {
         "so''urce ./x",
         "sou\"rce\" ./x",
         "FOO=1 . ./x",
+        // Refused without this rule too (not evidence for command-position parsing).
         "A+=1 . ./x",
         "A=(1 2) . ./x",
         "command . ./x",
@@ -141,6 +142,14 @@ fn shell_dot_command_stays_refused_in_command_position() {
         "2>&1 . ./x",
         "FOO=1 \\\n. ./x",
         "\\\n. ./x",
+        "if { :; } then . ./x; fi",
+        "while { :; } do . ./x; break; done",
+        "if case x in x) :;; esac then . ./x; fi",
+        "if for i in a; do :; done then . ./x; fi",
+        "<<- EOF . ./x",
+        "true&>f . ./x",
+        "true &>>f . ./x",
+        "coproc N { . ./x; }",
     ]
     .into_iter()
     .map(str::to_string)
@@ -158,6 +167,7 @@ fn shell_running_wrappers_stay_refused() {
     let root = &fixture.root;
     let ws = root.display();
     let commands = [
+        // Refused without this rule too (not evidence for command-position parsing).
         "sh -c \". ./x\"".to_string(),
         "bash -c \"source ./x\"".to_string(),
         format!("sh -c '. ./x' {ws}/a/x"),
@@ -190,6 +200,8 @@ fn shell_running_wrappers_stay_refused() {
     }
 }
 
+/// These rows are refused without this rule too; they are not evidence for
+/// command-position parsing.
 #[test]
 fn refused_even_without_the_new_rule() {
     let fixture = fixture();
