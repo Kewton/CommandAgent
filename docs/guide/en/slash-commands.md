@@ -254,8 +254,8 @@ not-run (`required_check_not_run:build`) and stays `partial`, never `full`.
 
 Known limits:
 
-- If the model, while running commands or a build, places a fake Playwright in the workspace's node_modules, CommandAgent cannot tell it apart. This is rare in normal use. A Playwright installed outside the workspace is still searched after the workspace.
-- A Next.js run whose contract file requires `browser_interaction` (ultra, `/ultra-plan-run`, recovery plan) ends incomplete even when the browser check passes, and the final repair runs up to its limit. Ordinary runs that pass no contract file are not affected. Before, a run could pass by reading a check record left in the workspace folder; that record is no longer used for the verdict. With `/plan-run` and such a contract, the run stops at the step contract check before the final verdict (as before).
+- If the model, while running commands or a build, places a fake Playwright in the workspace's node_modules, CommandAgent cannot tell it apart. This is rare in normal use. A Playwright installed outside the workspace is still searched after the workspace. (#1625)
+- A Next.js run whose contract file requires `browser_interaction` (an ultra run started from a request or with headless `--ultra-plan-run`, and a recovery plan) ends incomplete even when the browser check passes, and the final repair runs up to its limit (#1626). Ordinary runs that pass no contract file are not affected. Before, a run could pass by reading a check record left in the workspace folder; that record is no longer used for the verdict. With a step plan (headless `--plan-run`) and such a contract, the run stops at the step contract check before the final verdict (as before).
 
 ## TUI notes
 
