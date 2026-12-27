@@ -21,7 +21,11 @@ const FALLBACK_BEHAVIOR_EVIDENCE_PATH: &str = ".commandagent/evidence/python-cli
 
 pub(crate) fn apply_snapshot_runtime(root: &Path, snapshot: &mut CompletionSnapshot) {
     let verdicts_passed = snapshot_verdicts_passed(snapshot);
-    let (assurance, reason) = terminal_completion_assurance(root, verdicts_passed);
+    let (assurance, reason) = terminal_completion_assurance(
+        root,
+        verdicts_passed,
+        &snapshot.profile_behavior_probe_status,
+    );
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
 }
@@ -31,8 +35,12 @@ pub(crate) fn apply_snapshot_runtime_for_config(
     snapshot: &mut CompletionSnapshot,
 ) {
     let verdicts_passed = snapshot_verdicts_passed(snapshot);
-    let (assurance, reason) =
-        completion_assurance_for_config(&config.workspace_root, config, verdicts_passed);
+    let (assurance, reason) = completion_assurance_for_config(
+        &config.workspace_root,
+        config,
+        verdicts_passed,
+        &snapshot.profile_behavior_probe_status,
+    );
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
 }
@@ -45,7 +53,11 @@ pub(crate) fn apply_terminal_projection_runtime(
         return;
     }
     let verdicts_passed = projection_verdicts_passed(projection);
-    let (assurance, reason) = terminal_completion_assurance(root, verdicts_passed);
+    let (assurance, reason) = terminal_completion_assurance(
+        root,
+        verdicts_passed,
+        &projection.profile_behavior_probe_status,
+    );
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
 }
@@ -58,8 +70,12 @@ pub(crate) fn apply_terminal_projection_runtime_for_config(
         return;
     }
     let verdicts_passed = projection_verdicts_passed(projection);
-    let (assurance, reason) =
-        completion_assurance_for_config(&config.workspace_root, config, verdicts_passed);
+    let (assurance, reason) = completion_assurance_for_config(
+        &config.workspace_root,
+        config,
+        verdicts_passed,
+        &projection.profile_behavior_probe_status,
+    );
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
 }
@@ -204,6 +220,7 @@ pub(crate) fn completion_assurance_for_config(
     root: &Path,
     config: &Config,
     verdicts_passed: bool,
+    profile_behavior_probe_status: &str,
 ) -> (CliAssurance, &'static str) {
     let Some(summary) = read_summary(root) else {
         return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
@@ -212,11 +229,41 @@ pub(crate) fn completion_assurance_for_config(
     if expected_key.is_none() || summary.run_key != expected_key {
         return (CliAssurance::Static, CLI_PROBE_NOT_RUN);
     }
+    if let Some(partial) = missing_example_partial(&summary, profile_behavior_probe_status) {
+        return partial;
+    }
     let (assurance, reason) = completion_assurance(root);
     if assurance == CliAssurance::Full && !verdicts_passed {
         return (CliAssurance::Failed, CLI_ASSURANCE_FAILED);
     }
     (assurance, reason)
+}
+
+fn missing_example_partial(
+    summary: &CliCheckSummary,
+    profile_behavior_probe_status: &str,
+) -> Option<(CliAssurance, &'static str)> {
+    use crate::planner::profiles::python_cli::runtime::{
+        CLI_USAGE_EXAMPLE_MISSING_REASON, CLI_USAGE_EXAMPLE_UNREADABLE_REASON,
+    };
+    if summary.assurance != CliAssurance::Failed || profile_behavior_probe_status != "partial" {
+        return None;
+    }
+    if summary
+        .reasons
+        .iter()
+        .any(|reason| reason == CLI_USAGE_EXAMPLE_MISSING_REASON)
+    {
+        return Some((CliAssurance::Partial, CLI_USAGE_EXAMPLE_MISSING_REASON));
+    }
+    if summary
+        .reasons
+        .iter()
+        .any(|reason| reason == CLI_USAGE_EXAMPLE_UNREADABLE_REASON)
+    {
+        return Some((CliAssurance::Partial, CLI_USAGE_EXAMPLE_UNREADABLE_REASON));
+    }
+    None
 }
 
 /// The CLI assurance of the probe result this run returned by value. Files
@@ -253,7 +300,13 @@ pub(crate) fn assurance_from_probe_report(
 fn terminal_completion_assurance(
     root: &Path,
     verdicts_passed: bool,
+    profile_behavior_probe_status: &str,
 ) -> (CliAssurance, &'static str) {
+    if let Some(summary) = read_summary(root)
+        && let Some(partial) = missing_example_partial(&summary, profile_behavior_probe_status)
+    {
+        return partial;
+    }
     let (assurance, reason) = completion_assurance(root);
     if assurance == CliAssurance::Full && !verdicts_passed {
         return (CliAssurance::Failed, CLI_ASSURANCE_FAILED);
@@ -534,6 +587,8 @@ mod tests {
             evidence: full,
             reasons: Vec::new(),
             run_key: None,
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
         };
         let directory = root.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&directory).unwrap();
@@ -559,6 +614,8 @@ mod tests {
             evidence: missing_c4,
             reasons: vec!["required_check_not_run:C4".to_string()],
             run_key: None,
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
         };
         std::fs::write(
             directory.join("cli-assurance.json"),
@@ -586,6 +643,8 @@ mod tests {
                 "unverified examples: 1 (README.md:12)".to_string(),
             ],
             run_key: None,
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
         };
         std::fs::write(
             directory.join("cli-assurance.json"),
@@ -660,6 +719,8 @@ mod tests {
             evidence: full.clone(),
             reasons: Vec::new(),
             run_key: Some("run_start:2:99".to_string()),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
         };
         std::fs::write(
             directory.join("cli-assurance.json"),
@@ -764,6 +825,8 @@ mod tests {
                     evidence,
                     reasons: Vec::new(),
                     run_key: run_key.map(str::to_string),
+                    missing_usage_example: false,
+                    unreadable_usage_example_only: false,
                 };
                 for path in [
                     root.path().join("evidence/cli-assurance.json"),
@@ -1299,6 +1362,8 @@ mod tests {
             evidence,
             reasons: Vec::new(),
             run_key: run_key.map(str::to_string),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
         };
         std::fs::write(
             root.join(EVIDENCE_PATH),

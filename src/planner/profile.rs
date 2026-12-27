@@ -819,6 +819,10 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         );
     }
 
+    fn final_acceptance_artifact_repair_paths(&self, _profile_id: &ProfileId) -> Vec<String> {
+        crate::planner::profiles::python_cli::manifest::artifact_repair_paths()
+    }
+
     fn canonicalize_create_plan(
         &self,
         plan: &mut StepPlan,
@@ -1148,6 +1152,14 @@ impl ProfileRuntime for GenericProfile {
             crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
                 &config.workspace_root,
             );
+        }
+    }
+
+    fn final_acceptance_artifact_repair_paths(&self, profile_id: &ProfileId) -> Vec<String> {
+        if profile_id == &ProfileId::Cli {
+            crate::planner::profiles::python_cli::manifest::artifact_repair_paths()
+        } else {
+            Vec::new()
         }
     }
 

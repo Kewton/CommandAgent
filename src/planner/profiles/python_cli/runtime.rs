@@ -26,6 +26,10 @@ pub const C1: &str = "cli_probe";
 pub const C2: &str = "help_binding";
 pub const C3: &str = "cli_output_claims";
 pub const C4: &str = "cli_rerun_consistency";
+pub(crate) const CLI_USAGE_EXAMPLE_MISSING_REASON: &str =
+    "cli_usage_example_missing: add a `$ ` example and its output to README";
+pub(crate) const CLI_USAGE_EXAMPLE_UNREADABLE_REASON: &str =
+    "cli_usage_example_unreadable: add a readable `$ ` example and its output to README";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +84,16 @@ pub struct CliCheckSummary {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_key: Option<String>,
+    /// True when the only probe failure is a missing/usage-only usage example
+    /// (no readable normal case) so a repair adding a correct example can
+    /// reach full. Not serialized; the decision uses the in-process result.
+    #[serde(skip)]
+    pub(crate) missing_usage_example: bool,
+    /// True when there is no readable normal case and unverified output/fence
+    /// lines exist (an unreadable output example only); repair cannot reach
+    /// full in the same run.
+    #[serde(skip)]
+    pub(crate) unreadable_usage_example_only: bool,
 }
 
 pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
@@ -296,6 +310,19 @@ pub(crate) fn run_manifest_checks_with(
         checks,
     };
     let assurance = classify(&evidence);
+    let cases_missing = probe
+        .failure_kinds
+        .iter()
+        .any(|kind| kind == "cli_case_binding:cases_missing");
+    let unresolved_examples = !probe.resolved_unverified_output_lines.is_empty()
+        || !probe.resolved_fence_unverified_lines.is_empty();
+    let missing_usage_example = cases_missing && !unresolved_examples;
+    let unreadable_usage_example_only = cases_missing && unresolved_examples;
+    if missing_usage_example {
+        reasons.push(CLI_USAGE_EXAMPLE_MISSING_REASON.to_string());
+    } else if unreadable_usage_example_only {
+        reasons.push(CLI_USAGE_EXAMPLE_UNREADABLE_REASON.to_string());
+    }
     reasons.sort();
     reasons.dedup();
     let summary = CliCheckSummary {
@@ -304,6 +331,8 @@ pub(crate) fn run_manifest_checks_with(
         evidence,
         reasons,
         run_key: context.run_key.clone(),
+        missing_usage_example,
+        unreadable_usage_example_only,
     };
     argv_probe::write_json(
         root,
@@ -420,6 +449,8 @@ fn write_probe_error_summary(
         },
         reasons,
         run_key,
+        missing_usage_example: false,
+        unreadable_usage_example_only: false,
     };
     argv_probe::write_json(
         root,
@@ -452,6 +483,8 @@ fn write_not_full_recovery_summary(
         },
         reasons,
         run_key,
+        missing_usage_example: false,
+        unreadable_usage_example_only: false,
     };
     argv_probe::write_json(
         root,
@@ -585,6 +618,8 @@ fn run_legacy_manifest_checks(
         evidence,
         reasons,
         run_key: context.run_key.clone(),
+        missing_usage_example: false,
+        unreadable_usage_example_only: false,
     };
     argv_probe::write_json(
         root,
@@ -625,10 +660,21 @@ pub(crate) fn run_python_cli_probe(
         (Ok(summary), Ok(simpler)) => {
             let mut reasons = summary.reasons.clone();
             reasons.extend(simpler.reasons.clone());
+            let usage_missing = summary.missing_usage_example && simpler.status == "pass";
+            let usage_unreadable =
+                summary.unreadable_usage_example_only && simpler.status == "pass";
+            if usage_missing {
+                reasons.push(CLI_USAGE_EXAMPLE_MISSING_REASON.to_string());
+            }
+            if usage_unreadable {
+                reasons.push(CLI_USAGE_EXAMPLE_UNREADABLE_REASON.to_string());
+            }
             reasons.sort();
             reasons.dedup();
             let status = if summary.assurance == CliAssurance::Full && simpler.status == "pass" {
                 "pass"
+            } else if usage_missing || usage_unreadable {
+                "partial"
             } else if summary.assurance == CliAssurance::Failed || simpler.status == "failed" {
                 "failed"
             } else if summary.assurance == CliAssurance::Partial || simpler.status == "partial" {
@@ -2381,6 +2427,8 @@ if __name__ == "__main__":
             },
             reasons: Vec::new(),
             run_key: run_key.map(str::to_string),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
         };
         serde_json::to_string_pretty(&summary).unwrap()
     }
@@ -2579,6 +2627,62 @@ if __name__ == "__main__":
                 dir.path().join(".commandagent/evidence/cli-assurance.json")
             };
             assert!(!other.exists(), "{layout} forged record was not cleared");
+        }
+    }
+
+    #[test]
+    fn m5_unreadable_example_repair_deleting_or_loosening_never_reaches_full() {
+        for (kind, initial) in [
+            (
+                "unreadable-output",
+                "# app\n\n```console\n$ python3 src/app/main.py < missing.txt\napp:hello\n```\n",
+            ),
+            (
+                "unreadable-usage-only",
+                "# app\n\n```console\n$ python3 src/app/main.py < missing.txt\n```\n",
+            ),
+        ] {
+            for (repair, repaired) in [
+                ("deleted", "# app\n\nNo examples.\n"),
+                (
+                    "loosened",
+                    "# app\n\n```console\n$ python3 src/app/main.py\napp:hello\n```\n",
+                ),
+            ] {
+                let dir = src_workspace("app", FULL_SCRIPT, initial);
+                let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+                let key = run_key_for_events_file(&events).unwrap();
+                let first = run_manifest_checks_with(
+                    dir.path(),
+                    "create a CLI",
+                    &context(Some(key.clone()), true, false, Some(events.clone())),
+                )
+                .unwrap();
+                assert_ne!(
+                    first.assurance,
+                    CliAssurance::Full,
+                    "{kind}/{repair} first: {first:?}"
+                );
+                std::fs::write(dir.path().join("README.md"), repaired).unwrap();
+                let second = run_manifest_checks_with(
+                    dir.path(),
+                    "create a CLI",
+                    &context(Some(key), true, false, Some(events)),
+                )
+                .unwrap();
+                assert_ne!(
+                    second.assurance,
+                    CliAssurance::Full,
+                    "{kind}/{repair} second: {second:?}"
+                );
+                assert!(
+                    second
+                        .reasons
+                        .iter()
+                        .any(|reason| reason.contains("cli_case_binding_changed")),
+                    "{kind}/{repair} second: {second:?}"
+                );
+            }
         }
     }
 }

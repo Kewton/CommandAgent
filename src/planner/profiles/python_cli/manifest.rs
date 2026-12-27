@@ -93,6 +93,22 @@ pub fn preset_ultra_plan(goal: &str, style: &str, intent: &str) -> Option<UltraP
     })
 }
 
+/// Artifact paths the profile declares in its embedded manifest: required
+/// artifacts first, then every path of each declared artifact group. Used to
+/// keep README/USAGE edits visible to the final-acceptance repair snapshot.
+pub(crate) fn artifact_repair_paths() -> Vec<String> {
+    let artifacts = &get().artifacts;
+    let mut paths = artifacts.required.clone();
+    for group in &artifacts.groups {
+        for path in &group.paths {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    paths
+}
+
 pub fn guidance() -> String {
     get()
         .guidance

@@ -687,6 +687,12 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &profile_report,
     );
     let profile_behavior_failed = profile_behavior_probe.status == "failed";
+    let usage_example_guidance = profile_behavior_probe.reasons.iter().find(|reason| {
+        reason.starts_with("cli_usage_example_missing:")
+            || reason.starts_with("cli_usage_example_unreadable:")
+    });
+    let repairable_missing_usage_example = usage_example_guidance
+        .is_some_and(|reason| reason.starts_with("cli_usage_example_missing:"));
     if profile_behavior_failed {
         mark_release_gate_profile_behavior_failed(&mut release_gate, &profile_behavior_probe);
     } else if matches!(profile_behavior_probe.status, "partial" | "static") {
@@ -700,6 +706,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
                     "profile_behavior_probe_{}",
                     profile_behavior_probe.status
                 )))
+                .chain(usage_example_guidance.cloned())
                 .collect(),
         );
     }
@@ -742,6 +749,11 @@ pub(super) fn ultra_final_acceptance_report_inner(
         report.push_missing_path(path);
     }
     merge_verification_report(&mut report, profile_report);
+    for path in runtime.final_acceptance_artifact_repair_paths(&effective_profile_id) {
+        if !report.artifact_repair_paths.candidates.contains(&path) {
+            report.artifact_repair_paths.candidates.push(path);
+        }
+    }
     if let Some(unmet) = crate::planner::structured_stages::final_gate_failure(config) {
         report.push_profile_failure(unmet);
     }
@@ -778,6 +790,16 @@ pub(super) fn ultra_final_acceptance_report_inner(
         report.push_profile_failure("completion contract binding required but missing".to_string());
     }
     if profile_behavior_failed {
+        for reason in &profile_behavior_probe.reasons {
+            report.push_profile_failure(reason.clone());
+        }
+        if let Some(path) = &profile_behavior_probe.evidence_path {
+            report.push_profile_failure(format!("profile behavior evidence: {path}"));
+        }
+    } else if repairable_missing_usage_example && cycle_index == 0 {
+        // Missing/usage-only example: a repair that adds a correct README
+        // example can reach full, so enter final-acceptance repair. After the
+        // repair attempt this failure stays PARTIAL instead of failed.
         for reason in &profile_behavior_probe.reasons {
             report.push_profile_failure(reason.clone());
         }

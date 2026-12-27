@@ -214,6 +214,12 @@ pub trait ProfileRuntime: DomainProfile {
 
     fn before_final_check(&self, _profile_id: &ProfileId, _config: &crate::config::Config) {}
 
+    /// Artifact paths declared by this profile that the final-acceptance
+    /// repair before/after snapshot must track (for example README/USAGE).
+    fn final_acceptance_artifact_repair_paths(&self, _profile_id: &ProfileId) -> Vec<String> {
+        Vec::new()
+    }
+
     fn default_requested_port(&self) -> Option<u16> {
         None
     }
