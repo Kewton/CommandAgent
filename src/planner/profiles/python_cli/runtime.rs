@@ -718,9 +718,10 @@ pub(crate) fn run_python_cli_probe(
     };
     let mut reasons = reasons;
     if matches!(status, "pass" | "partial") && !unverified_readme_lines.is_empty() {
-        reasons.push(crate::eval_events::readme_lines_not_verified_text(
-            &unverified_readme_lines,
-        ));
+        reasons.insert(
+            0,
+            crate::eval_events::readme_lines_not_verified_text(&unverified_readme_lines),
+        );
     }
     Ok(crate::planner::profile::ProfileBehaviorProbeReport {
         status,
@@ -1057,6 +1058,25 @@ print(f"{args.name}:{data}")
         )
         .unwrap();
         std::fs::write(dir.path().join(format!("src/{package}/main.py")), script).unwrap();
+        std::fs::write(dir.path().join("README.md"), readme).unwrap();
+        dir
+    }
+
+    fn package_workspace(package: &str, script: &str, readme: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(format!("src/{package}"))).unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            format!(
+                "[project]\nname = \"{package}\"\nversion = \"0.1.0\"\n\n[project.scripts]\n{package} = \"{package}.__main__:main\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(format!("src/{package}/__main__.py")),
+            script,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("README.md"), readme).unwrap();
         dir
     }
@@ -1843,6 +1863,69 @@ if __name__ == "__main__":
                 .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
             "{summary:?}"
         );
+    }
+
+    #[test]
+    fn bcode2_package_form_attached_and_spaced_module_full_and_failed() {
+        const PACKAGE_SCRIPT: &str = r#"import argparse
+import sys
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("--name", default="app")
+    parser.add_argument("items", nargs="*")
+    args = parser.parse_args()
+    data = " ".join(args.items).strip() or sys.stdin.read().strip()
+    print(f"{args.name}:{data}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+        for command in ["python3 -mapp hello", "python3 -m app hello"] {
+            let right_readme = format!("# app\n\n```console\n$ {command}\napp:hello\n```\n");
+            let dir = package_workspace("app", PACKAGE_SCRIPT, &right_readme);
+            let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+            let key = run_key_for_events_file(&events).unwrap();
+            let summary = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key), true, false, Some(events)),
+            )
+            .unwrap();
+            assert_eq!(
+                summary.assurance,
+                CliAssurance::Full,
+                "{command}: {summary:?}"
+            );
+            assert!(summary.reasons.is_empty(), "{command}: {summary:?}");
+            assert!(
+                summary.unverified_readme_lines.is_empty(),
+                "{command}: {summary:?}"
+            );
+
+            let wrong_readme = format!("# app\n\n```console\n$ {command}\napp:WRONG\n```\n");
+            let dir = package_workspace("app", PACKAGE_SCRIPT, &wrong_readme);
+            let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+            let key = run_key_for_events_file(&events).unwrap();
+            let summary = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(Some(key), true, false, Some(events)),
+            )
+            .unwrap();
+            assert_eq!(
+                summary.assurance,
+                CliAssurance::Failed,
+                "{command}: {summary:?}"
+            );
+            assert!(
+                summary
+                    .reasons
+                    .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
+                "{command}: {summary:?}"
+            );
+        }
     }
 
     #[test]

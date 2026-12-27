@@ -1204,9 +1204,23 @@ pub(super) fn unverified_readme_lines_for(
         .filter(|line| !verified.contains(*line))
         .cloned()
         .collect::<Vec<_>>();
-    lines.sort();
+    lines.sort_by(|left, right| {
+        let (left_source, left_line) = split_location(left);
+        let (right_source, right_line) = split_location(right);
+        (left_source, left_line, left.as_str()).cmp(&(right_source, right_line, right.as_str()))
+    });
     lines.dedup();
     lines
+}
+
+fn split_location(value: &str) -> (&str, Option<usize>) {
+    let Some((source, line)) = value.rsplit_once(':') else {
+        return (value, None);
+    };
+    let Ok(number) = line.parse::<usize>() else {
+        return (value, None);
+    };
+    (source, Some(number))
 }
 
 fn dollar_line_is_unowned_content(trimmed: &str) -> bool {

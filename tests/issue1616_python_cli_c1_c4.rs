@@ -783,3 +783,35 @@ fn gui_trial_terminal_renders_unverified_readme_lines_as_neutral_ja_line() {
         "{source}"
     );
 }
+
+#[test]
+fn over_eight_probe_reasons_keep_the_unverified_sentence_within_the_first_eight() {
+    let mut readme =
+        String::from("# app\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n");
+    for index in 0..9 {
+        readme.push_str(&format!("\n```console\nuv run app item-{index}\n```\n"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_src_workspace(dir.path(), SRC_SCRIPT, &readme);
+    let events = dir.path().join("events.jsonl");
+    let cfg = config(dir.path(), &events);
+    let result = run_step_plan(
+        &mut NoChatClient,
+        &verify_plan(&["pyproject.toml", "src/app/main.py"]),
+        &cfg,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let probe = latest_event(&events, "profile_behavior_probe");
+    let reasons = probe["reasons"].as_array().unwrap();
+    assert!(reasons.len() > 8, "{probe}");
+    let sentence_index = reasons
+        .iter()
+        .position(|reason| {
+            reason
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("README lines not verified:"))
+        })
+        .unwrap_or_else(|| panic!("missing unverified sentence: {probe}"));
+    assert!(sentence_index < 8, "{probe}");
+    assert_eq!(sentence_index, 0, "{probe}");
+}

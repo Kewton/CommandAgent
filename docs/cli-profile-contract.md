@@ -151,10 +151,10 @@ Documented invocation and output limits (never guessed into new readable forms):
 
 Every non-blank fenced-body line in README/USAGE that is not owned by a verified
 example (one whose output was compared and matched in this check) is carried in
-the optional `unverified_readme_lines` field (`README.md:<line>`, sorted and
-deduplicated) in `cli-assurance.json` and the in-process report. The list is
-display-only: it never changes the assurance, C1–C4 status, reasons or release
-gates, `full` keeps an empty assurance reason, and current partial/failed
+the optional `unverified_readme_lines` field (`README.md:<line>`, sorted by line
+number and deduplicated) in `cli-assurance.json` and the in-process report. The
+list is display-only: it never changes the assurance, C1–C4 status, reasons or
+release gates, `full` keeps an empty assurance reason, and current partial/failed
 decisions stay. Old records without the field still read (serde default, omitted
 when empty). When non-empty it is shown neutrally on the summary, the terminal
 summary card, the GUI and the Gate 3/4 card from the same field: EN

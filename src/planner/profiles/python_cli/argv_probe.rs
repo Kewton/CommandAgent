@@ -1777,13 +1777,13 @@ print("Total 5.00")
         assert!(report.ok, "{report:?}");
         assert_eq!(
             report.unverified_readme_lines,
-            vec!["README.md:10".to_string(), "README.md:9".to_string(),],
+            vec!["README.md:9".to_string(), "README.md:10".to_string()],
             "{report:?}"
         );
         let serialized = serde_json::to_value(&report).unwrap();
         assert_eq!(
             serialized["unverified_readme_lines"],
-            serde_json::json!(["README.md:10", "README.md:9"])
+            serde_json::json!(["README.md:9", "README.md:10"])
         );
     }
 
@@ -1865,7 +1865,7 @@ print("Total 5.00")
         assert!(report.ok, "{report:?}");
         assert_eq!(
             report.unverified_readme_lines,
-            vec!["README.md:10".to_string(), "README.md:9".to_string(),],
+            vec!["README.md:9".to_string(), "README.md:10".to_string()],
             "{report:?}"
         );
     }
@@ -1875,7 +1875,21 @@ print("Total 5.00")
             .iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>();
-        expected.sort();
+        expected.sort_by(|left, right| {
+            let line_key = |value: &str| {
+                value
+                    .rsplit_once(':')
+                    .map_or((value.to_string(), usize::MAX), |(source, line)| {
+                        (
+                            source.to_string(),
+                            line.parse::<usize>().unwrap_or(usize::MAX),
+                        )
+                    })
+            };
+            line_key(left)
+                .cmp(&line_key(right))
+                .then_with(|| left.cmp(right))
+        });
         assert_eq!(
             report.unverified_readme_lines, expected,
             "report={report:?}"

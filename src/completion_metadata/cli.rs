@@ -5,7 +5,6 @@ use serde::Deserialize;
 use crate::config::Config;
 use crate::eval_events::{CompletionProjection, CompletionSnapshot};
 use crate::planner::fix_runtime::FIX_CONTRACT_ORIGIN;
-#[cfg(test)]
 use crate::planner::profile::canonical_profile_name;
 use crate::planner::profiles::python_cli::argv_probe;
 use crate::planner::profiles::python_cli::runtime::{
@@ -28,7 +27,7 @@ pub(crate) fn apply_snapshot_runtime(root: &Path, snapshot: &mut CompletionSnaps
     );
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
-    snapshot.unverified_readme_lines = unverified_readme_lines_for_root(root);
+    snapshot.unverified_readme_lines = Vec::new();
 }
 
 pub(crate) fn apply_snapshot_runtime_for_config(
@@ -62,7 +61,7 @@ pub(crate) fn apply_terminal_projection_runtime(
     );
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
-    projection.unverified_readme_lines = unverified_readme_lines_for_root(root);
+    projection.unverified_readme_lines = Vec::new();
 }
 
 pub(crate) fn apply_terminal_projection_runtime_for_config(
@@ -86,7 +85,7 @@ pub(crate) fn apply_terminal_projection_runtime_for_config(
 
 fn unverified_readme_lines_for_config(config: &Config) -> Vec<String> {
     let root = &config.workspace_root;
-    if root.join("cli/main.py").is_file() {
+    if !is_cli_profile(&config.profile) || root.join("cli/main.py").is_file() {
         return Vec::new();
     }
     let Some(summary) = read_summary(root) else {
@@ -147,7 +146,6 @@ fn projection_verdicts_passed(projection: &CompletionProjection) -> bool {
         && projection.profile_behavior_probe_status == "pass"
 }
 
-#[cfg(test)]
 fn is_cli_profile(profile: &str) -> bool {
     matches!(
         canonical_profile_name(profile).as_str(),
@@ -1561,6 +1559,56 @@ mod tests {
         snapshot.unverified_readme_lines = vec!["README.md:1".to_string()];
         apply_snapshot(legacy.path(), &mut snapshot);
         assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+    }
+
+    #[test]
+    fn bcode2_root_paths_never_attach_a_list_and_non_cli_profiles_get_none() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(root.path(), events);
+        let directory = root.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&directory).unwrap();
+        let full = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&full);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence: full,
+            reasons: Vec::new(),
+            unverified_readme_lines: vec!["README.md:9".to_string(), "README.md:10".to_string()],
+            run_key: Some("run_start:1:0".to_string()),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            unverified_readme_lines_for_config(&config),
+            vec!["README.md:9".to_string(), "README.md:10".to_string()]
+        );
+        let mut non_cli = config.clone();
+        non_cli.profile = "data".to_string();
+        non_cli.profile_inference = None;
+        assert!(unverified_readme_lines_for_config(&non_cli).is_empty());
+
+        let mut snapshot = cli_snapshot();
+        assert!(apply_snapshot(root.path(), &mut snapshot));
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+        let mut projection = project_completion(true, &snapshot);
+        apply_terminal_projection(root.path(), &mut projection);
+        assert!(
+            projection.unverified_readme_lines.is_empty(),
+            "{projection:?}"
+        );
     }
 
     #[test]
