@@ -203,6 +203,7 @@ fn conformance_nextjs_heuristic_interaction_evidence_stays_incomplete_after_repa
         MatrixScenario::Nextjs,
         SeededInteractionEvidence::Heuristic,
     );
+    assert_no_browser_probe_timeout(&trace);
     assert!(
         !trace.output.contains("ultra-plan-run complete"),
         "nextjs output:\n{}",
@@ -1666,13 +1667,35 @@ fn run_matrix_scenario_with_interaction_evidence(
 ) -> Trace {
     let (trace, failure) = execute_matrix_scenario(scenario, interaction_evidence);
     if let Some(err) = failure {
+        let timeout_detail = browser_probe_timeout_detail(&trace)
+            .map(|detail| format!("{detail}\n"))
+            .unwrap_or_default();
         panic!(
-            "{} failed: {err}\nevents:\n{}",
+            "{} failed: {err}\n{timeout_detail}events:\n{}",
             scenario.name(),
             render_events(&trace.events)
         );
     }
+    assert_no_browser_probe_timeout(&trace);
     trace
+}
+
+fn browser_probe_timeout_detail(trace: &Trace) -> Option<String> {
+    events_named(&trace.events, "browser_probe")
+        .into_iter()
+        .find(|event| string_field(event, "failure_kind") == Some("timeout"))
+        .map(|event| {
+            format!(
+                "browser probe timed out; last connection error (output_excerpt): {}",
+                string_field(event, "output_excerpt").unwrap_or("<missing>")
+            )
+        })
+}
+
+fn assert_no_browser_probe_timeout(trace: &Trace) {
+    if let Some(detail) = browser_probe_timeout_detail(trace) {
+        panic!("{detail}\nevents:\n{}", render_events(&trace.events));
+    }
 }
 
 fn run_matrix_scenario_expecting_failure(
@@ -2510,10 +2533,10 @@ if [ "$1" = "run" ] && [ "$2" = "build" ]; then
   exit 0
 fi
 if [ "$1" = "run" ] && [ "$2" = "dev" ]; then
-  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
+  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture >/dev/null
 fi
 if [ "$1" = "run" ] && [ "$2" = "start" ]; then
-  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
+  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture >/dev/null
 fi
 echo "unexpected fake npm args: $*" >&2
 exit 2
@@ -2568,8 +2591,39 @@ fn conformance_fake_dev_server_child() {
         .parse::<u16>()
         .unwrap();
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    const REQUEST_HEAD_LIMIT: usize = 64 * 1024;
+    const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
+        let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
+        // Like a real HTTP server, read the request head before writing the response.
+        let mut request_head = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let remaining = REQUEST_HEAD_LIMIT - request_head.len();
+            if remaining == 0 {
+                break;
+            }
+            let limit = remaining.min(buffer.len());
+            match std::io::Read::read(&mut stream, &mut buffer[..limit]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    request_head.extend_from_slice(&buffer[..read]);
+                    if request_head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         let body = r#"<!doctype html><html><head><title>Conformance</title></head><body><main data-anvil-state="{&quot;score&quot;:0}"><button data-anvil-action="primary">Start</button><button>Restart</button><canvas></canvas><p>score 0 enemy collision playing</p></main></body></html>"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

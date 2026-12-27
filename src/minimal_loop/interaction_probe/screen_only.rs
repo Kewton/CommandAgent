@@ -200,10 +200,23 @@ mod tests {
         )
     }
 
-    fn spawn_http_server() -> Option<(u16, thread::JoinHandle<()>)> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
-        let port = listener.local_addr().ok()?.port();
-        listener.set_nonblocking(true).ok()?;
+    fn require_node() {
+        assert!(
+            node_available(),
+            "node is required for the screen-only interaction probe tests; install node and ensure it is on PATH"
+        );
+    }
+
+    fn spawn_http_server() -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .expect("bind fake screen probe HTTP server on loopback");
+        let port = listener
+            .local_addr()
+            .expect("read fake screen probe HTTP server address")
+            .port();
+        listener
+            .set_nonblocking(true)
+            .expect("make fake screen probe HTTP server nonblocking");
         let handle = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
@@ -227,7 +240,7 @@ mod tests {
                 }
             }
         });
-        Some((port, handle))
+        (port, handle)
     }
 
     fn install_fake_playwright(root: &Path, scenario: &str) -> PlaywrightResolution {
@@ -354,15 +367,12 @@ module.exports = {
         }
     }
 
-    fn run_screen_probe(scenario: &str) -> Option<(tempfile::TempDir, Value)> {
-        if !node_available() {
-            eprintln!("skipping screen-only probe scenario because node is unavailable");
-            return None;
-        }
+    fn run_screen_probe(scenario: &str) -> (tempfile::TempDir, Value) {
+        require_node();
         let dir = tempfile::tempdir().unwrap();
         let resolution = install_fake_playwright(dir.path(), scenario);
         write_test_availability_override_with_resolution(dir.path(), true, Some(&resolution));
-        let (port, server) = spawn_http_server()?;
+        let (port, server) = spawn_http_server();
         let run_dir = dir.path().join(".anvil/runs/screen");
         let evidence_path = run_dir.join("browser-interaction.json");
         let outcome = super::with_active(true, || {
@@ -380,7 +390,7 @@ module.exports = {
         let screen = run_dir.join("browser-screen.json");
         assert!(screen.is_file(), "{scenario}: {outcome:?}");
         let value = serde_json::from_str(&std::fs::read_to_string(screen).unwrap()).unwrap();
-        Some((dir, value))
+        (dir, value)
     }
 
     #[test]
@@ -421,9 +431,7 @@ module.exports = {
 
     #[test]
     fn screen_check_reports_a_late_interactive_element_as_present() {
-        let Some((_dir, value)) = run_screen_probe("late_button") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("late_button");
         assert_eq!(value["ok"], true, "{value}");
         assert_eq!(value["status"], "passed", "{value}");
         assert_eq!(value["screen_rendered"], true, "{value}");
@@ -436,9 +444,7 @@ module.exports = {
 
     #[test]
     fn screen_check_accepts_visible_content_appearing_within_bound() {
-        let Some((_dir, value)) = run_screen_probe("late_content") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("late_content");
         assert_eq!(value["ok"], true, "{value}");
         assert_eq!(value["status"], "passed", "{value}");
         assert_eq!(value["screen_rendered"], true, "{value}");
@@ -451,9 +457,7 @@ module.exports = {
 
     #[test]
     fn screen_check_does_not_count_an_empty_root_div_as_rendered() {
-        let Some((_dir, value)) = run_screen_probe("empty_root") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("empty_root");
         assert_eq!(value["ok"], false, "{value}");
         assert_eq!(value["status"], "unavailable", "{value}");
         assert_eq!(value["screen_rendered"], false, "{value}");
@@ -462,9 +466,7 @@ module.exports = {
 
     #[test]
     fn screen_check_marks_never_settling_content_unverified() {
-        let Some((_dir, value)) = run_screen_probe("never_settles") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("never_settles");
         assert_eq!(value["ok"], false, "{value}");
         assert_eq!(value["status"], "unavailable", "{value}");
         assert_eq!(value["screen_rendered"], true, "{value}");
@@ -473,9 +475,7 @@ module.exports = {
 
     #[test]
     fn screen_check_marks_unfinished_network_at_bound_unverified_with_reason() {
-        let Some((_dir, value)) = run_screen_probe("pending_request") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("pending_request");
         assert_eq!(value["ok"], false, "{value}");
         assert_eq!(value["status"], "unavailable", "{value}");
         assert_eq!(value["failure_kind"], "screen_check_unverified", "{value}");
@@ -487,9 +487,7 @@ module.exports = {
 
     #[test]
     fn screen_check_accepts_input_after_fetch_within_bound() {
-        let Some((_dir, value)) = run_screen_probe("late_input_fetch") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("late_input_fetch");
         assert_eq!(value["ok"], true, "{value}");
         assert_eq!(value["status"], "passed", "{value}");
         assert_eq!(
@@ -501,9 +499,7 @@ module.exports = {
 
     #[test]
     fn screen_check_static_text_without_network_passes() {
-        let Some((_dir, value)) = run_screen_probe("static_text") else {
-            return;
-        };
+        let (_dir, value) = run_screen_probe("static_text");
         assert_eq!(value["ok"], true, "{value}");
         assert_eq!(value["status"], "passed", "{value}");
         assert_eq!(

@@ -87,6 +87,13 @@ mod tests {
             .is_some_and(|status| status.success())
     }
 
+    fn require_node() {
+        assert!(
+            node_available(),
+            "node is required for the interaction probe private-dir tests; install node and ensure it is on PATH"
+        );
+    }
+
     fn write_playwright(node_modules: &Path, marker: &str) {
         let package = node_modules.join("playwright");
         std::fs::create_dir_all(&package).unwrap();
@@ -127,9 +134,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn private_probe_dir_is_owner_only_and_shadows_tmpdir_playwright() {
-        if !node_available() {
-            return;
-        }
+        require_node();
         let outer = tempfile::tempdir().unwrap();
         write_playwright(&outer.path().join("node_modules"), "foreign");
         let verified = tempfile::tempdir().unwrap();
@@ -167,9 +172,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn missing_resolution_module_does_not_fall_back_to_tmpdir_playwright() {
-        if !node_available() {
-            return;
-        }
+        require_node();
         let outer = tempfile::tempdir().unwrap();
         write_playwright(&outer.path().join("node_modules"), "foreign");
         let workspace = tempfile::tempdir().unwrap();
@@ -184,9 +187,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn linked_playwright_resolves_with_and_without_app_node_modules() {
-        if !node_available() {
-            return;
-        }
+        require_node();
         for app_has_node_modules in [false, true] {
             let outer = tempfile::tempdir().unwrap();
             write_playwright(&outer.path().join("node_modules"), "foreign");
@@ -246,9 +247,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn shim_quotes_module_path_as_json_literal() {
-        if !node_available() {
-            return;
-        }
+        require_node();
         let outer = tempfile::tempdir().unwrap();
         write_playwright(&outer.path().join("node_modules"), "foreign");
         let weird = outer

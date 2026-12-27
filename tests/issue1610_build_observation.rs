@@ -818,7 +818,9 @@ fn plan_run_bash_sed_edit_after_step_build_fails_final_build() {
         "exec",
         vec![
             AssistantReply::text("done"),
-            bash_reply("sed -i '' 's/use client/BROKEN_BUILD/' src/app/page.tsx"),
+            bash_reply(
+                "sed -i.bak 's/use client/BROKEN_BUILD/' src/app/page.tsx && rm -f src/app/page.tsx.bak",
+            ),
             AssistantReply::text("done"),
             write_files_reply(port),
         ],
@@ -827,6 +829,11 @@ fn plan_run_bash_sed_edit_after_step_build_fails_final_build() {
     assert!(
         result.is_err(),
         "the final build must see the Bash sed -i change"
+    );
+    let edited_page = std::fs::read_to_string(dir.path().join("src/app/page.tsx")).unwrap();
+    assert!(
+        edited_page.contains("BROKEN_BUILD"),
+        "the Bash sed edit did not change src/app/page.tsx: {edited_page}"
     );
     assert_eq!(build_count(dir.path()), 2);
     assert_eq!(final_build_count(dir.path()), 1);
