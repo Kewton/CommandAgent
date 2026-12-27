@@ -181,6 +181,12 @@ by the bound, the check is not verified: the evidence records
 `status: unavailable` with `failure_kind: screen_check_unverified`, and the gate
 stays `partial` naming `required_check_not_run:browser_route`, never `full`.
 
+The probe runs its script and reads the child's output from a fresh per-run
+private temp directory outside the workspace. Because the node arguments
+include those temp paths, they are visible to same-user processes through
+`ps`; this is a documented limit. Rust writes the evidence record into this
+run's directory and `.commandagent/evidence/` after reading that output.
+
 The probe also counts requests started by the page (`request` /
 `requestfinished` / `requestfailed`). If any request has not finished when the
 3 second bound is reached, the result is not verified: the evidence records

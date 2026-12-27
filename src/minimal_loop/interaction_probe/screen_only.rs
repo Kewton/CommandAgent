@@ -132,8 +132,10 @@ mod tests {
 
     use super::super::{
         BrowserInteractionProbeOptions, PlaywrightResolution,
+        probe_browser_interaction_against_running_server,
         probe_browser_interaction_against_running_server_with_options,
-        write_test_availability_override_with_resolution,
+        write_test_availability_override, write_test_availability_override_with_resolution,
+        write_test_node_program_override,
     };
 
     #[test]
@@ -379,6 +381,42 @@ module.exports = {
         assert!(screen.is_file(), "{scenario}: {outcome:?}");
         let value = serde_json::from_str(&std::fs::read_to_string(screen).unwrap()).unwrap();
         Some((dir, value))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stale_screen_record_with_no_child_output_is_not_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_node = dir.path().join("fake-node.sh");
+        crate::exec_fixture::stage(&fake_node, Some("#!/bin/sh\nexit 0\n"), "755");
+        write_test_availability_override(dir.path(), true);
+        write_test_node_program_override(dir.path(), &fake_node);
+        let run_dir = dir.path().join(".anvil/runs/stale-screen");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let evidence_path = run_dir.join("browser-interaction.json");
+        let screen_path = run_dir.join("browser-screen.json");
+        std::fs::write(
+            &screen_path,
+            r#"{"ok":true,"status":"passed","screen_rendered":true,"interactive_elements":[]}"#,
+        )
+        .unwrap();
+        let outcome = super::with_active(true, || {
+            probe_browser_interaction_against_running_server(
+                dir.path(),
+                34001,
+                &run_dir,
+                &evidence_path,
+                Duration::from_secs(1),
+            )
+        });
+        let observation = outcome.observation().expect("observation");
+        assert!(!observation.ok, "{observation:?}");
+        assert_eq!(
+            observation.failure_kind,
+            "probe_infrastructure_failed:probe_evidence_missing"
+        );
+        let written = std::fs::read_to_string(&screen_path).unwrap();
+        assert!(written.contains("\"ok\": false"), "{written}");
     }
 
     #[test]

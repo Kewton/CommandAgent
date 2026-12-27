@@ -1743,7 +1743,7 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
       inputEvaluated || startlessInputObserved,
       inputStateChanged
     );
-    write({
+    const result = {
       ok,
       status: ok ? "passed" : "failed",
       interaction_success: ok,
@@ -1814,8 +1814,9 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
       interactive_control_count: post_js_surface ? post_js_surface.interactive_control_count : 0,
       title_text_excerpt: post_js_surface ? post_js_surface.title_text_excerpt : "",
       duration_ms: Date.now() - started
-    });
+    };
     await browser.close();
+    write(result);
     process.exit(ok ? 0 : 1);
   } catch (err) {
     if (browser) {
