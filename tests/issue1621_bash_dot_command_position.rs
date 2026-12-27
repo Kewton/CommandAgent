@@ -86,6 +86,8 @@ fn issue_table_and_dot_arguments_run() {
         format!("cd '{ws}/日本語' && cat . _build"),
         format!("cd '{ws}/q\"uote' && cat . _build"),
         format!("cd {ws}/a && echo x > . _build"),
+        "screen -dm . ./x".to_string(),
+        "entr . ./x".to_string(),
     ];
     for command in commands {
         allowed(root, &command);
@@ -202,6 +204,43 @@ fn shell_running_wrappers_stay_refused() {
 
 /// These rows are refused without this rule too; they are not evidence for
 /// command-position parsing.
+fn shell_running_commands_from_source() -> Vec<&'static str> {
+    const SOURCE: &str = include_str!("../src/tools/bash/expansion_abs_path.rs");
+    let start = SOURCE
+        .find("const SHELL_RUNNING_COMMANDS")
+        .expect("SHELL_RUNNING_COMMANDS constant");
+    let rest = &SOURCE[start..];
+    let open = rest.find("= &[").expect("array initializer");
+    let body = &rest[open + 4..];
+    let close = body.find("];").expect("array terminator");
+    body[..close].split('"').skip(1).step_by(2).collect()
+}
+
+#[test]
+fn every_shell_running_command_refuses_dot_command() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let ws = root.display();
+    let names = shell_running_commands_from_source();
+    assert!(names.len() >= 20, "constant parse failed: {names:?}");
+    for name in ["rsh", "remsh", "rexec"] {
+        assert!(
+            names.contains(&name),
+            "SHELL_RUNNING_COMMANDS must contain {name}: {names:?}"
+        );
+    }
+    assert!(
+        !names.contains(&"rlogin"),
+        "rlogin takes no command and must stay out of SHELL_RUNNING_COMMANDS"
+    );
+    for name in &names {
+        rejected(root, &format!("cd {ws} && {name} . ./x"));
+    }
+    for name in ["ssh", "rsh", "remsh", "rexec"] {
+        rejected(root, &format!("cd {ws} && {name} h . ./x"));
+    }
+}
+
 #[test]
 fn refused_even_without_the_new_rule() {
     let fixture = fixture();

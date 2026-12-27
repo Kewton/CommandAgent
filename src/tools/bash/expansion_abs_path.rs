@@ -1025,8 +1025,9 @@ impl<'a> Analyzer<'a> {
 
 const SHELL_RUNNING_COMMANDS: &[&str] = &[
     "eval", "trap", "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh",
-    "xargs", "ssh", "su", "watch", "parallel", "tmux", "script", "flock", "busybox", "chroot",
-    "doas", "command", "builtin", "env", "exec", "nohup", "sudo", "timeout", "nice", "time",
+    "xargs", "ssh", "rsh", "remsh", "rexec", "su", "watch", "parallel", "tmux", "script", "flock",
+    "busybox", "chroot", "doas", "command", "builtin", "env", "exec", "nohup", "sudo", "timeout",
+    "nice", "time",
 ];
 
 const COMMAND_INTRODUCERS: &[&str] = &[
