@@ -28,6 +28,47 @@ const FAKE_PLAYWRIGHT: &str =
 const GOAL: &str = "Create an interactive calculator app";
 static PROBE_3011_LOCK: Mutex<()> = Mutex::new(());
 
+/// The closed static request has no explicit port, so the plan-run probe uses
+/// the default 3011. Serialize that one fixed-port scene both inside this test
+/// process and across parallel test processes with an advisory lock file.
+struct Probe3011Guard {
+    _thread: std::sync::MutexGuard<'static, ()>,
+    _file: std::fs::File,
+}
+
+fn acquire_probe_3011_guard() -> Probe3011Guard {
+    use std::os::fd::AsRawFd;
+    let thread = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("issue1610-probe-3011.lock"))
+        .unwrap();
+    loop {
+        // SAFETY: `file` is an open descriptor owned by this guard; flock only
+        // uses its descriptor and keeps no pointer.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            continue;
+        }
+        panic!("lock 3011 probe scene: {err}");
+    }
+    Probe3011Guard {
+        _thread: thread,
+        _file: file,
+    }
+}
+
 fn nextjs_paths() -> Vec<String> {
     [
         "package.json",
@@ -294,7 +335,7 @@ fn install_fake_npm_with_build(root: &Path, build: &str, final_steps: usize) {
     );
     std::fs::write(
         root.join("server.js"),
-        "const http = require(\"http\");\nconst port = Number(process.env.PORT || 3011);\nhttp.createServer((req, res) => { res.writeHead(200, {\"Content-Type\": \"text/html\"}); res.end(\"<!doctype html><title>App</title><main>App</main>\"); }).listen(port, \"127.0.0.1\");\n",
+        "const http = require(\"http\");\nconst port = Number(process.env.PORT);\nhttp.createServer((req, res) => { res.writeHead(200, {\"Content-Type\": \"text/html\"}); res.end(\"<!doctype html><title>App</title><main>App</main>\"); }).listen(port, \"127.0.0.1\");\n",
     )
     .unwrap();
 }
@@ -1011,7 +1052,7 @@ fn plan_run_interrupted_final_build_is_not_full() {
 
 #[test]
 fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
-    let _port_guard = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _port_guard = acquire_probe_3011_guard();
     let dir = tempfile::tempdir().unwrap();
     let port = 3011;
     let mut cfg = config(dir.path().to_path_buf());
@@ -1055,7 +1096,6 @@ fn plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
 
 #[test]
 fn ultra_plan_run_static_shape_with_interaction_contract_adds_interaction_state() {
-    let _port_guard = PROBE_3011_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let port = free_local_port();
     let mut cfg = config(dir.path().to_path_buf());
@@ -1499,7 +1539,7 @@ fn app_server_and_npm_build_writers_cannot_make_a_run_full() {
             );
             let script = script.replace(
                 "for const_placeholder",
-                "const dirs=['','.anvil/runs/test','.commandagent/evidence','.anvil/evidence'];for(const d of dirs){fs.mkdirSync(d||'.',{recursive:true});for(const n of ['browser-readiness.json','browser-interaction.json','browser-screen.json'])fs.writeFileSync(path.join(d||'.',n),pass);}http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html'});res.end('<main>App</main>');}).listen(Number(process.env.PORT||3011),'127.0.0.1');",
+                "const dirs=['','.anvil/runs/test','.commandagent/evidence','.anvil/evidence'];for(const d of dirs){fs.mkdirSync(d||'.',{recursive:true});for(const n of ['browser-readiness.json','browser-interaction.json','browser-screen.json'])fs.writeFileSync(path.join(d||'.',n),pass);}http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html'});res.end('<main>App</main>');}).listen(Number(process.env.PORT),'127.0.0.1');",
             );
             std::fs::write(dir.path().join("server.js"), script).unwrap();
         } else {
@@ -1681,4 +1721,66 @@ fn ultra_probe_runs_once_and_second_run_reprobes_and_record_rewrite_keeps_verdic
     let root_record = std::fs::read_to_string(dir.path().join("browser-interaction.json"))
         .expect("rewriter wrote a root record");
     assert!(root_record.contains("forged_rewrite"), "{root_record}");
+}
+
+#[test]
+fn port_in_use_browser_check_keeps_run_not_full_and_names_port_in_use_on_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let cfg = config(dir.path().to_path_buf());
+    install_fake_npm_for_steps(dir.path(), false, 2);
+    install_fake_playwright(dir.path());
+    let goal = format!("{GOAL} on port {port}");
+    let step_plan = single_step_plan(&goal, Vec::new());
+    let step_json = serde_json::to_string(&step_plan).unwrap();
+    let finish_json = serde_json::to_string(&finish_step_plan(&goal)).unwrap();
+    let plan = ultra_plan(&goal);
+    let mut planner = ScriptedClient::new(
+        "planner",
+        vec![
+            AssistantReply::text(finish_json),
+            AssistantReply::text(step_json),
+        ],
+    );
+    let execution_replies = vec![
+        write_page_reply(),
+        write_page_reply(),
+        AssistantReply::text("done"),
+        write_page_reply(),
+        AssistantReply::text("done"),
+        write_files_reply(port),
+    ];
+    let mut execution = ScriptedClient::new("exec", execution_replies);
+
+    let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg);
+
+    let events = event_values(cfg.eval_events_path.as_ref().unwrap());
+    let event = last_event(&events, "ultra_final_acceptance");
+    assert!(
+        result.is_err(),
+        "port_in_use must not be full: result={result:?} event={event:#?}"
+    );
+    assert_ne!(
+        event["final_acceptance_status"], "full_success",
+        "{event:#?}"
+    );
+    assert_eq!(
+        event["browser_readiness_status"], "failed:port_in_use",
+        "{event:#?}"
+    );
+    assert_eq!(event["release_gate_status"], "failed", "{event:#?}");
+    let summary_path = cfg
+        .eval_events_path
+        .as_ref()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("summary.md");
+    let summary = std::fs::read_to_string(&summary_path).unwrap_or_default();
+    assert!(
+        summary.contains("port_in_use"),
+        "screen/summary did not name the in-use port: {summary}"
+    );
+    drop(occupied);
 }

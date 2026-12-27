@@ -1692,6 +1692,16 @@ fn run_matrix_scenario_expecting_failure(
     trace
 }
 
+fn free_local_port() -> u16 {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if port != 3011 && port != 3000 {
+            return port;
+        }
+    }
+}
+
 fn execute_matrix_scenario(
     scenario: MatrixScenario,
     interaction_evidence: SeededInteractionEvidence,
@@ -1702,7 +1712,18 @@ fn execute_matrix_scenario(
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let events_path = root.join(".anvil/runs/conformance/events.jsonl");
-    let plan = scenario.plan();
+    let mut plan = scenario.plan();
+    if matches!(
+        scenario,
+        MatrixScenario::Nextjs | MatrixScenario::GenericPromoted
+    ) {
+        // Keep the closed goal text and package scripts logical; the browser
+        // probes take the free port from the existing phase plan text.
+        let port = free_local_port();
+        for phase in &mut plan.phases {
+            phase.prompt = format!("{} Use port {port}.", phase.prompt);
+        }
+    }
     std::fs::write(root.join("ultra.yaml"), render_ultra_plan(&plan)).unwrap();
     scenario_prepare_workspace(
         scenario,
@@ -2489,10 +2510,10 @@ if [ "$1" = "run" ] && [ "$2" = "build" ]; then
   exit 0
 fi
 if [ "$1" = "run" ] && [ "$2" = "dev" ]; then
-  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT=3011 exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
+  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
 fi
 if [ "$1" = "run" ] && [ "$2" = "start" ]; then
-  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT=3011 exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
+  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
 fi
 echo "unexpected fake npm args: $*" >&2
 exit 2

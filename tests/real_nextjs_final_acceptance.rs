@@ -26,12 +26,26 @@ use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
-const PORT: u16 = 3011;
+const LOGICAL_PORT: u16 = 3011;
 
 fn package_json() -> String {
+    // The closed static goal has no explicit port, so the profile contract
+    // checks the scripts on the default 3011. `start` is omitted: the browser
+    // probe then starts the real Next server on the free port taken from the
+    // phase plan text (`npx --no-install next start -p <port>`).
     format!(
-        r#"{{"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}},"devDependencies":{{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","tailwindcss":"^3.4.19","postcss":"^8.5.15","autoprefixer":"^10.4.20"}},"scripts":{{"build":"next build","dev":"next dev -p {PORT}","start":"next start -p {PORT}"}}}}"#
+        r#"{{"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}},"devDependencies":{{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","tailwindcss":"^3.4.19","postcss":"^8.5.15","autoprefixer":"^10.4.20"}},"scripts":{{"build":"next build","dev":"next dev -p {LOGICAL_PORT}"}}}}"#
     )
+}
+
+fn free_local_port() -> u16 {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if port != LOGICAL_PORT && port != 3000 {
+            return port;
+        }
+    }
 }
 
 fn tsconfig_json() -> &'static str {
@@ -184,6 +198,7 @@ fn setup_step_plan(goal: &str, check_path: &str) -> String {
 #[test]
 fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
     let dir = tempfile::tempdir().unwrap();
+    let port = free_local_port();
     let events_path = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events_path.clone());
@@ -232,11 +247,11 @@ fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
         phases: vec![
             UltraPhase {
                 id: "scaffold".to_string(),
-                prompt: "Scaffold the static page".to_string(),
+                prompt: format!("Scaffold the static page on port {port}"),
             },
             UltraPhase {
                 id: "finish".to_string(),
-                prompt: "Finish the static page".to_string(),
+                prompt: format!("Finish the static page on port {port}"),
             },
         ],
     };
