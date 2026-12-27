@@ -286,6 +286,7 @@ pub struct CompletionSnapshot {
     pub external_contract_ok: bool,
     pub release_gate_reasons: Vec<String>,
     pub unverified_evidence: Vec<String>,
+    pub unverified_readme_lines: Vec<String>,
     pub browser_readiness_applicable: bool,
     pub browser_readiness_execution_status: String,
     pub browser_readiness_status: String,
@@ -359,6 +360,7 @@ impl CompletionSnapshot {
             external_contract_ok: false,
             release_gate_reasons: Vec::new(),
             unverified_evidence: Vec::new(),
+            unverified_readme_lines: Vec::new(),
             browser_readiness_applicable: false,
             browser_readiness_execution_status: "not_applicable".to_string(),
             browser_readiness_status: "not_applicable".to_string(),
@@ -453,6 +455,7 @@ pub struct CompletionProjection {
     pub external_contract_ok: bool,
     pub release_gate_reasons: Vec<String>,
     pub unverified_evidence: Vec<String>,
+    pub unverified_readme_lines: Vec<String>,
     pub browser_readiness_applicable: bool,
     pub browser_readiness_execution_status: String,
     pub browser_readiness: String,
@@ -937,6 +940,7 @@ pub fn project_completion(ok: bool, snapshot: &CompletionSnapshot) -> Completion
         external_contract_ok: snapshot.external_contract_ok,
         release_gate_reasons: snapshot.release_gate_reasons.clone(),
         unverified_evidence: snapshot.unverified_evidence.clone(),
+        unverified_readme_lines: snapshot.unverified_readme_lines.clone(),
         browser_readiness_applicable: snapshot.browser_readiness_applicable,
         browser_readiness_execution_status: snapshot.browser_readiness_execution_status.clone(),
         browser_readiness: snapshot.browser_readiness_status.clone(),
@@ -1293,6 +1297,14 @@ fn resume_command_for_run(path: Option<&Path>) -> Option<String> {
         .filter(|value| !value.trim().is_empty())?;
     let short = crate::util::truncate_at_char_boundary(run_id, 8);
     Some(format!("/resume {short}"))
+}
+
+pub(crate) fn readme_lines_not_verified_text(lines: &[String]) -> String {
+    let first_three = lines.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    format!(
+        "README lines not verified: {} (first 3: {first_three})",
+        lines.len()
+    )
 }
 
 fn assurance_display(projection: &CompletionProjection) -> String {
@@ -2026,6 +2038,7 @@ fn snapshot_from_completion_event(event: &Value) -> Option<CompletionSnapshot> {
             .unwrap_or(false),
         release_gate_reasons: event_string_array(event, "release_gate_reasons"),
         unverified_evidence: event_string_array(event, "unverified_evidence"),
+        unverified_readme_lines: event_string_array(event, "unverified_readme_lines"),
         browser_readiness_applicable: event
             .get("browser_readiness_applicable")
             .and_then(Value::as_bool)

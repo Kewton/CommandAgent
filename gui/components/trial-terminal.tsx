@@ -553,8 +553,10 @@ function verdictSummary(verdict: string | null): string {
 }
 
 function reasonSummary(session: PolledSession): string {
+  const unverifiedReadme = unverifiedReadmeLine(session);
   if (session.gate === "gate_3") {
-    return "独立検証を含む必須チェックがすべて合格しました。";
+    const base = "独立検証を含む必須チェックがすべて合格しました。";
+    return unverifiedReadme === null ? base : `${base} ${unverifiedReadme}`;
   }
   const assurance = assuranceSummary(session.assurance);
   const probeFailure = failedProfileBehaviorProbe(session.failure_diagnostics);
@@ -574,12 +576,26 @@ function reasonSummary(session: PolledSession): string {
             .join(" ")
         : translatedReason;
   const stopReason = translateStopReason(session.stop_reason);
-  if (stopReason !== null && assuranceReason !== null) {
-    return `${stopReason} ${assurance} ${assuranceReason}`;
-  }
-  if (stopReason !== null) return `${stopReason} ${assurance}`;
-  if (assuranceReason !== null) return `${assurance} ${assuranceReason}`;
-  return `${assurance} 原因は記録されていません。`;
+  const base =
+    stopReason !== null && assuranceReason !== null
+      ? `${stopReason} ${assurance} ${assuranceReason}`
+      : stopReason !== null
+        ? `${stopReason} ${assurance}`
+        : assuranceReason !== null
+          ? `${assurance} ${assuranceReason}`
+          : `${assurance} 原因は記録されていません。`;
+  return unverifiedReadme === null ? base : `${base} ${unverifiedReadme}`;
+}
+
+function unverifiedReadmeLine(session: PolledSession): string | null {
+  const reason = (session.failure_diagnostics?.probe_findings ?? [])
+    .flatMap((finding) => finding.reasons)
+    .map((value) => value.trim())
+    .find((value) => value.startsWith("README lines not verified:"));
+  if (reason === undefined) return null;
+  const match = /^README lines not verified: (\d+) \(first 3: (.*)\)$/.exec(reason);
+  if (match === null) return reason;
+  return `README のうち、確かめていない行：${match[1]} 行（先頭 3 件：${match[2]}）`;
 }
 
 type ProbeFinding = FailureDiagnostics["probe_findings"][number];
@@ -618,6 +634,7 @@ function profileBehaviorProbeRecordedReason(finding: ProbeFinding): string {
 
 function translateProbeReason(reason: string): string {
   if (reason === "") return reason;
+  if (reason.startsWith("README lines not verified:")) return "";
   if (reason.startsWith("required_check_not_run:")) {
     return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。README の出力例は新しい run で修正してください（同じ run 内の編集は cli_case_binding_changed で失敗します）。`;
   }

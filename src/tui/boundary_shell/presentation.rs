@@ -488,8 +488,12 @@ fn render_gate_three_with(
     } else {
         "- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch"
     };
+    let unverified = unverified_readme_lines_note(identity, GateOneLocale::En);
+    let unverified = unverified
+        .map(|line| format!("\n\n{line}"))
+        .unwrap_or_default();
     Ok(format!(
-        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n{continued_modification}",
+        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n{continued_modification}{unverified}",
         confirmed_meaning, terminal.acceptance_sheet
     ))
 }
@@ -592,8 +596,12 @@ fn render_gate_four_with(
     } else {
         full_meaning(identity, locale)
     };
+    let unverified = unverified_readme_lines_note(identity, locale);
+    let unverified = unverified
+        .map(|line| format!("\n\n{line}"))
+        .unwrap_or_default();
     Ok(format!(
-        "# Gate 4 — Failure and next action\n\n{}\n\nConfirmed Full meaning: {}\n\n{}\n\n## Section 5\n\n{}\n\n## Typed next actions\n\n{}",
+        "# Gate 4 — Failure and next action\n\n{}\n\nConfirmed Full meaning: {}\n\n{}\n\n## Section 5\n\n{}\n\n## Typed next actions\n\n{}\n{unverified}",
         summary, confirmed_meaning, terminal.acceptance_sheet, section5, action_lines
     ))
 }
@@ -672,6 +680,19 @@ fn gate_four_summary(
             next_action_guidance(next_action)
         ),
     ]
+}
+
+fn unverified_readme_lines_note(
+    identity: &ConfirmationIdentity,
+    locale: GateOneLocale,
+) -> Option<String> {
+    let lines = crate::completion_metadata::cli::unverified_readme_lines_for_workspace(
+        std::path::Path::new(&identity.workspace),
+    );
+    crate::completion_metadata::cli::unverified_readme_lines_note(
+        &lines,
+        locale == GateOneLocale::Ja,
+    )
 }
 
 fn sheet_value<'a>(sheet: &'a str, label: &str) -> Option<&'a str> {
@@ -1088,6 +1109,72 @@ mod tests {
         let other =
             TerminalPresentation::new("sha256:other".to_string(), sheet, true, None).unwrap();
         assert!(render_gate_three(&identity, &other).is_err());
+    }
+
+    #[test]
+    fn unverified_readme_lines_note_is_appended_to_gate_three_and_gate_four() {
+        let dir = tempfile::tempdir().unwrap();
+        let evidence = dir.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(
+            evidence.join("cli-assurance.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "status": "full",
+                "assurance": "full",
+                "evidence": {
+                    "probe_attempted": true,
+                    "binding_intact": true,
+                    "checks": {}
+                },
+                "reasons": [],
+                "unverified_readme_lines": [
+                    "README.md:10",
+                    "README.md:12",
+                    "README.md:14",
+                    "README.md:20"
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut identity = identity(PackSelection::None);
+        identity.workspace = dir.path().to_string_lossy().to_string();
+        let sheet = "# Acceptance sheet\n\nverdict: full".to_string();
+        let terminal =
+            TerminalPresentation::new(identity.card_hash().unwrap(), sheet.clone(), true, None)
+                .unwrap();
+        let rendered = render_gate_three(&identity, &terminal).unwrap();
+        assert!(
+            rendered.contains(
+                "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"
+            ),
+            "{rendered}"
+        );
+
+        let failed_sheet = "# Acceptance sheet\n\nverdict: partial".to_string();
+        let terminal = TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            failed_sheet,
+            false,
+            Some("partial".to_string()),
+        )
+        .unwrap();
+        let actions = [(NextAction::Close, true, "records no further action")];
+        let ja = render_gate_four(&identity, &terminal, &actions).unwrap();
+        assert!(
+            ja.contains(
+                "README のうち、確かめていない行：4 行（先頭 3 件：README.md:10, README.md:12, README.md:14）"
+            ),
+            "{ja}"
+        );
+        let en = render_gate_four_with_locale(&identity, &terminal, &actions, GateOneLocale::En)
+            .unwrap();
+        assert!(
+            en.contains(
+                "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"
+            ),
+            "{en}"
+        );
     }
 
     #[test]

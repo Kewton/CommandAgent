@@ -234,6 +234,8 @@ pub struct Report {
     pub failure_kinds: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unverified_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_readme_lines: Vec<String>,
     #[serde(skip)]
     pub(crate) resolved_unverified_output_lines: Vec<String>,
     #[serde(skip)]
@@ -330,6 +332,7 @@ fn run_legacy(root: &Path, config: Config) -> anyhow::Result<Report> {
         output_claims,
         failure_kinds,
         unverified_lines: Vec::new(),
+        unverified_readme_lines: Vec::new(),
         resolved_unverified_output_lines: Vec::new(),
         resolved_unverified_usage_only_lines: Vec::new(),
         resolved_heading_lines: Vec::new(),
@@ -1543,6 +1546,561 @@ else:
         assert!(report.ok, "{report:?}");
         assert!(report.resolved_unverified_output_lines.is_empty());
         assert!(report.resolved_unverified_usage_only_lines.is_empty());
+    }
+
+    const TOTAL_SCRIPT: &str = r#"import argparse
+
+parser = argparse.ArgumentParser(prog="app")
+parser.add_argument("items", nargs="*")
+parser.parse_args()
+print("Total 5.00")
+"#;
+
+    fn total_readme(extra: &str) -> String {
+        format!("# app\n\n```console\n$ python3 src/app/main.py a b\nTotal 5.00\n```\n\n{extra}")
+    }
+
+    fn assert_unverified_contains(report: &Report, lines: &[&str]) {
+        for line in lines {
+            assert!(
+                report
+                    .unverified_readme_lines
+                    .iter()
+                    .any(|item| item == line),
+                "missing {line}; list={:?}; report={report:?}",
+                report.unverified_readme_lines
+            );
+        }
+    }
+
+    #[test]
+    fn bcode_b1_labeled_fence_without_previous_example_is_ordinary() {
+        let wrong = "# app\n\nOutput example:\n\n```console\n$ python3 src/app/main.py a b\ncount=WRONG\n```\n";
+        let dir = workspace(wrong, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(!report.output_claims[0].matched, "{report:?}");
+
+        let right =
+            "# app\n\nOutput example:\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n";
+        let dir = workspace(right, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(report.output_claims[0].matched, "{report:?}");
+        assert!(report.unverified_readme_lines.is_empty(), "{report:?}");
+
+        let no_command = "# app\n\nOutput example:\n\n```text\nWRONG\n```\n";
+        let dir = workspace(no_command, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_unverified_contains(&report, &["README.md:6"]);
+    }
+
+    #[test]
+    fn bcode_b5_attached_module_forms_and_package_form() {
+        for (command, form) in [
+            ("python3 -mapp.main a b", LaunchForm::Module),
+            (
+                "PYTHONPATH=src python3 -mapp.main a b",
+                LaunchForm::EnvModule,
+            ),
+        ] {
+            let readme = format!("# app\n\n```console\n$ {command}\ncount=2\n```\n");
+            let dir = workspace(&readme, COUNT_SCRIPT);
+            let report = run_report(dir.path());
+            assert!(report.ok, "{command}: {report:?}");
+            assert_eq!(
+                report.binding.cases[0].launch_form,
+                Some(form),
+                "{command}: {report:?}"
+            );
+            assert_eq!(report.output_claims.len(), 1, "{command}: {report:?}");
+            assert!(report.output_claims[0].matched, "{command}: {report:?}");
+        }
+        let wrong = "# app\n\n```console\n$ python3 -mapp.main a b\ncount=WRONG\n```\n";
+        let dir = workspace(wrong, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(!report.output_claims[0].matched, "{report:?}");
+
+        // Package form: src/app/__main__.py accepts `-m app` and `-mapp`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.__main__:main\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        std::fs::write(dir.path().join("src/app/__main__.py"), COUNT_SCRIPT).unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n```console\n$ python3 -mapp a b\ncount=2\n```\n\n```console\n$ python3 -m app a b\ncount=2\n```\n",
+        )
+        .unwrap();
+        let report = run(
+            dir.path(),
+            Config::resolved(
+                ProgramLocation {
+                    package: "app".to_string(),
+                    entrypoint: "src/app/__main__.py".to_string(),
+                },
+                vec!["app".to_string()],
+                &["README.md".to_string()],
+                TEST_TIMEOUT,
+                Some("run_start:1:0".to_string()),
+                true,
+                String::new(),
+            ),
+        )
+        .unwrap();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 2, "{report:?}");
+        assert!(
+            report.output_claims.iter().all(|claim| claim.matched),
+            "{report:?}"
+        );
+        assert!(report.unverified_readme_lines.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn bcode_one_rule_exact_shapes_and_verdicts_unchanged() {
+        // B2: output lines `$ 5M`, `$ 5.00USD`, `$ USD 5.00` read as another command.
+        for value in ["5M", "5.00USD", "USD 5.00"] {
+            let readme = format!(
+                "# app\n\n```console\n$ python3 src/app/main.py a b\nTotal 5.00\n$ {value}\nWRONG AFTER\n```\n"
+            );
+            let dir = workspace(&readme, TOTAL_SCRIPT);
+            let report = run_report(dir.path());
+            assert!(report.ok, "{value}: {report:?}");
+            assert_unverified_contains(&report, &["README.md:6", "README.md:7"]);
+        }
+
+        // B3: after a command-only fence, next fence has `app WRONG 9` then `$ ls`.
+        let b3 = total_readme("```console\n$ app zzz\n```\n\n```console\napp WRONG 9\n$ ls\n```\n");
+        let dir = workspace(&b3, TOTAL_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "B3: {report:?}");
+        assert_unverified_contains(&report, &["README.md:9", "README.md:13", "README.md:14"]);
+
+        // B3 direct: next fence right after a fully correct example.
+        let b3_direct = total_readme("```console\napp WRONG 9\n$ ls\n```\n");
+        let dir = workspace(&b3_direct, TOTAL_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "B3 direct: {report:?}");
+        assert_unverified_contains(&report, &["README.md:9", "README.md:10"]);
+
+        // B4: after a command-only fence, next fence has `saved WRONG by app`.
+        let b4 =
+            total_readme("```console\n$ app zzz\n```\n\n```console\nsaved WRONG by app\n```\n");
+        let dir = workspace(&b4, TOTAL_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "B4: {report:?}");
+        assert_unverified_contains(&report, &["README.md:9", "README.md:13"]);
+
+        // B4 direct: next fence right after a fully correct example.
+        let b4_direct = total_readme("```console\nsaved WRONG by app\n```\n");
+        let dir = workspace(&b4_direct, TOTAL_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "B4 direct: {report:?}");
+        assert_unverified_contains(&report, &["README.md:9"]);
+
+        // B6: documented unreadable invocations with WRONG under the command.
+        let b6 = total_readme(
+            "```console\ncd src/app && python3 main.py x\nWRONG\n```\n\n```console\npython3 src/app x\nWRONG\n```\n",
+        );
+        let dir = workspace(&b6, TOTAL_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "B6: {report:?}");
+        assert_unverified_contains(
+            &report,
+            &[
+                "README.md:9",
+                "README.md:10",
+                "README.md:14",
+                "README.md:15",
+            ],
+        );
+
+        // B7: non-shell fence labels with one-word `app` and WRONG.
+        let b7 = total_readme(
+            "```powershell\napp\nWRONG\n```\n\n```sh-session\napp\nWRONG\n```\n\n```fish\napp\nWRONG\n```\n\n```console\nsrc\\app\\main.py\n```\n",
+        );
+        let dir = workspace(&b7, TOTAL_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "B7: {report:?}");
+        assert_unverified_contains(
+            &report,
+            &[
+                "README.md:9",
+                "README.md:10",
+                "README.md:14",
+                "README.md:15",
+                "README.md:19",
+                "README.md:20",
+                "README.md:24",
+            ],
+        );
+    }
+
+    #[test]
+    fn bcode_fully_verified_readme_has_empty_list() {
+        let dir = workspace(
+            "```console\n$ python3 src/app/main.py a b\ncount=2\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert!(report.unverified_readme_lines.is_empty(), "{report:?}");
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert!(
+            serialized.get("unverified_readme_lines").is_none(),
+            "{serialized}"
+        );
+        let mut old = serialized;
+        old.as_object_mut()
+            .unwrap()
+            .remove("unverified_readme_lines");
+        let parsed: Report = serde_json::from_value(old).unwrap();
+        assert!(parsed.unverified_readme_lines.is_empty(), "{parsed:?}");
+    }
+
+    #[test]
+    fn bcode_report_serializes_sorted_deduplicated_list() {
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```text\nWRONG\nWRONG\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(
+            report.unverified_readme_lines,
+            vec!["README.md:10".to_string(), "README.md:9".to_string(),],
+            "{report:?}"
+        );
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            serialized["unverified_readme_lines"],
+            serde_json::json!(["README.md:10", "README.md:9"])
+        );
+    }
+
+    fn reader_only_unverified_lines(readme: &str) -> Vec<String> {
+        let location = ProgramLocation {
+            package: "app".to_string(),
+            entrypoint: "src/app/main.py".to_string(),
+        };
+        let scripts = vec!["app".to_string()];
+        let parsed = parse_resolved_text(Path::new("."), &location, &scripts, readme, "README.md");
+        let observation = comb_observation(COMB_PROGRAM_OUTPUT);
+        let mut verified = Vec::new();
+        for (index, example) in parsed.examples.iter().enumerate() {
+            let needs_observation = !example.p3
+                && example.unreadable.is_none()
+                && example.invocation.is_some()
+                && (!example.expected.is_empty()
+                    || !example.comments.is_empty()
+                    || example.from_output_region);
+            let decision = decide_example_result(
+                example,
+                needs_observation.then_some(&observation),
+                false,
+                false,
+            );
+            if matches!(decision.result, ExampleResult::Matched) {
+                verified.push(index);
+            }
+        }
+        unverified_readme_lines_for(&parsed, &verified)
+    }
+
+    #[test]
+    fn bcode_b5_package_attached_wrong_output_and_unrelated_module_token() {
+        for command in ["python3 -mapp a b", "python3 -m app a b"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("pyproject.toml"),
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.__main__:main\"\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+            std::fs::write(dir.path().join("src/app/__main__.py"), COUNT_SCRIPT).unwrap();
+            std::fs::write(
+                dir.path().join("README.md"),
+                format!("# app\n\n```console\n$ {command}\ncount=WRONG\n```\n"),
+            )
+            .unwrap();
+            let report = run(
+                dir.path(),
+                Config::resolved(
+                    ProgramLocation {
+                        package: "app".to_string(),
+                        entrypoint: "src/app/__main__.py".to_string(),
+                    },
+                    vec!["app".to_string()],
+                    &["README.md".to_string()],
+                    TEST_TIMEOUT,
+                    Some("run_start:1:0".to_string()),
+                    true,
+                    String::new(),
+                ),
+            )
+            .unwrap();
+            assert!(!report.ok, "{command}: {report:?}");
+            assert_eq!(report.output_claims.len(), 1, "{command}: {report:?}");
+            assert!(!report.output_claims[0].matched, "{command}: {report:?}");
+            assert_eq!(
+                report.unverified_readme_lines,
+                vec!["README.md:4".to_string(), "README.md:5".to_string()],
+                "{command}: {report:?}"
+            );
+        }
+
+        // An unrelated -module token stays a non-match.
+        let readme = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```text\npython3 -module a b\nWRONG\n```\n";
+        let dir = workspace(readme, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(
+            report.unverified_readme_lines,
+            vec!["README.md:10".to_string(), "README.md:9".to_string(),],
+            "{report:?}"
+        );
+    }
+
+    fn assert_unverified_exact(report: &Report, expected: &[&str]) {
+        let mut expected = expected
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(
+            report.unverified_readme_lines, expected,
+            "report={report:?}"
+        );
+    }
+
+    #[test]
+    fn bcode_one_rule_extra_fences_and_b2_shapes_are_listed() {
+        let extra = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```bash\npip install .\n```\n\n```bash\npytest\n```\n\n```bash\npython3 -m unittest discover\n```\n\n```text\nsrc/app/main.py\nREADME.md\n```\n\n```json\n{\"name\": \"app\"}\n```\n";
+        let dir = workspace(extra, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_unverified_exact(
+            &report,
+            &[
+                "README.md:9",
+                "README.md:13",
+                "README.md:17",
+                "README.md:21",
+                "README.md:22",
+                "README.md:26",
+            ],
+        );
+
+        let dollar_pip =
+            "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n$ pip install .\n```\n";
+        let dir = workspace(dollar_pip, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:6"]);
+
+        let pip_after_usage = "# app\n\n```console\n$ python3 src/app/main.py a b\n```\n\n```bash\npip install .\n```\n";
+        let dir = workspace(pip_after_usage, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(report.output_claims.is_empty(), "{report:?}");
+        assert!(
+            !report
+                .failure_kinds
+                .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
+            "{report:?}"
+        );
+        assert_unverified_exact(&report, &["README.md:4", "README.md:8"]);
+    }
+
+    #[test]
+    fn bcode_one_rule_unreadable_and_unclosed_lines_are_listed() {
+        let unreadable = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```console\nuv run app x\ncount=2\n```\n";
+        let dir = workspace(unreadable, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 1, "{report:?}");
+        assert!(report.output_claims[0].matched, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:9", "README.md:10"]);
+
+        let unclosed = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```bash\nunclosed WRONG\n";
+        let dir = workspace(unclosed, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:9"]);
+    }
+
+    #[test]
+    fn bcode_one_rule_b4_partial_and_full_shapes_keep_verdicts() {
+        // Partial: unlabeled mismatch with a passing example (unverified, not failed).
+        let mismatch = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```console\n$ python3 src/app/main.py c\n```\n\n```text\nwrong\n```\n";
+        let dir = workspace(mismatch, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(
+            !report
+                .failure_kinds
+                .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
+            "{report:?}"
+        );
+        assert_unverified_exact(&report, &["README.md:9", "README.md:13"]);
+
+        // Partial: owner-other content after a verified example.
+        let owner_other = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```console\n$ pip install .\npython3 src/app/main.py c\nWRONG\n```\n";
+        let dir = workspace(owner_other, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert!(
+            !report
+                .failure_kinds
+                .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
+            "{report:?}"
+        );
+        assert_unverified_exact(&report, &["README.md:9", "README.md:10", "README.md:11"]);
+
+        // Partial: saved-path output in an unlabeled command.
+        let saved_path =
+            "# app\n\n```console\npython3 src/app/main.py a b\nsaved to out/app now WRONG\n```\n";
+        let dir = workspace(saved_path, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:4", "README.md:5"]);
+
+        // Partial: pipe-looking content in the next fence.
+        let pipe_next = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n```\n\n```console\n$ python3 src/app/main.py c\n```\n\n```text\na | b\n```\n";
+        let dir = workspace(pipe_next, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:9", "README.md:13"]);
+
+        // Full: read-as-command content and a heading comment are listed, not owned.
+        let console_script = r#"import argparse
+
+def main():
+    parser = argparse.ArgumentParser(prog="app")
+    parser.add_argument("items", nargs="*")
+    args = parser.parse_args()
+    print("Hello from app " + " ".join(args.items))
+
+if __name__ == "__main__":
+    main()
+"#;
+        let read_as_command = "# app\n\n```console\n$ python3 src/app/main.py a b\nHello from app a b\n```\n\n```console\n$ python3 src/app/main.py c\n```\n\n```console\napp wrote 3\n```\n";
+        let dir = workspace(read_as_command, console_script);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert!(
+            report
+                .resolved_read_as_command_lines
+                .contains(&"README.md:13".to_string()),
+            "{report:?}"
+        );
+        assert_unverified_exact(&report, &["README.md:9", "README.md:13"]);
+
+        let heading = "# app\n\n```console\n$ python3 src/app/main.py a b\ncount=2\n\n# Next example\n$ python3 src/app/main.py c\ncount=1\n```\n";
+        let dir = workspace(heading, COUNT_SCRIPT);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:7"]);
+    }
+
+    #[test]
+    fn bcode_one_rule_stdin_matched_examples_owned_and_unreadable_listed() {
+        let dir = workspace(
+            "# app\n\n```console\n$ printf 'x\\n' | python3 src/app/main.py\nlines=1\n```\n\n```console\n$ python3 src/app/main.py < data.txt\nlines=2\n```\n",
+            COUNT_SCRIPT,
+        );
+        std::fs::write(dir.path().join("data.txt"), "a\nb\n").unwrap();
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.output_claims.len(), 2, "{report:?}");
+        assert!(
+            report.output_claims.iter().all(|claim| claim.matched),
+            "{report:?}"
+        );
+        assert!(report.unverified_readme_lines.is_empty(), "{report:?}");
+
+        let dir = workspace(
+            "# app\n\n```console\n$ python3 src/app/main.py < missing.txt\napp:hello\n```\n",
+            COUNT_SCRIPT,
+        );
+        let report = run_report(dir.path());
+        assert!(!report.ok, "{report:?}");
+        assert_unverified_exact(&report, &["README.md:4", "README.md:5"]);
+    }
+
+    #[test]
+    fn bcode_trailing_comment_140_known_limit_combinations_stay_full() {
+        // Known limit, pending decision: a correct example whose output is
+        // matched via a trailing comment followed by a wrong-looking fence
+        // still ends Full. These 140 combinations (4 spellings x 5 fence infos
+        // x 7 following fences) document that current reader behavior.
+        let spellings = [
+            "app",
+            "python3 src/app/main.py",
+            "python3 -m app.main",
+            "python3 -mapp.main",
+        ];
+        let infos = ["", "text", "bash", "console", "shell"];
+        let followings = [
+            "WRONG\n$ app b",
+            "WRONG",
+            "WRONG\n$ ls",
+            "WRONG\n$ app --help",
+            "saved WRONG by app",
+            "app WRONG 9\n$ ls",
+            "WRONG\n$ python3 src/app/main.py c",
+        ];
+        let mut known_limit_cases = Vec::new();
+        for spelling in spellings {
+            for info in infos {
+                for following in followings {
+                    let readme = format!(
+                        "# app\n\n```{info}\n$ {spelling} zzz  # Total 5.00\n```\n\n```console\n{following}\n```\n"
+                    );
+                    let name = format!("sp={spelling};info={info:?};follow={following:?}");
+                    assert_eq!(
+                        reader_only_verdict(&readme, COMB_PROGRAM_OUTPUT),
+                        CombVerdict::Full,
+                        "{name}: {readme}"
+                    );
+                    let listed = reader_only_unverified_lines(&readme);
+                    assert!(
+                        listed.contains(&"README.md:8".to_string()),
+                        "{name}: {listed:?}"
+                    );
+                    if following == "WRONG\n$ app b" {
+                        assert!(
+                            listed.contains(&"README.md:9".to_string()),
+                            "{name}: {listed:?}"
+                        );
+                    }
+                    known_limit_cases.push(name);
+                }
+            }
+        }
+        assert_eq!(known_limit_cases.len(), 140);
+        known_limit_cases.sort();
+        known_limit_cases.dedup();
+        assert_eq!(known_limit_cases.len(), 140);
+    }
+
+    #[test]
+    fn bcode_trailing_comment_known_limit_stays_full_and_is_listed() {
+        let script = "import argparse\n\ndef main():\n    parser = argparse.ArgumentParser(prog=\"app\")\n    parser.add_argument(\"items\", nargs=\"*\")\n    parser.parse_args()\n    print(\"Total 5.00\")\n\nif __name__ == \"__main__\":\n    main()\n";
+        let readme = "# app\n\n```console\n$ app zzz  # Total 5.00\n```\n\n```console\nWRONG\n$ app b\n```\n";
+        let dir = workspace(readme, script);
+        let report = run_report(dir.path());
+        assert!(report.ok, "{report:?}");
+        assert_unverified_contains(&report, &["README.md:8", "README.md:9"]);
     }
 
     #[test]

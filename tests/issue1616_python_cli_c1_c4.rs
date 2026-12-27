@@ -761,3 +761,25 @@ fn real_run_recovery_that_loosens_frozen_readme_is_not_full() {
     );
     assert!(result.is_err(), "{result:?}\n{text}");
 }
+
+#[test]
+fn gui_trial_terminal_renders_unverified_readme_lines_as_neutral_ja_line() {
+    let source = std::fs::read_to_string("gui/components/trial-terminal.tsx").unwrap();
+    assert!(
+        source.contains(".find((value) => value.startsWith(\"README lines not verified:\"));"),
+        "{source}"
+    );
+    assert!(
+        source.contains("/^README lines not verified: (\\d+) \\(first 3: (.*)\\)$/.exec(reason);"),
+        "{source}"
+    );
+    assert!(
+        source
+            .contains("README のうち、確かめていない行：${match[1]} 行（先頭 3 件：${match[2]}）"),
+        "{source}"
+    );
+    assert!(
+        source.contains("if (reason.startsWith(\"README lines not verified:\")) return \"\";"),
+        "{source}"
+    );
+}

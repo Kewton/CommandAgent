@@ -82,6 +82,8 @@ pub struct CliCheckSummary {
     pub assurance: CliAssurance,
     pub evidence: EvidenceState,
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_readme_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_key: Option<String>,
     /// True when the only probe failure is a missing/usage-only usage example
@@ -331,6 +333,7 @@ pub(crate) fn run_manifest_checks_with(
         assurance,
         evidence,
         reasons,
+        unverified_readme_lines: probe.unverified_readme_lines.clone(),
         run_key: context.run_key.clone(),
         missing_usage_example,
         unreadable_usage_example_only,
@@ -449,6 +452,7 @@ fn write_probe_error_summary(
             checks,
         },
         reasons,
+        unverified_readme_lines: Vec::new(),
         run_key,
         missing_usage_example: false,
         unreadable_usage_example_only: false,
@@ -483,6 +487,7 @@ fn write_not_full_recovery_summary(
             checks,
         },
         reasons,
+        unverified_readme_lines: Vec::new(),
         run_key,
         missing_usage_example: false,
         unreadable_usage_example_only: false,
@@ -618,6 +623,7 @@ fn run_legacy_manifest_checks(
         assurance,
         evidence,
         reasons,
+        unverified_readme_lines: Vec::new(),
         run_key: context.run_key.clone(),
         missing_usage_example: false,
         unreadable_usage_example_only: false,
@@ -657,7 +663,7 @@ pub(crate) fn run_python_cli_probe(
     }
     let c1_result = run_manifest_checks_with(root, goal, context);
     let simpler = profile.behavior_probe(root, goal, required_capabilities, offline);
-    let (status, reasons, evidence_path) = match (c1_result, simpler) {
+    let (status, reasons, evidence_path, unverified_readme_lines) = match (c1_result, simpler) {
         (Ok(summary), Ok(simpler)) => {
             let mut reasons = summary.reasons.clone();
             reasons.extend(simpler.reasons.clone());
@@ -683,17 +689,22 @@ pub(crate) fn run_python_cli_probe(
             } else {
                 "static"
             };
-            (status, reasons, Some(canonical_relative))
+            (
+                status,
+                reasons,
+                Some(canonical_relative),
+                summary.unverified_readme_lines.clone(),
+            )
         }
         (Err(error), Ok(simpler)) => {
             let mut reasons = vec![format!("cli_probe_error: {error}")];
             reasons.extend(simpler.reasons);
-            ("failed", reasons, None)
+            ("failed", reasons, None, Vec::new())
         }
         (Ok(summary), Err(error)) => {
             let mut reasons = summary.reasons;
             reasons.push(format!("python_cli_behavior_probe_error: {error}"));
-            ("failed", reasons, Some(canonical_relative))
+            ("failed", reasons, Some(canonical_relative), Vec::new())
         }
         (Err(error), Err(simpler_error)) => (
             "failed",
@@ -702,8 +713,15 @@ pub(crate) fn run_python_cli_probe(
                 format!("python_cli_behavior_probe_error: {simpler_error}"),
             ],
             None,
+            Vec::new(),
         ),
     };
+    let mut reasons = reasons;
+    if matches!(status, "pass" | "partial") && !unverified_readme_lines.is_empty() {
+        reasons.push(crate::eval_events::readme_lines_not_verified_text(
+            &unverified_readme_lines,
+        ));
+    }
     Ok(crate::planner::profile::ProfileBehaviorProbeReport {
         status,
         reasons,
@@ -1748,6 +1766,249 @@ if __name__ == "__main__":
     }
 
     #[test]
+    fn bcode_b1_labeled_fence_without_previous_example_runtime_verdicts() {
+        let wrong = "# app\n\nOutput example:\n\n```console\n$ python3 src/app/main.py hello\napp:WRONG\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, wrong);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Failed, "{summary:?}");
+        assert!(
+            summary
+                .reasons
+                .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
+            "{summary:?}"
+        );
+        assert_eq!(
+            summary.unverified_readme_lines,
+            vec!["README.md:6".to_string(), "README.md:7".to_string()],
+            "{summary:?}"
+        );
+
+        let right = "# app\n\nOutput example:\n\n```console\n$ python3 src/app/main.py hello\napp:hello\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, right);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert!(summary.reasons.is_empty(), "{summary:?}");
+        assert!(summary.unverified_readme_lines.is_empty(), "{summary:?}");
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(".commandagent/evidence/cli-assurance.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(record.get("unverified_readme_lines").is_none(), "{record}");
+    }
+
+    #[test]
+    fn bcode_b5_attached_module_runtime_full_and_failed() {
+        let right = "# app\n\n```console\n$ python3 -mapp.main hello\napp:hello\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, right);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+        assert!(summary.reasons.is_empty(), "{summary:?}");
+        assert!(summary.unverified_readme_lines.is_empty(), "{summary:?}");
+
+        let wrong = "# app\n\n```console\n$ python3 -mapp.main hello\napp:WRONG\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, wrong);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Failed, "{summary:?}");
+        assert!(
+            summary
+                .reasons
+                .contains(&"cli_output_claims:observed_stdout_mismatch".to_string()),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn bcode_gui_reason_only_for_pass_and_partial_while_record_keeps_list() {
+        let full_extra = format!("{FULL_README}\n```text\nWRONG\n```\n");
+        let dir = src_workspace("app", FULL_SCRIPT, &full_extra);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let report = run_python_cli_probe(
+            &PythonCliProfile,
+            dir.path(),
+            "create a CLI",
+            &[],
+            false,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(report.status, "pass", "{report:?}");
+        assert!(
+            report
+                .reasons
+                .contains(&"README lines not verified: 1 (first 3: README.md:9)".to_string()),
+            "{report:?}"
+        );
+        let record: CliCheckSummary = serde_json::from_slice(
+            &std::fs::read(dir.path().join(".commandagent/evidence/cli-assurance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record.unverified_readme_lines, vec!["README.md:9"]);
+        assert_eq!(record.assurance, CliAssurance::Full, "{record:?}");
+
+        let partial_readme =
+            "# app\n\n```console\n$ python3 src/app/main.py hello\n```\n\n```text\nWRONG\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, partial_readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let report = run_python_cli_probe(
+            &PythonCliProfile,
+            dir.path(),
+            "create a CLI",
+            &[],
+            false,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(report.status, "partial", "{report:?}");
+        assert!(
+            report.reasons.iter().any(|reason| {
+                reason == "README lines not verified: 2 (first 3: README.md:4, README.md:8)"
+            }),
+            "{report:?}"
+        );
+
+        let failed_readme = "# app\n\n```console\n$ python3 src/app/main.py hello\napp:WRONG\n```\n\n```text\nWRONG\n```\n";
+        let dir = src_workspace("app", FULL_SCRIPT, failed_readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let report = run_python_cli_probe(
+            &PythonCliProfile,
+            dir.path(),
+            "create a CLI",
+            &[],
+            false,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(report.status, "failed", "{report:?}");
+        assert!(
+            !report
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("README lines not verified:")),
+            "{report:?}"
+        );
+        let record: CliCheckSummary = serde_json::from_slice(
+            &std::fs::read(dir.path().join(".commandagent/evidence/cli-assurance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            record.unverified_readme_lines,
+            vec![
+                "README.md:4".to_string(),
+                "README.md:5".to_string(),
+                "README.md:9".to_string(),
+            ],
+            "{record:?}"
+        );
+    }
+
+    #[test]
+    fn bcode_freeze_failure_lists_all_fence_lines_and_keeps_not_executed() {
+        let readme = format!("{FULL_README}\n```text\nWRONG\n```\n");
+        let dir = src_workspace("app", FULL_SCRIPT, &readme);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        assert_eq!(first.unverified_readme_lines, vec!["README.md:9"]);
+
+        std::fs::write(
+            dir.path().join("README.md"),
+            readme.replace("app:hello", "app:changed"),
+        )
+        .unwrap();
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Failed, "{second:?}");
+        assert!(
+            second
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed")),
+            "{second:?}"
+        );
+        assert_eq!(
+            second.evidence.checks.get(C1),
+            Some(&CheckStatus::NotExecuted),
+            "{second:?}"
+        );
+        assert_eq!(
+            second.evidence.checks.get(C4),
+            Some(&CheckStatus::NotExecuted),
+            "{second:?}"
+        );
+        assert_eq!(
+            second.unverified_readme_lines,
+            vec![
+                "README.md:4".to_string(),
+                "README.md:5".to_string(),
+                "README.md:9".to_string(),
+            ],
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn bcode_record_field_optional_and_empty_omitted() {
+        let old = r#"{"status":"full","assurance":"full","evidence":{"probe_attempted":true,"binding_intact":true,"checks":{}},"reasons":[]}"#;
+        let parsed: CliCheckSummary = serde_json::from_str(old).unwrap();
+        assert!(parsed.unverified_readme_lines.is_empty(), "{parsed:?}");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized.get("unverified_readme_lines").is_none(),
+            "{serialized}"
+        );
+        let with_list = CliCheckSummary {
+            unverified_readme_lines: vec!["README.md:10".to_string(), "README.md:2".to_string()],
+            ..parsed
+        };
+        let serialized = serde_json::to_value(&with_list).unwrap();
+        assert_eq!(
+            serialized["unverified_readme_lines"],
+            serde_json::json!(["README.md:10", "README.md:2"])
+        );
+    }
+
+    #[test]
     fn failed_first_check_with_zero_examples_or_location_error_can_reach_full() {
         // README had no example, then a correct example is added.
         let dir = src_workspace("app", FULL_SCRIPT, "# app\n\nNo examples yet.\n");
@@ -2427,6 +2688,7 @@ if __name__ == "__main__":
                 ]),
             },
             reasons: Vec::new(),
+            unverified_readme_lines: Vec::new(),
             run_key: run_key.map(str::to_string),
             missing_usage_example: false,
             unreadable_usage_example_only: false,

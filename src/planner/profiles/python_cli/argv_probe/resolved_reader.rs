@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashMap};
+
 use super::freeze::{
     FrozenBindingResolution, bound_case_from_example, freeze_resolved_binding, invalid_bound_case,
 };
@@ -45,6 +47,7 @@ pub(super) struct ResolvedExample {
     fence_location: Option<String>,
     pub(super) from_output_region: bool,
     unowned_lines: Vec<String>,
+    owned_lines: Vec<String>,
 }
 
 impl ResolvedExample {
@@ -67,6 +70,7 @@ impl ResolvedExample {
             fence_location: None,
             from_output_region: false,
             unowned_lines: Vec::new(),
+            owned_lines: Vec::new(),
         }
     }
 }
@@ -75,6 +79,7 @@ impl ResolvedExample {
 pub(super) struct ResolvedReadme {
     pub(super) examples: Vec<ResolvedExample>,
     headings: Vec<String>,
+    fence_lines: Vec<String>,
 }
 
 const DEFAULT_UNREADABLE_REASON: &str = "put the run command in its own fenced block with `$ `";
@@ -174,7 +179,6 @@ fn raw_token_is_path_like(token: &str) -> bool {
 fn line_facts(line: &str, location: &ProgramLocation, console_scripts: &[String]) -> LineFacts {
     let tokens = scan_line_tokens(line);
     let entry = location.entrypoint.trim_start_matches("./");
-    let module = launch_form::module_of(&location.entrypoint);
     let package = location.package.as_str();
     let mut facts = LineFacts {
         tokens: tokens.clone(),
@@ -189,7 +193,8 @@ fn line_facts(line: &str, location: &ProgramLocation, console_scripts: &[String]
         let normalized = normalized_invocation_token(&token.text);
         let path_like = raw_token_is_path_like(&token.text);
         let entry_match = token_matches_entry(&token.text, entry);
-        let module_match = normalized == module;
+        let module_token = normalized.strip_prefix("-m").unwrap_or(&normalized);
+        let module_match = launch_form::module_matches(location, module_token);
         let plain_name = !path_like
             && (normalized == package
                 || console_scripts.iter().any(|script| script == &normalized));
@@ -789,20 +794,27 @@ fn parse_resolved_command(
         index += 1;
     } else if matches!(form, LaunchForm::Module | LaunchForm::EnvModule) {
         index += 1;
+        let mut attached_module = false;
         while index < command_tokens.len() && command_tokens[index].text.starts_with('-') {
             let flag = command_tokens[index].text.clone();
             index += 1;
             if flag == "-m" {
                 break;
             }
+            if launch_form::attached_module_option(&flag).is_some() {
+                attached_module = true;
+                break;
+            }
             if flag.starts_with("-c") {
                 return Err("python -c".to_string());
             }
         }
-        if index >= command_tokens.len() {
-            return Err("module missing".to_string());
+        if !attached_module {
+            if index >= command_tokens.len() {
+                return Err("module missing".to_string());
+            }
+            index += 1;
         }
-        index += 1;
     } else {
         index += 1;
         while index < command_tokens.len() && command_tokens[index].text.starts_with('-') {
@@ -841,11 +853,15 @@ fn parse_resolved_command(
     Ok((example, inline_comment))
 }
 
-fn logical_resolved_lines(body: &[(usize, String)]) -> Vec<(usize, String)> {
+fn logical_resolved_lines(
+    body: &[(usize, String)],
+) -> (Vec<(usize, String)>, HashMap<usize, Vec<usize>>) {
     let mut out = Vec::new();
+    let mut spans = HashMap::new();
     let mut index = 0usize;
     while index < body.len() {
         let line_no = body[index].0;
+        let mut physical = vec![line_no];
         let mut merged = body[index].1.clone();
         while !merged.trim_start().starts_with('#') && merged.trim_end().ends_with('\\') {
             let trimmed = merged.trim_end();
@@ -854,12 +870,14 @@ fn logical_resolved_lines(body: &[(usize, String)]) -> Vec<(usize, String)> {
             if index >= body.len() {
                 break;
             }
+            physical.push(body[index].0);
             merged.push_str(&body[index].1);
         }
+        spans.insert(line_no, physical);
         out.push((line_no, merged));
         index += 1;
     }
-    out
+    (out, spans)
 }
 
 struct ResolvedBlock {
@@ -1019,6 +1037,7 @@ fn attach_block_output(
     strict: bool,
     fence_location: Option<String>,
     shell_next_fence: bool,
+    line_spans: &HashMap<usize, Vec<usize>>,
 ) -> bool {
     let mut attached = false;
     for (line_no, line) in lines {
@@ -1028,14 +1047,17 @@ fn attach_block_output(
         }
         if trimmed.starts_with('#') {
             add_example_comment(example, *line_no, trimmed);
+            record_owned_logical(example, *line_no, line_spans);
             attached = true;
             continue;
         }
         if is_output_label(trimmed) {
             example.strict = true;
+            record_owned_logical(example, *line_no, line_spans);
             continue;
         }
         example.expected.push(line.trim_end().to_string());
+        record_owned_logical(example, *line_no, line_spans);
         attached = true;
     }
     if strict {
@@ -1145,6 +1167,48 @@ fn mark_example_unowned(
     }
 }
 
+fn record_owned_line(example: &mut ResolvedExample, line_no: usize) {
+    let location = resolved_location(&example.source, line_no);
+    if !example.owned_lines.contains(&location) {
+        example.owned_lines.push(location);
+    }
+}
+
+fn record_owned_logical(
+    example: &mut ResolvedExample,
+    line_no: usize,
+    line_spans: &HashMap<usize, Vec<usize>>,
+) {
+    if let Some(physical) = line_spans.get(&line_no) {
+        for line in physical {
+            record_owned_line(example, *line);
+        }
+    } else {
+        record_owned_line(example, line_no);
+    }
+}
+
+pub(super) fn unverified_readme_lines_for(
+    readme: &ResolvedReadme,
+    verified_examples: &[usize],
+) -> Vec<String> {
+    let mut verified = BTreeSet::new();
+    for index in verified_examples {
+        if let Some(example) = readme.examples.get(*index) {
+            verified.extend(example.owned_lines.iter().cloned());
+        }
+    }
+    let mut lines = readme
+        .fence_lines
+        .iter()
+        .filter(|line| !verified.contains(*line))
+        .cloned()
+        .collect::<Vec<_>>();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
 fn dollar_line_is_unowned_content(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix("$ ") else {
         return false;
@@ -1217,6 +1281,7 @@ fn process_dollar_block(
     reader: &ResolvedReader<'_>,
     block: &ResolvedBlock,
     lines: &[(usize, String)],
+    line_spans: &HashMap<usize, Vec<usize>>,
     out: &mut ResolvedReadme,
     previous_example: Option<usize>,
 ) -> Option<usize> {
@@ -1275,6 +1340,7 @@ fn process_dollar_block(
                                 body: comment,
                             });
                         }
+                        record_owned_logical(&mut example, *line_no, line_spans);
                         let idx = out.examples.len();
                         out.examples.push(example);
                         owner = Owner::Read(idx);
@@ -1294,11 +1360,17 @@ fn process_dollar_block(
                         code,
                         false,
                     );
+                    if let Some(example) = out.examples.get_mut(idx) {
+                        record_owned_logical(example, *line_no, line_spans);
+                    }
                     owner = Owner::Unreadable(idx);
                     last_new = Some(idx);
                 }
                 LineKind::NamePathArgument => {
-                    push_p3_example(out, source_label, *line_no, line);
+                    let idx = push_p3_example(out, source_label, *line_no, line);
+                    if let Some(example) = out.examples.get_mut(idx) {
+                        record_owned_logical(example, *line_no, line_spans);
+                    }
                     owner = Owner::Other;
                 }
                 LineKind::Other => {
@@ -1326,6 +1398,7 @@ fn process_dollar_block(
                         out.headings.push(resolved_location(source_label, *line_no));
                     } else if let Some(example) = out.examples.get_mut(idx) {
                         add_example_comment(example, *line_no, trimmed);
+                        record_owned_logical(example, *line_no, line_spans);
                     }
                     last_was_blank = false;
                     continue;
@@ -1333,12 +1406,14 @@ fn process_dollar_block(
                 if is_output_label(trimmed) {
                     if let Some(example) = out.examples.get_mut(idx) {
                         example.strict = true;
+                        record_owned_logical(example, *line_no, line_spans);
                     }
                     last_was_blank = false;
                     continue;
                 }
                 if let Some(example) = out.examples.get_mut(idx) {
                     example.expected.push(line.trim_end().to_string());
+                    record_owned_logical(example, *line_no, line_spans);
                     if matches!(owner, Owner::Read(_)) {
                         example.strict = true;
                     }
@@ -1362,10 +1437,21 @@ fn process_dollar_block(
                 let kind = classify_under_other_line(trimmed, location, console_scripts);
                 match kind {
                     UnderOtherKind::NotVerified => {
-                        push_under_other_not_verified_example(out, source_label, *line_no, line);
+                        let idx = push_under_other_not_verified_example(
+                            out,
+                            source_label,
+                            *line_no,
+                            line,
+                        );
+                        if let Some(example) = out.examples.get_mut(idx) {
+                            record_owned_logical(example, *line_no, line_spans);
+                        }
                     }
                     UnderOtherKind::P3 => {
-                        push_p3_example(out, source_label, *line_no, line);
+                        let idx = push_p3_example(out, source_label, *line_no, line);
+                        if let Some(example) = out.examples.get_mut(idx) {
+                            record_owned_logical(example, *line_no, line_spans);
+                        }
                     }
                     UnderOtherKind::Other => {}
                 }
@@ -1401,6 +1487,7 @@ fn process_dollar_block(
                                     body: comment,
                                 });
                             }
+                            record_owned_logical(&mut example, *line_no, line_spans);
                             let idx = out.examples.len();
                             out.examples.push(example);
                             owner = Owner::Read(idx);
@@ -1420,11 +1507,17 @@ fn process_dollar_block(
                             code,
                             false,
                         );
+                        if let Some(example) = out.examples.get_mut(idx) {
+                            record_owned_logical(example, *line_no, line_spans);
+                        }
                         owner = Owner::Unreadable(idx);
                         last_new = Some(idx);
                     }
                     LineKind::NamePathArgument => {
-                        push_p3_example(out, source_label, *line_no, line);
+                        let idx = push_p3_example(out, source_label, *line_no, line);
+                        if let Some(example) = out.examples.get_mut(idx) {
+                            record_owned_logical(example, *line_no, line_spans);
+                        }
                         owner = Owner::Other;
                     }
                     LineKind::Other => {
@@ -1442,6 +1535,7 @@ fn process_no_dollar_block(
     reader: &ResolvedReader<'_>,
     block: &ResolvedBlock,
     lines: &[(usize, String)],
+    line_spans: &HashMap<usize, Vec<usize>>,
     out: &mut ResolvedReadme,
     from_next_shell_fence: bool,
 ) -> Option<usize> {
@@ -1475,6 +1569,7 @@ fn process_no_dollar_block(
                     out.headings.push(resolved_location(source_label, *line_no));
                 } else if let Some(example) = out.examples.get_mut(idx) {
                     add_example_comment(example, *line_no, trimmed);
+                    record_owned_logical(example, *line_no, line_spans);
                 }
             }
             last_was_blank = false;
@@ -1485,6 +1580,7 @@ fn process_no_dollar_block(
                 && let Some(example) = out.examples.get_mut(idx)
             {
                 example.strict = true;
+                record_owned_logical(example, *line_no, line_spans);
             }
             last_was_blank = false;
             continue;
@@ -1519,6 +1615,7 @@ fn process_no_dollar_block(
                                 body: comment,
                             });
                         }
+                        record_owned_logical(&mut example, *line_no, line_spans);
                         let idx = out.examples.len();
                         out.examples.push(example);
                         owner = Some(idx);
@@ -1534,6 +1631,9 @@ fn process_no_dollar_block(
                             trimmed,
                             owner.is_some(),
                         );
+                        if let Some(example) = out.examples.get_mut(idx) {
+                            record_owned_logical(example, *line_no, line_spans);
+                        }
                         owner = Some(idx);
                         last_new = Some(idx);
                     }
@@ -1551,6 +1651,9 @@ fn process_no_dollar_block(
                     trimmed,
                     output_context,
                 );
+                if let Some(example) = out.examples.get_mut(idx) {
+                    record_owned_logical(example, *line_no, line_spans);
+                }
                 owner = Some(idx);
                 last_new = Some(idx);
                 last_was_blank = false;
@@ -1559,12 +1662,16 @@ fn process_no_dollar_block(
                 if let Some(idx) = owner {
                     if let Some(example) = out.examples.get_mut(idx) {
                         example.expected.push(line.trim_end().to_string());
+                        record_owned_logical(example, *line_no, line_spans);
                         if example.unreadable.is_some() {
                             example.output_context = true;
                         }
                     }
                 } else {
-                    push_p3_example(out, source_label, *line_no, line);
+                    let idx = push_p3_example(out, source_label, *line_no, line);
+                    if let Some(example) = out.examples.get_mut(idx) {
+                        record_owned_logical(example, *line_no, line_spans);
+                    }
                 }
                 last_was_blank = false;
             }
@@ -1572,6 +1679,7 @@ fn process_no_dollar_block(
                 if let Some(idx) = owner {
                     if let Some(example) = out.examples.get_mut(idx) {
                         example.expected.push(line.trim_end().to_string());
+                        record_owned_logical(example, *line_no, line_spans);
                         if example.unreadable.is_some() {
                             example.output_context = true;
                         }
@@ -1606,21 +1714,29 @@ pub(super) fn parse_resolved_text(
     let mut pending: Option<usize> = None;
     let mut previous_example: Option<usize> = None;
     for block in blocks {
-        let lines = logical_resolved_lines(&block.body);
+        let (lines, line_spans) = logical_resolved_lines(&block.body);
+        if block.fenced {
+            for (line_no, line) in &block.body {
+                if !line.trim().is_empty() {
+                    out.fence_lines
+                        .push(resolved_location(source_label, *line_no));
+                }
+            }
+        }
         if block.labeled_before {
             let target = pending.or_else(|| {
                 out.examples.iter().rposition(|example| {
                     example.invocation.is_some() || example.unreadable.is_some()
                 })
             });
-            if let Some(idx) = target
-                && let Some(example) = out.examples.get_mut(idx)
-            {
-                attach_block_output(example, &lines, true, None, false);
-                previous_example = Some(idx);
+            if let Some(idx) = target {
+                if let Some(example) = out.examples.get_mut(idx) {
+                    attach_block_output(example, &lines, true, None, false, &line_spans);
+                    previous_example = Some(idx);
+                }
+                pending = None;
+                continue;
             }
-            pending = None;
-            continue;
         }
         let has_dollar = if block.fenced {
             lines
@@ -1640,7 +1756,14 @@ pub(super) fn parse_resolved_text(
             {
                 mark_example_unowned(&mut out, prev, source_label, &leading.lines);
             }
-            pending = process_dollar_block(&reader, &block, &lines, &mut out, previous_example);
+            pending = process_dollar_block(
+                &reader,
+                &block,
+                &lines,
+                &line_spans,
+                &mut out,
+                previous_example,
+            );
             previous_example = last_active_example(&out, before);
             continue;
         }
@@ -1683,6 +1806,7 @@ pub(super) fn parse_resolved_text(
                             false,
                             Some(resolved_location(source_label, block.opening_line)),
                             true,
+                            &line_spans,
                         );
                     }
                     pending = None;
@@ -1691,13 +1815,20 @@ pub(super) fn parse_resolved_text(
                 }
                 from_next_shell_fence = true;
             } else if let Some(example) = out.examples.get_mut(pidx) {
-                attach_block_output(example, &lines, false, None, false);
+                attach_block_output(example, &lines, false, None, false, &line_spans);
                 pending = None;
                 previous_example = Some(pidx);
                 continue;
             }
         }
-        pending = process_no_dollar_block(&reader, &block, &lines, &mut out, from_next_shell_fence);
+        pending = process_no_dollar_block(
+            &reader,
+            &block,
+            &lines,
+            &line_spans,
+            &mut out,
+            from_next_shell_fence,
+        );
         previous_example = last_active_example(&out, before);
     }
     out
@@ -1720,6 +1851,7 @@ fn parse_resolved_readme(
         let parsed = parse_resolved_text(root, location, &config.console_scripts, &text, &relative);
         out.examples.extend(parsed.examples);
         out.headings.extend(parsed.headings);
+        out.fence_lines.extend(parsed.fence_lines);
     }
     out
 }
@@ -1925,6 +2057,7 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
     readme.examples.extend(request.examples);
     readme.headings.extend(request.headings);
     let entry = location.entrypoint.clone();
+    let all_unverified_readme_lines = unverified_readme_lines_for(&readme, &[]);
     let readable_indices = readme
         .examples
         .iter()
@@ -1963,6 +2096,7 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
             output_claims: Vec::new(),
             failure_kinds,
             unverified_lines: summary.unverified_lines,
+            unverified_readme_lines: all_unverified_readme_lines,
             resolved_unverified_output_lines: summary.unverified_output_lines,
             resolved_unverified_usage_only_lines: summary.unverified_usage_only_lines,
             resolved_heading_lines: readme.headings.clone(),
@@ -2053,6 +2187,7 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
             output_claims: Vec::new(),
             failure_kinds,
             unverified_lines: summary.unverified_lines,
+            unverified_readme_lines: all_unverified_readme_lines,
             resolved_unverified_output_lines: summary.unverified_output_lines,
             resolved_unverified_usage_only_lines: summary.unverified_usage_only_lines,
             resolved_heading_lines: readme.headings.clone(),
@@ -2116,6 +2251,7 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
     let mut summary = ResolvedSummary::default();
     let mut output_claims = Vec::new();
     let mut matched_examples = vec![false; readme.examples.len()];
+    let mut verified_examples = Vec::new();
     for (index, example) in readme.examples.iter().enumerate() {
         let location = resolved_location(&example.source, example.line);
         if example.from_output_region {
@@ -2164,6 +2300,9 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
                 let matched = decision.result == ExampleResult::Matched;
                 if matched {
                     matched_examples[index] = true;
+                    if binding_intact && !observations.is_empty() {
+                        verified_examples.push(index);
+                    }
                 }
                 let nearest_miss = (!matched)
                     .then(|| observation.as_ref().map(|obs| obs.stdout.text.clone()))
@@ -2220,6 +2359,7 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
         }
     }
     summary.sort_dedup();
+    let unverified_readme_lines = unverified_readme_lines_for(&readme, &verified_examples);
     let mut binding = binding;
     if config.freeze_binding
         && binding_intact
@@ -2286,6 +2426,7 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
         output_claims,
         failure_kinds,
         unverified_lines: summary.unverified_lines,
+        unverified_readme_lines,
         resolved_unverified_output_lines: summary.unverified_output_lines,
         resolved_unverified_usage_only_lines: summary.unverified_usage_only_lines,
         resolved_heading_lines: readme.headings.clone(),

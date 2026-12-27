@@ -28,6 +28,7 @@ pub(crate) fn apply_snapshot_runtime(root: &Path, snapshot: &mut CompletionSnaps
     );
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
+    snapshot.unverified_readme_lines = unverified_readme_lines_for_root(root);
 }
 
 pub(crate) fn apply_snapshot_runtime_for_config(
@@ -43,6 +44,7 @@ pub(crate) fn apply_snapshot_runtime_for_config(
     );
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
+    snapshot.unverified_readme_lines = unverified_readme_lines_for_config(config);
 }
 
 pub(crate) fn apply_terminal_projection_runtime(
@@ -60,6 +62,7 @@ pub(crate) fn apply_terminal_projection_runtime(
     );
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
+    projection.unverified_readme_lines = unverified_readme_lines_for_root(root);
 }
 
 pub(crate) fn apply_terminal_projection_runtime_for_config(
@@ -78,6 +81,50 @@ pub(crate) fn apply_terminal_projection_runtime_for_config(
     );
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
+    projection.unverified_readme_lines = unverified_readme_lines_for_config(config);
+}
+
+fn unverified_readme_lines_for_config(config: &Config) -> Vec<String> {
+    let root = &config.workspace_root;
+    if root.join("cli/main.py").is_file() {
+        return Vec::new();
+    }
+    let Some(summary) = read_summary(root) else {
+        return Vec::new();
+    };
+    let expected_key = crate::planner::profiles::python_cli::runtime::run_key_for_config(config);
+    if expected_key.is_none() || summary.run_key != expected_key {
+        return Vec::new();
+    }
+    summary.unverified_readme_lines
+}
+
+fn unverified_readme_lines_for_root(root: &Path) -> Vec<String> {
+    if root.join("cli/main.py").is_file() {
+        return Vec::new();
+    }
+    read_summary(root)
+        .map(|summary| summary.unverified_readme_lines)
+        .unwrap_or_default()
+}
+
+pub(crate) fn unverified_readme_lines_for_workspace(root: &Path) -> Vec<String> {
+    unverified_readme_lines_for_root(root)
+}
+
+pub(crate) fn unverified_readme_lines_note(lines: &[String], japanese: bool) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let first_three = lines.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    Some(if japanese {
+        format!(
+            "README のうち、確かめていない行：{} 行（先頭 3 件：{first_three}）",
+            lines.len()
+        )
+    } else {
+        crate::eval_events::readme_lines_not_verified_text(lines)
+    })
 }
 
 fn snapshot_verdicts_passed(snapshot: &CompletionSnapshot) -> bool {
@@ -586,6 +633,7 @@ mod tests {
             assurance,
             evidence: full,
             reasons: Vec::new(),
+            unverified_readme_lines: Vec::new(),
             run_key: None,
             missing_usage_example: false,
             unreadable_usage_example_only: false,
@@ -613,6 +661,7 @@ mod tests {
             assurance,
             evidence: missing_c4,
             reasons: vec!["required_check_not_run:C4".to_string()],
+            unverified_readme_lines: Vec::new(),
             run_key: None,
             missing_usage_example: false,
             unreadable_usage_example_only: false,
@@ -642,6 +691,7 @@ mod tests {
                 "required_check_not_run:C3".to_string(),
                 "unverified examples: 1 (README.md:12)".to_string(),
             ],
+            unverified_readme_lines: Vec::new(),
             run_key: None,
             missing_usage_example: false,
             unreadable_usage_example_only: false,
@@ -718,6 +768,7 @@ mod tests {
             assurance,
             evidence: full.clone(),
             reasons: Vec::new(),
+            unverified_readme_lines: Vec::new(),
             run_key: Some("run_start:2:99".to_string()),
             missing_usage_example: false,
             unreadable_usage_example_only: false,
@@ -824,6 +875,7 @@ mod tests {
                     assurance,
                     evidence,
                     reasons: Vec::new(),
+                    unverified_readme_lines: Vec::new(),
                     run_key: run_key.map(str::to_string),
                     missing_usage_example: false,
                     unreadable_usage_example_only: false,
@@ -1361,6 +1413,7 @@ mod tests {
             assurance,
             evidence,
             reasons: Vec::new(),
+            unverified_readme_lines: Vec::new(),
             run_key: run_key.map(str::to_string),
             missing_usage_example: false,
             unreadable_usage_example_only: false,
@@ -1411,6 +1464,211 @@ mod tests {
         .unwrap();
         config.eval_events_path = Some(events);
         config
+    }
+
+    #[test]
+    fn bcode_reads_list_only_from_matching_run_key_non_legacy_record() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(root.path(), events);
+        let directory = root.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&directory).unwrap();
+        let full = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&full);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence: full,
+            reasons: Vec::new(),
+            unverified_readme_lines: vec!["README.md:10".to_string(), "README.md:12".to_string()],
+            run_key: Some("run_start:1:0".to_string()),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+
+        let mut snapshot = cli_snapshot();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_eq!(
+            snapshot.unverified_readme_lines,
+            vec!["README.md:10".to_string(), "README.md:12".to_string()]
+        );
+        assert_eq!(snapshot.assurance_level, "full");
+        assert_eq!(snapshot.assurance_reason, "");
+        let mut projection = project_completion(true, &snapshot);
+        crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
+        assert_eq!(
+            projection.unverified_readme_lines,
+            vec!["README.md:10".to_string(), "README.md:12".to_string()]
+        );
+        assert_eq!(projection.assurance_level, "full");
+        assert_eq!(projection.assurance_reason, "");
+
+        // A mismatched run key yields no list and no verdict credit.
+        let mismatched = CliCheckSummary {
+            run_key: Some("run_start:2:0".to_string()),
+            ..summary.clone()
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&mismatched).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+        assert_eq!(snapshot.assurance_level, "static");
+        let mut projection = project_completion(false, &snapshot);
+        crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
+        assert!(
+            projection.unverified_readme_lines.is_empty(),
+            "{projection:?}"
+        );
+
+        // No record yields no list.
+        std::fs::remove_file(directory.join("cli-assurance.json")).unwrap();
+        let mut snapshot = cli_snapshot();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+
+        // Legacy cli/main.py never shows the src-layout list.
+        let legacy = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(legacy.path().join("cli")).unwrap();
+        std::fs::write(legacy.path().join("cli/main.py"), "print('ok')\n").unwrap();
+        let events = legacy.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(legacy.path(), events);
+        let evidence = legacy.path().join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(
+            evidence.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+        snapshot.unverified_readme_lines = vec!["README.md:1".to_string()];
+        apply_snapshot(legacy.path(), &mut snapshot);
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+    }
+
+    #[test]
+    fn bcode_old_record_without_list_loads_and_note_format_matches_design() {
+        let measured: CliCheckSummary =
+            serde_json::from_str(&std::fs::read_to_string(LUNA_CLAIMS_ABSENT_FIXTURE).unwrap())
+                .unwrap();
+        assert!(measured.unverified_readme_lines.is_empty(), "{measured:?}");
+        let lines = vec![
+            "README.md:10".to_string(),
+            "README.md:12".to_string(),
+            "README.md:14".to_string(),
+            "README.md:20".to_string(),
+        ];
+        assert_eq!(
+            unverified_readme_lines_note(&lines, false).as_deref(),
+            Some(
+                "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"
+            )
+        );
+        assert_eq!(
+            unverified_readme_lines_note(&lines, true).as_deref(),
+            Some(
+                "README のうち、確かめていない行：4 行（先頭 3 件：README.md:10, README.md:12, README.md:14）"
+            )
+        );
+        assert_eq!(unverified_readme_lines_note(&[], false), None);
+    }
+
+    #[test]
+    fn bcode_summary_and_card_render_neutral_readme_line() {
+        let border = tempfile::tempdir().unwrap();
+        let events = border.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let mut snapshot = cli_snapshot();
+        snapshot.unverified_readme_lines = vec![
+            "README.md:10".to_string(),
+            "README.md:12".to_string(),
+            "README.md:14".to_string(),
+            "README.md:20".to_string(),
+        ];
+        let projection = project_completion(true, &snapshot);
+        assert_eq!(projection.assurance_level, "full");
+        assert_eq!(projection.assurance_reason, "");
+        let expected =
+            "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)";
+        let card = crate::eval_events::render_terminal_summary_card(
+            Some(&events),
+            "completed",
+            &projection,
+        );
+        assert!(card.contains(&format!("- {expected}")), "{card}");
+        crate::eval_events::append_completion_summary(
+            Some(&events),
+            "tui_command",
+            None,
+            None,
+            "completed",
+            "",
+            &projection,
+        );
+        let summary = std::fs::read_to_string(border.path().join("summary.md")).unwrap();
+        assert!(summary.contains(expected), "{summary}");
+        assert!(summary.contains("Assurance: full"), "{summary}");
+        assert_eq!(projection.assurance_reason, "");
+    }
+
+    #[test]
+    fn bcode_missing_example_partial_still_copies_list_from_matching_record() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(root.path(), events);
+        let directory = root.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&directory).unwrap();
+        let evidence = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::ClaimsAbsent,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&evidence);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence,
+            reasons: vec!["required_check_not_run:C3".to_string()],
+            unverified_readme_lines: vec!["README.md:4".to_string()],
+            run_key: Some("run_start:1:0".to_string()),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let mut snapshot = cli_snapshot();
+        snapshot.final_acceptance_status = "partial".into();
+        snapshot.release_gate_status = "partial".into();
+        snapshot.profile_behavior_probe_status = "partial".into();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_eq!(snapshot.unverified_readme_lines, vec!["README.md:4"]);
+        assert_eq!(snapshot.assurance_level, "partial");
+        let mut projection = project_completion(false, &snapshot);
+        crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
+        assert_eq!(projection.unverified_readme_lines, vec!["README.md:4"]);
+        assert_eq!(projection.assurance_level, "partial");
     }
 
     fn cli_snapshot() -> CompletionSnapshot {

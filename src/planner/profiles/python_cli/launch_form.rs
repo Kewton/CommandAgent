@@ -147,6 +147,10 @@ pub(crate) fn classify_line(
             module_form = true;
             break module;
         }
+        if let Some(module) = attached_module_option(word) {
+            module_form = true;
+            break module;
+        }
         if word.starts_with("-c") {
             return None;
         }
@@ -157,18 +161,11 @@ pub(crate) fn classify_line(
     };
     if module_form {
         let module = target.trim_matches(['`', '\'', '"']);
-        let entry_module = module_of(&location.entrypoint);
-        let package_main = location.entrypoint.replace('\\', "/");
-        let package_module = package_main
-            .strip_prefix("src/")
-            .and_then(|tail| tail.strip_suffix("/__main__.py"));
-        return (module == entry_module || package_module == Some(module)).then_some(
-            if environment {
-                LaunchForm::EnvModule
-            } else {
-                LaunchForm::Module
-            },
-        );
+        return module_matches(location, module).then_some(if environment {
+            LaunchForm::EnvModule
+        } else {
+            LaunchForm::Module
+        });
     }
     if normalized_path(target) == normalized_path(&location.entrypoint) {
         return Some(if environment {
@@ -194,6 +191,23 @@ fn normalized_path(word: &str) -> String {
     word.trim_matches(['`', '\'', '"'])
         .trim_start_matches("./")
         .replace('\\', "/")
+}
+
+pub(crate) fn attached_module_option(word: &str) -> Option<&str> {
+    word.strip_prefix("-m")
+        .filter(|module| !module.is_empty() && !module.starts_with('-'))
+}
+
+pub(crate) fn module_matches(location: &ProgramLocation, module: &str) -> bool {
+    let module = module.trim_matches(['`', '\'', '"']);
+    if module == module_of(&location.entrypoint) {
+        return true;
+    }
+    let package_main = location.entrypoint.replace('\\', "/");
+    package_main
+        .strip_prefix("src/")
+        .and_then(|tail| tail.strip_suffix("/__main__.py"))
+        == Some(module)
 }
 
 pub(crate) fn module_of(entrypoint: &str) -> String {
@@ -349,4 +363,60 @@ fn render_repair_guidance(programs: &[LaunchProgram], legacy_cli: bool) -> Strin
         "Put the example in a closed fenced code block (or on a line starting with `$ `) under a heading of level 2 or deeper. Fix README.md only; do not change the program location or package."
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn location(entrypoint: &str) -> ProgramLocation {
+        ProgramLocation {
+            package: "app".to_string(),
+            entrypoint: entrypoint.to_string(),
+        }
+    }
+
+    #[test]
+    fn attached_module_option_equals_spaced_form_and_package_form() {
+        let main = location("src/app/main.py");
+        for line in ["python3 -m app.main hello", "python3 -mapp.main hello"] {
+            assert_eq!(
+                classify_line(line, &main, &[]),
+                Some(LaunchForm::Module),
+                "{line}"
+            );
+        }
+        for line in [
+            "PYTHONPATH=src python3 -m app.main hello",
+            "PYTHONPATH=src python3 -mapp.main hello",
+        ] {
+            assert_eq!(
+                classify_line(line, &main, &[]),
+                Some(LaunchForm::EnvModule),
+                "{line}"
+            );
+        }
+        assert_eq!(classify_line("python3 -module hello", &main, &[]), None);
+
+        let package_main = location("src/app/__main__.py");
+        for line in [
+            "python3 -m app hello",
+            "python3 -mapp hello",
+            "python3 -m app.__main__ hello",
+        ] {
+            assert_eq!(
+                classify_line(line, &package_main, &["app".to_string()]),
+                Some(LaunchForm::Module),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            classify_line(
+                "python3 -m other hello",
+                &package_main,
+                &["app".to_string()]
+            ),
+            None
+        );
+    }
 }
