@@ -331,7 +331,7 @@ fn next_step_text(
         {
             let profile = workspace_match.expect("guarded by workspace_match");
             let mut text = format!(
-                "矛盾する語を除くか、作業フォルダに合う profile で依頼するには、`/profile {profile}` を入力して依頼を再送するか、起動時に `--profile {profile}` を指定してください。"
+                "矛盾する語を除いてください。作業フォルダに合う profile で依頼するには、`/profile {profile}` を入力して依頼を再送するか、起動時に `--profile {profile}` を指定してください。"
             );
             if start_another_folder {
                 text.push_str("別の作業フォルダで始めることもできます。");

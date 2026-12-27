@@ -9106,7 +9106,8 @@ mod tests {
         )
         .expect_err("Japanese workspace and request profiles disagree");
         assert!(
-            ja_screen.contains("作業フォルダに合う profile"),
+            ja_screen
+                .contains("矛盾する語を除いてください。作業フォルダに合う profile で依頼するには"),
             "{ja_screen}"
         );
         assert!(
@@ -9115,12 +9116,15 @@ mod tests {
         );
         assert!(!ja_screen.contains("/profile data"), "{ja_screen}");
         assert!(!ja_screen.contains("いずれか"), "{ja_screen}");
-        follow_printed_profile_steps_and_assert_cards(
-            nextjs.path(),
-            &nextjs_config,
-            &ja(nextjs.path()),
-            request_text,
-            &ja_screen,
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &nextjs_config,
+                &ja(nextjs.path()),
+                request_text,
+                &ja_screen,
+            ),
+            vec!["nextjs"]
         );
         follow_start_another_folder_and_assert_card(request_text, None, "data");
 
