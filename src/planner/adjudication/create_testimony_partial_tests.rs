@@ -56,6 +56,7 @@ fn reached_workspace(root: &Path) {
 fn gate(root: &Path, goal: &str, capabilities: &[String]) -> ReleaseGateSummary {
     let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
     config.workspace_root = root.to_path_buf();
+    config.eval_events_path = Some(root.join(".commandagent/runs/test-gate/events.jsonl"));
     final_acceptance_release_gate_with_runtime(
         &config,
         ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
@@ -192,6 +193,7 @@ fn nextjs_lines(root: &Path, runtime_passed: bool, build_failed: bool) -> Vec<St
 fn failed_runtime_gate(root: &Path) -> ReleaseGateSummary {
     let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
     config.workspace_root = root.to_path_buf();
+    config.eval_events_path = Some(root.join(".commandagent/runs/test-gate/events.jsonl"));
     final_acceptance_release_gate_with_runtime(
         &config,
         ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
@@ -535,6 +537,60 @@ fn failed_runtime_round_keeps_only_the_early_guidance_line() {
         &result.reasons,
     ));
     assert_eq!(lines, vec![GUIDANCE_LINE.to_string()]);
+}
+
+fn commandagent_runtime_snapshot(root: &Path) -> Vec<(String, u64)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            out.push((relative, size));
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, root, &mut out);
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn gate_probe_writes_only_under_the_configured_workspace_root() {
+    let cwd_runtime = Path::new(".commandagent");
+    let before = commandagent_runtime_snapshot(cwd_runtime);
+    let dir = tempfile::tempdir().unwrap();
+    unreachable_workspace(dir.path());
+    let result = gate(dir.path(), ABOUT_GOAL, &[]);
+    assert_eq!(result.status, "failed", "{result:?}");
+    assert!(
+        dir.path()
+            .join(".commandagent/runs/test-gate/browser-readiness.json")
+            .is_file(),
+        "the probe evidence is written under the tempdir workspace"
+    );
+    assert!(
+        dir.path()
+            .join(".commandagent/runs/test-gate/events.jsonl")
+            .is_file(),
+        "the probe events are written under the tempdir workspace"
+    );
+    let after = commandagent_runtime_snapshot(cwd_runtime);
+    assert_eq!(
+        after, before,
+        "the gate probe wrote into the cwd .commandagent runtime"
+    );
 }
 
 #[path = "required_checks_tests.rs"]
