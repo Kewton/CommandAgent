@@ -1183,7 +1183,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let lines = crate::completion_metadata::cli::unverified_readme_lines_for_config(&config);
+        let lines = crate::completion_metadata::cli::unverified_readme_lines_for_config(
+            &config,
+            "python-cli",
+        );
         assert_eq!(
             lines,
             vec![

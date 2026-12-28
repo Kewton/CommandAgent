@@ -43,7 +43,12 @@ pub(crate) fn apply_snapshot_runtime_for_config(
     );
     snapshot.assurance_level = assurance.as_str().to_string();
     snapshot.assurance_reason = reason.to_string();
-    snapshot.unverified_readme_lines = unverified_readme_lines_for_config(config);
+    let profile = if snapshot.effective_profile.trim().is_empty() {
+        snapshot.profile.clone()
+    } else {
+        snapshot.effective_profile.clone()
+    };
+    snapshot.unverified_readme_lines = unverified_readme_lines_for_config(config, &profile);
 }
 
 pub(crate) fn apply_terminal_projection_runtime(
@@ -80,12 +85,17 @@ pub(crate) fn apply_terminal_projection_runtime_for_config(
     );
     projection.assurance_level = assurance.as_str().to_string();
     projection.assurance_reason = reason.to_string();
-    projection.unverified_readme_lines = unverified_readme_lines_for_config(config);
+    let profile = if projection.effective_profile.trim().is_empty() {
+        projection.profile.clone()
+    } else {
+        projection.effective_profile.clone()
+    };
+    projection.unverified_readme_lines = unverified_readme_lines_for_config(config, &profile);
 }
 
-pub(crate) fn unverified_readme_lines_for_config(config: &Config) -> Vec<String> {
+pub(crate) fn unverified_readme_lines_for_config(config: &Config, profile: &str) -> Vec<String> {
     let root = &config.workspace_root;
-    if !is_cli_profile(&config.profile) || root.join("cli/main.py").is_file() {
+    if !is_cli_profile(profile) || root.join("cli/main.py").is_file() {
         return Vec::new();
     }
     let Some(summary) = read_summary(root) else {
@@ -1579,13 +1589,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            unverified_readme_lines_for_config(&config),
+            unverified_readme_lines_for_config(&config, &config.profile),
+            vec!["README.md:9".to_string(), "README.md:10".to_string()]
+        );
+        let mut generic = config.clone();
+        generic.profile = "generic".to_string();
+        assert_eq!(
+            unverified_readme_lines_for_config(&generic, "python-cli"),
             vec!["README.md:9".to_string(), "README.md:10".to_string()]
         );
         let mut non_cli = config.clone();
         non_cli.profile = "data".to_string();
         non_cli.profile_inference = None;
-        assert!(unverified_readme_lines_for_config(&non_cli).is_empty());
+        assert!(unverified_readme_lines_for_config(&non_cli, "data").is_empty());
 
         let mut snapshot = cli_snapshot();
         assert!(apply_snapshot(root.path(), &mut snapshot));

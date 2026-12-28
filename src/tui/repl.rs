@@ -1803,7 +1803,10 @@ fn present_and_record_terminal(
         .or_else(crate::sensitive_data::current);
     let approval_refusal =
         confirmed_scope::approval_refusal_after_dispatch(config.eval_events_path.as_deref());
-    let unverified = crate::completion_metadata::cli::unverified_readme_lines_for_config(config);
+    let unverified = crate::completion_metadata::cli::unverified_readme_lines_for_config(
+        config,
+        &identity.profile,
+    );
     let rendered = match render_terminal_with_unverified(
         identity,
         terminal,
@@ -7631,6 +7634,8 @@ mod tests {
         .unwrap();
         config.eval_events_path = Some(events);
         config.state_dir = workspace.join("state");
+        config.profile = "generic".to_string();
+        config.profile_inference = None;
         std::fs::create_dir_all(&config.state_dir).unwrap();
         let context = pack_selection::ReplPackContext::new(workspace.clone(), None);
         let sheet_path = workspace.join("sheet.md");
@@ -7711,9 +7716,7 @@ mod tests {
         );
 
         write_record(Some("run_start:1:0"));
-        let mut non_cli_config = config.clone();
-        non_cli_config.profile = "data".to_string();
-        non_cli_config.profile_inference = None;
+        let non_cli_config = config.clone();
         let mut non_cli_identity = selection_identity_for(&workspace, None, &PackSelection::None);
         non_cli_identity.profile = "data".to_string();
         let non_cli_terminal = terminal_for(&non_cli_identity, false);
