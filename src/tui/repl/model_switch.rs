@@ -1162,4 +1162,65 @@ mod tests {
         assert_eq!(switched.field_sources.planner_model, "default");
         assert_eq!(switched.field_sources.classifier_model, "default:planner");
     }
+
+    #[test]
+    fn model_propagation_legacy_markers_follow_after_a_provider_round_trip() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().join(".commandagent");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "default_preset = \"work\"\n\n[preset.work]\nprovider = \"ollama\"\nplanner_provider = \"ollama\"\nmodel = \"zz-old\"\n",
+        )
+        .unwrap();
+        let config = Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+            "--state-dir",
+            workspace.path().join("state").to_str().unwrap(),
+            "--preset",
+            "work",
+        ]))
+        .unwrap();
+        assert_eq!(config.field_sources.planner_provider, "preset:work");
+        assert_eq!(config.field_sources.planner_model, "default");
+        assert_eq!(config.field_sources.classifier_model, "default:planner");
+
+        let executor_lm_studio = apply_provider(&config, "lm-studio").unwrap();
+        assert_eq!(
+            executor_lm_studio.provider_label(ProviderRole::Executor),
+            "lm-studio"
+        );
+        assert_eq!(
+            executor_lm_studio.provider_label(ProviderRole::Planner),
+            "ollama"
+        );
+
+        let executor_new = apply_model(&executor_lm_studio, "zz-new").unwrap();
+        assert_eq!(executor_new.model, "zz-new");
+        assert_eq!(executor_new.planner_model, "zz-old");
+        assert_eq!(executor_new.classifier_model, "zz-old");
+        assert_eq!(executor_new.field_sources.planner_model, "default");
+
+        let executor_ollama = apply_provider(&executor_new, "ollama").unwrap();
+        assert_eq!(
+            executor_ollama.provider_label(ProviderRole::Executor),
+            "ollama"
+        );
+        assert_eq!(
+            executor_ollama.provider_label(ProviderRole::Planner),
+            "ollama"
+        );
+
+        let final_config = apply_model(&executor_ollama, "zz-exec").unwrap();
+        assert_eq!(final_config.model, "zz-exec");
+        assert_eq!(final_config.planner_model, "zz-exec");
+        assert_eq!(final_config.classifier_model, "zz-exec");
+        assert_eq!(final_config.field_sources.planner_model, "repl:inherited");
+        assert_eq!(
+            final_config.field_sources.classifier_model,
+            "repl:inherited"
+        );
+    }
 }

@@ -13,8 +13,8 @@
 //!   decides whether to propagate into the planner and the classifier.
 //!
 //! Providers are compared by their role label (`Config::provider_label`), not
-//! by the `Provider` enum: CommandInfer and openai-compatible share the
-//! transport's enum value but are different role providers.
+//! by the `Provider` enum: CommandInfer and openai-compatible use the same enum
+//! value as LM Studio, but a different role label (`openai-compatible`).
 
 use super::{Config, DEFAULT_MODEL, ProviderRole};
 
@@ -112,34 +112,42 @@ pub(crate) fn role_is_builtin_default(config: &Config, role: ProviderRole) -> bo
     }
 }
 
-/// Sources that say a role took its model from its parent rather than pinning
-/// it itself. Automatically negotiated roles inherited the parent's model too.
-const PLANNER_INHERITED_SOURCES: [&str; 3] =
-    ["default", "repl:inherited", "commandinfer:negotiated"];
-const CLASSIFIER_INHERITED_SOURCES: [&str; 3] = [
-    "default:planner",
-    "repl:inherited",
-    "commandinfer:negotiated",
-];
-
 /// Whether the planner inherited its model from the executor. Preset/flag
 /// pinned planners are not inherited and stay unextended by `/model`.
+///
+/// The legacy inheritance markers (`default` and `repl:inherited`) keep the
+/// before-fix rule: provider label and marker only. An automatically negotiated
+/// role (`commandinfer:negotiated`) is not a human pin, so it also requires the
+/// model to equal the parent's.
 pub(crate) fn planner_inherits_from_executor(config: &Config) -> bool {
     let planner = role_model_fact(config, ProviderRole::Planner);
     let executor = role_model_fact(config, ProviderRole::Executor);
-    PLANNER_INHERITED_SOURCES.contains(&planner.source)
-        && planner.provider == executor.provider
-        && planner.model == executor.model
+    if planner.provider != executor.provider {
+        return false;
+    }
+    match planner.source {
+        "commandinfer:negotiated" => planner.model == executor.model,
+        "default" | "repl:inherited" => true,
+        _ => false,
+    }
 }
 
 /// Whether the classifier inherited its model from the planner. Preset/flag
 /// pinned classifiers are not inherited and stay unextended by `/model`.
+/// Legacy markers (`default:planner` and `repl:inherited`) keep the before-fix
+/// rule; `commandinfer:negotiated` also requires the model to equal the
+/// planner's.
 pub(crate) fn classifier_inherits_from_planner(config: &Config) -> bool {
     let classifier = role_model_fact(config, ProviderRole::Classifier);
     let planner = role_model_fact(config, ProviderRole::Planner);
-    CLASSIFIER_INHERITED_SOURCES.contains(&classifier.source)
-        && classifier.provider == planner.provider
-        && classifier.model == planner.model
+    if classifier.provider != planner.provider {
+        return false;
+    }
+    match classifier.source {
+        "commandinfer:negotiated" => classifier.model == planner.model,
+        "default:planner" | "repl:inherited" => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -285,14 +293,21 @@ mod tests {
         config.field_sources.classifier_model = "flag".to_string();
         assert!(!classifier_inherits_from_planner(&config));
 
-        // Provider and model mismatches break the structural inheritance.
+        // Provider mismatches break the structural inheritance.
         config.field_sources.planner_model = "default".to_string();
         config.field_sources.classifier_model = "default:planner".to_string();
         config.planner_provider = Provider::Ollama;
         assert!(!planner_inherits_from_executor(&config));
         assert!(!classifier_inherits_from_planner(&config));
         config.planner_provider = Provider::LmStudio;
+        // Legacy markers keep the before-fix rule: provider label and marker
+        // only, even when the inherited models differ.
         config.planner_model = "pinned".to_string();
+        assert!(planner_inherits_from_executor(&config));
+        assert!(classifier_inherits_from_planner(&config));
+        // An automatically negotiated marker also requires the model match.
+        config.field_sources.planner_model = "commandinfer:negotiated".to_string();
+        config.field_sources.classifier_model = "commandinfer:negotiated".to_string();
         assert!(!planner_inherits_from_executor(&config));
         assert!(!classifier_inherits_from_planner(&config));
     }
