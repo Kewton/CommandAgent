@@ -179,6 +179,7 @@ pub(crate) fn resolve_pending_default_models(
         }
         None => {
             state.unchanged_base_url = Some(base_url);
+            config.field_sources.cold_start.mark_renegotiation_settled();
             Ok(false)
         }
     }

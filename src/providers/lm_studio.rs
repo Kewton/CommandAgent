@@ -1222,8 +1222,15 @@ impl LmStudioClient {
     /// Issue #1508: for cold-start-enabled CommandInfer with a default model,
     /// re-read `/v1/models` before the first chat request, within the same
     /// cold-start ceiling and cancel path. An explicit model is never changed.
+    /// Issue #1631: a read before display that found no usable model settles the
+    /// decision for the run or session, so this client keeps the configured
+    /// model and sends what is shown instead of reading again.
     fn resolve_chat_model(&mut self, default_model: &str) -> anyhow::Result<String> {
-        if !self.renegotiate_default_model || self.retries == 0 || !self.cold_start.enabled() {
+        if !self.renegotiate_default_model
+            || self.retries == 0
+            || !self.cold_start.enabled()
+            || self.cold_start.renegotiation_settled()
+        {
             return Ok(default_model.to_string());
         }
         match self.current_negotiation() {

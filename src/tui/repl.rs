@@ -213,6 +213,10 @@ pub(crate) fn run_with_pack_context_and_summary(
                 .map(|outcome| match outcome {
                     model_switch::Outcome::Applied(message) => {
                         resolution_state.reset();
+                        config
+                            .field_sources
+                            .cold_start
+                            .reset_renegotiation_settled();
                         ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
                         message
                     }

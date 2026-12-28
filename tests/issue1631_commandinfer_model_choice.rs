@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use commandagent::cli::Cli;
-use commandagent::config::{Config, ProviderRole, cold_start};
+use commandagent::config::{Config, DEFAULT_MODEL, ProviderRole, cold_start};
 use commandagent::provider_call::{
     ProviderCallOverrides, ProviderCallScope, ProviderChatRequest, chat_with_cancel,
     chat_with_cancel_and_response_limit_and_overrides,
@@ -33,12 +33,25 @@ const FIRST_SERVED_BUDGET: usize = 24_576;
 const CHOSEN_BUDGET: usize = 57_344;
 
 #[derive(Clone, Copy)]
+enum UnusableRead {
+    NotFound,
+    ServerError,
+    EmptyList,
+}
+
+#[derive(Clone, Copy)]
 enum ServerMode {
     Normal,
     ProbeNotFoundThenOk,
     ProbeNotFoundThenOkPlan,
     ColdStartBusyThenReady,
     Always503,
+    /// The first `unusable_reads` `/v1/models` reads fail as `kind`; later reads
+    /// succeed, so a client that reads again sees the first served model.
+    UnusableReadsThenOkPlan {
+        kind: UnusableRead,
+        unusable_reads: usize,
+    },
 }
 
 struct FakeProvider {
@@ -275,11 +288,39 @@ fn reply_for(
                 vec![("Retry-After", "10".to_string())],
                 r#"{"error":"warming"}"#.to_string(),
             ),
+            ServerMode::UnusableReadsThenOkPlan {
+                kind,
+                unusable_reads,
+            } => {
+                if read <= unusable_reads {
+                    match kind {
+                        UnusableRead::NotFound => (
+                            "404 Not Found",
+                            Vec::new(),
+                            r#"{"error":"not found"}"#.to_string(),
+                        ),
+                        UnusableRead::ServerError => (
+                            "500 Internal Server Error",
+                            Vec::new(),
+                            r#"{"error":"server error"}"#.to_string(),
+                        ),
+                        UnusableRead::EmptyList => (
+                            "200 OK",
+                            Vec::new(),
+                            r#"{"object":"list","data":[]}"#.to_string(),
+                        ),
+                    }
+                } else {
+                    ("200 OK", Vec::new(), models_body())
+                }
+            }
         };
     }
     if request.starts_with("POST /v1/chat/completions ") {
         let content = match mode {
-            ServerMode::ProbeNotFoundThenOkPlan => step_plan_json(),
+            ServerMode::ProbeNotFoundThenOkPlan | ServerMode::UnusableReadsThenOkPlan { .. } => {
+                step_plan_json()
+            }
             _ => "ok",
         };
         return ("200 OK", Vec::new(), chat_reply(content));
@@ -800,6 +841,53 @@ fn headless_chosen_plan_does_not_read_the_model_list() {
 }
 
 #[test]
+fn headless_unusable_before_display_read_keeps_summary_and_sent_model_equal() {
+    for (label, kind) in [
+        ("404", UnusableRead::NotFound),
+        ("500", UnusableRead::ServerError),
+        ("empty", UnusableRead::EmptyList),
+    ] {
+        let case = case_dirs(&format!("issue1631-headless-unusable-{label}-"));
+        let provider = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+            kind,
+            unusable_reads: 2,
+        });
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 2\n"),
+        );
+        let output = commandagent(&case, &["--summary-json", "--plan-steps", "test"])
+            .output()
+            .expect("run plan-steps");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{label}: stdout={stdout}\nstderr={stderr}"
+        );
+        assert_eq!(
+            provider.get_count(),
+            2,
+            "{label}: startup probe plus one read before display; no client may read the list again"
+        );
+        assert_eq!(
+            provider.post_models_since(0),
+            vec![DEFAULT_MODEL.to_string()],
+            "{label}: the sent model must equal the shown model"
+        );
+        let summary = last_json_line(&stdout);
+        assert_eq!(
+            summary["model_metadata"]["executor_model"], DEFAULT_MODEL,
+            "{label}: {summary}"
+        );
+        assert_eq!(
+            summary["model_metadata"]["planner_model"], DEFAULT_MODEL,
+            "{label}: {summary}"
+        );
+    }
+}
+
+#[test]
 fn headless_wait_exhaustion_keeps_run_stop_summary_and_no_dispatch() {
     let case = case_dirs("issue1631-headless-exhausted-");
     let provider = FakeProvider::start(ServerMode::Always503);
@@ -1124,6 +1212,167 @@ mod repl_pty {
             "interrupted wait must not build a Gate 1 card:\n{text}"
         );
         assert_eq!(provider.post_count(), 0);
+    }
+
+    fn file_len(path: &Path) -> usize {
+        std::fs::metadata(path).map_or(0, |metadata| metadata.len() as usize)
+    }
+
+    fn read_after(path: &Path, from: usize) -> String {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.get(from..).unwrap_or_default().to_string()
+    }
+
+    fn gate_one_hash(text: &str) -> Option<String> {
+        let start = text.find("sha256:")?;
+        let hash: String = text[start..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == ':')
+            .collect();
+        (hash.len() == "sha256:".len() + 64).then_some(hash)
+    }
+
+    fn wait_for_gate_one_hash(path: &Path, from: usize, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let tail = read_after(path, from);
+            if let Some(hash) = gate_one_hash(&tail) {
+                return hash;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no Gate 1 hash after byte {from} in {} within {timeout:?}:\n{tail}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn confirm_and_wait_for_prompt(repl: &mut ReplPty, hash: &str) -> usize {
+        let before = repl.text().len();
+        repl.send(format!("/confirm {hash}\r").as_bytes());
+        repl.wait_for_text("commandagent> \r", before, Duration::from_secs(30));
+        before
+    }
+
+    #[test]
+    fn repl_unusable_before_display_read_keeps_card_and_sent_model_equal() {
+        for (label, kind) in [
+            ("404", UnusableRead::NotFound),
+            ("500", UnusableRead::ServerError),
+            ("empty", UnusableRead::EmptyList),
+        ] {
+            let case = case_dirs(&format!("issue1631-repl-unusable-{label}-"));
+            let provider = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+                kind,
+                unusable_reads: 3,
+            });
+            write_preset(
+                &case.workspace,
+                &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 2\n"),
+            );
+            let mut repl = ReplPty::spawn(&case, "en");
+            let transcript = case.state.join("boundary-transcript.md");
+            assert_eq!(
+                provider.get_count(),
+                2,
+                "{label}: config-resolution probe and the REPL startup visibility probe before the prompt"
+            );
+
+            let first_card = repl.run_line(
+                "Create a CLI --pattern filter command",
+                Duration::from_secs(20),
+            );
+            let first_hash = wait_for_gate_one_hash(&transcript, 0, Duration::from_secs(5));
+            assert!(
+                first_card.contains(DEFAULT_MODEL),
+                "{label}: Gate 1 card did not show the built-in default:\n{first_card}"
+            );
+            assert_eq!(
+                provider.get_count(),
+                3,
+                "{label}: the startup reads plus one read before display"
+            );
+            let before_confirm = provider.request_count();
+            confirm_and_wait_for_prompt(&mut repl, &first_hash);
+            let first_sent = provider.post_models_since(before_confirm);
+            assert!(
+                !first_sent.is_empty(),
+                "{label}: confirmed request sent no provider request"
+            );
+            assert!(
+                provider
+                    .post_models_since(0)
+                    .iter()
+                    .all(|model| model == DEFAULT_MODEL),
+                "{label}: card showed {DEFAULT_MODEL} but sent {:?}",
+                provider.post_models_since(0)
+            );
+            assert_eq!(
+                provider.get_count(),
+                3,
+                "{label}: a client read the model list again after the display read found nothing"
+            );
+
+            let offset = file_len(&transcript);
+            let second_card = repl.run_line("Create a CLI second request", Duration::from_secs(20));
+            let second_hash = wait_for_gate_one_hash(&transcript, offset, Duration::from_secs(5));
+            assert!(
+                second_card.contains(DEFAULT_MODEL),
+                "{label}: second Gate 1 card did not show the built-in default:\n{second_card}"
+            );
+            assert_eq!(
+                provider.get_count(),
+                3,
+                "{label}: the second request must not read the model list again"
+            );
+            let before_second = provider.request_count();
+            confirm_and_wait_for_prompt(&mut repl, &second_hash);
+            let second_sent = provider.post_models_since(before_second);
+            assert!(
+                !second_sent.is_empty(),
+                "{label}: second confirmed request sent no provider request"
+            );
+            assert!(
+                provider
+                    .post_models_since(0)
+                    .iter()
+                    .all(|model| model == DEFAULT_MODEL),
+                "{label}: second card showed {DEFAULT_MODEL} but sent {:?}",
+                provider.post_models_since(0)
+            );
+            assert_eq!(provider.get_count(), 3, "{label}");
+
+            let model_reply = repl.run_line("/model chosen-executor", Duration::from_secs(5));
+            assert!(
+                model_reply.contains("Executor model set to")
+                    && model_reply.contains("chosen-executor"),
+                "{label}: /model reply:\n{model_reply}"
+            );
+            let offset = file_len(&transcript);
+            let third_card = repl.run_line("Create a CLI third request", Duration::from_secs(20));
+            let third_hash = wait_for_gate_one_hash(&transcript, offset, Duration::from_secs(5));
+            assert!(
+                third_card.contains("chosen-executor"),
+                "{label}: card after /model did not show the chosen model:\n{third_card}"
+            );
+            let before_third = provider.request_count();
+            confirm_and_wait_for_prompt(&mut repl, &third_hash);
+            let third_sent = provider.post_models_since(before_third);
+            assert!(
+                !third_sent.is_empty(),
+                "{label}: request after /model sent no provider request"
+            );
+            assert!(
+                third_sent.iter().all(|model| model == "chosen-executor"),
+                "{label}: after /model sent {third_sent:?}"
+            );
+            assert_eq!(
+                provider.get_count(),
+                3,
+                "{label}: a chosen model must not read the model list"
+            );
+        }
     }
 }
 

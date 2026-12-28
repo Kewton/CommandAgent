@@ -72,6 +72,35 @@ impl Drop for StageDeadlineGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RenegotiationSettledSlot {
+    inner: Arc<Mutex<bool>>,
+}
+
+impl Default for RenegotiationSettledSlot {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+impl RenegotiationSettledSlot {
+    fn get(&self) -> bool {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set(&self, settled: bool) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settled;
+    }
+}
+
 /// The resolved cold-start wait ceiling for one run.
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -79,6 +108,7 @@ pub struct Resolved {
     timeout_secs: u64,
     source: String,
     stage_deadline: StageDeadlineSlot,
+    renegotiation_settled: RenegotiationSettledSlot,
 }
 
 impl Default for Resolved {
@@ -88,6 +118,7 @@ impl Default for Resolved {
             timeout_secs: 0,
             source: "default".to_string(),
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         }
     }
 }
@@ -141,6 +172,22 @@ impl Resolved {
         };
         guard.update(deadline);
         Some(guard)
+    }
+
+    /// Whether the before-display `/v1/models` read found no usable model for
+    /// this run or session. Every client built for it then keeps the configured
+    /// model instead of reading the list again, so the model sent equals the
+    /// model shown (Issue #1631).
+    pub(crate) fn renegotiation_settled(&self) -> bool {
+        self.renegotiation_settled.get()
+    }
+
+    pub(crate) fn mark_renegotiation_settled(&self) {
+        self.renegotiation_settled.set(true);
+    }
+
+    pub(crate) fn reset_renegotiation_settled(&self) {
+        self.renegotiation_settled.set(false);
     }
 }
 
@@ -310,6 +357,7 @@ pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow:
             timeout_secs,
             source,
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         });
     }
     if commandinfer::is_commandinfer(config) {
@@ -318,6 +366,7 @@ pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow:
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             source: AUTO_SOURCE.to_string(),
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         });
     }
     Ok(Resolved::default())
@@ -408,6 +457,9 @@ pub fn renegotiate_default_model(config: &Config, role: ProviderRole) -> bool {
     if !config.field_sources.cold_start.enabled || !commandinfer::is_commandinfer(config) {
         return false;
     }
+    if config.field_sources.cold_start.renegotiation_settled() {
+        return false;
+    }
     super::model_origin::role_is_builtin_default(config, role)
 }
 
@@ -442,6 +494,7 @@ mod tests {
             timeout_secs: 5,
             source: "preset:test".to_string(),
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         };
         config
     }
