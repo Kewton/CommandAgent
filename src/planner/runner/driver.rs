@@ -3303,7 +3303,7 @@ pub(super) fn _format_report(report: &VerificationReport) -> String {
     format!("{:?}", report.status)
 }
 
-pub(super) fn resolve_plan_file_path(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_plan_file_path(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     let root = root.canonicalize()?;
     let canonical = if path.is_absolute() {
         path.canonicalize().map_err(|error| {
