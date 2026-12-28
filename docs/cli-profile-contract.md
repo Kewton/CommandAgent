@@ -277,6 +277,10 @@ to README examples that existed before the run cannot be detected (documented
 limit). Control flow can be frozen explicitly with the declared binding. Request
 output examples are checked with or without a frozen record.
 
+Documented limit: evidence and run identity are read from the event records and
+workspace. When a program in the workspace rewrites the event records of the
+run, a false `full` cannot be prevented.
+
 Known limit (#1618): CLI kinds that the simpler behaviour probe cannot pass
 (for example CSV aggregates whose required columns are not declared, or
 programs whose derived inputs do not apply) stay non-full; the dedicated CSV
