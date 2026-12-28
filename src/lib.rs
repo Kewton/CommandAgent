@@ -212,14 +212,18 @@ pub fn run_with_provider_options(
     let _pack_environment = cli_pack::RuntimeEnvironmentGuard::install(pack.as_ref())?;
     planner::artifact_contract_checks::preflight(&config.workspace_root, &config.profile)
         .map_err(|reason| cli_argument_error(anyhow::anyhow!(reason)))?;
-    let summary_source = (summary_json && action_may_project_summary(&config.action))
-        .then(|| headless_summary::Source::from_config(&config, pack.as_ref()));
+    let summary_source = (summary_json && action_may_project_summary(&config.action)).then(|| {
+        Arc::new(std::sync::Mutex::new(
+            headless_summary::Source::from_config(&config, pack.as_ref()),
+        ))
+    });
     let result =
         run_resolved_config_with_summary(config, summary_source.clone(), repl_pack_context);
-    if let Some(source) = summary_source
-        && (source.has_persisted_events() || source.has_selected_pack())
-    {
-        println!("{}", headless_summary::render(&source));
+    if let Some(source) = summary_source {
+        let source = headless_summary::lock_source(&source).clone();
+        if source.has_persisted_events() || source.has_selected_pack() {
+            println!("{}", headless_summary::render(&source));
+        }
     }
     result
 }
@@ -266,7 +270,7 @@ fn run_resolved_config(config: Config) -> anyhow::Result<()> {
 
 fn run_resolved_config_with_summary(
     config: Config,
-    summary_source: Option<headless_summary::Source>,
+    summary_source: Option<headless_summary::SourceHandle>,
     repl_pack_context: Option<crate::tui::repl::pack_selection::ReplPackContext>,
 ) -> anyhow::Result<()> {
     let _workspace_lock = action_uses_workspace_lock(&config.action)
@@ -315,9 +319,9 @@ pub(crate) fn run_resolved_config_for_workflow(config: Config) -> anyhow::Result
 }
 
 fn run_config(
-    config: Config,
+    mut config: Config,
     repl_pack_context: Option<crate::tui::repl::pack_selection::ReplPackContext>,
-    summary_source: Option<headless_summary::Source>,
+    summary_source: Option<headless_summary::SourceHandle>,
 ) -> anyhow::Result<()> {
     if let Action::Workflow(definition, origin) = &config.action {
         return workflow::orchestrator::run_workflow(&config, definition, origin);
@@ -343,7 +347,7 @@ fn run_config(
     if let Some(estimate) = tui::footer::startup_duration_estimate(&config) {
         eprintln!("{estimate}");
     }
-    let direct_command_guard = if let Some(source) = summary_source {
+    let direct_command_guard = if let Some(source) = summary_source.clone() {
         DirectCommandCompletionGuard::start_with_summary(&config, source)
     } else {
         DirectCommandCompletionGuard::start(&config)
@@ -357,8 +361,26 @@ fn run_config(
     cli_panic_boundary::inject_test_fault_if_requested();
     let mut result = (|| -> anyhow::Result<()> {
         preflight::run_for_action(&config)?;
+        let mut resolution = crate::providers::startup_model::PendingModelResolution::default();
+        if crate::providers::startup_model::action_resolves_default_models(&config)
+            && !crate::providers::startup_model::action_input_is_refused(&config)
+            && crate::providers::startup_model::resolve_pending_default_models(
+                &mut config,
+                &|| false,
+                &mut resolution,
+            )?
+            && let Some(source) = summary_source.as_ref()
+        {
+            headless_summary::lock_source(source).refresh_model_metadata(&config);
+        }
         crate::minimal_loop::declared_verify::startup(&config);
-        direct_action_dispatch::run(&config, repl_pack_context)
+        direct_action_dispatch::run(
+            &config,
+            crate::repl::ReplStart {
+                pack_context: repl_pack_context,
+                summary_source,
+            },
+        )
     })();
     crate::minimal_loop::declared_verify::finalize_run(&config, &mut result);
     if let Some(guard) = direct_command_guard.as_ref() {
@@ -456,13 +478,13 @@ impl DirectCommandCompletionGuard {
         Self::start_inner(config, None)
     }
 
-    fn start_with_summary(config: &Config, source: headless_summary::Source) -> Option<Self> {
+    fn start_with_summary(config: &Config, source: headless_summary::SourceHandle) -> Option<Self> {
         Self::start_inner(config, Some(source))
     }
 
     fn start_inner(
         config: &Config,
-        summary_source: Option<headless_summary::Source>,
+        summary_source: Option<headless_summary::SourceHandle>,
     ) -> Option<Self> {
         let command = direct_command_for_action(&config.action)?.to_string();
         tui::terminal_notifications::command_started();
@@ -488,10 +510,13 @@ impl DirectCommandCompletionGuard {
                     if signals.forever().next().is_some() {
                         if !signal_finalized.swap(true, Ordering::AcqRel) {
                             let mut stdout = std::io::stdout().lock();
+                            let summary_for_interrupt = summary_source
+                                .as_ref()
+                                .map(|source| headless_summary::lock_source(source).clone());
                             if let Err(err) = finalize_interrupted_direct_command(
                                 &signal_config,
                                 &signal_command,
-                                summary_source.as_ref(),
+                                summary_for_interrupt.as_ref(),
                                 &mut stdout,
                             ) {
                                 eprintln!(

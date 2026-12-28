@@ -123,7 +123,6 @@ pub(crate) fn final_acceptance_status_from_release_gate(release_gate_status: &st
     match release_gate_status {
         "pass" | "not_applicable" => "full_success",
         "partial" => "partial",
-        "failed" => "incomplete",
         _ => "incomplete",
     }
 }
@@ -150,6 +149,7 @@ pub(crate) fn earned_assurance_from_base(
     final_acceptance_status: &str,
     release_gate_status: &str,
     release_gate_reasons: &[String],
+    required_unmet: &[String],
     gate_observations: &[GateObservation<'_>],
 ) -> (String, String) {
     if base_level != "full" {
@@ -185,6 +185,9 @@ pub(crate) fn earned_assurance_from_base(
             "completion_contract_not_bound".to_string(),
         );
     }
+    if let Some(reason) = required_unmet.first() {
+        return ("partial".to_string(), reason.clone());
+    }
     if let Some(observation) = gate_observations
         .iter()
         .find(|observation| observation.applicable && observation.execution_status != "performed")
@@ -208,8 +211,7 @@ pub(crate) fn release_quality_from_gate_status(
         "pass" | "not_applicable" if final_acceptance_unmet(final_acceptance_status) => "failed",
         "pass" | "not_applicable" => "release_ready",
         "partial" => "partial",
-        "failed" => "failed",
-        _ if final_acceptance_status == "partial" => "partial",
+        _ if release_gate_status != "failed" && final_acceptance_status == "partial" => "partial",
         _ => "failed",
     }
 }
@@ -228,7 +230,6 @@ pub(crate) fn next_action_from_gate_status(
         _ => "none",
     }
 }
-
 pub(crate) fn recovery_needed_for_gate_status(
     release_gate_status: &str,
     final_acceptance_status: &str,

@@ -374,7 +374,8 @@ pub fn classify_repair_target(report: &VerificationReport) -> RepairTarget {
                 "browser_readiness_or_interaction_evidence_required",
             ],
         )
-    }) {
+    }) && !release_gate_fails_only_on_unreachable_routes(report)
+    {
         return RepairTarget::RequiredEvidenceMissing;
     }
     if report
@@ -595,17 +596,30 @@ const UNREACHABLE_ROUTE_REASON_PREFIX: &str = "route_unreachable_from_entry:";
 // entry page or delete the page), not in tests or evidence. Any other marker,
 // or any other gate reason, keeps the test-or-evidence target.
 fn release_gate_fails_only_on_unreachable_routes(report: &VerificationReport) -> bool {
-    report
+    let gate_failures = report
         .profile_failures
         .iter()
         .filter(|reason| contains_any(reason, TEST_OR_EVIDENCE_MARKERS))
-        .all(|reason| {
+        .collect::<Vec<_>>();
+    !gate_failures.is_empty()
+        && gate_failures.iter().all(|reason| {
             reason
                 .strip_prefix(RELEASE_GATE_FAILED_PREFIX)
                 .is_some_and(|reasons| {
-                    reasons
-                        .split("; ")
-                        .all(|reason| reason.starts_with(UNREACHABLE_ROUTE_REASON_PREFIX))
+                    let mut saw_unreachable = false;
+                    for reason in reasons.split("; ") {
+                        if reason.starts_with(UNREACHABLE_ROUTE_REASON_PREFIX) {
+                            saw_unreachable = true;
+                        } else if !reason.starts_with("required_check_not_run:")
+                            && !reason
+                                .starts_with("browser_readiness_or_interaction_evidence_required:")
+                            && reason
+                                != crate::minimal_loop::interaction_probe::INTERACTION_PROBE_SETUP_REMEDIATION
+                        {
+                            return false;
+                        }
+                    }
+                    saw_unreachable
                 })
         })
 }
@@ -1090,6 +1104,17 @@ mod tests {
                 RepairFollowThrough::TargetNotFollowed
             );
         }
+    }
+
+    #[test]
+    fn unreachable_route_with_required_check_reasons_targets_implementation() {
+        let report = unreachable_only_release_gate_report(
+            "route_unreachable_from_entry:/notes/[id]; required_check_not_run:browser_route; required_check_not_run:interaction_state; browser_readiness_or_interaction_evidence_required:browser_unavailable:dev_server_probe_disabled_in_tests",
+        );
+        assert_eq!(
+            classify_repair_target(&report),
+            RepairTarget::Implementation
+        );
     }
 
     #[test]

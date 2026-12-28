@@ -26,25 +26,46 @@
 | `/packs` | `/packs` | 実効 profile と intent に対し、`commandagent --packs` と同じ列・順序で compatible な admitted/local pack を一覧表示します。 |
 | `/pack` | `/pack <id@version>` | Gate 4 で compatible な admitted exact-byte pack を選び、新しい Gate 1 カードへ戻ります。 |
 | `/runs` | `/runs` | ワークスペースの最近の run と recovery 可否を一覧表示します。 |
-| `/resume` | `/resume [run-id\|yaml-path]` | recovery UltraPlan を準備し、確認後に再開します。引数が空の場合、利用可能なら最新の再開可能 run を選びます。 |
+| `/resume` | `/resume [run-id\|yaml-path]` | recovery UltraPlan を準備して再開します。REPL では直接実行されず、再開可能な recovery がない場合（または id / ファイルが見つからない場合）は理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。 |
 | `/plan` | `/plan` | アクティブな plan と現在の activity を表示します。 |
 | `/plan-steps` | `/plan-steps <goal>` | step plan を生成・保存し、そのパスを表示します。 |
-| `/plan-run` | `/plan-run <goal>` | step plan を生成して実行します。 |
-| `/run-plan` | `/run-plan <path>` | 既存の step plan YAML ファイルを実行します。 |
+| `/plan-run` | `/plan-run <goal>` | step plan を生成して実行します。REPL では直接実行されず、`--plan-run` を使います。 |
+| `/run-plan` | `/run-plan <path>` | 既存の step plan YAML ファイルを実行します。REPL では直接実行されず、`--run-plan` を使います。 |
 | `/ultra-plan` | `/ultra-plan <goal>` | UltraPlan を生成・保存し、そのパスを表示します。 |
-| `/ultra-plan-run` | `/ultra-plan-run <goal>` | UltraPlan を生成して実行します。 |
-| `/run-ultra-plan` | `/run-ultra-plan <path>` | 既存の UltraPlan YAML ファイルを実行します。 |
+| `/ultra-plan-run` | `/ultra-plan-run <goal>` | UltraPlan を生成して実行します。REPL では直接実行されず、`--ultra-plan-run` を使います。 |
+| `/run-ultra-plan` | `/run-ultra-plan <path>` | 既存の UltraPlan YAML ファイルを実行します。REPL では直接実行されず、`--run-ultra-plan` を使います。 |
 | `/setup-interaction-probe` | `/setup-interaction-probe` | 管理対象の Playwright interaction readiness probe をインストールまたは検証します。 |
 | `/model-probe` | `/model-probe` | 限定的なモデル動作プローブ一式を実行します。[モデル動作プローブ](model-probe.md)も参照してください。 |
 | `/exit` | `/exit or /quit` | TUI を終了します。 |
 | `/quit` | `/exit or /quit` | `/exit` の別名として TUI を終了します。 |
 
 未知のスラッシュコマンドは入力エラーとして扱われ、候補がある場合は最も近いコマンドを案内します。
-タスクの開始や run summary の生成は行いません。スラッシュなしの平文は Gate 1 カードを
-作りますが、まだ実行しません。カードを確認し、表示された hash または許可された前方一致で
-`/confirm <hash>` を入力すると実行が始まります。`/ultra-plan-run <goal>` や
-`/plan-run <goal>` などを直接入力した場合も、この Gate 1 フローへ戻る案内を表示します。
-plan コマンドの失敗は REPL を終了せずに報告されます。
+タスクの開始や run summary の生成は行いません。
+
+スラッシュなしの平文は Gate 1 カードを作りますが、まだ実行しません。カードを確認し、表示された
+hash または許可された前方一致で `/confirm <hash>` を入力すると実行が始まります。
+`/plan-run`、`/run-plan`、`/ultra-plan-run`、`/run-ultra-plan`、`/resume` を REPL で直接入力しても
+実行されません。`/resume` は再開可能な recovery がない場合（または id / ファイルが見つからない
+場合）は理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。ほかの
+4 コマンドも Gate 1 の案内を表示します。新しい依頼を実行するには平文で依頼し、Gate 1 カードを
+`/confirm <hash>` で確認してください。平文の依頼は新しい run を開始し、plan や recovery を継続
+しません。plan ファイルを実行するには `--run-plan` または `--run-ultra-plan` を使ってください。
+`/confirm` で始まる run は `/ultra-plan-run` として実行され、実効 profile が `nextjs` のとき
+Next.js の使用中ポートと interaction-probe preflight を実行します。各実行コマンドに対応する
+ヘッドレス flag は 1 つです: `/plan-run` -> `--plan-run`、`/run-plan` -> `--run-plan`、
+`/ultra-plan-run` -> `--ultra-plan-run`、`/run-ultra-plan` -> `--run-ultra-plan`。preflight は
+`--plan-run` と `--ultra-plan-run` だけが実行し、`--run-plan` と `--run-ultra-plan` は実行しません。
+GUI は初回 run を `--ultra-plan-run`、継続・recovery を `--run-ultra-plan` で開始し、ユーザー
+選択の YAML は開きません。preflight は GUI の初回 run（`--ultra-plan-run`）だけが実行し、
+継続・recovery（`--run-ultra-plan`）は実行しません。plan コマンドの失敗は REPL を終了せずに
+報告されます。
+
+ルート分類器の応答が空で出力上限により途中で切れた場合、REPL は上限を広げてあと1回だけ
+確認します（最大 20 秒）。再確認で使える空でない応答が返る間は、同じ REPL セッションの
+後続の依頼でも再確認を行います。再確認が空の応答（出力上限で切れた空の応答を含む）を
+返した場合は、無駄な待機を繰り返さないよう、そのセッションの残りでは後続の依頼で再確認を
+停止します。再確認がタイムアウトした場合は、セッション内で2回目のタイムアウトまでは
+後続の再確認を続け、2回目で停止します。出力上限で切れていない空の初回応答は再確認しません。
 
 `/plan` もほかの TUI 表示と同じ端末 glyph の規則に従います。locale は `LC_ALL`、次に `LANG`
 から決まります。UTF-8 の locale では plan カードと現在の activity に `✓`、`▶`、`○`、`→`、
@@ -93,6 +114,8 @@ plan を実行または生成するコマンドで有用です。すべてのス
 /plan-run --profile nextjs --style compact "3011ポートでアプリを作成する"
 /ultra-plan-run --prompt-layout stable 現在のプロジェクトを改善する
 ```
+
+上記の例を REPL で直接入力すると Gate 1 の案内のみを表示します。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください（ヘッドレス: `--plan-run` と `--ultra-plan-run`）。
 
 ## Gate 1 の pack 選択
 
@@ -155,6 +178,8 @@ commandagent> /plan-run "Create a CLI that
 ... validates configuration"
 ```
 
+上記の例を REPL で直接入力すると Gate 1 の案内のみを表示します。実行するには平文で依頼し、Gate 1 カードを `/confirm <hash>` で確認してください（ヘッドレス: `--plan-run` と `--ultra-plan-run`）。
+
 既存の単語パーサーへ渡す前に、エディターは継続用の末尾 `\` を削除し、各行を 1 個の空白で
 結合します。そのため、継続用バックスラッシュと改行は送信されるコマンドに含まれません。
 これはエディターの継続入力であり、シェルのエスケープではありません。
@@ -167,7 +192,7 @@ UTF-8 内容で繰り返し置換します。パスはワークスペースの p
 シェルを起動せず、ほかのコマンド置換もサポートしません。
 
 ```text
-/ultra-plan-run --profile nextjs "$(cat prompts/site-goal.txt)"
+/plan-steps --profile nextjs "$(cat prompts/site-goal.txt)"
 ```
 
 複数の形式は左から順に展開されます。開始文字列 `$(cat ` に閉じる `)` がなければ、通常の
@@ -190,6 +215,51 @@ CLI と選択した preset のどちらでも profile を明示していない�
 preset の `profile` のいずれかがあれば、明示値が `generic` でも推論を無効にします。
 この処理は `data` profile を推論しないため、明示的に選択する必要があります。
 
+## Gate 1 の必須チェック
+
+Gate 1 カードと実行 verdict は、同じ profile 単位の必須チェック決定を読みます。
+Next.js create では既定で `build`、`browser_route`、`interaction_state`、
+`T1_testimony` を一覧表示します。クイズ、電卓、カウンター、ダッシュボードなどの
+単語を含まない依頼でも、ブラウザ経路と操作状態のチェックは必要です。
+モデルが書いた plan のテキストで必須チェックを減らすことはありません。
+
+`interaction_state` を省略できるのは、依頼全体が最終的な閉じた静的形のいずれかと
+完全一致する場合だけです。英語は
+`[Create|Build|Make] [a|an|the] [Next.js|nextjs] static (page|site|website)`、
+日本語は
+`[Next.js で|Next.jsで] 静的な(ページ|サイト)を(作って|作成して)(ください)`で、
+末尾に `.`/`!` または `。`/`!` を最大 1 文字だけ付けられます。後ろに節や語が続く場合、
+否定、`about [...] page` の依頼、推論された capability がある場合は
+`interaction_state` を残します。この形の一覧は最終版で、増やしません。
+
+静的形で interaction を省略する場合、カードには理由を英語／日本語で表示し、
+`full` の意味にも interaction は不要と表示します。画面は実ブラウザで開き、操作要素の
+ない単純な画面なら `browser_route` だけで合格します。開いた画面に操作要素があれば
+`partial` のまま `required_check_not_run:interaction_state` を名指しします。
+Playwright や画面の証跡がない場合も `partial` で
+`required_check_not_run:browser_route` と `/setup-interaction-probe` の案内を表示します。
+
+カードと verdict は同じ契約要件の表を使います。設定された契約（flag が先、次に環境変数）の
+capability または evidence が旧 interaction 要件名を含む場合は `interaction_state` を追加し、
+読めない契約はカードで `interaction_state` を残します。verdict は bound 契約を使い、
+同じ契約に対してカードより多くのチェックを要求しても少なくはしません。カードにない
+チェックを追加した場合、結果シートは `check added by the contract's requirements`
+（日本語: `契約の求めで増えた確かめ`）を表示します。直接の `/plan-run` にはカードがなく、
+この行は表示しません。
+
+`/plan-run` は最終検証の最後に、profile の必須チェック表に `build` がある場合だけ
+本番ビルドをもう一度実行します。step のビルドは数えません。追加のビルドには最大約2分
+かかることがあります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした
+ビルドは run を失敗にします。依存不足・blocked・policy rejected のビルドは run を
+`partial` のまま `required_check_not_run:build` にします。`/plan-run` では、実行された
+ビルドが依存不足（例: `Module not found`）で失敗した場合も not-run
+（`required_check_not_run:build`）の `partial` として報告され、`full` にはなりません。
+
+既知の制限:
+
+- model が command の実行や build の中で、作業場所の node_modules に偽の Playwright を置いた場合は、見分けられない。普通の使い方では、まれです。作業場所の外に入れた Playwright も、作業場所の後に探します。（#1625）
+- 契約の file で `browser_interaction` を求めた Next.js の実行（依頼から始めた ultra の実行、headless の `--ultra-plan-run`、回復の計画）は、画面の確かめに合格しても incomplete になり、最終の修理が上限まで走ります（#1626）。契約の file を渡さない普通の実行では起きません。以前は、作業フォルダに残った確かめの記録を読んで合格になる事がありましたが、その記録は判定に使わなくなりました。step plan（headless の `--plan-run`）でこの契約を使うと、最終の判定の前に step の契約の確かめで止まります（以前と同じ）。
+
 ## TUI の注意点
 
 - `/model`、`/provider`、`/profile` は現在の REPL process 内だけで維持され、新しい Gate 1
@@ -200,7 +270,6 @@ preset の `profile` のいずれかがあれば、明示値が `generic` でも
   Backspace で保留中の入力を編集できます。
 - Ctrl-C は interrupt します。Esc は空でない保留入力を消去し、それ以外では interrupt します。
   interrupt を繰り返すと強制 finalize します。
-- 実効 profile が `nextjs` の場合、`/plan-run` と `/ultra-plan-run` は Next.js の使用中ポートと
-  interaction-probe preflight を実行します。
-- `/resume` はワークスペースの drift を検査し、TUI 起動時に `--yes` を指定していなければ確認を求めます。
+- `/resume` は再開可能な recovery がない場合（または id / ファイルが見つからない場合）は
+  理由つきで `Resume unavailable` を表示し、それ以外は Gate 1 の案内を表示します。
 - `/exit` と `/quit` は、trim 後の入力全体と一致した場合だけ終了コマンドとして認識されます。

@@ -53,6 +53,7 @@ pub struct AnthropicClient {
     evals_suppressed: bool,
     eval_events_path: Option<PathBuf>,
     response_metadata: Option<ProviderResponseMetadata>,
+    last_length_cutoff: bool,
 }
 
 impl fmt::Debug for AnthropicClient {
@@ -85,6 +86,7 @@ impl AnthropicClient {
             evals_suppressed: false,
             eval_events_path: config.eval_events_path.clone(),
             response_metadata: None,
+            last_length_cutoff: false,
         })
     }
 
@@ -101,6 +103,7 @@ impl AnthropicClient {
             evals_suppressed: false,
             eval_events_path: None,
             response_metadata: None,
+            last_length_cutoff: false,
         }
     }
 
@@ -156,6 +159,7 @@ impl AnthropicClient {
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.last_length_cutoff = false;
         let use_native_tools = native_tools_enabled && !tools.is_empty();
         let body = match build_messages_request(
             model,
@@ -225,6 +229,8 @@ impl AnthropicClient {
                     };
                     match parse_response(&text) {
                         Ok((reply, metadata)) => {
+                            self.last_length_cutoff =
+                                metadata.finish_reason.as_deref() == Some("max_tokens");
                             self.response_metadata = Some(metadata);
                             eval_events::emit(
                                 self.eval_path(),
@@ -370,6 +376,10 @@ impl ChatClient for AnthropicClient {
 
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.response_metadata.take()
+    }
+
+    fn take_length_cutoff(&mut self) -> bool {
+        std::mem::take(&mut self.last_length_cutoff)
     }
 
     fn chat(
@@ -1429,5 +1439,28 @@ classifier_model = "claude-x"
         assert_eq!(scalar_input["arguments"], 7);
         let object_input = tool_use_input(&json!({"path": "a"}));
         assert_eq!(object_input["path"], "a");
+    }
+
+    #[test]
+    fn stop_reason_max_tokens_marks_length_cutoff() {
+        for (stop_reason, expected) in [("max_tokens", true), ("end_turn", false)] {
+            let body = format!(
+                r#"{{"id":"msg_1","model":"claude-test","stop_reason":"{stop_reason}","content":[{{"type":"text","text":""}}],"usage":{{"input_tokens":5,"output_tokens":2}}}}"#
+            );
+            let (base_url, server) = serve_once("200 OK", body);
+            let mut client = AnthropicClient::for_test(base_url);
+            let reply = client
+                .send(
+                    "claude-test",
+                    &[ConversationMessage::user("hi")],
+                    &[],
+                    false,
+                )
+                .unwrap();
+            server.join().unwrap();
+            assert!(reply.content.is_empty());
+            assert_eq!(client.take_length_cutoff(), expected, "{stop_reason}");
+            assert!(!client.take_length_cutoff());
+        }
     }
 }

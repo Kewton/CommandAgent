@@ -7,6 +7,9 @@ pub(crate) mod knowledge;
 pub(crate) mod package_script_check;
 pub(crate) mod recovery_authority;
 mod repair_excerpts;
+pub(crate) mod required_checks;
+#[cfg(test)]
+mod required_checks_tests;
 mod response_shape;
 pub(crate) mod route_reachability;
 pub(crate) mod source_checks;

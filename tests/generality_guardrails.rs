@@ -191,7 +191,6 @@ fn nextjs_boundary_erosion_tripwire_keeps_dispatch_sites_audited() {
         ("src/planner/lint.rs".to_string(), 1),
         ("src/planner/runner/acceptance.rs".to_string(), 5),
         ("src/planner/verify.rs".to_string(), 3),
-        ("src/tui/boundary_shell/confirmation.rs".to_string(), 1),
         // Issue #73 renders reader-facing profile/check descriptions here.
         // Pin these literals so presentation cannot silently grow into an
         // unaudited profile-dispatch surface.

@@ -46,11 +46,19 @@ pub enum DeterministicResolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteWord {
+    pub word: String,
+    pub as_binding: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeterministicRouteResult {
     pub resolution: DeterministicResolution,
     pub candidates: Vec<RouteCandidate>,
     pub observations: Vec<RouteBasis>,
     pub inventory_omitted: usize,
+    /// Rule-table tokens read from the request/workspace, and what they were read as.
+    pub words_read: Vec<RouteWord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,24 +151,39 @@ fn deterministic_route_with_top_level_exclusions(
             },
             observations,
             inventory_omitted: inventory.omitted,
+            words_read: Vec::new(),
         };
     }
     let mut observations = Vec::new();
+    let mut words_read = Vec::new();
     let mut profiles = BTreeSet::new();
     let mut intents = BTreeSet::new();
     let mut families = BTreeSet::new();
 
+    let explicit_profile = request
+        .explicit
+        .profile
+        .as_ref()
+        .map(|profile| route_profile_name(profile).to_string());
     if let Some(profile) = request.explicit.profile.clone() {
+        let canonical = route_profile_name(&profile).to_string();
         observations.push(RouteBasis {
             rule: "explicit.profile",
             observation: profile.to_string(),
         });
-        profiles.insert(route_profile_name(&profile).to_string());
+        words_read.push(RouteWord {
+            word: "explicit.profile".to_string(),
+            as_binding: format!("profile:{canonical}"),
+        });
     }
     if let Some(intent) = request.explicit.intent {
         observations.push(RouteBasis {
             rule: "explicit.intent",
             observation: intent.as_str().to_string(),
+        });
+        words_read.push(RouteWord {
+            word: "explicit.intent".to_string(),
+            as_binding: format!("intent:{}", intent.as_str()),
         });
         intents.insert(intent.as_str().to_string());
     }
@@ -169,22 +192,34 @@ fn deterministic_route_with_top_level_exclusions(
             rule: "explicit.family",
             observation: family.to_string(),
         });
+        words_read.push(RouteWord {
+            word: "explicit.family".to_string(),
+            as_binding: format!("family:{}", family.as_str()),
+        });
         families.insert(family);
     }
 
-    observe_workspace(&inventory.paths, &mut profiles, &mut observations);
+    observe_workspace(
+        &inventory.paths,
+        &mut profiles,
+        &mut observations,
+        &mut words_read,
+    );
+    let workspace_profiles = profiles.clone();
     observe_request(
         request.request,
         request.explicit.intent.is_none(),
         &mut profiles,
         &mut intents,
         &mut observations,
+        &mut words_read,
     );
     observe_families(
         request.request,
         &inventory.paths,
         &mut families,
         &mut observations,
+        &mut words_read,
     );
 
     let admitted = admitted_profiles()
@@ -192,16 +227,41 @@ fn deterministic_route_with_top_level_exclusions(
         .map(|profile| route_profile_name(&profile).to_string())
         .collect::<BTreeSet<_>>();
     profiles.retain(|profile| admitted.contains(profile));
+    let workspace_profiles = workspace_profiles
+        .into_iter()
+        .filter(|profile| admitted.contains(profile))
+        .collect::<BTreeSet<_>>();
 
-    let explicit_conflict =
-        explicit_binding_conflicts(&request.explicit, &profiles, &intents, &families);
+    let workspace_conflict = explicit_profile.as_ref().is_some_and(|explicit| {
+        admitted.contains(explicit)
+            && workspace_profiles
+                .iter()
+                .any(|workspace_profile| workspace_profile != explicit)
+    });
+    let explicit_profile_conflict = workspace_conflict
+        || explicit_profile.as_ref().is_some_and(|explicit| {
+            admitted.contains(explicit) && !profiles.is_empty() && !profiles.contains(explicit)
+        });
+    let explicit_conflict = explicit_profile_conflict
+        || explicit_binding_conflicts(&request.explicit, &intents, &families);
     if explicit_conflict {
         return DeterministicRouteResult {
             resolution: DeterministicResolution::ContradictoryExplicitBinding,
             candidates: Vec::new(),
             observations,
             inventory_omitted: inventory.omitted,
+            words_read,
         };
+    }
+    if let Some(explicit) = &explicit_profile
+        && admitted.contains(explicit)
+    {
+        if profiles.is_empty() {
+            profiles.insert(explicit.clone());
+        } else if profiles.len() > 1 && profiles.contains(explicit) {
+            profiles.clear();
+            profiles.insert(explicit.clone());
+        }
     }
 
     let mut candidates = TASK_FAMILY_CATALOG
@@ -243,6 +303,7 @@ fn deterministic_route_with_top_level_exclusions(
         candidates,
         observations,
         inventory_omitted: inventory.omitted,
+        words_read,
     }
 }
 
@@ -263,28 +324,128 @@ fn route_profile_name(profile: &ProfileId) -> &str {
         .unwrap_or_else(|| profile.as_str())
 }
 
+pub(super) fn canonical_profile_name(profile: &str) -> String {
+    descriptor_for_name(profile)
+        .map(|descriptor| descriptor.canonical.to_string())
+        .unwrap_or_else(|| profile.to_string())
+}
+
+pub(super) fn has_profile_evidence(observations: &[RouteBasis]) -> bool {
+    !profile_evidence_profiles(observations).is_empty()
+}
+
+pub(super) fn profile_evidence_profiles(observations: &[RouteBasis]) -> BTreeSet<String> {
+    let mut explicit = None;
+    let mut observed = BTreeSet::new();
+    for basis in observations {
+        match basis.rule {
+            "explicit.profile" => {
+                explicit = Some(canonical_profile_name(&basis.observation));
+            }
+            "request.profile.ingest"
+            | "request.profile.snapshot"
+            | "request.profile.cli"
+            | "request.profile.nextjs"
+            | "request.profile.data" => {
+                observed.insert(canonical_profile_name(&basis.observation));
+            }
+            "workspace.snapshots" => {
+                observed.insert(INGEST_PROFILE_ID.to_string());
+            }
+            "workspace.cli_main" => {
+                observed.insert(PYTHON_CLI_PROFILE_ID.to_string());
+            }
+            "workspace.nextjs_app_router" => {
+                observed.insert(NEXTJS_PROFILE_ID.to_string());
+            }
+            "workspace.tabular_pipeline" => {
+                observed.insert(DATA_PROFILE_ID.to_string());
+            }
+            _ => {}
+        }
+    }
+    if let Some(explicit) = explicit {
+        if observed.is_empty() || observed.contains(&explicit) {
+            return BTreeSet::from([explicit]);
+        }
+        observed.insert(explicit);
+        return observed;
+    }
+    observed
+}
+
+pub(super) fn has_intent_evidence(observations: &[RouteBasis]) -> bool {
+    observations
+        .iter()
+        .any(|basis| basis.rule == "explicit.intent" || basis.rule.starts_with("request.intent."))
+}
+
+pub(super) fn settled_intent(observations: &[RouteBasis]) -> Option<IntentId> {
+    let mut found = BTreeSet::new();
+    for basis in observations {
+        let value = if basis.rule == "explicit.intent" {
+            basis.observation.as_str()
+        } else if let Some(value) = basis.rule.strip_prefix("request.intent.") {
+            value
+        } else {
+            continue;
+        };
+        if let Some(contract) = intent_contract(value) {
+            found.insert(contract.id.as_str().to_string());
+        }
+    }
+    if found.len() != 1 {
+        return None;
+    }
+    match found.into_iter().next().as_deref() {
+        Some("create") => Some(IntentId::Create),
+        Some("fix") => Some(IntentId::Fix),
+        Some("investigate") => Some(IntentId::Investigate),
+        _ => None,
+    }
+}
+
+pub(super) fn observed_families(observations: &[RouteBasis]) -> BTreeSet<TaskFamilyId> {
+    let mut out = BTreeSet::new();
+    for basis in observations {
+        match basis.rule {
+            "material.family.list" => {
+                out.insert(TaskFamilyId::List);
+            }
+            "material.family.table" => {
+                out.insert(TaskFamilyId::Table);
+            }
+            "explicit.family" | "request.family" => {
+                let family = TaskFamilyId::parse(&basis.observation);
+                if family != TaskFamilyId::Unknown {
+                    out.insert(family);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn explicit_binding_conflicts(
     explicit: &ExplicitRouteBinding,
-    observed_profiles: &BTreeSet<String>,
     observed_intents: &BTreeSet<String>,
     observed_families: &BTreeSet<TaskFamilyId>,
 ) -> bool {
-    let profile_conflict = explicit.profile.as_ref().is_some_and(|profile| {
-        observed_profiles.len() > 1 && observed_profiles.contains(route_profile_name(profile))
-    });
     let intent_conflict = explicit.intent.is_some_and(|intent| {
         observed_intents.len() > 1 && observed_intents.contains(intent.as_str())
     });
     let family_conflict = explicit
         .family
         .is_some_and(|family| observed_families.len() > 1 && observed_families.contains(&family));
-    profile_conflict || intent_conflict || family_conflict
+    intent_conflict || family_conflict
 }
 
 fn observe_workspace(
     paths: &[String],
     profiles: &mut BTreeSet<String>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
     let has = |needle: &str| paths.iter().any(|path| path == needle);
     let prefix = |needle: &str| paths.iter().any(|path| path.starts_with(needle));
@@ -294,6 +455,10 @@ fn observe_workspace(
             rule: "workspace.snapshots",
             observation: "data/snapshots/".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "workspace.snapshots".to_string(),
+            as_binding: format!("profile:{INGEST_PROFILE_ID}"),
+        });
     }
     if has("cli/main.py") {
         profiles.insert(PYTHON_CLI_PROFILE_ID.to_string());
@@ -301,12 +466,20 @@ fn observe_workspace(
             rule: "workspace.cli_main",
             observation: "cli/main.py".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "workspace.cli_main".to_string(),
+            as_binding: format!("profile:{PYTHON_CLI_PROFILE_ID}"),
+        });
     }
     if has("package.json") && (prefix("app/") || prefix("src/app/")) {
         profiles.insert(NEXTJS_PROFILE_ID.to_string());
         observations.push(RouteBasis {
             rule: "workspace.nextjs_app_router",
             observation: "package.json + App Router".to_string(),
+        });
+        words_read.push(RouteWord {
+            word: "workspace.nextjs_app_router".to_string(),
+            as_binding: format!("profile:{NEXTJS_PROFILE_ID}"),
         });
     }
     if has("pipeline/main.py")
@@ -319,6 +492,10 @@ fn observe_workspace(
             rule: "workspace.tabular_pipeline",
             observation: "pipeline/main.py + tabular input".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "workspace.tabular_pipeline".to_string(),
+            as_binding: format!("profile:{DATA_PROFILE_ID}"),
+        });
     }
 }
 
@@ -328,74 +505,116 @@ fn observe_request(
     profiles: &mut BTreeSet<String>,
     intents: &mut BTreeSet<String>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
     let lower = request.to_ascii_lowercase();
     let compact = lower.split_whitespace().collect::<String>();
     if infer_intent {
-        insert_on_tokens(
-            &compact,
-            &["作成", "作って", "生成", "build", "create", "make"],
-            "create",
-            "request.intent.create",
-            intents,
-            observations,
-        );
-        insert_on_tokens(
-            &compact,
-            &["修正", "直して", "repair", "fix"],
-            "fix",
-            "request.intent.fix",
-            intents,
-            observations,
-        );
-        insert_on_tokens(
-            &compact,
-            &[
-                "調査",
-                "診断",
-                "原因",
-                "investigate",
-                "diagnose",
-                "reproduce",
-            ],
-            "investigate",
-            "request.intent.investigate",
-            intents,
-            observations,
-        );
+        observe_intent_tokens(&compact, intents, observations, words_read);
     }
+    observe_profile_tokens(&lower, profiles, observations, words_read);
+}
+
+fn observe_intent_tokens(
+    text: &str,
+    output: &mut BTreeSet<String>,
+    observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
+) {
+    let mut sink = TokenEvidenceSink {
+        output,
+        observations,
+        words_read,
+    };
     insert_on_tokens(
-        &compact,
+        text,
+        &["作成", "作って", "生成", "build", "create", "make"],
+        "create",
+        "request.intent.create",
+        "intent",
+        &mut sink,
+    );
+    insert_on_tokens(
+        text,
+        &["修正", "直して", "repair", "fix"],
+        "fix",
+        "request.intent.fix",
+        "intent",
+        &mut sink,
+    );
+    insert_on_tokens(
+        text,
+        &[
+            "調査",
+            "診断",
+            "原因",
+            "investigate",
+            "diagnose",
+            "reproduce",
+        ],
+        "investigate",
+        "request.intent.investigate",
+        "intent",
+        &mut sink,
+    );
+}
+
+const PROFILE_TOKEN_GROUPS: &[(&[&str], &str, &str)] = &[
+    (
         &["snapshot", "スナップショット", "htmlから", "イベント一覧"],
         INGEST_PROFILE_ID,
         "request.profile.ingest",
-        profiles,
-        observations,
-    );
-    insert_on_tokens(
-        &compact,
+    ),
+    (
         &["cli", "コマンドライン", "--help"],
         PYTHON_CLI_PROFILE_ID,
         "request.profile.cli",
-        profiles,
-        observations,
-    );
-    insert_on_tokens(
-        &compact,
+    ),
+    (
         &["next.js", "nextjs", "webアプリ", "クイズ", "ゲーム"],
         NEXTJS_PROFILE_ID,
         "request.profile.nextjs",
-        profiles,
-        observations,
-    );
-    insert_on_tokens(
-        &compact,
+    ),
+    (
         &["csv", "tsv", "集計", "移動平均", "前月比"],
         DATA_PROFILE_ID,
         "request.profile.data",
-        profiles,
+    ),
+];
+
+fn observe_profile_tokens(
+    text: &str,
+    output: &mut BTreeSet<String>,
+    observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
+) {
+    let mut sink = TokenEvidenceSink {
+        output,
         observations,
-    );
+        words_read,
+    };
+    for &(tokens, value, rule) in PROFILE_TOKEN_GROUPS {
+        insert_on_profile_tokens(text, tokens, value, rule, "profile", &mut sink);
+    }
+}
+
+/// Profile tokens actually matched in `request`, using the same matching rule and order as
+/// `observe_request`. Used by the card note so it names words read, not rule names.
+pub(super) fn request_profile_words(request: &str) -> Vec<String> {
+    let lower = request.to_ascii_lowercase();
+    let mut words = Vec::new();
+    for &(tokens, _, _) in PROFILE_TOKEN_GROUPS {
+        for token in tokens
+            .iter()
+            .filter(|token| profile_token_matches(&lower, token))
+        {
+            let word = (*token).to_string();
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words
 }
 
 fn observe_families(
@@ -403,6 +622,7 @@ fn observe_families(
     paths: &[String],
     families: &mut BTreeSet<TaskFamilyId>,
     observations: &mut Vec<RouteBasis>,
+    words_read: &mut Vec<RouteWord>,
 ) {
     let lower = request.to_ascii_lowercase();
     let rules = [
@@ -437,7 +657,15 @@ fn observe_families(
         (TaskFamilyId::Schema, &["schema", "スキーマ"][..]),
     ];
     for (family, tokens) in rules {
-        if tokens.iter().any(|token| lower.contains(token)) {
+        let mut any = false;
+        for token in tokens.iter().filter(|token| lower.contains(**token)) {
+            any = true;
+            words_read.push(RouteWord {
+                word: (*token).to_string(),
+                as_binding: format!("family:{}", family.as_str()),
+            });
+        }
+        if any {
             families.insert(family);
             observations.push(RouteBasis {
                 rule: "request.family",
@@ -456,6 +684,10 @@ fn observe_families(
             rule: "material.family.list",
             observation: "list-shaped snapshot".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "list".to_string(),
+            as_binding: "family:list".to_string(),
+        });
     }
     if paths.iter().any(|path| {
         path.to_ascii_lowercase().contains("events-table")
@@ -467,6 +699,98 @@ fn observe_families(
             rule: "material.family.table",
             observation: "table-shaped snapshot".to_string(),
         });
+        words_read.push(RouteWord {
+            word: "table".to_string(),
+            as_binding: "family:table".to_string(),
+        });
+    }
+}
+
+/// One rule for profile words: match on lowercased original text, allow whitespace between
+/// characters, and require a boundary only at an end that is an ASCII letter/digit (a following
+/// plural `s` is allowed; digits after an ASCII end are allowed; Japanese ends need none).
+fn profile_token_matches(text: &str, token: &str) -> bool {
+    let token = token.to_ascii_lowercase();
+    let chars = token.chars().collect::<Vec<_>>();
+    if chars.is_empty() {
+        return false;
+    }
+    let starts_alnum = chars[0].is_ascii_alphanumeric();
+    let ends_alnum = chars[chars.len() - 1].is_ascii_alphanumeric();
+    for (start, _) in text.char_indices() {
+        let mut rest = &text[start..];
+        let mut matched = true;
+        for (index, &want) in chars.iter().enumerate() {
+            if index > 0 {
+                rest = rest.trim_start();
+            }
+            let Some(next) = rest.chars().next() else {
+                matched = false;
+                break;
+            };
+            if next != want {
+                matched = false;
+                break;
+            }
+            rest = &rest[next.len_utf8()..];
+        }
+        if !matched {
+            continue;
+        }
+        if starts_alnum
+            && text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| prev.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if ends_alnum {
+            let after = rest.strip_prefix('s').unwrap_or(rest);
+            if after
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_alphabetic())
+            {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+struct TokenEvidenceSink<'a> {
+    output: &'a mut BTreeSet<String>,
+    observations: &'a mut Vec<RouteBasis>,
+    words_read: &'a mut Vec<RouteWord>,
+}
+
+fn insert_on_profile_tokens(
+    text: &str,
+    tokens: &[&str],
+    value: &str,
+    rule: &'static str,
+    as_kind: &str,
+    sink: &mut TokenEvidenceSink<'_>,
+) {
+    let mut any = false;
+    for token in tokens
+        .iter()
+        .filter(|token| profile_token_matches(text, token))
+    {
+        any = true;
+        sink.words_read.push(RouteWord {
+            word: (*token).to_string(),
+            as_binding: format!("{as_kind}:{value}"),
+        });
+    }
+    if any {
+        sink.output.insert(value.to_string());
+        sink.observations.push(RouteBasis {
+            rule,
+            observation: value.to_string(),
+        });
     }
 }
 
@@ -475,12 +799,20 @@ fn insert_on_tokens(
     tokens: &[&str],
     value: &str,
     rule: &'static str,
-    output: &mut BTreeSet<String>,
-    observations: &mut Vec<RouteBasis>,
+    as_kind: &str,
+    sink: &mut TokenEvidenceSink<'_>,
 ) {
-    if tokens.iter().any(|token| text.contains(token)) {
-        output.insert(value.to_string());
-        observations.push(RouteBasis {
+    let mut any = false;
+    for token in tokens.iter().filter(|token| text.contains(**token)) {
+        any = true;
+        sink.words_read.push(RouteWord {
+            word: (*token).to_string(),
+            as_binding: format!("{as_kind}:{value}"),
+        });
+    }
+    if any {
+        sink.output.insert(value.to_string());
+        sink.observations.push(RouteBasis {
             rule,
             observation: value.to_string(),
         });
@@ -733,6 +1065,118 @@ mod tests {
                 .observations
                 .iter()
                 .all(|basis| basis.observation != TaskFamilyId::List.as_str())
+        );
+    }
+
+    fn route_observations(request: &str, workspace: &Path) -> DeterministicRouteResult {
+        deterministic_route(RouteRequest {
+            request,
+            workspace,
+            explicit: ExplicitRouteBinding::default(),
+        })
+    }
+
+    #[test]
+    fn r1_profile_words_keep_japanese_digits_and_mixed_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, profile) in [
+            ("2Dゲームを作って", "nextjs"),
+            ("HTMLゲームを作って", "nextjs"),
+            ("JSクイズアプリを作って", "nextjs"),
+            ("Pythonコマンドラインツール", "python-cli"),
+            ("KPI前月比を出して", "data"),
+            ("PDFスナップショットから", "ingest"),
+            (
+                "HTMLスナップショットからイベントのテーブル構造を作成してください",
+                "ingest",
+            ),
+        ] {
+            let result = route_observations(request, dir.path());
+            let profiles = profile_evidence_profiles(&result.observations);
+            assert_eq!(
+                profiles,
+                BTreeSet::from([profile.to_string()]),
+                "{request}: {:?}",
+                result.observations
+            );
+        }
+    }
+
+    #[test]
+    fn r1_word_boundary_accepts_spaced_plural_version_and_japanese_adjacent_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, profile) in [
+            ("CLIを実行", "python-cli"),
+            ("Use CLIs here", "python-cli"),
+            ("CLI化する", "python-cli"),
+            ("Next.jsアプリを作る", "nextjs"),
+            ("run cli.py", "python-cli"),
+            ("run my-cli", "python-cli"),
+            ("use argparse_cli", "python-cli"),
+            ("run --help", "python-cli"),
+            ("Build a Web アプリ", "nextjs"),
+            ("Create a Next js app", "nextjs"),
+            ("Make a page from HTML から data", "ingest"),
+            ("Show 移動 平均 report", "data"),
+            ("Build nextjs14 app", "nextjs"),
+            ("Build Next.js15 app", "nextjs"),
+            ("Use csv2json", "data"),
+            ("Read csvs", "data"),
+        ] {
+            let result = route_observations(request, dir.path());
+            let profiles = profile_evidence_profiles(&result.observations);
+            assert!(
+                profiles.contains(profile),
+                "{request}: expected {profile}, got {profiles:?} ({:?})",
+                result.observations
+            );
+        }
+    }
+
+    #[test]
+    fn r1_profile_words_do_not_match_inside_other_ascii_words() {
+        let dir = tempfile::tempdir().unwrap();
+        for request in [
+            "Create a click counter",
+            "Create a music player",
+            "Build a public page",
+            "Show traffic stats",
+            "Build a clinic app",
+            "Create a client app",
+            "Build a Vitamin C tracker",
+            "use mycli",
+        ] {
+            let result = route_observations(request, dir.path());
+            assert!(
+                !has_profile_evidence(&result.observations),
+                "{request}: {:?}",
+                result.observations
+            );
+        }
+    }
+
+    #[test]
+    fn r1_family_words_stay_out_of_scope_and_unmatched_profile_requests_are_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = route_observations("Create a summary", dir.path());
+        assert!(observed_families(&summary.observations).contains(&TaskFamilyId::Stats));
+        let library_only = route_observations(
+            "Add the click dependency and the console script entry",
+            dir.path(),
+        );
+        assert!(!has_profile_evidence(&library_only.observations));
+        let resolved = super::super::gate_one_route::resolve_gate_one_route(
+            &library_only,
+            None,
+            None,
+            super::super::gate_one_route::GateOneSurface::Repl,
+        );
+        assert!(
+            !matches!(
+                resolved,
+                super::super::gate_one_route::GateOneRouteResolution::Refused(_)
+            ),
+            "{resolved:?}"
         );
     }
 }

@@ -1919,7 +1919,7 @@ fn run_classifier_script(
     let mut session = PtySession::spawn(command)?;
     session.wait_for_prompt(0, STARTUP_TIMEOUT)?;
     let mark = session.mark();
-    session.send(b"create a CLI\n")?;
+    session.send(b"create something\n")?;
     session.wait_for_signal(
         &classified,
         "classifier request at fake Ollama",
@@ -2513,8 +2513,7 @@ fn assert_second_request_seen(text: &str, transcript: &str, label: &str) {
         "{label}: rotated run notice was not shown. output={text:?}"
     );
     assert!(
-        !text
-            .contains("Route remains typed unknown; correct or clarify the request before Gate 1:"),
+        !text.contains("Route remains typed unknown"),
         "{label}: second request was refused as typed unknown. output={text:?}"
     );
     assert!(
@@ -2530,7 +2529,7 @@ fn assert_no_internal_state(text: &str, label: &str) {
         "UnmeasuredComplete(",
         "TerminalPresentation {",
         "card_hash:",
-        "Route remains typed unknown; correct or clarify the request before Gate 1:",
+        "Route remains typed unknown",
     ] {
         assert!(
             !text.contains(forbidden),
