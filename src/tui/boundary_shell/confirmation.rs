@@ -731,21 +731,40 @@ mod tests {
                     contract_ref: "fixture",
                 }
             };
+        let request = "fixture";
         for entry in TASK_FAMILY_CATALOG {
-            let family_checks = contract_checks(&make(entry.profile, entry.intent, entry.id));
-            let unknown_checks = contract_checks(&make(
+            let route = make(entry.profile, entry.intent, entry.id);
+            let family_checks = contract_checks(
+                &route.profile,
+                route.intent.as_str(),
+                request,
+                &ContractRequirement::None,
+            );
+            let route = make(
                 entry.profile,
                 entry.intent,
                 crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
-            ));
+            );
+            let unknown_checks = contract_checks(
+                &route.profile,
+                route.intent.as_str(),
+                request,
+                &ContractRequirement::None,
+            );
             assert_eq!(family_checks, unknown_checks, "{entry:?}");
         }
         let expected = |profile: &str, intent: crate::planner::adjudication::contract::IntentId| {
-            contract_checks(&make(
+            let route = make(
                 profile,
                 intent,
                 crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
-            ))
+            );
+            contract_checks(
+                &route.profile,
+                route.intent.as_str(),
+                request,
+                &ContractRequirement::None,
+            )
         };
         use crate::planner::adjudication::contract::IntentId;
         assert_eq!(
