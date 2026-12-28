@@ -48,11 +48,11 @@ collection reason to that sentence).
 Known limits, kept as behaviour limits rather than weakened gates:
 
 - **Hook replacement gap.** While the process-wide hook is being swapped in
-  (at startup and while a guarded boundary is installed or removed), the hook
-  that was previously installed is briefly active. A panic on another thread
-  during that instant can still reach the standard hook and print raw text.
-  The gap already exists today and cannot be removed through the stable panic
-  hook API; normal runs swap only a few times.
+  (at startup and while a guarded boundary is installed or removed), the
+  standard hook is briefly active. A panic on another thread during that
+  instant can still reach the standard hook and print raw text. The gap
+  already exists today and cannot be removed through the stable panic hook
+  API; normal runs swap only a few times.
 - **Configuration staging and other threads.** While configuration is being
   resolved, the main thread holds staged values in its own thread-local
   `STAGING`; another thread cannot see that staging. Base values (held values,
@@ -88,6 +88,10 @@ Known limits, kept as behaviour limits rather than weakened gates:
   compatible key env, and any registered scopes. Per-root workspace `.env`
   values exist only in per-request projections and are not part of the
   process-wide terminal catalog.
+- **Workspace `.env` before configuration completion.** A workspace `.env`
+  value enters the catalog only after the configuration files have been read.
+  On an argument error or a configuration-file error, that value is not yet in
+  the catalog and can still appear raw.
 - **Argument key-env names.** Only the names given to `--api-key-env` and
   `--openai-compatible-api-key-env` are picked from the argument list; the
   values of the whole environment are never scanned.
