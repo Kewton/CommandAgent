@@ -43,6 +43,7 @@ pub struct OpenAiClient {
     /// is reserved and started on disk before it leaves; without it nothing here changes.
     run_budget: Option<Arc<RunBudgetHandle>>,
     provider_role: ProviderRole,
+    last_length_cutoff: bool,
 }
 
 impl fmt::Debug for OpenAiClient {
@@ -80,6 +81,7 @@ impl OpenAiClient {
             responses_state: Arc::new(Mutex::new(openai_responses::ConversationState::default())),
             run_budget: None,
             provider_role: ProviderRole::Executor,
+            last_length_cutoff: false,
         })
     }
 
@@ -157,6 +159,7 @@ impl OpenAiClient {
             responses_state: Arc::new(Mutex::new(openai_responses::ConversationState::default())),
             run_budget: None,
             provider_role: ProviderRole::Executor,
+            last_length_cutoff: false,
         }
     }
 
@@ -180,6 +183,7 @@ impl OpenAiClient {
             self.post_json("/v1/chat/completions", model, "chat_completions", &body)?;
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
+                self.last_length_cutoff = metadata.finish_reason.as_deref() == Some("length");
                 self.response_metadata = Some(metadata.clone());
                 self.emit_response(model, "chat_completions", attempt, &reply, &metadata);
                 Ok(reply)
@@ -215,8 +219,10 @@ impl OpenAiClient {
         }
         self.emit_request(model, "responses", tools, native_tools_enabled);
         let (body, attempt) = self.post_json("/v1/responses", model, "responses", &body)?;
+        let cutoff = openai_responses::is_length_cutoff(&body);
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
+                self.last_length_cutoff = cutoff;
                 self.responses_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -451,6 +457,7 @@ impl OpenAiClient {
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.last_length_cutoff = false;
         match self.api {
             OpenAiApi::ChatCompletions => {
                 self.chat_completions(model, messages, tools, native_tools_enabled)
@@ -490,6 +497,10 @@ impl ChatClient for OpenAiClient {
 
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.response_metadata.take()
+    }
+
+    fn take_length_cutoff(&mut self) -> bool {
+        std::mem::take(&mut self.last_length_cutoff)
     }
 
     fn set_cancel_token(&mut self, token: CancelToken) {
@@ -762,6 +773,80 @@ mod tests {
         );
         assert_eq!(body["input"][0]["type"], "function_call");
         assert_eq!(body["input"][0]["call_id"], "call-1");
+    }
+
+    #[test]
+    fn chat_completions_finish_reason_length_marks_length_cutoff() {
+        for (finish_reason, expected) in [("length", true), ("stop", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 16_384];
+                let _ = stream.read(&mut request).unwrap();
+                let body = format!(
+                    r#"{{"id":"chatcmpl_1","choices":[{{"finish_reason":"{finish_reason}","message":{{"content":""}}}}]}}"#
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            });
+            let mut client = OpenAiClient::for_test_api(
+                "sk-test-not-real",
+                format!("http://{address}"),
+                None,
+                OpenAiApi::ChatCompletions,
+            );
+            let reply = client
+                .dispatch(
+                    "same-model-id",
+                    &[ConversationMessage::user("hello")],
+                    &[],
+                    false,
+                )
+                .unwrap();
+            server.join().unwrap();
+            assert!(reply.content.is_empty());
+            assert_eq!(client.take_length_cutoff(), expected, "{finish_reason}");
+            assert!(!client.take_length_cutoff(), "cutoff is taken once");
+        }
+    }
+
+    #[test]
+    fn responses_incomplete_max_output_tokens_marks_length_cutoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 16_384];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":""}]}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let mut client =
+            OpenAiClient::for_test_responses("sk-test-not-real", format!("http://{address}"), None);
+        let reply = client
+            .responses(
+                "gpt-5.6-luna",
+                &[ConversationMessage::user("hello")],
+                &[],
+                false,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert!(reply.content.is_empty());
+        assert!(client.take_length_cutoff());
+        assert!(!client.take_length_cutoff());
     }
 }
 

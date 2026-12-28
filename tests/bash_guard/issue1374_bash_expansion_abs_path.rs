@@ -813,6 +813,42 @@ fn common_forms_stay_allowed_without_command_position_exception() {
 }
 
 #[test]
+fn dot_and_source_are_shell_commands_only_in_command_position() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let ws = root.display();
+    for accepted in [
+        format!("cd {ws} && python -m sphinx -b html . _build"),
+        "cd sub && python -m sphinx -b html . _build".to_string(),
+        "cat src/f . _build".to_string(),
+        "cat src/f source _build".to_string(),
+        format!("grep source {ws}/src/f"),
+    ] {
+        assert!(
+            path_confinement_rejection(&accepted, root).is_none(),
+            "expected allow for command-position dot argument: {accepted:?}"
+        );
+    }
+    for rejected in [
+        ". ./x".to_string(),
+        "source ./x".to_string(),
+        r"\. ./x".to_string(),
+        "FOO=1 . ./x".to_string(),
+        "command . ./x".to_string(),
+        "cat src/f && . file".to_string(),
+        "true; . ./x".to_string(),
+        "if . ./x; then :; fi".to_string(),
+        "2>f . ./x".to_string(),
+        ">|f . ./x".to_string(),
+    ] {
+        assert!(
+            path_confinement_rejection(&rejected, root).is_some(),
+            "expected reject for shell dot command: {rejected:?}"
+        );
+    }
+}
+
+#[test]
 fn rewritten_cases_have_accepted_rewrites() {
     let fixture = fixture();
     let root = &fixture.root;

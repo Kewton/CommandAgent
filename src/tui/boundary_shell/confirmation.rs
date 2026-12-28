@@ -716,6 +716,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn required_checks_depend_on_profile_and_intent_not_family() {
+        use crate::planner::profile::ProfileId;
+        use crate::tui::boundary_shell::family_catalog::TASK_FAMILY_CATALOG;
+        use crate::tui::boundary_shell::route::RouteCandidate;
+
+        let make =
+            |profile: &str, intent: crate::planner::adjudication::contract::IntentId, family| {
+                RouteCandidate {
+                    profile: ProfileId::parse(profile),
+                    intent,
+                    family,
+                    bases: Vec::new(),
+                    contract_ref: "fixture",
+                }
+            };
+        for entry in TASK_FAMILY_CATALOG {
+            let family_checks = contract_checks(&make(entry.profile, entry.intent, entry.id));
+            let unknown_checks = contract_checks(&make(
+                entry.profile,
+                entry.intent,
+                crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
+            ));
+            assert_eq!(family_checks, unknown_checks, "{entry:?}");
+        }
+        let expected = |profile: &str, intent: crate::planner::adjudication::contract::IntentId| {
+            contract_checks(&make(
+                profile,
+                intent,
+                crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
+            ))
+        };
+        use crate::planner::adjudication::contract::IntentId;
+        assert_eq!(
+            expected("nextjs", IntentId::Create),
+            vec![
+                "build",
+                "browser_route",
+                "interaction_state",
+                "T1_testimony"
+            ]
+        );
+        assert_eq!(
+            expected("python-cli", IntentId::Create),
+            vec!["C1", "C2", "C3", "C4"]
+        );
+        assert_eq!(
+            expected("data", IntentId::Create),
+            vec!["E1", "E2", "E3", "E4"]
+        );
+        assert_eq!(
+            expected("ingest", IntentId::Create),
+            vec!["N1", "N2", "N3", "N4", "N5"]
+        );
+    }
+
+    #[test]
     fn legacy_execution_pins_round_trip_without_a_think_field() {
         let legacy = r#"{"planner_provider":"ollama","planner_model":"planner","executor_provider":"ollama","executor_model":"executor","preset":"profile"}"#;
         let pins: ExecutionPins = serde_json::from_str(legacy).unwrap();

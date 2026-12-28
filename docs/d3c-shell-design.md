@@ -396,7 +396,7 @@ generated, cross-language guard tests must fail when a band family, Full
 meaning label, admitted profile, or pack identity is missing.
 
 The additive audit events are
-`route_proposed`, `route_confirmed`, and `next_action_selected`. Their payloads
+`route_proposed`, `route_refused`, `route_confirmed`, and `next_action_selected`. Their payloads
 carry typed IDs, deterministic bases, card/hash identity, and classifier
 provenance. They do not carry assurance and do not change existing event bytes.
 Event-baseline and ordered-lifecycle fixtures must be updated before enabling

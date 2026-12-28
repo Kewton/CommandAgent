@@ -7,6 +7,7 @@ pub mod directive;
 pub mod directive_regression;
 pub mod directive_session;
 pub mod family_catalog;
+pub mod gate_one_route;
 pub mod generic_route;
 pub mod interactive_confirm;
 pub mod locale;
@@ -17,6 +18,7 @@ pub mod presentation;
 pub mod recovery_run;
 pub mod restore;
 pub mod route;
+pub mod route_refusal;
 pub mod sheet;
 pub mod transcript;
 pub mod unmeasured_route;
@@ -399,6 +401,8 @@ impl BoundaryShell {
         }
         self.active_profile = Some(identity.profile.clone());
         let card_hash = identity.card_hash()?;
+        let (classifier_parse_reason, classifier_length_retry) =
+            ambiguity::strip_length_retry_flag(&proposal.classifier.parse_reason);
         let mut route_proposed = json!({
             "event": "route_proposed",
             "profile": identity.profile,
@@ -407,8 +411,11 @@ impl BoundaryShell {
             "card_hash": card_hash,
             "confirmation_required": true,
             "classifier_used": proposal.classifier.used,
-            "classifier_parse_reason": proposal.classifier.parse_reason,
+            "classifier_parse_reason": classifier_parse_reason,
         });
+        if classifier_length_retry {
+            route_proposed["classifier_length_retry"] = json!(true);
+        }
         if !identity.declared_verify.is_empty() {
             route_proposed["declared_verify_commands"] = json!(identity.declared_verify);
         }

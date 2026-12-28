@@ -706,21 +706,27 @@ pub(crate) fn run_with_pack_context(
                         continue;
                     }
                 };
-            let (proposal, pack, suppressed_profile) = match route_gate_one_with_profile(
-                &config,
-                &pack_context,
-                &parsed_request,
-                &mut *planner,
-                &|| ui.interrupted(),
-            ) {
-                Ok(routed) => routed,
-                Err(refused) => {
-                    let _ =
-                        next_request.restore(run_refs!(), next_request::RestoreTarget::Rollback);
-                    render_and_remember(&renderer, &mut last_result, refused)?;
-                    ui.reset_interrupt();
-                    continue;
-                }
+            let (proposal, pack, suppressed_profile, route_note) =
+                match route_gate_one_with_profile_and_note(
+                    &config,
+                    &pack_context,
+                    &parsed_request,
+                    &mut *planner,
+                    &|| ui.interrupted(),
+                ) {
+                    Ok(routed) => routed,
+                    Err(refused) => {
+                        let _ = next_request
+                            .restore(run_refs!(), next_request::RestoreTarget::Rollback);
+                        render_and_remember(&renderer, &mut last_result, refused)?;
+                        ui.reset_interrupt();
+                        continue;
+                    }
+                };
+            let card_note = match (route_note, card_note) {
+                (Some(route), Some(existing)) => Some(format!("{existing}\n{route}")),
+                (Some(route), None) => Some(route),
+                (None, existing) => existing,
             };
             let pins = crate::tui::boundary_shell::confirmation::ExecutionPins {
                 planner_provider: config
@@ -840,6 +846,7 @@ fn route_gate_one(
         .map(|(proposal, pack, _)| (proposal, pack))
 }
 
+#[cfg(test)]
 fn route_gate_one_with_profile(
     config: &Config,
     pack_context: &pack_selection::ReplPackContext,
@@ -850,6 +857,101 @@ fn route_gate_one_with_profile(
     (
         crate::tui::boundary_shell::ambiguity::RouteProposal,
         GateOnePack,
+        Option<String>,
+    ),
+    String,
+> {
+    route_gate_one_with_profile_and_note(
+        config,
+        pack_context,
+        parsed_request,
+        planner,
+        is_cancelled,
+    )
+    .map(|(proposal, pack, suppressed, _)| (proposal, pack, suppressed))
+}
+
+fn restart_step_reaches_card(
+    config: &Config,
+    request_text: &str,
+    profile: &str,
+    intent: Option<crate::planner::adjudication::contract::IntentId>,
+) -> bool {
+    let profile_id = crate::planner::profile::ProfileId::parse(profile);
+    let deterministic = crate::tui::boundary_shell::route::deterministic_route(
+        crate::tui::boundary_shell::route::RouteRequest {
+            request: request_text,
+            workspace: &config.workspace_root,
+            explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding {
+                profile: Some(profile_id.clone()),
+                intent,
+                family: None,
+            },
+        },
+    );
+    let resolved = crate::tui::boundary_shell::gate_one_route::resolve_gate_one_route(
+        &deterministic,
+        Some(&profile_id),
+        None,
+        crate::tui::boundary_shell::gate_one_route::GateOneSurface::Repl,
+    );
+    matches!(
+        resolved,
+        crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::Selected { .. }
+            | crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::GenericFallback { .. }
+    )
+}
+
+fn working_restart_steps(
+    config: &Config,
+    request_text: &str,
+) -> crate::tui::boundary_shell::route_refusal::WorkingRestartSteps {
+    let mut profiles = Vec::new();
+    for (profile, _) in crate::tui::boundary_shell::generic_route::supported_profile_catalog() {
+        if restart_step_reaches_card(config, request_text, profile, config.intent_override) {
+            profiles.push(profile.to_string());
+        }
+    }
+    let mut pairs = Vec::new();
+    for &(profile, intent) in crate::tui::boundary_shell::unmeasured_route::UNMEASURED_PAIRS {
+        if restart_step_reaches_card(config, request_text, profile, Some(intent)) {
+            pairs.push((profile.to_string(), intent));
+        }
+    }
+    crate::tui::boundary_shell::route_refusal::WorkingRestartSteps {
+        profiles,
+        pairs,
+        intent_override: config.intent_override,
+    }
+}
+
+fn render_repl_route_refusal(
+    config: &Config,
+    pack_context: &pack_selection::ReplPackContext,
+    request_text: &str,
+    refusal: &crate::tui::boundary_shell::route_refusal::RouteRefusal,
+) -> String {
+    let working = working_restart_steps(config, request_text);
+    crate::tui::boundary_shell::route_refusal::render_route_refusal_with_working_restart_steps(
+        refusal,
+        pack_context.locale(),
+        config.eval_events_path.as_deref(),
+        crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(config),
+        &working,
+    )
+}
+
+fn route_gate_one_with_profile_and_note(
+    config: &Config,
+    pack_context: &pack_selection::ReplPackContext,
+    parsed_request: &crate::tui::slash::ParsedInlineRequest,
+    planner: &mut dyn crate::providers::ChatClient,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<
+    (
+        crate::tui::boundary_shell::ambiguity::RouteProposal,
+        GateOnePack,
+        Option<String>,
         Option<String>,
     ),
     String,
@@ -907,43 +1009,367 @@ fn route_gate_one_with_profile(
             parsed_request.pack.clone(),
         )
         .map_err(|reason| format!("Gate 1 request refused: {reason}"))?;
-        return Ok((proposal, pack, suppressed_profile));
+        return Ok((proposal, pack, suppressed_profile, None));
     }
-    let mut proposal = if crate::tui::boundary_shell::generic_route::fallback_applicable(
+    let provider_label = config.provider_label(crate::config::ProviderRole::Planner);
+    let resolved = crate::tui::boundary_shell::gate_one_route::resolve_gate_one_route(
         &deterministic,
         explicit_profile.as_ref(),
-    ) {
-        crate::tui::boundary_shell::generic_route::fallback_proposal(
-            &deterministic,
-            &parsed_request.request,
-            config.provider_label(crate::config::ProviderRole::Planner),
-            &config.planner_model,
-            config.intent_override,
-        )
-    } else {
-        crate::tui::boundary_shell::ambiguity::propose_route(
-            deterministic,
-            &parsed_request.request,
-            config.provider_label(crate::config::ProviderRole::Planner),
-            &config.planner_model,
-            planner,
-            config,
-            is_cancelled,
-        )
-    };
-    crate::tui::boundary_shell::generic_route::apply_classifier_fallback(
-        &mut proposal,
-        &parsed_request.request,
-        config.intent_override,
-        explicit_profile.as_ref(),
+        None,
+        crate::tui::boundary_shell::gate_one_route::GateOneSurface::Repl,
     );
+    let (proposal, note) = match resolved {
+        crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::Selected {
+            candidate,
+            unmeasured,
+            ..
+        } => {
+            let parse_reason = if unmeasured {
+                "gui_unmeasured_family"
+            } else {
+                "deterministic_unique"
+            };
+            (
+                crate::tui::boundary_shell::ambiguity::RouteProposal {
+                    selected: Some(candidate),
+                    alternatives: deterministic.candidates.clone(),
+                    classifier: crate::tui::boundary_shell::ambiguity::ClassifierProvenance {
+                        used: false,
+                        provider: provider_label.to_string(),
+                        model: config.planner_model.clone(),
+                        prompt_version: "d3c-route-v1",
+                        candidate_keys: Vec::new(),
+                        raw_response_hash: None,
+                        parse_reason: parse_reason.to_string(),
+                    },
+                    status:
+                        crate::tui::boundary_shell::ambiguity::ProposalStatus::AwaitingConfirmation,
+                    confirmation_required: true,
+                },
+                None,
+            )
+        }
+        crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::GenericFallback {
+            empty_model,
+            ..
+        } => {
+            let proposal = crate::tui::boundary_shell::generic_route::fallback_proposal(
+                &deterministic,
+                &parsed_request.request,
+                provider_label,
+                &config.planner_model,
+                config.intent_override,
+            );
+            let intent = proposal
+                .selected
+                .as_ref()
+                .map(|candidate| candidate.intent)
+                .unwrap_or(crate::planner::adjudication::contract::IntentId::Create);
+            let note = generic_card_note(
+                config,
+                pack_context.locale(),
+                &deterministic,
+                intent,
+                empty_model,
+            );
+            (proposal, note)
+        }
+        crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::Refused(refusal) => {
+            crate::tui::boundary_shell::route_refusal::emit_route_refused(
+                config.eval_events_path.as_deref(),
+                &refusal,
+            );
+            return Err(render_repl_route_refusal(
+                config,
+                pack_context,
+                &parsed_request.request,
+                &refusal,
+            ));
+        }
+        crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::NeedsClassifier => {
+            let mut proposal = crate::tui::boundary_shell::ambiguity::propose_route(
+                deterministic.clone(),
+                &parsed_request.request,
+                provider_label,
+                &config.planner_model,
+                planner,
+                config,
+                is_cancelled,
+            );
+            let after_model = crate::tui::boundary_shell::gate_one_route::resolve_gate_one_route(
+                &deterministic,
+                explicit_profile.as_ref(),
+                Some(&proposal),
+                crate::tui::boundary_shell::gate_one_route::GateOneSurface::Repl,
+            );
+            match after_model {
+                crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::Selected {
+                    candidate,
+                    classifier_length_retry,
+                    ..
+                } => {
+                    proposal.selected = Some(candidate);
+                    let note = classifier_length_retry.then(|| {
+                        crate::tui::boundary_shell::route_refusal::retry_notice(
+                            pack_context.locale(),
+                        )
+                        .to_string()
+                    });
+                    (proposal, note)
+                }
+                crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::GenericFallback {
+                    empty_model,
+                    classifier_length_retry,
+                } => {
+                    let selected =
+                        crate::tui::boundary_shell::generic_route::generic_fallback_candidate(
+                            &parsed_request.request,
+                            config.intent_override,
+                        );
+                    let intent = selected.intent;
+                    proposal.selected = Some(selected);
+                    if classifier_length_retry
+                        && !proposal.classifier.parse_reason.starts_with(
+                            crate::tui::boundary_shell::ambiguity::LENGTH_RETRY_PREFIX,
+                        )
+                    {
+                        proposal.classifier.parse_reason = format!(
+                            "{}{}",
+                            crate::tui::boundary_shell::ambiguity::LENGTH_RETRY_PREFIX,
+                            proposal.classifier.parse_reason
+                        );
+                    }
+                    let mut note = generic_card_note(
+                        config,
+                        pack_context.locale(),
+                        &deterministic,
+                        intent,
+                        empty_model,
+                    );
+                    if classifier_length_retry {
+                        let retry = crate::tui::boundary_shell::route_refusal::retry_notice(
+                            pack_context.locale(),
+                        )
+                        .to_string();
+                        note = Some(match note {
+                            Some(existing) => format!("{retry} {existing}"),
+                            None => retry,
+                        });
+                    }
+                    (proposal, note)
+                }
+                crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::Refused(
+                    refusal,
+                ) => {
+                    crate::tui::boundary_shell::route_refusal::emit_route_refused(
+                        config.eval_events_path.as_deref(),
+                        &refusal,
+                    );
+                    return Err(render_repl_route_refusal(
+                config,
+                pack_context,
+                &parsed_request.request,
+                &refusal,
+            ));
+                }
+                crate::tui::boundary_shell::gate_one_route::GateOneRouteResolution::NeedsClassifier => {
+                    let refusal = crate::tui::boundary_shell::route_refusal::RouteRefusal {
+                        reason: crate::tui::boundary_shell::route_refusal::RouteRefusalReason::Unsettled,
+                        words_read: deterministic.words_read.clone(),
+                        choices: crate::tui::boundary_shell::gate_one_route::candidate_choices(
+                            &deterministic,
+                        ),
+                        profile: None,
+                        intent: None,
+                        task_family: Some("unknown".to_string()),
+                        classifier_length_retry: false,
+                    };
+                    crate::tui::boundary_shell::route_refusal::emit_route_refused(
+                        config.eval_events_path.as_deref(),
+                        &refusal,
+                    );
+                    return Err(render_repl_route_refusal(
+                config,
+                pack_context,
+                &parsed_request.request,
+                &refusal,
+            ));
+                }
+            }
+        }
+    };
     let pack = gate_one_pack(
         pack_context,
         proposal.selected.as_ref(),
         parsed_request.pack.clone(),
     )
     .map_err(|reason| format!("Gate 1 request refused: {reason}"))?;
-    Ok((proposal, pack, None))
+    Ok((proposal, pack, None, note))
+}
+
+fn selected_preset_name(config: &Config) -> Option<String> {
+    let sources = [
+        &config.field_sources.model,
+        &config.field_sources.provider,
+        &config.field_sources.planner_model,
+        &config.field_sources.planner_provider,
+        &config.field_sources.planner_think,
+        &config.field_sources.classifier_model,
+        &config.field_sources.classifier_provider,
+        &config.field_sources.context_budget,
+        &config.field_sources.chat_timeout_secs,
+        &config.field_sources.num_predict,
+        &config.field_sources.prompt_layout,
+        &config.field_sources.plan_preset,
+        &config.field_sources.profile,
+        &config.field_sources.narration,
+        &config.field_sources.footer,
+        &config.field_sources.stream,
+    ];
+    sources.into_iter().find_map(|source| {
+        source
+            .strip_prefix("preset:")
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn preset_file_contains(path: &std::path::Path, preset: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = text.parse::<toml::Value>() else {
+        return false;
+    };
+    value
+        .get("preset")
+        .and_then(|presets| presets.get(preset))
+        .is_some_and(toml::Value::is_table)
+}
+
+fn preset_source_in_paths(
+    config: &Config,
+    paths: &[std::path::PathBuf],
+) -> Option<(String, String)> {
+    let name = selected_preset_name(config)?;
+    paths
+        .iter()
+        .find(|path| preset_file_contains(path, &name))
+        .map(|path| (name.clone(), path.display().to_string()))
+}
+
+fn generic_card_note(
+    config: &Config,
+    locale: crate::tui::boundary_shell::locale::GateOneLocale,
+    deterministic: &crate::tui::boundary_shell::route::DeterministicRouteResult,
+    intent: crate::planner::adjudication::contract::IntentId,
+    empty_model: bool,
+) -> Option<String> {
+    generic_card_note_with_paths(
+        config,
+        locale,
+        deterministic,
+        intent,
+        empty_model,
+        &crate::config::config_paths(&config.workspace_root),
+    )
+}
+
+fn generic_card_note_with_paths(
+    config: &Config,
+    locale: crate::tui::boundary_shell::locale::GateOneLocale,
+    deterministic: &crate::tui::boundary_shell::route::DeterministicRouteResult,
+    intent: crate::planner::adjudication::contract::IntentId,
+    empty_model: bool,
+    config_paths: &[std::path::PathBuf],
+) -> Option<String> {
+    let no_evidence_choices =
+        crate::tui::boundary_shell::generic_route::no_word_evidence_profile_choices(
+            &deterministic.observations,
+            intent,
+        );
+    let suggestion = crate::tui::boundary_shell::generic_route::supported_profile_suggestion(
+        &deterministic.observations,
+        intent,
+    );
+    let mut parts = Vec::new();
+    if empty_model {
+        parts.push(match locale {
+            crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                "The model's answer was empty, so the family is not decided.".to_string()
+            }
+            crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                "モデルの応答が空だったため、family は決まっていません。".to_string()
+            }
+        });
+    }
+    if let Some(choices) = no_evidence_choices {
+        let catalog = crate::tui::boundary_shell::generic_route::supported_profile_catalog()
+            .into_iter()
+            .map(|(profile, intents)| format!("{profile} ({})", intents.join(", ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let commands = choices
+            .iter()
+            .map(|profile| format!("`--profile {profile}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let intent_label = intent.as_str();
+        parts.push(match locale {
+            crate::tui::boundary_shell::locale::GateOneLocale::En => format!(
+                "Choosing a profile gives more checks; if you want more checks, choose a profile from {catalog} and specify it with `--profile <name>` (for {intent_label}: {commands})."
+            ),
+            crate::tui::boundary_shell::locale::GateOneLocale::Ja => format!(
+                "プロファイルを選ぶとより多くのチェックが実行されます。より多くのチェックを希望する場合は、{catalog} からプロファイルを選び、`--profile <name>` で指定してください（{intent_label} の場合: {commands}）。"
+            ),
+        });
+    } else if let Some(profile) = suggestion {
+        parts.push(match locale {
+            crate::tui::boundary_shell::locale::GateOneLocale::En => format!(
+                "Choosing a profile gives more checks; if you want more checks, use --profile {profile}."
+            ),
+            crate::tui::boundary_shell::locale::GateOneLocale::Ja => format!(
+                "プロファイルを選ぶとより多くのチェックが実行されます。より多くのチェックを希望する場合は --profile {profile} を指定してください。"
+            ),
+        });
+    }
+    if empty_model {
+        let disable_thinking_available =
+            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(
+                config,
+            );
+        let advice = if disable_thinking_available {
+            match preset_source_in_paths(config, config_paths) {
+                Some((preset, path)) => match locale {
+                    crate::tui::boundary_shell::locale::GateOneLocale::En => format!(
+                        "To disable thinking for the route classifier, set classifier_disable_thinking = true in preset \"{preset}\" of {path}."
+                    ),
+                    crate::tui::boundary_shell::locale::GateOneLocale::Ja => format!(
+                        "ルート分類器の thinking を無効にするには、{path} の preset \"{preset}\" に classifier_disable_thinking = true を設定してください。"
+                    ),
+                },
+                None => match locale {
+                    crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                        "To disable thinking for the route classifier, set classifier_disable_thinking = true in the selected preset.".to_string()
+                    }
+                    crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                        "ルート分類器の thinking を無効にするには、選択した preset に classifier_disable_thinking = true を設定してください。".to_string()
+                    }
+                },
+            }
+        } else {
+            match locale {
+                crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                    "Choose a non-thinking model for the route/classifier role.".to_string()
+                }
+                crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                    "ルート分類器の役割には、思考しないモデルを選んでください。".to_string()
+                }
+            }
+        };
+        parts.push(advice);
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 fn declared_verify_observed_profile(
@@ -3215,10 +3641,13 @@ mod tests {
             || {
                 within_held_pack_deadline(|| {
                     let root = tempfile::tempdir().unwrap();
-                    let (routing, _) = confirmed_python_cli_pack(&root.path().join("events.jsonl"));
+                    let (mut routing, _) =
+                        confirmed_python_cli_pack(&root.path().join("events.jsonl"));
+                    routing.profile_explicit = false;
+                    routing.intent_override = None;
                     let (held_config, held) = reshaped_python_cli_pack(root.path());
                     let request = crate::tui::slash::parse_inline_request(
-                        "Create a Python CLI --pack cli-assist@1.1.0",
+                        "Create a small tool --pack cli-assist@1.1.0",
                     )
                     .unwrap();
                     // The selector resolves under the repository root, whose
@@ -3270,7 +3699,7 @@ mod tests {
                         assert!(!refused.contains("Restart the REPL with `"), "{refused}");
                         // N3: a malformed selector keeps its own error.
                         let malformed = crate::tui::slash::parse_inline_request(
-                            "Create a Python CLI --pack cli-assist",
+                            "Create a small tool --pack cli-assist",
                         )
                         .unwrap();
                         let refused = route_gate_one(
@@ -3312,6 +3741,28 @@ mod tests {
         let mut args = vec!["commandagent", "--cwd", cwd, "--provider", "ollama"];
         args.extend_from_slice(extra);
         let mut config = Config::from_cli(crate::cli::Cli::parse_from(args)).unwrap();
+        config.eval_events_path = Some(root.join("events.jsonl"));
+        config.state_dir = root.join("state");
+        config
+    }
+
+    fn openai_compatible_config_without_preset(root: &std::path::Path) -> Config {
+        let cwd = root.to_str().unwrap();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            cwd,
+            "--no-preset",
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "m",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ])
+        .unwrap();
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
         config.eval_events_path = Some(root.join("events.jsonl"));
         config.state_dir = root.join("state");
         config
@@ -3497,26 +3948,29 @@ mod tests {
             let planner = CountingPlanner {
                 calls: Default::default(),
             };
-            let (proposal, _) =
+            let refused =
                 route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
-                    .unwrap();
+                    .expect_err("invalid classifier output is a structured refusal");
             assert_eq!(
                 planner.calls.load(std::sync::atomic::Ordering::SeqCst),
                 1,
                 "{request_text}"
             );
             assert!(
-                proposal.selected.is_none(),
-                "{request_text}: {:?}",
-                proposal.selected
+                refused.contains("Route remains typed unknown"),
+                "{request_text}: {refused}"
             );
             assert!(
-                proposal
-                    .classifier
-                    .parse_reason
-                    .starts_with("typed_unknown:invalid_output"),
-                "{request_text}: {}",
-                proposal.classifier.parse_reason
+                refused.contains("invalid shape") || refused.contains("形が不正"),
+                "{request_text}: {refused}"
+            );
+            assert!(
+                refused.contains("Choices:") || refused.contains("選択肢:"),
+                "{request_text}: {refused}"
+            );
+            assert!(
+                refused.contains("Next step:") || refused.contains("次の手順:"),
+                "{request_text}: {refused}"
             );
         }
     }
@@ -3551,36 +4005,42 @@ mod tests {
         let config = general_repository_config(root.path(), &["--profile", "python-cli"]);
         assert!(config.profile_explicit);
         let context = workspace_context(root.path());
-        for (request_text, expected_calls) in [
-            ("Fix the panic in src/main.rs", 0_usize),
-            ("Create a CLI tool", 1_usize),
-        ] {
-            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
-            let planner = CountingPlanner {
-                calls: Default::default(),
-            };
-            let (proposal, _) =
-                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
-                    .unwrap();
-            assert_eq!(
-                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                expected_calls,
-                "{request_text}"
-            );
-            assert!(
-                proposal.selected.is_none(),
-                "{request_text}: {:?}",
-                proposal.selected
-            );
-        }
 
+        // Unsupported pair refuses only with explicit --profile, before the model.
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let fix = crate::tui::slash::parse_inline_request("Fix the panic in src/main.rs").unwrap();
+        let refused =
+            route_gate_one(&config, &context, &fix, &mut planner.clone(), &|| false).unwrap_err();
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            refused.contains("pair") || refused.contains("ルート"),
+            "{refused}"
+        );
+        assert!(refused.contains("python-cli"), "{refused}");
+
+        // Settled profile+intent with no family word reaches Gate 1 unmeasured, without model.
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let create = crate::tui::slash::parse_inline_request("Create a CLI tool").unwrap();
+        let (proposal, _) =
+            route_gate_one(&config, &context, &create, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let selected = proposal.selected.expect("unmeasured route");
+        assert_eq!(selected.profile, ProfileId::PythonCli);
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+
+        // Unsettled intent refuses safely; explicit profile is never switched.
         let request =
             crate::tui::slash::parse_inline_request("Add unit tests for src/main.rs").unwrap();
         let planner = FixedPlanner::responding(r#"{"none": true}"#);
-        let (proposal, _) =
-            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        let refused = route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+            .unwrap_err();
         assert_eq!(planner.calls(), 1);
-        assert!(proposal.selected.is_none(), "{:?}", proposal.selected);
+        assert!(refused.contains("Route remains typed unknown"), "{refused}");
+        assert!(!refused.contains("generic ×"), "{refused}");
     }
 
     #[test]
@@ -7604,6 +8064,2377 @@ mod tests {
         assert!(output.contains("<redacted>"), "{output}");
         assert!(output.contains("model or provider changed"), "{output}");
         assert!(output.contains("executor"), "{output}");
+    }
+
+    #[test]
+    fn create_a_cli_reaches_gate_one_unmeasured_without_asking_the_model() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request("Create a CLI tool").unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let selected = proposal.selected.expect("unmeasured candidate");
+        assert_eq!(selected.profile, ProfileId::PythonCli);
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+    }
+
+    #[test]
+    fn investigate_without_profile_evidence_asks_model_and_does_not_choose_data() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request =
+            crate::tui::slash::parse_inline_request("Investigate why cargo test fails").unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls(), 1);
+        let selected = proposal.selected.expect("generic fallback");
+        assert_eq!(selected.profile, ProfileId::Generic);
+        assert_eq!(selected.intent, IntentId::Investigate);
+    }
+
+    #[test]
+    fn generic_card_note_guides_profile_only_for_supported_pairs() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let none = FixedPlanner::responding(r#"{"none": true}"#);
+        let request = crate::tui::slash::parse_inline_request("Create a README").unwrap();
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut none.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("generic guidance note");
+        assert!(note.contains("--profile nextjs"), "{note}");
+
+        let schema = FixedPlanner::responding(r#"{"none": true}"#);
+        let request = crate::tui::slash::parse_inline_request("Fix a schema checker").unwrap();
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut schema.clone(),
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            note.as_deref()
+                .is_none_or(|note| !note.contains("--profile")),
+            "unsupported data × fix must suggest no profile: {note:?}"
+        );
+
+        let investigate = FixedPlanner::responding(r#"{"none": true}"#);
+        let request =
+            crate::tui::slash::parse_inline_request("Investigate why the build fails").unwrap();
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut investigate.clone(),
+            &|| false,
+        )
+        .unwrap();
+        if let Some(note) = note {
+            assert!(note.contains("--profile data"), "{note}");
+            assert!(!note.contains("--profile nextjs"), "{note}");
+            assert!(!note.contains("--profile python-cli"), "{note}");
+        }
+    }
+
+    #[test]
+    fn generic_card_note_localizes_conditional_guidance_for_both_locales() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request("Create a README").unwrap();
+        let deterministic = crate::tui::boundary_shell::route::deterministic_route(
+            crate::tui::boundary_shell::route::RouteRequest {
+                request: &request.request,
+                workspace: &config.workspace_root,
+                explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding::default(),
+            },
+        );
+        let _ = context;
+        let en = generic_card_note(
+            &config,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            false,
+        )
+        .expect("English guidance");
+        assert!(en.contains("if you want more checks"), "{en}");
+        assert!(en.contains("--profile nextjs"), "{en}");
+        let ja = generic_card_note(
+            &config,
+            GateOneLocale::Ja,
+            &deterministic,
+            IntentId::Create,
+            false,
+        )
+        .expect("Japanese guidance");
+        assert!(ja.contains("希望する場合"), "{ja}");
+        assert!(ja.contains("--profile nextjs"), "{ja}");
+    }
+
+    #[test]
+    fn empty_model_answer_with_profile_evidence_is_unmeasured_and_without_it_is_generic_with_config_guidance()
+     {
+        let root = general_repository();
+        let context = workspace_context(root.path());
+
+        let with_profile = general_repository_config(root.path(), &["--profile", "nextjs"]);
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        let empty = FixedPlanner::responding("");
+        let (proposal, _, _, _) = route_gate_one_with_profile_and_note(
+            &with_profile,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let selected = proposal.selected.expect("profile unmeasured");
+        assert_eq!(selected.profile, ProfileId::Nextjs);
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+
+        let no_profile = general_repository_config(root.path(), &[]);
+        let request = crate::tui::slash::parse_inline_request("Create something unusual").unwrap();
+        let empty = FixedPlanner::responding("");
+        let (proposal, _, _, note) = route_gate_one_with_profile_and_note(
+            &no_profile,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let selected = proposal.selected.expect("generic fallback");
+        assert_eq!(selected.profile, ProfileId::Generic);
+        let note = note.expect("empty model generic note");
+        assert!(
+            note.contains("answer was empty") || note.contains("モデルの応答が空"),
+            "{note}"
+        );
+        assert!(
+            note.contains("family is not decided") || note.contains("family は決まっていません"),
+            "{note}"
+        );
+        assert!(note.contains("--profile nextjs"), "{note}");
+        assert!(
+            note.contains("non-thinking model") || note.contains("思考しないモデル"),
+            "{note}"
+        );
+        assert!(!note.contains("classifier_disable_thinking"), "{note}");
+        assert!(!note.contains("config.toml"), "{note}");
+        assert!(!note.contains("preset \""), "{note}");
+    }
+
+    #[test]
+    fn generic_card_note_shows_checks_and_profile_guidance_with_compact_limit() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request("Create a README").unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (proposal, pack, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("generic guidance note");
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        let full = crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
+            &identity,
+            context.locator(),
+            config.eval_events_path.as_deref(),
+            context.locale(),
+            Some(&note),
+        )
+        .unwrap();
+        assert!(full.contains("generic_execution_honesty"), "{full}");
+        assert!(full.contains("--profile nextjs"), "{full}");
+        let compact =
+            crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale_and_note(
+                &identity,
+                context.locator(),
+                config.eval_events_path.as_deref(),
+                context.locale(),
+                Some(&note),
+            )
+            .unwrap();
+        assert!(compact.contains("--profile nextjs"), "{compact}");
+        assert!(
+            compact.lines().count() <= 15,
+            "{} lines:\n{compact}",
+            compact.lines().count()
+        );
+    }
+
+    #[derive(Clone)]
+    struct CutoffPlanner {
+        replies: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        current_cutoff: bool,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::providers::ChatClient for CutoffPlanner {
+        fn label(&self) -> &str {
+            "cutoff-planner"
+        }
+        fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+            Box::new(self.clone())
+        }
+        fn take_length_cutoff(&mut self) -> bool {
+            std::mem::take(&mut self.current_cutoff)
+        }
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[crate::state::ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<crate::providers::AssistantReply> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (content, cutoff) = self.replies.lock().unwrap().remove(0);
+            self.current_cutoff = cutoff;
+            Ok(crate::providers::AssistantReply::text(content))
+        }
+    }
+
+    #[test]
+    fn retried_classifier_puts_the_localized_retry_line_on_the_card_note() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request("Create something unusual").unwrap();
+        for (locale, expected) in [
+            (
+                GateOneLocale::En,
+                "The classifier answer was cut off before returning text; checked once more with a larger limit.",
+            ),
+            (
+                GateOneLocale::Ja,
+                "分類器の応答が途中で切れて本文が空だったため、上限を広げてもう一度確認しました。",
+            ),
+        ] {
+            let context = context.clone().with_locale(locale);
+            let planner = CutoffPlanner {
+                replies: std::sync::Arc::new(std::sync::Mutex::new(vec![
+                    (String::new(), true),
+                    (
+                        r#"{"profile":"nextjs","intent":"create","family":"list"}"#.to_string(),
+                        false,
+                    ),
+                ])),
+                current_cutoff: false,
+                calls: Default::default(),
+            };
+            let (proposal, _, _, note) = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(
+                proposal
+                    .classifier
+                    .parse_reason
+                    .starts_with(crate::tui::boundary_shell::ambiguity::LENGTH_RETRY_PREFIX),
+                "{}",
+                proposal.classifier.parse_reason
+            );
+            let note = note.expect("retry note");
+            assert_eq!(note, expected, "{locale:?}");
+        }
+    }
+
+    #[test]
+    fn library_name_only_request_is_not_refused_and_reaches_gate_one_card() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request(
+            "Add the click dependency and the console script entry",
+        )
+        .unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (proposal, pack) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                .expect("library-name-only request must not be refused");
+        assert_eq!(planner.calls(), 1, "the model chose the route");
+        let selected = proposal.selected.as_ref().expect("route to a Gate 1 card");
+        assert_eq!(selected.profile, ProfileId::Generic);
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        let card =
+            crate::tui::boundary_shell::presentation::render_gate_one(&identity, context.locator())
+                .unwrap();
+        assert!(card.contains("Gate 1"), "{card}");
+        assert!(card.contains("generic_execution_honesty"), "{card}");
+    }
+
+    #[test]
+    fn workspace_python_cli_evidence_applies_unchanged_to_library_name_only_request() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("cli")).unwrap();
+        std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request = crate::tui::slash::parse_inline_request(
+            "Create a tool with the click dependency and the console script entry",
+        )
+        .unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                .expect("workspace evidence routes without refusal");
+        assert_eq!(
+            planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "workspace evidence decides the unmeasured profile without the model"
+        );
+        let selected = proposal.selected.expect("unmeasured route");
+        assert_eq!(selected.profile, ProfileId::PythonCli);
+        assert_eq!(selected.intent, IntentId::Create);
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+        assert!(
+            selected
+                .bases
+                .iter()
+                .any(|basis| basis.rule == "workspace.cli_main"),
+            "{:?}",
+            selected.bases
+        );
+    }
+
+    #[test]
+    fn ollama_only_preset_gets_no_classifier_disable_thinking_advice() {
+        let root = general_repository();
+        std::fs::create_dir_all(root.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            root.path().join(".commandagent/config.toml"),
+            "default_preset = \"ollama_only\"\n[preset.ollama_only]\nprovider = \"ollama\"\nplanner_provider = \"ollama\"\nmodel = \"m\"\nplanner_model = \"m\"\n",
+        )
+        .unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(
+            config.openai_compatible.is_none(),
+            "{:?}",
+            config.openai_compatible
+        );
+        assert!(
+            !crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(
+                &config
+            )
+        );
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create something unusual").unwrap();
+        let empty = FixedPlanner::responding("");
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("empty model note");
+        assert!(!note.contains("classifier_disable_thinking"), "{note}");
+        assert!(note.contains("non-thinking model"), "{note}");
+        assert!(!note.contains("preset \""), "{note}");
+        assert!(!note.contains("config.toml"), "{note}");
+
+        let request = crate::tui::slash::parse_inline_request("Tidy up").unwrap();
+        let empty = FixedPlanner::responding("");
+        let refused = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("choose a non-thinking model for the route/classifier role"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("classifier_disable_thinking"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn openai_compatible_preset_guidance_names_the_workspace_preset_and_file() {
+        let root = general_repository();
+        std::fs::create_dir_all(root.path().join(".commandagent")).unwrap();
+        let config_path = root.path().join(".commandagent/config.toml");
+        std::fs::write(
+            &config_path,
+            "default_preset = \"compat\"\n[preset.compat]\nprovider = \"openai-compatible\"\nplanner_provider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nplanner_model = \"m\"\n",
+        )
+        .unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(
+            crate::tui::boundary_shell::route_refusal::classifier_disable_thinking_available(
+                &config
+            )
+        );
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create something unusual").unwrap();
+        let empty = FixedPlanner::responding("");
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("empty model note");
+        assert!(
+            note.contains("classifier_disable_thinking = true"),
+            "{note}"
+        );
+        assert!(note.contains("preset \"compat\""), "{note}");
+        assert!(note.contains(&config_path.display().to_string()), "{note}");
+
+        let request = crate::tui::slash::parse_inline_request("Tidy up").unwrap();
+        let empty = FixedPlanner::responding("");
+        let refused = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("classifier_disable_thinking = true"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn home_only_config_uses_home_file_and_no_preset_omits_name_and_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".commandagent")).unwrap();
+        let workspace_config = workspace.path().join(".commandagent/config.toml");
+        std::fs::write(&workspace_config, "[preset.other]\nmodel = \"m\"\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home_config = home.path().join(".commandagent/config.toml");
+        std::fs::create_dir_all(home_config.parent().unwrap()).unwrap();
+        std::fs::write(&home_config, "[preset.homeonly]\nmodel = \"m\"\n").unwrap();
+        let paths = vec![
+            workspace_config.clone(),
+            workspace.path().join(".anvil/config.toml"),
+            home_config.clone(),
+            home.path().join(".anvil/config.toml"),
+        ];
+        let mut config = openai_compatible_config_without_preset(workspace.path());
+        config.field_sources.model = "preset:homeonly".to_string();
+        assert_eq!(selected_preset_name(&config).as_deref(), Some("homeonly"));
+        let request = crate::tui::slash::parse_inline_request("Create a README").unwrap();
+        let deterministic = crate::tui::boundary_shell::route::deterministic_route(
+            crate::tui::boundary_shell::route::RouteRequest {
+                request: &request.request,
+                workspace: &config.workspace_root,
+                explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding::default(),
+            },
+        );
+        let note = generic_card_note_with_paths(
+            &config,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            true,
+            &paths,
+        )
+        .expect("home guidance note");
+        assert!(
+            note.contains("classifier_disable_thinking = true"),
+            "{note}"
+        );
+        assert!(note.contains("preset \"homeonly\""), "{note}");
+        assert!(note.contains(&home_config.display().to_string()), "{note}");
+        assert!(
+            !note.contains(&workspace_config.display().to_string()),
+            "{note}"
+        );
+
+        let config_without_preset = openai_compatible_config_without_preset(workspace.path());
+        assert_eq!(selected_preset_name(&config_without_preset), None);
+        let note = generic_card_note_with_paths(
+            &config_without_preset,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            true,
+            &paths,
+        )
+        .expect("no-preset guidance note");
+        assert!(
+            note.contains("classifier_disable_thinking = true"),
+            "{note}"
+        );
+        assert!(note.contains("in the selected preset"), "{note}");
+        assert!(!note.contains("config.toml"), "{note}");
+        assert!(!note.contains("preset \""), "{note}");
+        let production_note = generic_card_note(
+            &config_without_preset,
+            GateOneLocale::En,
+            &deterministic,
+            IntentId::Create,
+            true,
+        )
+        .expect("production no-preset note");
+        assert!(
+            !production_note.contains("config.toml"),
+            "{production_note}"
+        );
+        assert!(!production_note.contains("preset \""), "{production_note}");
+    }
+
+    #[test]
+    fn two_profile_evidence_refuses_contradiction_for_three_requests_and_answer_kinds() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        for request_text in [
+            "Create a Next.js app with a CLI",
+            "Fix the Next.js CLI",
+            "Create a snapshot csv viewer",
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            for reply in ["", r#"{"none": true}"#, "not json"] {
+                let planner = FixedPlanner::responding(reply);
+                let refused =
+                    route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                        .expect_err("contradicting profile evidence must refuse");
+                assert_eq!(planner.calls(), 1, "{request_text} / {reply:?}");
+                assert!(
+                    refused.contains("contradicts"),
+                    "{request_text} / {reply:?}: {refused}"
+                );
+                assert!(
+                    refused.contains("Read:"),
+                    "{request_text} / {reply:?}: {refused}"
+                );
+                assert!(
+                    refused.contains("Next step:"),
+                    "{request_text} / {reply:?}: {refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_answer_naming_empty_output_is_refused_as_invalid_shape() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        let planner = FixedPlanner::responding(r#"{"empty_output": 1}"#);
+        let refused = route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+            .expect_err("a malformed answer naming empty_output must be refused");
+        assert_eq!(planner.calls(), 1);
+        assert!(refused.contains("invalid shape"), "{refused}");
+        assert!(!refused.contains("model answer was empty"), "{refused}");
+    }
+
+    #[test]
+    fn provider_error_text_with_empty_words_is_refused_as_provider_error() {
+        #[derive(Clone)]
+        struct ErrorPlanner {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::providers::ChatClient for ErrorPlanner {
+            fn label(&self) -> &str {
+                "error-planner"
+            }
+            fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+                Box::new(self.clone())
+            }
+            fn chat(
+                &mut self,
+                _model: &str,
+                _messages: &[crate::state::ConversationMessage],
+                _tools: &[crate::tools::registry::ToolSpec],
+                _native_tools_enabled: bool,
+            ) -> anyhow::Result<crate::providers::AssistantReply> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("provider said empty_length empty_output")
+            }
+        }
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        let planner = ErrorPlanner {
+            calls: Default::default(),
+        };
+        let refused = route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+            .expect_err("provider error text containing empty words must be refused");
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(refused.contains("classifier provider error"), "{refused}");
+        assert!(!refused.contains("model answer was empty"), "{refused}");
+        assert!(!refused.contains("cut off"), "{refused}");
+    }
+
+    #[test]
+    fn two_profile_evidence_model_selection_reaches_the_selected_profiles_card() {
+        let nextjs_workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs_workspace.path().join("app")).unwrap();
+        std::fs::write(nextjs_workspace.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs_workspace.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let nextjs_config = general_repository_config(nextjs_workspace.path(), &[]);
+        let nextjs_context = workspace_context(nextjs_workspace.path());
+        let empty_workspace = tempfile::tempdir().unwrap();
+        let empty_config = general_repository_config(empty_workspace.path(), &[]);
+        let empty_context = workspace_context(empty_workspace.path());
+        for (config, context, request_text, reply, expected_profile) in [
+            (
+                &nextjs_config,
+                &nextjs_context,
+                "Create a csv export button",
+                r#"{"profile":"nextjs","intent":"create","family":"list"}"#,
+                "nextjs",
+            ),
+            (
+                &nextjs_config,
+                &nextjs_context,
+                "Fix the csv export",
+                r#"{"profile":"nextjs","intent":"fix","family":"list"}"#,
+                "nextjs",
+            ),
+            (
+                &nextjs_config,
+                &nextjs_context,
+                "Fix the cli flag",
+                r#"{"profile":"nextjs","intent":"fix","family":"list"}"#,
+                "nextjs",
+            ),
+            (
+                &empty_config,
+                &empty_context,
+                "Create a CLI that converts csv to json",
+                r#"{"profile":"python-cli","intent":"create","family":"list"}"#,
+                "python-cli",
+            ),
+            (
+                &empty_config,
+                &empty_context,
+                "CSVを集計するコマンドラインツールを作って",
+                r#"{"profile":"python-cli","intent":"create","family":"list"}"#,
+                "python-cli",
+            ),
+            (
+                &empty_config,
+                &empty_context,
+                "Create a Next.js app that shows a csv file",
+                r#"{"profile":"nextjs","intent":"create","family":"list"}"#,
+                "nextjs",
+            ),
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = FixedPlanner::responding(reply);
+            let (proposal, _) =
+                route_gate_one(config, context, &request, &mut planner.clone(), &|| false)
+                    .unwrap_or_else(|refused| {
+                        panic!("{request_text}: expected the selected profile card, got {refused}")
+                    });
+            assert_eq!(planner.calls(), 1, "{request_text}");
+            let selected = proposal.selected.expect("selected profile card");
+            assert_eq!(
+                selected.profile,
+                crate::planner::profile::ProfileId::parse(expected_profile),
+                "{request_text}"
+            );
+            assert_eq!(selected.family, TaskFamilyId::Unknown, "{request_text}");
+        }
+    }
+
+    #[test]
+    fn two_profile_contradiction_guidance_applies_via_profile_command_and_startup_flag() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request =
+            crate::tui::slash::parse_inline_request("Create a Next.js app with a CLI").unwrap();
+        let empty = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut empty.clone(),
+            &|| false,
+        )
+        .expect_err("two profiles with an empty answer refuse");
+        let examples = screen
+            .split("type `/profile ")
+            .skip(1)
+            .map(|rest| rest.split('`').next().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(examples, vec!["nextjs", "python-cli"], "{screen}");
+        for profile in &examples {
+            assert!(screen.contains(&format!("--profile {profile}")), "{screen}");
+            let switched = update_profile(&config, &["/profile".to_string(), profile.clone()])
+                .unwrap_or_else(|error| panic!("apply /profile {profile}: {error}"));
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, pack) =
+                route_gate_one(&switched, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("after /profile {profile}: expected a card, got {refused}")
+                });
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "/profile {profile} resolves without the model"
+            );
+            let selected = proposal.selected.as_ref().expect("profile card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.family, TaskFamilyId::Unknown);
+            let mut shell = boundary_shell_for(&switched);
+            let identity = shell
+                .begin_gate_one_with_locator_and_recovery(
+                    proposal,
+                    &request.request,
+                    &switched.workspace_root,
+                    pins(),
+                    pack.selection.clone(),
+                    crate::tui::boundary_shell::GateOneOptions {
+                        locator: Some(context.locator()),
+                        recovery_plan_auto_runs: 0,
+                    },
+                )
+                .unwrap()
+                .clone();
+            let card = crate::tui::boundary_shell::presentation::render_gate_one(
+                &identity,
+                context.locator(),
+            )
+            .unwrap();
+            assert!(card.contains("Gate 1"), "{card}");
+
+            let startup = general_repository_config(root.path(), &["--profile", profile]);
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("startup --profile {profile}: expected a card, got {refused}")
+                });
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "startup --profile {profile} resolves without the model"
+            );
+            let selected = proposal.selected.expect("startup profile card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.family, TaskFamilyId::Unknown);
+        }
+    }
+
+    fn printed_profile_names(screen: &str, needle: &str) -> Vec<String> {
+        let mut profiles = Vec::new();
+        for (index, _) in screen.match_indices(needle) {
+            let rest = &screen[index + needle.len()..];
+            let name = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect::<String>();
+            if !name.is_empty() && !profiles.contains(&name) {
+                profiles.push(name);
+            }
+        }
+        profiles
+    }
+
+    fn printed_profile_steps(screen: &str) -> Vec<String> {
+        let repl = printed_profile_names(screen, "/profile ");
+        let restart = printed_profile_names(screen, "--profile ");
+        assert_eq!(
+            repl, restart,
+            "every printed profile example must appear for /profile and --profile: {screen}"
+        );
+        repl
+    }
+
+    fn follow_printed_profile_steps_and_assert_cards(
+        root: &std::path::Path,
+        config: &Config,
+        context: &pack_selection::ReplPackContext,
+        request_text: &str,
+        screen: &str,
+    ) -> Vec<String> {
+        let profiles = printed_profile_steps(screen);
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        for profile in &profiles {
+            let switched = update_profile(config, &["/profile".to_string(), profile.clone()])
+                .unwrap_or_else(|error| panic!("apply /profile {profile}: {error}\n{screen}"));
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&switched, context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| {
+                    panic!("after /profile {profile} for {request_text}: {refused}\n{screen}")
+                });
+            let selected = proposal.selected.expect("profile card");
+            assert_eq!(
+                selected.profile,
+                ProfileId::parse(profile),
+                "{request_text} /profile {profile}"
+            );
+            let startup = general_repository_config(root, &["--profile", profile.as_str()]);
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, context, &request, &mut planner.clone(), &|| false)
+                    .unwrap_or_else(|refused| {
+                        panic!(
+                            "startup --profile {profile} for {request_text}: {refused}\n{screen}"
+                        )
+                    });
+            let selected = proposal.selected.expect("startup profile card");
+            assert_eq!(
+                selected.profile,
+                ProfileId::parse(profile),
+                "{request_text} --profile {profile}"
+            );
+        }
+        profiles
+    }
+
+    fn follow_start_another_folder_and_assert_card(
+        request_text: &str,
+        explicit_profile: Option<&str>,
+        expected_profile: &str,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let extra = explicit_profile
+            .map(|profile| vec!["--profile", profile])
+            .unwrap_or_default();
+        let config = general_repository_config(root.path(), &extra);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                .unwrap_or_else(|refused| {
+                    panic!(
+                        "another work folder for {request_text} / {explicit_profile:?}: {refused}"
+                    )
+                });
+        let selected = proposal.selected.expect("card in another work folder");
+        assert_eq!(
+            selected.profile,
+            ProfileId::parse(expected_profile),
+            "{request_text} / {explicit_profile:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_contradicting_profile_examples_are_omitted_and_valid_examples_work() {
+        let nextjs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs.path().join("app")).unwrap();
+        std::fs::write(nextjs.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cli.path().join("cli")).unwrap();
+        std::fs::write(cli.path().join("cli/main.py"), "print('ok')\n").unwrap();
+
+        let en = |workspace: &std::path::Path| {
+            workspace_context(workspace).with_locale(GateOneLocale::En)
+        };
+        let ja = |workspace: &std::path::Path| {
+            workspace_context(workspace).with_locale(GateOneLocale::Ja)
+        };
+
+        // Example 1: Next.js folder, no explicit profile, Investigate the csv export.
+        // The workspace profile pair is unsupported; only another work folder works.
+        let config = general_repository_config(nextjs.path(), &[]);
+        let request_text = "Investigate the csv export";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("workspace profile pair is unsupported");
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert!(
+            !screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(printed_profile_steps(&screen).is_empty(), "{screen}");
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &config,
+            &ja(nextjs.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese workspace profile pair is unsupported");
+        assert!(
+            ja_screen.contains("別の作業フォルダで始める"),
+            "{ja_screen}"
+        );
+        assert!(
+            !ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
+        );
+        assert!(printed_profile_steps(&ja_screen).is_empty(), "{ja_screen}");
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+
+        // Example 2: CLI folder, --profile data, Fix the bug.
+        // Neither a workspace-matching profile pair nor the explicit profile pair exists.
+        let data_config = general_repository_config(cli.path(), &["--profile", "data"]);
+        let request_text = "Fix the bug";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &en(cli.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("no supported workspace or explicit pair");
+        assert!(
+            screen.contains(
+                "Remove the conflicting wording, or correct --profile/--intent to match the request or workspace, then resend."
+            ),
+            "{screen}"
+        );
+        assert!(!screen.contains("start in another work folder"), "{screen}");
+        assert!(
+            !screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(printed_profile_steps(&screen).is_empty(), "{screen}");
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &ja(cli.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese no supported pair");
+        assert!(
+            ja_screen
+                .contains("依頼・作業フォルダに合う --profile/--intent に直して再送してください。"),
+            "{ja_screen}"
+        );
+        assert!(
+            !ja_screen.contains("別の作業フォルダで始める"),
+            "{ja_screen}"
+        );
+        assert!(
+            !ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
+        );
+        assert!(printed_profile_steps(&ja_screen).is_empty(), "{ja_screen}");
+
+        // Example 3: CLI folder, --profile data, Create a CLI tool.
+        // The explicit profile contradicts the CLI request words; the workspace profile works.
+        let request_text = "Create a CLI tool";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &en(cli.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit data contradicts the CLI request words");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(!screen.contains("start in another work folder"), "{screen}");
+        assert!(!screen.contains("/profile data"), "{screen}");
+        assert!(!screen.contains("--profile data"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                cli.path(),
+                &data_config,
+                &en(cli.path()),
+                request_text,
+                &screen
+            ),
+            vec!["python-cli"]
+        );
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &data_config,
+            &ja(cli.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese explicit data contradicts the CLI request words");
+        assert!(
+            ja_screen.contains("作業フォルダに合う profile"),
+            "{ja_screen}"
+        );
+        assert!(ja_screen.contains("`/profile python-cli`"), "{ja_screen}");
+        assert!(ja_screen.contains("`--profile python-cli`"), "{ja_screen}");
+        assert!(
+            !ja_screen.contains("別の作業フォルダで始める"),
+            "{ja_screen}"
+        );
+        assert!(!ja_screen.contains("いずれか"), "{ja_screen}");
+        follow_printed_profile_steps_and_assert_cards(
+            cli.path(),
+            &data_config,
+            &ja(cli.path()),
+            request_text,
+            &ja_screen,
+        );
+
+        // Next.js folder, no explicit profile, Create a csv export button:
+        // both the workspace-matching profile and another work folder work.
+        let nextjs_config = general_repository_config(nextjs.path(), &[]);
+        let request_text = "Create a csv export button";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &nextjs_config,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("workspace and request profiles disagree");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert!(!screen.contains("/profile data"), "{screen}");
+        assert!(!screen.contains("--profile data"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &nextjs_config,
+                &en(nextjs.path()),
+                request_text,
+                &screen
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+        let ja_planner = FixedPlanner::responding("");
+        let ja_screen = route_gate_one_with_profile_and_note(
+            &nextjs_config,
+            &ja(nextjs.path()),
+            &request,
+            &mut ja_planner.clone(),
+            &|| false,
+        )
+        .expect_err("Japanese workspace and request profiles disagree");
+        assert!(
+            ja_screen
+                .contains("矛盾する語を除いてください。作業フォルダに合う profile で依頼するには"),
+            "{ja_screen}"
+        );
+        assert!(
+            ja_screen.contains("別の作業フォルダで始めることもできます"),
+            "{ja_screen}"
+        );
+        assert!(!ja_screen.contains("/profile data"), "{ja_screen}");
+        assert!(!ja_screen.contains("いずれか"), "{ja_screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &nextjs_config,
+                &ja(nextjs.path()),
+                request_text,
+                &ja_screen,
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, None, "data");
+
+        // Next.js folder, explicit python-cli matches the CLI request words:
+        // the workspace profile and another work folder with the explicit profile both work.
+        let cli_words_config =
+            general_repository_config(nextjs.path(), &["--profile", "python-cli"]);
+        let request_text = "Create a CLI tool";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &cli_words_config,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit python-cli contradicts the line workspace");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &cli_words_config,
+                &en(nextjs.path()),
+                request_text,
+                &screen
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, Some("python-cli"), "python-cli");
+
+        // Next.js folder, explicit data matches the csv request words:
+        // the workspace profile and another work folder with the explicit profile both work.
+        let data_in_nextjs = general_repository_config(nextjs.path(), &["--profile", "data"]);
+        let request_text = "Create a csv export button";
+        let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &data_in_nextjs,
+            &en(nextjs.path()),
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("explicit data contradicts the nextjs workspace");
+        assert!(
+            screen.contains("ask with the profile that matches the work folder"),
+            "{screen}"
+        );
+        assert!(screen.contains("start in another work folder"), "{screen}");
+        assert_eq!(
+            follow_printed_profile_steps_and_assert_cards(
+                nextjs.path(),
+                &data_in_nextjs,
+                &en(nextjs.path()),
+                request_text,
+                &screen
+            ),
+            vec!["nextjs"]
+        );
+        follow_start_another_folder_and_assert_card(request_text, Some("data"), "data");
+    }
+
+    fn printed_restart_steps(screen: &str) -> Vec<(String, String)> {
+        let mut steps = Vec::new();
+        let mut rest = screen;
+        while let Some(index) = rest.find("--profile ") {
+            let after = &rest[index + "--profile ".len()..];
+            let profile = after
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect::<String>();
+            if profile.is_empty() {
+                rest = &after[1..];
+                continue;
+            }
+            let after_profile = &after[profile.len()..];
+            if let Some(after_intent) = after_profile.strip_prefix(" --intent ") {
+                let intent = after_intent
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                    .collect::<String>();
+                if !intent.is_empty()
+                    && !steps.iter().any(|(known_profile, known_intent)| {
+                        known_profile == &profile && known_intent == &intent
+                    })
+                {
+                    steps.push((profile.clone(), intent));
+                }
+            }
+            rest = &after[profile.len()..];
+        }
+        steps
+    }
+
+    #[test]
+    fn refusal_restart_steps_without_intent_word_reach_cards() {
+        for (request_text, expected_steps, rephrased) in [
+            (
+                "Tidy up",
+                vec![
+                    ("nextjs", "create"),
+                    ("nextjs", "fix"),
+                    ("data", "create"),
+                    ("data", "investigate"),
+                    ("python-cli", "create"),
+                    ("ingest", "create"),
+                ],
+                "Create a CSV export",
+            ),
+            (
+                "CSV export",
+                vec![("data", "create"), ("data", "investigate")],
+                "Create a CSV export",
+            ),
+        ] {
+            for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+                let root = tempfile::tempdir().unwrap();
+                let config = general_repository_config(root.path(), &[]);
+                let context = workspace_context(root.path()).with_locale(locale);
+                let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+                let planner = FixedPlanner::responding("");
+                let screen = route_gate_one_with_profile_and_note(
+                    &config,
+                    &context,
+                    &request,
+                    &mut planner.clone(),
+                    &|| false,
+                )
+                .expect_err("a refusal without an intent word");
+                let steps = printed_restart_steps(&screen);
+                let expected = expected_steps
+                    .iter()
+                    .map(|(profile, intent)| ((*profile).to_string(), (*intent).to_string()))
+                    .collect::<Vec<_>>();
+                assert_eq!(steps, expected, "{request_text} {locale:?}: {screen}");
+                match locale {
+                    GateOneLocale::En => {
+                        assert!(screen.contains("rephrase the request"), "{screen}");
+                        assert!(!screen.contains("from the choices"), "{screen}");
+                    }
+                    GateOneLocale::Ja => {
+                        assert!(screen.contains("依頼を言い直す"), "{screen}");
+                        assert!(!screen.contains("選択肢から profile"), "{screen}");
+                        assert!(!screen.contains("いずれか"), "{screen}");
+                    }
+                }
+                for (profile, intent) in &steps {
+                    let startup = general_repository_config(
+                        root.path(),
+                        &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                    );
+                    let planner = CountingPlanner {
+                        calls: Default::default(),
+                    };
+                    let (proposal, _) =
+                        route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                            false
+                        })
+                        .unwrap_or_else(|refused| {
+                            panic!(
+                                "{request_text} / --profile {profile} --intent {intent}: {refused}\n{screen}"
+                            )
+                        });
+                    assert_eq!(
+                        planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "{request_text} / --profile {profile} --intent {intent}"
+                    );
+                    let selected = proposal.selected.expect("restart profile card");
+                    assert_eq!(selected.profile, ProfileId::parse(profile));
+                    assert_eq!(selected.intent.as_str(), intent.as_str());
+                }
+                let rephrased_request = crate::tui::slash::parse_inline_request(rephrased).unwrap();
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) = route_gate_one(
+                    &config,
+                    &context,
+                    &rephrased_request,
+                    &mut planner.clone(),
+                    &|| false,
+                )
+                .unwrap_or_else(|refused| panic!("rephrased {request_text}: {refused}\n{screen}"));
+                let selected = proposal.selected.expect("rephrased card");
+                assert_eq!(selected.profile, ProfileId::Data);
+                assert_eq!(selected.intent, IntentId::Create);
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let base = general_repository_config(root.path(), &[]);
+        let switched =
+            update_profile(&base, &["/profile".to_string(), "data".to_string()]).unwrap();
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("CSV export").unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &switched,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("/profile data alone does not settle the intent");
+        assert_eq!(
+            printed_restart_steps(&screen),
+            vec![
+                ("data".to_string(), "create".to_string()),
+                ("data".to_string(), "investigate".to_string())
+            ],
+            "{screen}"
+        );
+
+        let invalid_shape_root = tempfile::tempdir().unwrap();
+        let invalid_shape_config = general_repository_config(invalid_shape_root.path(), &[]);
+        let invalid_shape_context =
+            workspace_context(invalid_shape_root.path()).with_locale(GateOneLocale::En);
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let screen = route_gate_one_with_profile_and_note(
+            &invalid_shape_config,
+            &invalid_shape_context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("a none answer with profile evidence is refused as invalid shape");
+        assert!(screen.contains("invalid shape"), "{screen}");
+        let steps = printed_restart_steps(&screen);
+        assert_eq!(
+            steps,
+            vec![
+                ("data".to_string(), "create".to_string()),
+                ("data".to_string(), "investigate".to_string())
+            ],
+            "{screen}"
+        );
+        for (profile, intent) in &steps {
+            let startup = general_repository_config(
+                invalid_shape_root.path(),
+                &["--profile", profile.as_str(), "--intent", intent.as_str()],
+            );
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) = route_gate_one(
+                &startup,
+                &invalid_shape_context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .unwrap_or_else(|refused| {
+                panic!(
+                    "invalid shape restart --profile {profile} --intent {intent}: {refused}\n{screen}"
+                )
+            });
+            let selected = proposal.selected.expect("restart card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.intent.as_str(), intent.as_str());
+        }
+    }
+
+    #[test]
+    fn two_profile_refusal_screen_names_two_profiles_and_keeps_event_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let context = workspace_context(root.path()).with_locale(locale);
+            let request =
+                crate::tui::slash::parse_inline_request("Create a Next.js app with a CLI").unwrap();
+            let planner = FixedPlanner::responding("");
+            let refused = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("two request profiles refuse");
+            match locale {
+                GateOneLocale::En => {
+                    assert!(
+                        refused.contains("the request words point to two profiles"),
+                        "{refused}"
+                    );
+                    assert!(
+                        !refused.contains("explicit profile or intent contradicts"),
+                        "{refused}"
+                    );
+                    assert!(refused.contains("contradicts"), "{refused}");
+                }
+                GateOneLocale::Ja => {
+                    assert!(
+                        refused.contains("依頼の語が2つの profile を示して"),
+                        "{refused}"
+                    );
+                    assert!(!refused.contains("明示した profile"), "{refused}");
+                }
+            }
+        }
+        let events = std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+        let refusal = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "route_refused")
+            .expect("route_refused event");
+        assert_eq!(refusal["reason"], "contradiction");
+    }
+
+    fn start_slow_http_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        held.push(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        (address, stop, handle)
+    }
+
+    fn start_refusing_http_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (address, stop, handle)
+    }
+
+    fn provider_timeout_test_config(
+        root: &std::path::Path,
+        provider: &str,
+        address: std::net::SocketAddr,
+    ) -> Config {
+        match provider {
+            "ollama" => {
+                let host = format!("http://{address}");
+                general_repository_config(
+                    root,
+                    &[
+                        "--chat-timeout-secs",
+                        "1",
+                        "--chat-retries",
+                        "0",
+                        "--ollama-host",
+                        &host,
+                    ],
+                )
+            }
+            "openai-compatible" => {
+                let base_url = format!("http://{address}/v1");
+                let parsed = crate::provider_cli::parse_from([
+                    "commandagent",
+                    "--cwd",
+                    root.to_str().unwrap(),
+                    "--no-preset",
+                    "--provider",
+                    "openai-compatible",
+                    "--planner-provider",
+                    "openai-compatible",
+                    "--base-url",
+                    &base_url,
+                    "--model",
+                    "m",
+                    "--planner-model",
+                    "m",
+                    "--chat-timeout-secs",
+                    "1",
+                    "--chat-retries",
+                    "0",
+                ])
+                .unwrap();
+                let mut config =
+                    Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                        .unwrap();
+                config.eval_events_path = Some(root.join("events.jsonl"));
+                config.state_dir = root.join("state");
+                config
+            }
+            other => panic!("unknown provider {other}"),
+        }
+    }
+
+    fn route_refused_event(config: &Config) -> serde_json::Value {
+        std::fs::read_to_string(config.eval_events_path.as_ref().unwrap())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "route_refused")
+            .expect("route_refused event")
+    }
+
+    #[test]
+    fn slow_provider_server_times_out_for_ollama_and_openai_compatible() {
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        for provider in ["ollama", "openai-compatible"] {
+            let root = tempfile::tempdir().unwrap();
+            let (address, stop, handle) = start_slow_http_server();
+            let config = provider_timeout_test_config(root.path(), provider, address);
+            let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+            let mut planner = crate::providers::client_from_config(&config, true).unwrap();
+            let refused = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut *planner,
+                &|| false,
+            )
+            .expect_err("a slow provider times out");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            handle.join().unwrap();
+            assert!(
+                refused.contains("classifier timed out"),
+                "{provider}: {refused}"
+            );
+            assert!(
+                !refused.contains("classifier provider error"),
+                "{provider}: {refused}"
+            );
+            let event = route_refused_event(&config);
+            assert_eq!(event["reason"], "provider_error", "{provider}: {event}");
+            assert_eq!(event["task_family"], "unknown", "{provider}: {event}");
+        }
+    }
+
+    #[test]
+    fn refusing_provider_server_stays_provider_error_for_ollama_and_openai_compatible() {
+        let request = crate::tui::slash::parse_inline_request("Create a toy").unwrap();
+        for provider in ["ollama", "openai-compatible"] {
+            let root = tempfile::tempdir().unwrap();
+            let (address, stop, handle) = start_refusing_http_server();
+            let config = provider_timeout_test_config(root.path(), provider, address);
+            let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+            let mut planner = crate::providers::client_from_config(&config, true).unwrap();
+            let refused = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut *planner,
+                &|| false,
+            )
+            .expect_err("a refusing provider fails as provider error");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            handle.join().unwrap();
+            assert!(
+                refused.contains("classifier provider error"),
+                "{provider}: {refused}"
+            );
+            assert!(
+                !refused.contains("classifier timed out"),
+                "{provider}: {refused}"
+            );
+            let event = route_refused_event(&config);
+            assert_eq!(event["reason"], "provider_error", "{provider}: {event}");
+            assert_eq!(event["task_family"], "unknown", "{provider}: {event}");
+        }
+    }
+
+    #[test]
+    fn two_profile_model_selection_card_shows_model_choice_note() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request =
+            crate::tui::slash::parse_inline_request("Create a Next.js app with a CLI").unwrap();
+        let planner =
+            FixedPlanner::responding(r#"{"profile":"nextjs","intent":"create","family":"list"}"#);
+        let (proposal, pack, _, _) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(planner.calls(), 1);
+        let selected = proposal.selected.as_ref().expect("model-selected card");
+        assert!(
+            selected
+                .bases
+                .iter()
+                .any(|basis| basis.rule == "model.profile" && basis.observation == "nextjs"),
+            "{:?}",
+            selected.bases
+        );
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        for (locale, expected) in [
+            (
+                GateOneLocale::En,
+                "- Note: The model chose this profile. If it is wrong, change it with /profile <name> or --profile <name>, or rephrase the request.",
+            ),
+            (
+                GateOneLocale::Ja,
+                "- 注: この profile は model が選びました。違う場合は、/profile <名> か --profile <名> で変えるか、依頼を言い直してください。",
+            ),
+        ] {
+            let full = crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                context.locator(),
+                config.eval_events_path.as_deref(),
+                locale,
+                None,
+            )
+            .unwrap();
+            assert!(full.contains(expected), "{locale:?}: {full}");
+            assert!(!full.contains("/profile nextjs"), "{locale:?}: {full}");
+            assert!(!full.contains("--profile nextjs"), "{locale:?}: {full}");
+            let compact =
+                crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                    &identity,
+                    context.locator(),
+                    config.eval_events_path.as_deref(),
+                    locale,
+                )
+                .unwrap();
+            assert!(compact.contains(expected), "{locale:?}: {compact}");
+            assert!(
+                !compact.contains("/profile nextjs"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                !compact.contains("--profile nextjs"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                compact.lines().count() <= 15,
+                "{locale:?}: {} lines:\n{compact}",
+                compact.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_profile_matching_workspace_card_shows_request_profile_mismatch_line() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("app")).unwrap();
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            root.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let config = general_repository_config(root.path(), &["--profile", "nextjs"]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request(
+            "Create a Python CLI that converts temperatures between Celsius and Fahrenheit",
+        )
+        .unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, pack, _, _) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let selected = proposal.selected.as_ref().expect("kept nextjs card");
+        assert_eq!(selected.profile, ProfileId::Nextjs);
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        let full = crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
+            &identity,
+            context.locator(),
+            config.eval_events_path.as_deref(),
+            GateOneLocale::En,
+            None,
+        )
+        .unwrap();
+        assert!(
+            full.contains(
+                "The request words (cli) point to python-cli; the chosen profile is nextjs."
+            ),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn generic_card_note_lists_selectable_profiles_without_fixed_recommendation() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request =
+            crate::tui::slash::parse_inline_request("a script that backs up a folder to zip")
+                .unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (_, _, _, note) = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let note = note.expect("generic guidance note");
+        for expected in [
+            "nextjs (create, fix)",
+            "data (create, investigate)",
+            "python-cli (create)",
+            "ingest (create)",
+            "`--profile <name>`",
+            "`--profile nextjs`",
+            "`--profile data`",
+            "`--profile python-cli`",
+            "`--profile ingest`",
+        ] {
+            assert!(note.contains(expected), "{note}");
+        }
+        assert!(!note.contains("use --profile nextjs"), "{note}");
+    }
+
+    #[test]
+    fn explicit_profile_restart_steps_never_offer_workspace_contradicting_pairs() {
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            // Example A: Next.js workspace, explicit nextjs, request words point to data.
+            let nextjs = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(nextjs.path().join("app")).unwrap();
+            std::fs::write(nextjs.path().join("package.json"), "{}").unwrap();
+            std::fs::write(
+                nextjs.path().join("app/page.tsx"),
+                "export default function Page() { return null; }\n",
+            )
+            .unwrap();
+            let nextjs_config = general_repository_config(nextjs.path(), &["--profile", "nextjs"]);
+            let context = workspace_context(nextjs.path()).with_locale(locale);
+            let request = crate::tui::slash::parse_inline_request("CSV export").unwrap();
+            let planner = FixedPlanner::responding("");
+            let screen = route_gate_one_with_profile_and_note(
+                &nextjs_config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("empty answer with explicit nextjs");
+            assert_eq!(
+                printed_restart_steps(&screen),
+                vec![
+                    ("nextjs".to_string(), "create".to_string()),
+                    ("nextjs".to_string(), "fix".to_string())
+                ],
+                "{screen}"
+            );
+            for (profile, intent) in printed_restart_steps(&screen) {
+                let startup = general_repository_config(
+                    nextjs.path(),
+                    &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                );
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) =
+                    route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                        false
+                    })
+                    .unwrap_or_else(|refused| {
+                        panic!("example A {profile} {intent}: {refused}\n{screen}")
+                    });
+                let selected = proposal.selected.expect("example A card");
+                assert_eq!(selected.profile, ProfileId::parse(&profile));
+                assert_eq!(selected.intent.as_str(), intent.as_str());
+            }
+
+            // Example B: CLI workspace, explicit python-cli, request intent fix is unsupported.
+            let cli = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(cli.path().join("cli")).unwrap();
+            std::fs::write(cli.path().join("cli/main.py"), "print('ok')\n").unwrap();
+            let cli_config = general_repository_config(cli.path(), &["--profile", "python-cli"]);
+            let context = workspace_context(cli.path()).with_locale(locale);
+            let request = crate::tui::slash::parse_inline_request("Fix the csv export").unwrap();
+            let planner = FixedPlanner::responding("");
+            let screen = route_gate_one_with_profile_and_note(
+                &cli_config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("explicit python-cli with fix is unsupported");
+            assert_eq!(
+                printed_restart_steps(&screen),
+                vec![("python-cli".to_string(), "create".to_string())],
+                "{screen}"
+            );
+            for (profile, intent) in printed_restart_steps(&screen) {
+                let startup = general_repository_config(
+                    cli.path(),
+                    &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                );
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) =
+                    route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                        false
+                    })
+                    .unwrap_or_else(|refused| {
+                        panic!("example B {profile} {intent}: {refused}\n{screen}")
+                    });
+                let selected = proposal.selected.expect("example B card");
+                assert_eq!(selected.profile, ProfileId::parse(&profile));
+                assert_eq!(selected.intent.as_str(), intent.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn multi_profile_contradiction_without_intent_prints_restart_steps_with_intent() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path()).with_locale(GateOneLocale::En);
+        let request = crate::tui::slash::parse_inline_request("Next.js CLI").unwrap();
+        let planner = FixedPlanner::responding("");
+        let screen = route_gate_one_with_profile_and_note(
+            &config,
+            &context,
+            &request,
+            &mut planner.clone(),
+            &|| false,
+        )
+        .expect_err("two profiles without an intent word refuse");
+        let steps = printed_restart_steps(&screen);
+        assert_eq!(
+            steps,
+            vec![
+                ("nextjs".to_string(), "create".to_string()),
+                ("nextjs".to_string(), "fix".to_string()),
+                ("python-cli".to_string(), "create".to_string())
+            ],
+            "{screen}"
+        );
+        assert!(!screen.contains("/profile "), "{screen}");
+        assert!(screen.contains("--intent create"), "{screen}");
+        for (profile, intent) in &steps {
+            let startup = general_repository_config(
+                root.path(),
+                &["--profile", profile.as_str(), "--intent", intent.as_str()],
+            );
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                    false
+                })
+                .unwrap_or_else(|refused| panic!("{profile} {intent}: {refused}\n{screen}"));
+            let selected = proposal.selected.expect("restart card");
+            assert_eq!(selected.profile, ProfileId::parse(profile));
+            assert_eq!(selected.intent.as_str(), intent.as_str());
+        }
+    }
+
+    #[test]
+    fn explicit_profile_without_workspace_contradicting_request_offers_working_request_profile_steps()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &["--profile", "data"]);
+        let request = crate::tui::slash::parse_inline_request("Next.js").unwrap();
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let context = workspace_context(root.path()).with_locale(locale);
+            let planner = FixedPlanner::responding("");
+            let screen = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("explicit data contradicts the Next.js request words");
+            assert_eq!(
+                printed_restart_steps(&screen),
+                vec![
+                    ("nextjs".to_string(), "create".to_string()),
+                    ("nextjs".to_string(), "fix".to_string())
+                ],
+                "{screen}"
+            );
+            assert!(!screen.contains("--profile data --intent"), "{screen}");
+            for (profile, intent) in printed_restart_steps(&screen) {
+                let startup = general_repository_config(
+                    root.path(),
+                    &["--profile", profile.as_str(), "--intent", intent.as_str()],
+                );
+                let planner = CountingPlanner {
+                    calls: Default::default(),
+                };
+                let (proposal, _) =
+                    route_gate_one(&startup, &context, &request, &mut planner.clone(), &|| {
+                        false
+                    })
+                    .unwrap_or_else(|refused| panic!("{profile} {intent}: {refused}\n{screen}"));
+                assert_eq!(
+                    planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "{profile} {intent}"
+                );
+                let selected = proposal.selected.expect("restart card");
+                assert_eq!(selected.profile, ProfileId::parse(&profile));
+                assert_eq!(selected.intent.as_str(), intent.as_str());
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PrintedRestartStep {
+        SlashProfile(String),
+        StartupProfile(String),
+        StartupPair(String, String),
+    }
+
+    fn all_printed_restart_steps(screen: &str) -> Vec<PrintedRestartStep> {
+        let mut steps = Vec::new();
+        let name_chars = |rest: &str| {
+            rest.chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect::<String>()
+        };
+        let mut rest = screen;
+        while let Some(index) = rest.find("/profile ") {
+            let after = &rest[index + "/profile ".len()..];
+            let profile = name_chars(after);
+            if profile.is_empty() {
+                rest = if after.is_empty() { after } else { &after[1..] };
+                continue;
+            }
+            let step = PrintedRestartStep::SlashProfile(profile.clone());
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+            rest = &after[profile.len()..];
+        }
+        let mut rest = screen;
+        while let Some(index) = rest.find("--profile ") {
+            let after = &rest[index + "--profile ".len()..];
+            let profile = name_chars(after);
+            if profile.is_empty() {
+                rest = if after.is_empty() { after } else { &after[1..] };
+                continue;
+            }
+            let after_profile = &after[profile.len()..];
+            if let Some(after_intent) = after_profile.strip_prefix(" --intent ") {
+                let intent = name_chars(after_intent);
+                if intent.is_empty() {
+                    rest = after_profile;
+                    continue;
+                }
+                let step = PrintedRestartStep::StartupPair(profile, intent.clone());
+                if !steps.contains(&step) {
+                    steps.push(step);
+                }
+                rest = &after_intent[intent.len()..];
+            } else {
+                let step = PrintedRestartStep::StartupProfile(profile);
+                if !steps.contains(&step) {
+                    steps.push(step);
+                }
+                rest = after_profile;
+            }
+        }
+        steps
+    }
+
+    #[test]
+    fn printed_restart_steps_reach_cards_in_every_route_combination() {
+        let request_kinds = [
+            ("none", "something useful"),
+            ("one", "csv export"),
+            ("two", "Next.js csv export"),
+            ("contradicting", "CLI export"),
+            ("fix-no-route", "Fix the csv export"),
+        ];
+        let explicit_profiles = [
+            None,
+            Some("nextjs"),
+            Some("python-cli"),
+            Some("data"),
+            Some("ingest"),
+        ];
+        let startup_intents = [None, Some("create"), Some("fix"), Some("investigate")];
+        let mut total_cases = 0usize;
+        let mut refusal_cases = 0usize;
+        let mut applied_steps = 0usize;
+        let mut saw_no_route_refusal = false;
+        for workspace_kind in ["empty", "nextjs", "cli", "snapshot", "data"] {
+            let root = tempfile::tempdir().unwrap();
+            match workspace_kind {
+                "empty" => {}
+                "nextjs" => {
+                    std::fs::create_dir_all(root.path().join("app")).unwrap();
+                    std::fs::write(root.path().join("package.json"), "{}").unwrap();
+                    std::fs::write(
+                        root.path().join("app/page.tsx"),
+                        "export default function Page() { return null; }\n",
+                    )
+                    .unwrap();
+                }
+                "cli" => {
+                    std::fs::create_dir_all(root.path().join("cli")).unwrap();
+                    std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
+                }
+                "snapshot" => {
+                    std::fs::create_dir_all(root.path().join("data/snapshots")).unwrap();
+                    std::fs::write(
+                        root.path().join("data/snapshots/events-list.html"),
+                        "<html></html>",
+                    )
+                    .unwrap();
+                }
+                "data" => {
+                    std::fs::create_dir_all(root.path().join("pipeline")).unwrap();
+                    std::fs::write(root.path().join("pipeline/main.py"), "print('ok')\n").unwrap();
+                    std::fs::write(root.path().join("input.csv"), "a,b\n1,2\n").unwrap();
+                }
+                other => panic!("unknown workspace {other}"),
+            }
+            for explicit in explicit_profiles {
+                for startup_intent in startup_intents {
+                    let mut args = Vec::new();
+                    if let Some(profile) = explicit {
+                        args.push("--profile");
+                        args.push(profile);
+                    }
+                    if let Some(intent) = startup_intent {
+                        args.push("--intent");
+                        args.push(intent);
+                    }
+                    let config = general_repository_config(root.path(), &args);
+                    for (request_kind, base_request) in request_kinds {
+                        for intent_present in [false, true] {
+                            let request_text = if intent_present {
+                                format!("Create {base_request}")
+                            } else {
+                                base_request.to_string()
+                            };
+                            let request =
+                                crate::tui::slash::parse_inline_request(&request_text).unwrap();
+                            for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+                                total_cases += 1;
+                                let context = workspace_context(root.path()).with_locale(locale);
+                                let planner = FixedPlanner::responding("");
+                                let result = route_gate_one_with_profile_and_note(
+                                    &config,
+                                    &context,
+                                    &request,
+                                    &mut planner.clone(),
+                                    &|| false,
+                                );
+                                let Err(screen) = result else {
+                                    continue;
+                                };
+                                refusal_cases += 1;
+                                let case = format!(
+                                    "{workspace_kind}/{explicit:?}/{request_kind}/intent_word={intent_present}/startup_intent={startup_intent:?}/{locale:?}"
+                                );
+                                if screen.to_ascii_lowercase().contains("no route")
+                                    || screen.contains("ルートがありません")
+                                {
+                                    saw_no_route_refusal = true;
+                                }
+                                assert!(
+                                    screen.contains("Gate 1")
+                                        || screen.contains("Route remains typed unknown"),
+                                    "{case}: {screen}"
+                                );
+                                let steps = all_printed_restart_steps(&screen);
+                                for step in steps {
+                                    applied_steps += 1;
+                                    match &step {
+                                        PrintedRestartStep::SlashProfile(profile) => {
+                                            let switched = update_profile(
+                                                &config,
+                                                &["/profile".to_string(), profile.clone()],
+                                            )
+                                            .unwrap_or_else(|error| {
+                                                panic!("{case} {step:?}: {error}\n{screen}")
+                                            });
+                                            let planner = CountingPlanner {
+                                                calls: Default::default(),
+                                            };
+                                            let outcome = route_gate_one(
+                                                &switched,
+                                                &context,
+                                                &request,
+                                                &mut planner.clone(),
+                                                &|| false,
+                                            );
+                                            assert!(
+                                                outcome.is_ok(),
+                                                "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                            );
+                                            assert_eq!(
+                                                planner
+                                                    .calls
+                                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                                0,
+                                                "{case} {step:?}"
+                                            );
+                                        }
+                                        PrintedRestartStep::StartupProfile(profile) => {
+                                            let startup = general_repository_config(
+                                                root.path(),
+                                                &["--profile", profile.as_str()],
+                                            );
+                                            let planner = CountingPlanner {
+                                                calls: Default::default(),
+                                            };
+                                            let outcome = route_gate_one(
+                                                &startup,
+                                                &context,
+                                                &request,
+                                                &mut planner.clone(),
+                                                &|| false,
+                                            );
+                                            assert!(
+                                                outcome.is_ok(),
+                                                "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                            );
+                                            assert_eq!(
+                                                planner
+                                                    .calls
+                                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                                0,
+                                                "{case} {step:?}"
+                                            );
+                                        }
+                                        PrintedRestartStep::StartupPair(profile, intent) => {
+                                            let startup = general_repository_config(
+                                                root.path(),
+                                                &[
+                                                    "--profile",
+                                                    profile.as_str(),
+                                                    "--intent",
+                                                    intent.as_str(),
+                                                ],
+                                            );
+                                            let planner = CountingPlanner {
+                                                calls: Default::default(),
+                                            };
+                                            let outcome = route_gate_one(
+                                                &startup,
+                                                &context,
+                                                &request,
+                                                &mut planner.clone(),
+                                                &|| false,
+                                            );
+                                            assert!(
+                                                outcome.is_ok(),
+                                                "{case} {step:?} was refused: {outcome:?}\n{screen}"
+                                            );
+                                            assert_eq!(
+                                                planner
+                                                    .calls
+                                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                                0,
+                                                "{case} {step:?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total_cases > 0);
+        assert!(refusal_cases > 0, "table never produced a refusal");
+        assert!(applied_steps > 0, "table never printed a restart step");
+        assert!(
+            saw_no_route_refusal,
+            "the table never covered a no-route-for-the-pair refusal"
+        );
+    }
+
+    #[test]
+    fn refusal_reason_names_more_than_one_profile_and_workspace_request_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let config = general_repository_config(root.path(), &[]);
+        let request =
+            crate::tui::slash::parse_inline_request("Create a Next.js csv snapshot CLI").unwrap();
+        for (locale, expected, forbidden) in [
+            (
+                GateOneLocale::En,
+                "the request words point to more than one profile (data, ingest, nextjs, python-cli)",
+                "point to two profiles",
+            ),
+            (
+                GateOneLocale::Ja,
+                "依頼の語が複数の profile（data, ingest, nextjs, python-cli）を示して",
+                "2つの profile",
+            ),
+        ] {
+            let context = workspace_context(root.path()).with_locale(locale);
+            let planner = FixedPlanner::responding("");
+            let refused = route_gate_one_with_profile_and_note(
+                &config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("four request profiles refuse");
+            assert!(refused.contains(expected), "{refused}");
+            assert!(!refused.contains(forbidden), "{refused}");
+        }
+
+        let nextjs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nextjs.path().join("app")).unwrap();
+        std::fs::write(nextjs.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            nextjs.path().join("app/page.tsx"),
+            "export default function Page() { return null; }\n",
+        )
+        .unwrap();
+        let nextjs_config = general_repository_config(nextjs.path(), &[]);
+        let request = crate::tui::slash::parse_inline_request("Create a CLI tool").unwrap();
+        for (locale, expected) in [
+            (
+                GateOneLocale::En,
+                "the request words point to python-cli, but the work folder looks like nextjs",
+            ),
+            (
+                GateOneLocale::Ja,
+                "依頼の語は python-cli を示していますが、作業フォルダは nextjs のようです",
+            ),
+        ] {
+            let context = workspace_context(nextjs.path()).with_locale(locale);
+            let planner = FixedPlanner::responding("");
+            let refused = route_gate_one_with_profile_and_note(
+                &nextjs_config,
+                &context,
+                &request,
+                &mut planner.clone(),
+                &|| false,
+            )
+            .expect_err("workspace and request profiles conflict");
+            assert!(refused.contains(expected), "{refused}");
+            assert!(!refused.contains("explicit profile"), "{refused}");
+            assert!(!refused.contains("明示した profile"), "{refused}");
+        }
     }
 }
 
