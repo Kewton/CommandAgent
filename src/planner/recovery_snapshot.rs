@@ -430,38 +430,120 @@ fn copy_executable_with_timeout(
     Ok(())
 }
 
+fn refusal_error(root: &Path, context: String) -> anyhow::Error {
+    let reason = crate::tools::host_write::last_refusal_reason(root)
+        .unwrap_or_else(|| "host write refused by --allow policy".to_string());
+    anyhow::anyhow!("{reason}: {context}")
+}
+
 fn sync_source_tree(
     destination_root: &Path,
     source_root: &Path,
 ) -> anyhow::Result<RecoveryRestoreReport> {
     let source_files = files_by_relative_path(source_root)?;
     let current_files = files_by_relative_path(destination_root)?;
-    let mut removed_file_count = 0usize;
-    for (relative, current) in &current_files {
-        if source_files.contains_key(relative) {
-            continue;
+    let refused_policy = crate::tools::host_write::host_writes_refused();
+    if refused_policy {
+        let mut first_context = None;
+        for (relative, current) in &current_files {
+            if source_files.contains_key(relative) {
+                continue;
+            }
+            if !crate::tools::host_write::permit_unless(
+                destination_root,
+                current,
+                crate::tools::host_write::Operation::Remove,
+                "recovery_sync",
+                false,
+            ) {
+                first_context.get_or_insert_with(|| {
+                    format!("remove rejected Recovery artifact {}", relative.display())
+                });
+            }
         }
-        std::fs::remove_file(current)
-            .with_context(|| format!("remove rejected Recovery artifact {}", relative.display()))?;
-        removed_file_count += 1;
+        for (relative, source) in &source_files {
+            let target = destination_root.join(relative);
+            let copy_satisfied = std::fs::read(source)
+                .ok()
+                .zip(std::fs::read(&target).ok())
+                .is_some_and(|(source_bytes, target_bytes)| source_bytes == target_bytes)
+                && std::fs::symlink_metadata(source)
+                    .ok()
+                    .zip(std::fs::symlink_metadata(&target).ok())
+                    .is_some_and(|(source_meta, target_meta)| {
+                        source_meta.permissions() == target_meta.permissions()
+                    });
+            if !crate::tools::host_write::permit_unless(
+                destination_root,
+                &target,
+                crate::tools::host_write::Operation::Copy,
+                "recovery_sync",
+                copy_satisfied,
+            ) {
+                first_context.get_or_insert_with(|| {
+                    format!("restore Recovery control artifact {}", relative.display())
+                });
+            }
+            if let Ok(metadata) = std::fs::metadata(source) {
+                let chmod_satisfied = std::fs::symlink_metadata(&target)
+                    .is_ok_and(|target| target.permissions() == metadata.permissions());
+                if !crate::tools::host_write::permit_unless(
+                    destination_root,
+                    &target,
+                    crate::tools::host_write::Operation::Chmod,
+                    "recovery_sync",
+                    chmod_satisfied,
+                ) {
+                    first_context.get_or_insert_with(|| {
+                        format!("restore Recovery control artifact {}", relative.display())
+                    });
+                }
+            }
+        }
+        if let Some(context) = first_context {
+            return Err(refusal_error(destination_root, context));
+        }
     }
-    for (relative, source) in &source_files {
-        let target = destination_root.join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+    let mut removed_file_count = 0usize;
+    if !refused_policy {
+        for (relative, current) in &current_files {
+            if source_files.contains_key(relative) {
+                continue;
+            }
+            let removed =
+                crate::tools::host_write::remove_file(destination_root, current, "recovery_sync")
+                    .with_context(|| {
+                    format!("remove rejected Recovery artifact {}", relative.display())
+                })?;
+            if !removed {
+                return Err(refusal_error(
+                    destination_root,
+                    format!("remove rejected Recovery artifact {}", relative.display()),
+                ));
+            }
+            removed_file_count += 1;
         }
-        #[cfg(test)]
-        if test_hooks::should_fail_sync_copy(destination_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("simulated failure copying {}", relative.display()),
-            ))
-            .with_context(|| format!("restore Recovery control artifact {}", relative.display()));
-        }
-        copy_file(source, &target)
-            .with_context(|| format!("restore Recovery control artifact {}", relative.display()))?;
-        if let Ok(metadata) = std::fs::metadata(source) {
-            let _ = std::fs::set_permissions(&target, metadata.permissions());
+        for (relative, source) in &source_files {
+            let target = destination_root.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            #[cfg(test)]
+            if test_hooks::should_fail_sync_copy(destination_root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("simulated failure copying {}", relative.display()),
+                ))
+                .with_context(|| {
+                    format!("restore Recovery control artifact {}", relative.display())
+                });
+            }
+            copy_file(source, &target).with_context(|| {
+                format!("restore Recovery control artifact {}", relative.display())
+            })?;
+            if let Ok(metadata) = std::fs::metadata(source) {
+                let _ = std::fs::set_permissions(&target, metadata.permissions());
+            }
         }
     }
     let restored_files = files_by_relative_path(destination_root)?;
@@ -748,6 +830,98 @@ mod tests {
         assert_eq!(report.restored_file_count, 1);
         assert_eq!(report.removed_file_count, 1);
         assert_eq!(report.snapshot_sha256, captured.snapshot_sha256);
+    }
+
+    #[test]
+    fn read_only_refuses_restore_and_promotion_without_partial_mutation() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join(".commandagent/test-events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        std::fs::write(root.join("app.py"), "print('fixed')\n").unwrap();
+        let captured = capture_for_transaction(&root, 1).unwrap();
+        std::fs::write(root.join("app.py"), "raise KeyError('regression')\n").unwrap();
+
+        let error = restore_transaction(&root, &captured).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host write refused by --allow read"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "raise KeyError('regression')\n"
+        );
+        let events = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            events.contains(r#""event":"host_write_suppressed""#),
+            "{events}"
+        );
+        assert!(events.contains(r#""path":"app.py""#), "{events}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().canonicalize().unwrap();
+        std::fs::write(root2.join("app.py"), "print('fixed')\n").unwrap();
+        let captured2 = capture_for_transaction(&root2, 2).unwrap();
+        std::fs::write(root2.join("invented.txt"), "extra\n").unwrap();
+        let error = restore_transaction(&root2, &captured2).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host write refused by --allow read"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root2.join("invented.txt")).unwrap(),
+            "extra\n"
+        );
+    }
+
+    #[test]
+    fn read_only_refuses_restore_in_a_recovery_treatment_workspace() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap();
+        let root = outer.join(".commandagent/recovery-treatments/attempt-1/workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let events = root.join(".commandagent/test-events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        std::fs::write(root.join("app.py"), "print('fixed')\n").unwrap();
+        let captured = capture_for_transaction(&root, 1).unwrap();
+        std::fs::write(root.join("app.py"), "print('broken')\n").unwrap();
+
+        let error = restore_transaction(&root, &captured).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host write refused by --allow read"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "print('broken')\n"
+        );
+        // Its own record namespace remains writable even inside a treatment workspace.
+        assert!(
+            crate::tools::host_write::write_file(
+                &root,
+                &root.join(".commandagent/evidence/a.json"),
+                b"{}\n",
+                "test",
+            )
+            .unwrap()
+        );
     }
 
     #[test]

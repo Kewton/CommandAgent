@@ -10,6 +10,7 @@ pub mod git_state;
 pub mod glob;
 pub mod grep;
 pub mod hidden_path;
+pub(crate) mod host_write;
 pub mod mcp;
 pub mod offline_policy;
 pub mod os_sandbox;

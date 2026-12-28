@@ -191,6 +191,23 @@ pub(crate) fn current_has_mutating_authority() -> bool {
     })
 }
 
+/// Whether CommandAgent itself may write in the workspace under the active
+/// `--allow` policy.
+///
+/// The policy is thread-local and a newly spawned thread has no explicit
+/// policy (legacy permissive), exactly like the model-tool checks. Host
+/// writes must run on the run/dispatch thread; this is the only place policy
+/// is interpreted for host mutations.
+pub(crate) fn host_write_permission() -> HostWritePermission {
+    ACTIVE_POLICY.with(|active| active.borrow().host_write_permission())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostWritePermission {
+    Allowed,
+    Refused { scope: String },
+}
+
 /// Whether an explicit `bash:verify` policy auto-approves this command.
 ///
 /// A command whose text contains a comment, heredoc, or line continuation is
@@ -264,6 +281,22 @@ impl ActivePolicy {
             Self::LegacyApproval => false,
             Self::All => true,
             Self::Explicit(_) => self.ensure_allows(tool, arguments, workspace_root).is_ok(),
+        }
+    }
+
+    fn host_write_permission(&self) -> HostWritePermission {
+        match self {
+            Self::LegacyApproval | Self::All => HostWritePermission::Allowed,
+            Self::Explicit(allowed) if allowed.contains(&AllowTarget::Write) => {
+                HostWritePermission::Allowed
+            }
+            Self::Explicit(allowed) => HostWritePermission::Refused {
+                scope: allowed
+                    .iter()
+                    .map(|target| target.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            },
         }
     }
 }

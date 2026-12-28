@@ -46,6 +46,7 @@ use crate::planner::signals::requested_port_from_text;
 use crate::planner::step_plan::{PlanStep, StepPlan};
 use crate::planner::ultra_plan::{UltraPhase, UltraPlan};
 use crate::planner::verify::{VerificationReport, VerifyStatus};
+use crate::tools::host_write;
 use crate::tools::path_guard::validate_workspace_relative;
 
 pub const DEFAULT_REQUESTED_PORT: u16 = 3011;
@@ -607,7 +608,7 @@ pub fn complete_scaffold(root: &Path, missing_paths: &[String]) -> anyhow::Resul
         let Some(content) = scaffold_file_content(&project.path, project_rel) else {
             continue;
         };
-        if write_absent(&root.join(rel), content)? {
+        if write_absent(root, &root.join(rel), content, "scaffold")? {
             created.push(rel.clone());
         }
     }
@@ -800,16 +801,18 @@ pub fn auto_repair(root: &Path, goal: &str, report: &VerificationReport) -> anyh
             path: root.to_path_buf(),
             prefix: String::new(),
         });
-        return repair_missing_css_import_artifacts(&project.path);
+        return repair_missing_css_import_artifacts(root, &project.path);
     }
     let project = locate_project_root(root).unwrap_or_else(|_| ProjectRoot {
         path: root.to_path_buf(),
         prefix: String::new(),
     });
-    let mut changed = ensure_package_json_changed(&project.path, goal)?;
+    let mut changed = ensure_package_json_changed(root, &project.path, goal, "auto_repair")?;
     changed |= write_absent(
+        root,
         &project.path.join("next.config.js"),
         "/** @type {import('next').NextConfig} */\nconst nextConfig = {};\n\nmodule.exports = nextConfig;\n",
+        "auto_repair",
     )?;
     let required_paths = setup_scaffold_paths(root);
     changed |= !complete_scaffold(root, &required_paths)?.is_empty();
@@ -826,49 +829,55 @@ pub fn repair_tailwind_contract(root: &Path, goal: &str, reason: &str) -> anyhow
     });
     let project_root = project.path.as_path();
     let mut changed = false;
-    changed |= repair_missing_css_import_artifacts(project_root)?;
+    changed |= repair_missing_css_import_artifacts(root, project_root)?;
     if reason.contains("Tailwind toolchain dependency missing:") {
-        changed |= ensure_package_json_changed(project_root, goal)?;
+        changed |= ensure_package_json_changed(root, project_root, goal, "auto_repair")?;
         return Ok(changed);
     }
     if reason.contains("Tailwind config file missing") {
         if !has_tailwind_config(project_root) {
             changed |= write_file_if_changed(
+                root,
                 &project_root.join(scaffold_mode::tailwind_config_rel(project_root)),
                 canonical_tailwind_config(),
+                "auto_repair",
             )?;
         }
         return Ok(changed);
     }
     if reason.contains("PostCSS config file missing") {
-        changed |= ensure_package_json_changed(project_root, goal)?;
+        changed |= ensure_package_json_changed(root, project_root, goal, "auto_repair")?;
         changed |= write_file_if_changed(
+            root,
             &project_root.join("postcss.config.js"),
             canonical_postcss_config(),
+            "auto_repair",
         )?;
         return Ok(changed);
     }
     if reason.contains("PostCSS config uses ESM export default") {
         changed |= write_file_if_changed(
+            root,
             &project_root.join("postcss.config.js"),
             canonical_postcss_config(),
+            "auto_repair",
         )?;
         return Ok(changed);
     }
     if reason.contains("Tailwind config uses ESM export default") {
-        changed |= repair_tailwind_module_format(project_root)?;
+        changed |= repair_tailwind_module_format(root, project_root)?;
         return Ok(changed);
     }
     if reason.contains("PostCSS config must include the Tailwind plugin")
         || reason.contains("PostCSS config must include autoprefixer")
         || reason.contains("PostCSS config must export a plugins key")
     {
-        changed |= ensure_package_json_changed(project_root, goal)?;
-        changed |= repair_postcss_plugins(project_root)?;
+        changed |= ensure_package_json_changed(root, project_root, goal, "auto_repair")?;
+        changed |= repair_postcss_plugins(root, project_root)?;
         return Ok(changed);
     }
     if reason.contains("@tailwind CSS file must be imported by app layout") {
-        return repair_tailwind_layout_import(project_root, reason);
+        return repair_tailwind_layout_import(root, project_root, reason);
     }
     Ok(false)
 }
@@ -882,7 +891,7 @@ pub fn repair_manifest_coherence(root: &Path, goal: &str) -> anyhow::Result<bool
         return Ok(false);
     }
     let before = std::fs::read_to_string(&path).unwrap_or_default();
-    ensure_package_json(&project.path, goal)?;
+    ensure_package_json(root, &project.path, goal, "manifest_repair")?;
     let after = std::fs::read_to_string(&path).unwrap_or_default();
     Ok(before != after)
 }
@@ -943,7 +952,12 @@ fn locate_project_root(root: &Path) -> Result<ProjectRoot, String> {
     }
 }
 
-fn ensure_package_json(root: &Path, goal: &str) -> anyhow::Result<()> {
+fn ensure_package_json(
+    workspace_root: &Path,
+    root: &Path,
+    goal: &str,
+    trigger: &'static str,
+) -> anyhow::Result<()> {
     let path = root.join("package.json");
     let mut package = std::fs::read_to_string(&path)
         .ok()
@@ -996,7 +1010,12 @@ fn ensure_package_json(root: &Path, goal: &str) -> anyhow::Result<()> {
         Value::String(canonical.package_script_start.replace("{port}", &port)),
     );
     let content = serde_json::to_string_pretty(&Value::Object(package))?;
-    std::fs::write(path, format!("{content}\n"))?;
+    let _ = host_write::write_file(
+        workspace_root,
+        &path,
+        format!("{content}\n").as_bytes(),
+        trigger,
+    )?;
     Ok(())
 }
 
@@ -1020,34 +1039,41 @@ fn ensure_dependency(deps: &mut Map<String, Value>, name: &str, version: &str) {
     }
 }
 
-fn write_absent(path: &Path, content: &str) -> anyhow::Result<bool> {
+fn write_absent(
+    workspace_root: &Path,
+    path: &Path,
+    content: &str,
+    trigger: &'static str,
+) -> anyhow::Result<bool> {
     if path.exists() {
         return Ok(false);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)?;
-    Ok(true)
+    host_write::write_file(workspace_root, path, content.as_bytes(), trigger)
 }
 
-fn ensure_package_json_changed(root: &Path, goal: &str) -> anyhow::Result<bool> {
+fn ensure_package_json_changed(
+    workspace_root: &Path,
+    root: &Path,
+    goal: &str,
+    trigger: &'static str,
+) -> anyhow::Result<bool> {
     let path = root.join("package.json");
     let before = std::fs::read_to_string(&path).unwrap_or_default();
-    ensure_package_json(root, goal)?;
+    ensure_package_json(workspace_root, root, goal, trigger)?;
     let after = std::fs::read_to_string(path).unwrap_or_default();
     Ok(before != after)
 }
 
-fn write_file_if_changed(path: &Path, content: &str) -> anyhow::Result<bool> {
+fn write_file_if_changed(
+    workspace_root: &Path,
+    path: &Path,
+    content: &str,
+    trigger: &'static str,
+) -> anyhow::Result<bool> {
     if std::fs::read_to_string(path).is_ok_and(|existing| existing == content) {
         return Ok(false);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)?;
-    Ok(true)
+    host_write::write_file(workspace_root, path, content.as_bytes(), trigger)
 }
 
 fn canonical_tailwind_config() -> &'static str {
@@ -1105,7 +1131,7 @@ fn missing_app_relative_imports(root: &Path) -> anyhow::Result<Vec<MissingImport
     scan_relative_imports(root, &paths)
 }
 
-fn repair_missing_css_import_artifacts(root: &Path) -> anyhow::Result<bool> {
+fn repair_missing_css_import_artifacts(workspace_root: &Path, root: &Path) -> anyhow::Result<bool> {
     let mut changed = false;
     for missing in missing_app_relative_imports(root)?
         .into_iter()
@@ -1119,7 +1145,7 @@ fn repair_missing_css_import_artifacts(root: &Path) -> anyhow::Result<bool> {
         } else {
             ""
         };
-        changed |= write_file_if_changed(&target, content)?;
+        changed |= write_file_if_changed(workspace_root, &target, content, "auto_repair")?;
     }
     Ok(changed)
 }
@@ -1169,14 +1195,24 @@ fn is_import_scan_source_path(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext, "js" | "jsx" | "ts" | "tsx"))
 }
 
-fn repair_postcss_plugins(root: &Path) -> anyhow::Result<bool> {
+fn repair_postcss_plugins(workspace_root: &Path, root: &Path) -> anyhow::Result<bool> {
     let Some(path) = postcss_config_path(root) else {
-        return write_file_if_changed(&root.join("postcss.config.js"), canonical_postcss_config());
+        return write_file_if_changed(
+            workspace_root,
+            &root.join("postcss.config.js"),
+            canonical_postcss_config(),
+            "auto_repair",
+        );
     };
     let content = std::fs::read_to_string(&path).unwrap_or_default();
     let lower = content.to_ascii_lowercase();
     if !postcss_has_plugins_key(&lower) {
-        return write_file_if_changed(&path, canonical_postcss_config());
+        return write_file_if_changed(
+            workspace_root,
+            &path,
+            canonical_postcss_config(),
+            "auto_repair",
+        );
     }
     let needs_tailwind = !(lower.contains("tailwindcss") || lower.contains("@tailwindcss/postcss"));
     let needs_autoprefixer = !lower.contains("autoprefixer");
@@ -1185,17 +1221,22 @@ fn repair_postcss_plugins(root: &Path) -> anyhow::Result<bool> {
     }
     let repaired = insert_missing_postcss_plugins(&content, needs_tailwind, needs_autoprefixer)
         .unwrap_or_else(|| canonical_postcss_config().to_string());
-    write_file_if_changed(&path, &repaired)
+    write_file_if_changed(workspace_root, &path, &repaired, "auto_repair")
 }
 
-fn repair_tailwind_module_format(root: &Path) -> anyhow::Result<bool> {
+fn repair_tailwind_module_format(workspace_root: &Path, root: &Path) -> anyhow::Result<bool> {
     let Some(path) = tailwind_config_paths(root)
         .into_iter()
         .find(|path| js_config_uses_esm_default_export(path))
     else {
         return Ok(false);
     };
-    write_file_if_changed(&path, canonical_tailwind_config_cjs())
+    write_file_if_changed(
+        workspace_root,
+        &path,
+        canonical_tailwind_config_cjs(),
+        "auto_repair",
+    )
 }
 
 fn insert_missing_postcss_plugins(
@@ -1361,7 +1402,11 @@ fn line_indent_before(content: &str, index: usize) -> String {
         .collect()
 }
 
-fn repair_tailwind_layout_import(root: &Path, reason: &str) -> anyhow::Result<bool> {
+fn repair_tailwind_layout_import(
+    workspace_root: &Path,
+    root: &Path,
+    reason: &str,
+) -> anyhow::Result<bool> {
     let Some(css_path) = reported_tailwind_css_path(root, reason) else {
         return Ok(false);
     };
@@ -1382,7 +1427,7 @@ fn repair_tailwind_layout_import(root: &Path, reason: &str) -> anyhow::Result<bo
     }
     let import_line = format!("import \"{import_path}\";\n");
     let repaired = insert_import_after_directives(&content, &import_line);
-    write_file_if_changed(&layout_path, &repaired)
+    write_file_if_changed(workspace_root, &layout_path, &repaired, "auto_repair")
 }
 
 fn reported_tailwind_css_path(root: &Path, reason: &str) -> Option<PathBuf> {

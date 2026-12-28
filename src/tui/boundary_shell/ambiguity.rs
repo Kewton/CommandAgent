@@ -1445,6 +1445,9 @@ mod tests {
             fn take_length_cutoff(&mut self) -> bool {
                 std::mem::take(&mut self.current_cutoff)
             }
+            fn provider_turn_carried_result(&mut self) {
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
             fn chat(
                 &mut self,
                 _model: &str,
@@ -1454,7 +1457,6 @@ mod tests {
             ) -> anyhow::Result<AssistantReply> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.current_cutoff = true;
-                self.cancelled.store(true, Ordering::SeqCst);
                 Ok(AssistantReply::text(String::new()))
             }
         }

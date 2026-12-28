@@ -393,6 +393,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "hook_snapshot_saved",
     "host_env_contamination",
     "host_env_normalized",
+    "host_write_suppressed",
     "http_error",
     "human_directive_confirmed",
     "human_directive_continuation_started",
