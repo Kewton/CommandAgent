@@ -41,6 +41,7 @@ and never fires for a real value.
 | `src/preflight.rs` | `SystemPortControl::kill` | positive pid | `lsof` owner pid | `Option` `Some` + `context` | `assert!(pid > 1)` and `assert!(pid != own pid)` |
 | `src/planner/runner/tests/support/process.rs` | `process_group_exists` | signal 0 probe (test support) | spawned child pid | none | **none** — test-only helper, outside this Issue's file scope (see §4) |
 | `tests/headless_summary.rs` | inline | positive pid | spawned `Child::id()` | none | **none** — test-only, outside this Issue's file scope |
+| `tests/issue1631_commandinfer_model_choice.rs` | inline | positive pid: `SIGINT` to the test's own child | spawned `Child::id()` | none | **none** — test-only; positive pid of the test's own child, sent before the child is reaped; no group, `-1`, or by-name signal |
 | `tests/gui_server.rs` | inline | signal 0 probe | spawned child pid | none | **none** — test-only, outside this Issue's file scope |
 | `tests/profile_tool_commit.rs` | `StayingRun::stop` | positive pid: `SIGSTOP` to the child, `SIGKILL` to each pid below it | spawned `Child::id()`, and the pids `ps` lists below that child while it is held | `pid > 1` filter on the `SIGKILL` | **none** — test-only, macOS-only, added by Issue #974; no process-group, `-1`, or by-name kill |
 | `tests/gui_read_only_guard.rs` | inline | none (string literal) | — | — | **none** — asserts the source text of `trial_process.rs` |
