@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum};
 
 #[path = "gui_server/api.rs"]
 mod api;
@@ -163,13 +163,26 @@ impl TrialTokenAuthArg {
 
 fn main() -> anyhow::Result<()> {
     commandagent::startup_credentials::bootstrap_gui();
+    commandagent::install_process_panic_hook();
     commandagent::config::credentials_store::init_snapshot_from_process_home();
-    serve()
+    commandagent::startup_credentials::init_terminal_redaction_base(
+        commandagent::startup_credentials::GUI_API_KEY_ENV_FLAG,
+    );
+    match serve() {
+        Ok(()) => Ok(()),
+        Err(error) => commandagent::exit_with_gui_server_error(&error),
+    }
 }
 
 #[tokio::main]
 async fn serve() -> anyhow::Result<()> {
-    let mut arguments = Arguments::parse();
+    let mut arguments = match Arguments::try_parse() {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            let command = Arguments::command();
+            commandagent::exit_with_redacted_clap_error(error, &command)
+        }
+    };
     if arguments.init {
         initialize_defaults(&mut arguments)?;
     }
@@ -182,6 +195,11 @@ async fn serve() -> anyhow::Result<()> {
         commandagent::config::Provider::LmStudio,
     )?;
     let openai_compatible = openai_compatible_endpoint(&arguments)?;
+    commandagent::startup_credentials::record_terminal_redaction_key_env(
+        openai_compatible
+            .as_ref()
+            .and_then(|endpoint| endpoint.api_key_env.as_deref()),
+    );
     if arguments.check || arguments.init {
         let report = preflight::Report::run(&arguments);
         let passed = report.passed();
