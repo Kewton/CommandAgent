@@ -815,3 +815,165 @@ fn over_eight_probe_reasons_keep_the_unverified_sentence_within_the_first_eight(
     assert!(sentence_index < 8, "{probe}");
     assert_eq!(sentence_index, 0, "{probe}");
 }
+
+#[test]
+fn saved_plan_c1_c4_pass_with_missing_contract_artifact_is_not_full() {
+    let dir = tempfile::tempdir().unwrap();
+    write_src_workspace(dir.path(), SRC_SCRIPT, SRC_README);
+    write_file(
+        dir.path(),
+        "completion-contract.json",
+        &json!({
+            "goal": "Create a deterministic command line tool",
+            "profile": "python-cli",
+            "required_paths": [
+                "pyproject.toml",
+                "src/app/main.py",
+                "README.md",
+                "missing-artifact.txt",
+            ],
+            "verify_commands": ["python3 -m compileall -q src"],
+        })
+        .to_string(),
+    );
+    let events = dir.path().join("events.jsonl");
+    let mut cfg = config(dir.path(), &events);
+    cfg.completion_contract_path = Some(dir.path().join("completion-contract.json"));
+    let result = run_step_plan(
+        &mut NoChatClient,
+        &verify_plan(&["pyproject.toml", "src/app/main.py"]),
+        &cfg,
+    );
+
+    assert!(result.is_err(), "{result:?}");
+    let plan_final = latest_event(&events, "plan_final_contract");
+    assert_eq!(
+        plan_final["profile_behavior_probe_status"], "pass",
+        "{plan_final}"
+    );
+    assert!(
+        plan_final["missing_final_artifacts"]
+            .as_array()
+            .is_some_and(|paths| paths
+                .iter()
+                .any(|path| path.as_str() == Some("missing-artifact.txt"))),
+        "{plan_final}"
+    );
+    assert_eq!(plan_final["assurance_level"], "failed", "{plan_final}");
+    assert_eq!(
+        plan_final["assurance_reason"], "cli_assurance_failed",
+        "{plan_final}"
+    );
+}
+
+#[test]
+fn ultra_final_acceptance_clears_stale_cli_assurance_from_earlier_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir
+        .path()
+        .join(".commandagent/runs/stale-cli-assurance/events.jsonl");
+    let mut cfg = config(dir.path(), &events);
+    cfg.yes = true;
+    cfg.max_iterations = 1;
+    let stale_path = dir.path().join(".commandagent/evidence/cli-assurance.json");
+    let stale_bytes = serde_json::to_vec(&json!({
+        "status": "full",
+        "assurance": "full",
+        "evidence": {
+            "probe_attempted": true,
+            "binding_intact": true,
+            "checks": {},
+        },
+        "reasons": [],
+        "run_key": "earlier-run-key",
+    }))
+    .unwrap();
+    write_file(
+        dir.path(),
+        ".commandagent/evidence/cli-assurance.json",
+        &String::from_utf8(stale_bytes.clone()).unwrap(),
+    );
+
+    let mut planner = PromptClient::new(
+        "stale-planner",
+        vec![
+            AssistantReply::text(
+                r#"{"goal":"Scaffold Python CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/app/main.py for a Python CLI","expected_paths":["pyproject.toml","src/app/main.py"],"verify":[]}]}"#,
+            ),
+            AssistantReply::text(
+                r#"{"goal":"Prepare Python CLI dependencies","steps":[{"id":"deps","kind":"verify","expected_result":"pass","instruction":"Verify syntax","expected_paths":["pyproject.toml","src/app/main.py"],"verify":["python3 -m compileall -q src"]}]}"#,
+            ),
+            AssistantReply::text(
+                r#"{"goal":"Implement Python CLI behavior","steps":[{"id":"implement","kind":"implement","expected_result":"pass","instruction":"Implement the CLI","expected_paths":["src/app/main.py"],"verify":["python3 -m compileall -q src"]}]}"#,
+            ),
+        ],
+        |_prompt| AssistantReply::text("no change"),
+    );
+    let pyproject = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n";
+    let mut execution = PromptClient::new(
+        "stale-execution",
+        vec![
+            tool_reply(vec![
+                write_call("pyproject.toml", pyproject),
+                write_call("src/app/main.py", SRC_SCRIPT),
+                write_call("src/other/main.py", SRC_SCRIPT),
+                write_call("README.md", SRC_README),
+            ]),
+            AssistantReply::text("dependency verification complete"),
+            tool_reply(vec![write_call("src/app/main.py", SRC_SCRIPT)]),
+            tool_reply(vec![write_call("src/app/main.py", SRC_SCRIPT)]),
+        ],
+        |_prompt| AssistantReply::text("no change"),
+    );
+    let plan = UltraPlan {
+        goal: "Create a deterministic command line tool".to_string(),
+        profile: "python-cli".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![
+            UltraPhase {
+                id: "scaffold".to_string(),
+                prompt: "Scaffold the Python CLI".to_string(),
+            },
+            UltraPhase {
+                id: "deps".to_string(),
+                prompt: "Prepare dependencies".to_string(),
+            },
+            UltraPhase {
+                id: "implement".to_string(),
+                prompt: "Implement CLI behavior".to_string(),
+            },
+        ],
+    };
+
+    let result = commandagent::planner::run_ultra_plan_with_ui(
+        &mut planner,
+        &mut execution,
+        &plan,
+        &cfg,
+        &commandagent::tui::NOOP_UI,
+    );
+    let event_text = std::fs::read_to_string(&events).unwrap_or_default();
+
+    let stale_after = std::fs::read(&stale_path).ok();
+    assert!(
+        stale_after.as_deref() != Some(stale_bytes.as_slice()),
+        "stale cli-assurance evidence remained as this run's result: {}\nresult={result:?}\nevents={event_text}",
+        stale_after
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default()
+    );
+    let final_acceptance = latest_event(&events, "ultra_final_acceptance");
+    assert_ne!(
+        final_acceptance["assurance_level"], "full",
+        "{final_acceptance}"
+    );
+    assert!(
+        !event_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|event| event["event"] == "final_check_started"),
+        "the behavior probe must be skipped when the profile report fails: {event_text}"
+    );
+}
