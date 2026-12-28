@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use super::MIN_GENERIC_SECRET_LEN;
 use super::redaction::scrub_values_once;
 
 /// Fixed sentence printed in place of raw terminal text when redaction is not
@@ -164,7 +165,24 @@ fn unavailable_sentence(reason: Option<&str>, values: &[String]) -> String {
     format!("message withheld (terminal redaction unavailable: {reason})")
 }
 
-fn redact_with_sources(text: &str, sources: SourceSnapshot) -> TerminalRedaction {
+fn argument_alias(value: &str) -> Option<String> {
+    let (prefix, _) = value.split_once('=')?;
+    (prefix.chars().count() >= MIN_GENERIC_SECRET_LEN).then(|| prefix.to_string())
+}
+
+fn add_argument_aliases(values: &mut Vec<String>) {
+    let aliases = values
+        .iter()
+        .filter_map(|value| argument_alias(value))
+        .collect::<Vec<_>>();
+    values.extend(aliases);
+}
+
+fn redact_with_sources_mode(
+    text: &str,
+    sources: SourceSnapshot,
+    argument_error: bool,
+) -> TerminalRedaction {
     let mut values = Vec::new();
     let mut unavailable = false;
     let mut base_reason: Option<String> = None;
@@ -197,6 +215,9 @@ fn redact_with_sources(text: &str, sources: SourceSnapshot) -> TerminalRedaction
         }
         BaseOutcome::NotBuilt => unavailable = true,
     }
+    if argument_error {
+        add_argument_aliases(&mut values);
+    }
 
     if unavailable {
         return TerminalRedaction::Unavailable(unavailable_sentence(
@@ -212,9 +233,19 @@ fn redact_with_sources(text: &str, sources: SourceSnapshot) -> TerminalRedaction
     TerminalRedaction::Redacted(scrub_values_once(&unique, text))
 }
 
+fn redact_with_sources(text: &str, sources: SourceSnapshot) -> TerminalRedaction {
+    redact_with_sources_mode(text, sources, false)
+}
+
 /// Redact terminal output with every readable catalog, or fail closed.
 pub fn redact_terminal_text(text: &str, mode: RedactionMode) -> TerminalRedaction {
     redact_with_sources(text, build_sources(mode))
+}
+
+/// Redact a clap argument-error message, also covering the value prefix before
+/// its first `=` that clap may show.
+pub fn redact_argument_error_text(text: &str) -> TerminalRedaction {
+    redact_with_sources_mode(text, build_sources(RedactionMode::FinalError), true)
 }
 
 #[cfg(test)]
@@ -359,6 +390,47 @@ mod tests {
                 panic!("unexpected unavailable: {sentence}")
             }
         }
+    }
+
+    #[test]
+    fn argument_error_entry_adds_equals_prefix_only_for_argument_mode() {
+        let end = "Zk9QxLm4Rt7WvB2cQQ==";
+        let middle = "Lm4Rt7Wv=B2cQQZk9Qx";
+        let short_prefix = "abc=defgh";
+        let mut sources = empty_sources();
+        sources.base = BaseOutcome::Values(vec![
+            end.to_string(),
+            middle.to_string(),
+            short_prefix.to_string(),
+        ]);
+        let _guard = install_test_sources(sources);
+        let end_prefix = "Zk9QxLm4Rt7WvB2cQQ";
+        let end_head = &end_prefix[..8];
+        let middle_prefix = "Lm4Rt7Wv";
+        let middle_head = &middle_prefix[..8];
+        assert_eq!(
+            redact_terminal_text(end_prefix, RedactionMode::FinalError),
+            TerminalRedaction::Redacted(end_prefix.to_string())
+        );
+        assert_eq!(
+            redact_terminal_text(middle_prefix, RedactionMode::FinalError),
+            TerminalRedaction::Redacted(middle_prefix.to_string())
+        );
+        for (alias, head) in [(end_prefix, end_head), (middle_prefix, middle_head)] {
+            match redact_argument_error_text(alias) {
+                TerminalRedaction::Redacted(text) => {
+                    assert_eq!(text, "<redacted>");
+                    assert!(!text.contains(head));
+                }
+                TerminalRedaction::Unavailable(sentence) => {
+                    panic!("unexpected unavailable: {sentence}")
+                }
+            }
+        }
+        assert_eq!(
+            redact_argument_error_text("abc"),
+            TerminalRedaction::Redacted("abc".to_string())
+        );
     }
 
     #[test]

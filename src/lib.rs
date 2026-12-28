@@ -101,7 +101,7 @@ pub fn exit_with_redacted_clap_error(error: clap::Error, command: &clap::Command
         error.exit();
     }
     let rendered = error.render().ansi().to_string();
-    let safe = match sensitive_data::redact_terminal_text(&rendered, RedactionMode::FinalError) {
+    let safe = match sensitive_data::redact_argument_error_text(&rendered) {
         TerminalRedaction::Redacted(text) => text,
         TerminalRedaction::Unavailable(sentence) => format!("error: {sentence}"),
     };

@@ -47,7 +47,8 @@ pub use report_scope::{
 };
 pub use terminal::{
     RedactionMode, TERMINAL_REDACTION_UNAVAILABLE, TerminalBaseSnapshot, TerminalRedaction,
-    install_terminal_base, install_terminal_extra_values, redact_terminal_text,
+    install_terminal_base, install_terminal_extra_values, redact_argument_error_text,
+    redact_terminal_text,
 };
 
 use std::cell::RefCell;

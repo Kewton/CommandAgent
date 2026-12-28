@@ -257,13 +257,17 @@ where
             continue;
         };
         if text == flag
-            && let Some(name) = arguments.get(index + 1).and_then(|next| next.to_str())
+            && let Some(name) = arguments
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .map(|name| name.trim())
             && is_key_env_name(name)
         {
             names.push(name.to_string());
         } else if let Some(name) = text
             .strip_prefix(flag)
             .and_then(|rest| rest.strip_prefix('='))
+            .map(|name| name.trim())
             && is_key_env_name(name)
         {
             names.push(name.to_string());
@@ -1042,6 +1046,20 @@ mod tests {
         };
         let said = std::fs::read_to_string(log.path()).unwrap();
         assert!(status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    fn terminal_argument_key_env_names_trims_surrounding_whitespace() {
+        let names = super::argument_key_env_names(
+            [
+                "commandagent",
+                "--api-key-env",
+                "  MYKEY  ",
+                "--api-key-env= OTHER ",
+            ],
+            super::CLI_API_KEY_ENV_FLAG,
+        );
+        assert_eq!(names, vec!["MYKEY".to_string(), "OTHER".to_string()]);
     }
 
     #[test]

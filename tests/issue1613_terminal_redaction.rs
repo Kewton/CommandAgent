@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const CANARY: &str = "H1613_CANARY_TERMINAL_7f3a2b";
+const CANARY_EQUALS_END: &str = "Zk9QxLm4Rt7WvB2cQQ==";
+const CANARY_EQUALS_MIDDLE: &str = "Lm4Rt7Wv=B2cQQZk9Qx";
 const FIXED_UNAVAILABLE: &str = "message withheld (terminal redaction unavailable)";
 
 fn scratch_root(label: &str) -> PathBuf {
@@ -81,6 +83,32 @@ fn cli_argument_error_redacts_registered_env_value() {
     let invalid_value = run_clean(invalid_value);
     assert_eq!(invalid_value.status.code(), Some(2), "{invalid_value:?}");
     assert_redacted(&invalid_value, "invalid provider value");
+}
+
+#[test]
+fn cli_argument_error_redacts_key_prefix_before_first_equals() {
+    for canary in [CANARY_EQUALS_END, CANARY_EQUALS_MIDDLE] {
+        let head = canary.chars().take(8).collect::<String>();
+        for argument in [format!("--{canary}"), format!("--provider={canary}")] {
+            let mut command = commandagent();
+            command.arg(&argument).env("OPENAI_API_KEY", canary);
+            let output = run_clean(command);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains(&head),
+                "key head leaked for {argument}:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains(canary),
+                "full key leaked for {argument}:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("<redacted>") || stderr.contains(FIXED_UNAVAILABLE),
+                "no redaction marker for {argument}:\n{stderr}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -390,6 +418,34 @@ fn gui_argument_error_redacts_registered_env_value() {
     let output = run_clean(command);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_redacted(&output, "gui argument error");
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn gui_argument_error_redacts_key_prefix_before_first_equals() {
+    for canary in [CANARY_EQUALS_END, CANARY_EQUALS_MIDDLE] {
+        let head = canary.chars().take(8).collect::<String>();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gui_server"));
+        command
+            .arg(format!("--{canary}"))
+            .env("OPENAI_API_KEY", canary)
+            .env("HOME", scratch_root("gui-equals-home"));
+        let output = run_clean(command);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(&head),
+            "gui key head leaked for --{canary}:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(canary),
+            "gui full key leaked for --{canary}:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("<redacted>") || stderr.contains(FIXED_UNAVAILABLE),
+            "gui no redaction marker:\n{stderr}"
+        );
+    }
 }
 
 #[cfg(feature = "gui")]
