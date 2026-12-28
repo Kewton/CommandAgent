@@ -278,17 +278,14 @@ pub(crate) fn card_failure_notice(
                 Some(&note),
             ) {
                 Ok(card) => card,
-                Err(render_error) => {
-                    let render_reason = format!("{render_error:#}");
-                    match locale {
-                        GateOneLocale::En => format!(
-                            "Warning: the Gate 1 card for this request could not be rendered or validated ({error}); this request was rolled back. The previous Gate 1 card still waits (card hash {card_hash}), but rendering it also failed ({render_reason}).\n{answer}\nFix the request and send it again if this was a new request."
-                        ),
-                        GateOneLocale::Ja => format!(
-                            "警告: この依頼の Gate 1 カードを表示または検証できませんでした（{error}）。この依頼は元に戻しました。前の Gate 1 カードはまだ待機中です（カードハッシュ {card_hash}）が、その表示も失敗しました（{render_reason}）。\n{answer}\n新しい依頼だった場合は、依頼を直して送り直してください。"
-                        ),
-                    }
-                }
+                Err(_) => match locale {
+                    GateOneLocale::En => format!(
+                        "Warning: the Gate 1 card for this request could not be rendered or validated; this request was rolled back. The previous Gate 1 card still waits (card hash {card_hash}), but it could not be rendered either. The details are not shown because they could not be masked.\n{answer}\nFix the request and send it again if this was a new request."
+                    ),
+                    GateOneLocale::Ja => format!(
+                        "警告: この依頼の Gate 1 カードを表示または検証できませんでした。この依頼は元に戻しました。前の Gate 1 カードはまだ待機中です（カードハッシュ {card_hash}）が、そのカードも表示できませんでした。詳細は伏せ字にできないため表示しません。\n{answer}\n新しい依頼だった場合は、依頼を直して送り直してください。"
+                    ),
+                },
             }
         }
         BoundaryState::AwaitingDirectiveConfirmation { directive, .. } => match locale {
@@ -1432,13 +1429,26 @@ mod tests {
                 restored: true,
                 error: None,
             };
+            let cause_marker = "SYNTHETIC_CAUSE_MARKER_1617";
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog
+                .register_credential("SYNTHETIC_CAUSE_KEY", cause_marker)
+                .unwrap();
+            let _scope = crate::sensitive_data::install_scope(
+                catalog,
+                Some(&config.workspace_root),
+                config.eval_events_path.as_deref(),
+            );
+            let body = "x".repeat(16);
+            let unregistered = format!("{}{}{}", "s", "k", format!("-runtime-{body}"));
+            let first_cause = format!("first cause ({cause_marker}) ({unregistered})");
             let context = localized_context(&config, locale);
             let notice = card_failure_notice(
                 &config,
                 &context,
                 false,
                 true,
-                "first cause",
+                &first_cause,
                 &outcome,
                 &broken,
             );
@@ -1447,8 +1457,11 @@ mod tests {
                 "the request text leaked: {notice}"
             );
             assert!(!notice.contains("create the"), "{notice}");
-            assert!(notice.contains("first cause"), "{notice}");
-            assert!(notice.contains("planner_model"), "{notice}");
+            assert!(!notice.contains("first cause"), "{notice}");
+            assert!(!notice.contains(cause_marker), "{notice}");
+            assert!(!notice.contains(&unregistered), "{notice}");
+            assert!(!notice.contains("planner_model"), "{notice}");
+            assert!(!notice.contains("conversational omission"), "{notice}");
             assert!(notice.contains(&card_hash), "{notice}");
             let answer = gate_one_answer_line(locale, false, true, &card_hash);
             assert!(notice.contains(&answer), "{notice}");
@@ -1458,16 +1471,31 @@ mod tests {
                         notice.contains("previous Gate 1 card still waits"),
                         "{notice}"
                     );
-                    assert!(notice.contains("rendering it also failed"), "{notice}");
+                    assert!(
+                        notice.contains("it could not be rendered either"),
+                        "{notice}"
+                    );
+                    assert!(
+                        notice.contains("details are not shown because they could not be masked"),
+                        "{notice}"
+                    );
                 }
                 GateOneLocale::Ja => {
                     assert!(
                         notice.contains("前の Gate 1 カードはまだ待機中です"),
                         "{notice}"
                     );
-                    assert!(notice.contains("その表示も失敗しました"), "{notice}");
+                    assert!(
+                        notice.contains("そのカードも表示できませんでした"),
+                        "{notice}"
+                    );
+                    assert!(
+                        notice.contains("詳細は伏せ字にできないため表示しません"),
+                        "{notice}"
+                    );
                 }
             }
+            crate::sensitive_data::reset_scopes_for_tests();
         }
     }
 
