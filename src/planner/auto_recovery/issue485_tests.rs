@@ -453,6 +453,12 @@ mod tests {
                     .workspace_root
                     .join(".commandagent/final-events.jsonl"),
             );
+            std::fs::create_dir_all(observed.workspace_root.join(".anvil")).unwrap();
+            std::fs::write(
+                observed.workspace_root.join(".anvil/enable-browser-probe-tests"),
+                "1",
+            )
+            .unwrap();
             let final_report =
                 crate::planner::runner::recovery_acceptance::final_acceptance_report(
                     &candidate.plan,

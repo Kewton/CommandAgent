@@ -23,10 +23,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::minimal_loop::evidence_knowledge;
 use crate::minimal_loop::import_scan::{
     nextjs_route_bound_closure, route_bound_unattached_ref_diagnostics,
 };
+use crate::minimal_loop::{behavior_evidence::FinalAcceptanceBrowserEvidence, evidence_knowledge};
 use crate::planner::adjudication::evaluate_requirements;
 use crate::planner::profile::resolve_profile_runtime;
 
@@ -389,13 +389,13 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BrowserEvidenceKind {
+pub(crate) enum BrowserEvidenceKind {
     BrowserReadiness,
     Interaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BrowserEvidenceStatus {
+pub(crate) enum BrowserEvidenceStatus {
     Passed,
     Failed(String),
     Unavailable(String),
@@ -403,7 +403,7 @@ enum BrowserEvidenceStatus {
 }
 
 impl BrowserEvidenceStatus {
-    fn as_status(&self) -> String {
+    pub(crate) fn as_status(&self) -> String {
         match self {
             Self::Passed => "passed".to_string(),
             Self::Failed(reason) => format!("failed:{reason}"),
@@ -464,30 +464,17 @@ fn browser_interaction_state_dimension_scan_text(root: &Path, extra_dirs: &[Path
             "interaction.json",
         ],
     ) {
-        if !path.is_file() {
-            continue;
-        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        if !value.is_object()
-            || classify_browser_evidence_json(BrowserEvidenceKind::Interaction, &value)
-                != BrowserEvidenceStatus::Passed
+        for dimension in
+            crate::minimal_loop::behavior_evidence::interaction_value_state_dimensions(&value)
         {
-            continue;
-        }
-        let details = value
-            .get("browser_details")
-            .or_else(|| value.get("details"))
-            .filter(|value| value.is_object());
-        for dimension in string_array_field_values_deep(&value, details, "state_dimensions_changed")
-        {
-            let dimension = dimension.trim();
-            if !dimension.is_empty() && seen.insert(dimension.to_string()) {
-                dimensions.push(dimension.to_string());
+            if seen.insert(dimension.clone()) {
+                dimensions.push(dimension);
             }
         }
     }
@@ -560,7 +547,7 @@ fn browser_evidence_candidate_paths(
     out
 }
 
-fn classify_browser_evidence_json(
+pub(crate) fn classify_browser_evidence_json(
     kind: BrowserEvidenceKind,
     value: &Value,
 ) -> BrowserEvidenceStatus {
@@ -905,7 +892,7 @@ fn string_array_field_contains_deep(
         .any(|item| item.eq_ignore_ascii_case(needle))
 }
 
-fn string_array_field_values_deep(
+pub(crate) fn string_array_field_values_deep(
     value: &Value,
     details: Option<&Value>,
     key: &str,
@@ -1027,6 +1014,42 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
     browser_evidence_dirs: &[PathBuf],
     evidence_hint_tokens: &[String],
 ) -> RuntimeAcceptanceReport {
+    verify_runtime_acceptance_with_browser_source_and_hints(
+        root,
+        required_paths,
+        verify_commands,
+        required_capabilities,
+        required_evidence,
+        required_obligations,
+        deferred_verify_requirements,
+        BrowserEvidenceSource::Dirs(browser_evidence_dirs),
+        evidence_hint_tokens,
+    )
+}
+
+pub use crate::minimal_loop::behavior_evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
+
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserEvidenceSource<'a> {
+    Dirs(&'a [PathBuf]),
+    Explicit(FinalAcceptanceBrowserEvidence<'a>),
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal source plumbing keeps flat lists"
+)]
+pub(crate) fn verify_runtime_acceptance_with_browser_source_and_hints(
+    root: &Path,
+    required_paths: &[String],
+    verify_commands: &[String],
+    required_capabilities: &[String],
+    required_evidence: &[String],
+    required_obligations: &[String],
+    deferred_verify_requirements: &[String],
+    browser_source: BrowserEvidenceSource<'_>,
+    evidence_hint_tokens: &[String],
+) -> RuntimeAcceptanceReport {
     if required_capabilities.is_empty()
         && required_evidence.is_empty()
         && required_obligations.is_empty()
@@ -1040,11 +1063,35 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
 
     let investigation_acceptance =
         crate::minimal_loop::investigation_acceptance::evaluate_workspace(root);
-    let browser_state_dimension_scan_text =
-        browser_interaction_state_dimension_scan_text(root, browser_evidence_dirs);
     let browser_required = required_capabilities
         .iter()
         .any(|capability| capability.trim() == "browser_interaction");
+    let (browser_state_dimension_scan_text, browser_interaction) = match browser_source {
+        BrowserEvidenceSource::Dirs(dirs) => (
+            browser_interaction_state_dimension_scan_text(root, dirs),
+            browser_required.then(|| browser_interaction_evidence_for_dirs(root, dirs)),
+        ),
+        BrowserEvidenceSource::Explicit(FinalAcceptanceBrowserEvidence::Checked(value)) => (
+            crate::minimal_loop::behavior_evidence::explicit_browser_state_dimension_scan_text(
+                value,
+            ),
+            browser_required.then(|| {
+                crate::minimal_loop::behavior_evidence::explicit_browser_interaction_evidence(value)
+            }),
+        ),
+        BrowserEvidenceSource::Explicit(FinalAcceptanceBrowserEvidence::NotChecked {
+            readiness_reason,
+            interaction_reason,
+        }) => (
+            String::new(),
+            browser_required.then(|| BrowserInteractionEvidence {
+                browser_readiness_status: format!("unavailable:{readiness_reason}"),
+                browser_readiness_evidence_path: String::new(),
+                interaction_evidence_status: format!("unavailable:{interaction_reason}"),
+                interaction_evidence_path: String::new(),
+            }),
+        ),
+    };
     let observations = runtime_verdict::Observations {
         root,
         workspace: collect_workspace_evidence(root),
@@ -1058,8 +1105,7 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
             &browser_state_dimension_scan_text,
         ),
         browser_state_dimension_scan_text,
-        browser_interaction: browser_required
-            .then(|| browser_interaction_evidence_for_dirs(root, browser_evidence_dirs)),
+        browser_interaction,
         route_diagnostics: route_bound_unattached_ref_diagnostics(
             root,
             resolve_profile_runtime("nextjs"),
