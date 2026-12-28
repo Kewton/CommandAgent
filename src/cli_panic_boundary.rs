@@ -1948,7 +1948,40 @@ mod tests {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        command.output().unwrap()
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "hook waited on the stderr lock: child {test} did not finish within 10 seconds"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let Some(mut handle) = child.stdout.take() {
+            let _ = std::io::Read::read_to_end(&mut handle, &mut stdout);
+        }
+        if let Some(mut handle) = child.stderr.take() {
+            let _ = std::io::Read::read_to_end(&mut handle, &mut stderr);
+        }
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }
     }
 
     #[test]
