@@ -853,9 +853,12 @@ fn parse_resolved_command(
     Ok((example, inline_comment))
 }
 
-fn logical_resolved_lines(
-    body: &[(usize, String)],
-) -> (Vec<(usize, String)>, HashMap<usize, Vec<usize>>) {
+struct LogicalResolvedLines {
+    lines: Vec<(usize, String)>,
+    line_spans: HashMap<usize, Vec<usize>>,
+}
+
+fn logical_resolved_lines(body: &[(usize, String)]) -> LogicalResolvedLines {
     let mut out = Vec::new();
     let mut spans = HashMap::new();
     let mut index = 0usize;
@@ -877,7 +880,10 @@ fn logical_resolved_lines(
         out.push((line_no, merged));
         index += 1;
     }
-    (out, spans)
+    LogicalResolvedLines {
+        lines: out,
+        line_spans: spans,
+    }
 }
 
 struct ResolvedBlock {
@@ -1728,7 +1734,7 @@ pub(super) fn parse_resolved_text(
     let mut pending: Option<usize> = None;
     let mut previous_example: Option<usize> = None;
     for block in blocks {
-        let (lines, line_spans) = logical_resolved_lines(&block.body);
+        let LogicalResolvedLines { lines, line_spans } = logical_resolved_lines(&block.body);
         if block.fenced {
             for (line_no, line) in &block.body {
                 if !line.trim().is_empty() {
