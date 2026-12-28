@@ -1562,6 +1562,37 @@ mod repl_pty {
         );
         assert_eq!(provider.post_count(), 0);
     }
+
+    #[test]
+    fn repl_short_request_is_refused_before_the_model_wait() {
+        let case = case_dirs("issue1631-repl-short-refused-");
+        let provider = FakeProvider::start(ServerMode::Always503);
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 30\n"),
+        );
+        let mut repl = ReplPty::spawn(&case, "en");
+        assert_eq!(
+            provider.get_count(),
+            2,
+            "config-resolution probe and REPL startup visibility probe before the prompt"
+        );
+        let segment = repl.run_line("y", Duration::from_secs(5));
+        assert!(
+            segment.contains("This input is not a request; Gate 1 has not started."),
+            "short-request refusal text changed:\n{segment}"
+        );
+        assert_eq!(
+            provider.get_count(),
+            2,
+            "a refused short request must not wait for or read the model list"
+        );
+        assert_eq!(
+            provider.post_count(),
+            0,
+            "a refused short request sends nothing"
+        );
+    }
 }
 
 #[cfg(not(unix))]

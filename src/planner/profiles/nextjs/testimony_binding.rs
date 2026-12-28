@@ -202,8 +202,55 @@ pub(crate) fn evaluate(
     browser_readiness_path: Option<&str>,
     interaction_evidence_path: Option<&str>,
 ) -> anyhow::Result<TestimonyBindingReport> {
-    let (extracted, source_files, unrecognized_prose) = extract_claims(root)?;
     let observations = observations(root, browser_readiness_path, interaction_evidence_path)?;
+    evaluate_with_observations(root, observations)
+}
+
+pub(crate) fn evaluate_from_records(
+    root: &Path,
+    browser_readiness: Option<(&Value, &str)>,
+    interaction_evidence: Option<(&Value, &str)>,
+) -> anyhow::Result<TestimonyBindingReport> {
+    let mut evidence_refs = Vec::new();
+    let readiness = browser_readiness
+        .map(|(value, path)| {
+            if !path.is_empty() {
+                evidence_refs.push(relative_evidence_ref(root, path));
+            }
+            value.clone()
+        })
+        .unwrap_or(Value::Null);
+    let interaction = interaction_evidence
+        .map(|(value, path)| {
+            if !path.is_empty() {
+                evidence_refs.push(relative_evidence_ref(root, path));
+            }
+            value.clone()
+        })
+        .unwrap_or(Value::Null);
+    evaluate_with_observations(
+        root,
+        ObservationSet {
+            readiness,
+            interaction,
+            evidence_refs,
+        },
+    )
+}
+
+fn relative_evidence_ref(root: &Path, path: &str) -> String {
+    let path = Path::new(path);
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn evaluate_with_observations(
+    root: &Path,
+    observations: ObservationSet,
+) -> anyhow::Result<TestimonyBindingReport> {
+    let (extracted, source_files, unrecognized_prose) = extract_claims(root)?;
     let mut claims = Vec::with_capacity(extracted.len());
     for (index, extracted) in extracted.into_iter().enumerate() {
         let (matched, observation, nearest_miss, violation_reason) =

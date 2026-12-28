@@ -159,6 +159,12 @@ pub(crate) enum RestoreTarget {
     Cancel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreOutcome {
+    pub(crate) restored: bool,
+    pub(crate) error: Option<String>,
+}
+
 struct Snapshot {
     config: Config,
     planner: Box<dyn ChatClient>,
@@ -251,6 +257,10 @@ impl NextRequest {
     ) -> Result<Option<String>, String> {
         match kind {
             BeginKind::PackStart => {
+                if !is_terminal(run.boundary_shell.state()) {
+                    return Ok(None);
+                }
+                let previous_control_return = self.control_return.clone();
                 if matches!(
                     run.boundary_shell.state(),
                     crate::tui::boundary_shell::BoundaryState::FailureReady(_)
@@ -262,20 +272,39 @@ impl NextRequest {
                         &self.notice,
                     ));
                 }
-                self.rollback = None;
+                let pre =
+                    Snapshot::capture(&run, &self.sandbox_path, &self.sheet_suffix, &self.notice);
+                self.rollback = Some(Saved {
+                    snapshot: pre,
+                    cancel_return: None,
+                    control_return: previous_control_return,
+                    request_in_flight: false,
+                });
                 self.cancel_return = None;
                 self.request_in_flight = false;
                 return Ok(None);
             }
             BeginKind::DirectiveStart => {
-                if is_terminal(run.boundary_shell.state()) {
-                    self.control_return = Some(Snapshot::capture(
-                        &run,
-                        &self.sandbox_path,
-                        &self.sheet_suffix,
-                        &self.notice,
-                    ));
+                if !is_terminal(run.boundary_shell.state()) {
+                    return Ok(None);
                 }
+                let previous_control_return = self.control_return.clone();
+                self.control_return = Some(Snapshot::capture(
+                    &run,
+                    &self.sandbox_path,
+                    &self.sheet_suffix,
+                    &self.notice,
+                ));
+                let pre =
+                    Snapshot::capture(&run, &self.sandbox_path, &self.sheet_suffix, &self.notice);
+                self.rollback = Some(Saved {
+                    snapshot: pre,
+                    cancel_return: None,
+                    control_return: previous_control_return,
+                    request_in_flight: false,
+                });
+                self.cancel_return = None;
+                self.request_in_flight = false;
                 return Ok(None);
             }
             BeginKind::PlainRequest => {}
@@ -363,6 +392,93 @@ impl NextRequest {
         Ok(Some(notice))
     }
 
+    pub(crate) fn take_rollback(&mut self, mut run: RunRefs<'_>) -> RestoreOutcome {
+        let Some(saved) = self.rollback.take() else {
+            return RestoreOutcome {
+                restored: false,
+                error: None,
+            };
+        };
+        if let Err(error) = restore_snapshot(&saved.snapshot, &mut run) {
+            self.rollback = Some(saved);
+            return RestoreOutcome {
+                restored: false,
+                error: Some(error),
+            };
+        }
+        self.sandbox_path = saved.snapshot.sandbox_path.clone();
+        crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
+        self.sheet_suffix = saved.snapshot.sheet_suffix.clone();
+        self.notice = saved.snapshot.notice.clone();
+        crate::tui::repl::run_exit::update_current(run.config.eval_events_path.as_deref());
+        self.cancel_return = saved.cancel_return;
+        self.control_return = saved.control_return;
+        self.request_in_flight = saved.request_in_flight;
+        RestoreOutcome {
+            restored: true,
+            error: None,
+        }
+    }
+
+    /// Return to the settled state before the request chain, never to a previous
+    /// awaiting card. A snapshot is used only when its saved state is settled.
+    pub(crate) fn settle(&mut self, mut run: RunRefs<'_>) -> RestoreOutcome {
+        if let Some(snapshot) = self.cancel_return.clone()
+            && is_settled(snapshot.boundary_shell.state())
+        {
+            return match restore_snapshot(&snapshot, &mut run) {
+                Ok(()) => {
+                    self.sandbox_path = snapshot.sandbox_path;
+                    crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
+                    self.sheet_suffix = snapshot.sheet_suffix;
+                    self.notice = snapshot.notice;
+                    crate::tui::repl::run_exit::update_current(
+                        run.config.eval_events_path.as_deref(),
+                    );
+                    self.clear_pending();
+                    RestoreOutcome {
+                        restored: true,
+                        error: None,
+                    }
+                }
+                Err(error) => RestoreOutcome {
+                    restored: false,
+                    error: Some(error),
+                },
+            };
+        }
+        let Some(saved) = self.rollback.take() else {
+            return RestoreOutcome {
+                restored: false,
+                error: None,
+            };
+        };
+        if !is_settled(saved.snapshot.boundary_shell.state()) {
+            self.rollback = Some(saved);
+            return RestoreOutcome {
+                restored: false,
+                error: None,
+            };
+        }
+        if let Err(error) = restore_snapshot(&saved.snapshot, &mut run) {
+            self.rollback = Some(saved);
+            return RestoreOutcome {
+                restored: false,
+                error: Some(error),
+            };
+        }
+        self.sandbox_path = saved.snapshot.sandbox_path.clone();
+        crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
+        self.sheet_suffix = saved.snapshot.sheet_suffix.clone();
+        self.notice = saved.snapshot.notice.clone();
+        crate::tui::repl::run_exit::update_current(run.config.eval_events_path.as_deref());
+        self.clear_pending();
+        RestoreOutcome {
+            restored: true,
+            error: None,
+        }
+    }
+
     pub(crate) fn restore(
         &mut self,
         mut run: RunRefs<'_>,
@@ -370,22 +486,11 @@ impl NextRequest {
     ) -> Result<(), String> {
         match target {
             RestoreTarget::Rollback => {
-                let Some(saved) = self.rollback.take() else {
-                    return Ok(());
-                };
-                if let Err(error) = restore_snapshot(&saved.snapshot, &mut run) {
-                    self.rollback = Some(saved);
-                    return Err(error);
+                let outcome = self.take_rollback(run);
+                match outcome.error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
                 }
-                self.sandbox_path = saved.snapshot.sandbox_path.clone();
-                crate::tools::os_sandbox::set_events_path(self.sandbox_path.clone());
-                self.sheet_suffix = saved.snapshot.sheet_suffix.clone();
-                self.notice = saved.snapshot.notice.clone();
-                crate::tui::repl::run_exit::update_current(run.config.eval_events_path.as_deref());
-                self.cancel_return = saved.cancel_return;
-                self.control_return = saved.control_return;
-                self.request_in_flight = saved.request_in_flight;
-                Ok(())
             }
             RestoreTarget::Cancel => {
                 if let Some(snapshot) = self.cancel_return.clone() {
@@ -464,6 +569,10 @@ fn is_terminal(state: &crate::tui::boundary_shell::BoundaryState) -> bool {
             | crate::tui::boundary_shell::BoundaryState::FailureReady(_)
             | crate::tui::boundary_shell::BoundaryState::UnmeasuredComplete(_)
     )
+}
+
+pub(crate) fn is_settled(state: &crate::tui::boundary_shell::BoundaryState) -> bool {
+    is_terminal(state) || matches!(state, crate::tui::boundary_shell::BoundaryState::Collecting)
 }
 
 fn current_catalog(config: &Config) -> crate::sensitive_data::SecretCatalog {
@@ -1458,5 +1567,333 @@ mod tests {
             locals.boundary_shell.state(),
             BoundaryState::FailureReady(_)
         ));
+    }
+
+    fn add_gate_one_card(locals: &mut Locals, request: &str) -> (ConfirmationIdentity, String) {
+        let identity = locals
+            .boundary_shell
+            .begin_gate_one(
+                proposal(),
+                request,
+                &locals.workspace,
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let hash = identity.card_hash().unwrap();
+        (identity, hash)
+    }
+
+    #[test]
+    fn pack_and_directive_snapshots_are_taken_only_in_settled_states() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::PackStart).unwrap();
+        assert!(next.rollback.is_some());
+        assert!(next.cancel_return.is_none());
+        assert!(!next.request_in_flight);
+        assert!(next.control_return.is_some());
+        next.restore(locals.refs(), RestoreTarget::Rollback)
+            .unwrap();
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+
+        let failed_state = format!("{:?}", locals.boundary_shell.state());
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        assert!(next.rollback.is_some());
+        assert_ne!(
+            locals.config.eval_events_path,
+            Some(locals.old_events.clone())
+        );
+        next.begin(locals.refs(), BeginKind::PackStart).unwrap();
+        assert!(next.rollback.is_some());
+        next.begin(locals.refs(), BeginKind::DirectiveStart)
+            .unwrap();
+        assert!(
+            next.rollback.is_some(),
+            "a non-settled /pack or /directive keeps the previous snapshot"
+        );
+        next.restore(locals.refs(), RestoreTarget::Rollback)
+            .unwrap();
+        assert_eq!(format!("{:?}", locals.boundary_shell.state()), failed_state);
+        assert_eq!(
+            locals.config.eval_events_path,
+            Some(locals.old_events.clone())
+        );
+
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::DirectiveStart)
+            .unwrap();
+        assert!(next.rollback.is_some());
+        assert!(next.control_return.is_some());
+        next.restore(locals.refs(), RestoreTarget::Rollback)
+            .unwrap();
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+    }
+
+    #[test]
+    fn take_rollback_of_a_replacement_request_restores_the_previous_awaiting_card() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        let (_first, first_hash) = add_gate_one_card(&mut locals, "first card");
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        let outcome = next.take_rollback(locals.refs());
+        assert!(outcome.restored);
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::AwaitingConfirmation { card_hash, .. } if *card_hash == first_hash
+        ));
+        locals.boundary_shell.confirm(&first_hash).unwrap();
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::Confirmed(_)
+        ));
+    }
+
+    #[test]
+    fn settle_returns_to_the_settled_state_before_the_request_never_a_waiting_card() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        add_gate_one_card(&mut locals, "first card");
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::AwaitingConfirmation { .. }
+        ));
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        let (_second, second_hash) = add_gate_one_card(&mut locals, "second card");
+        locals.boundary_shell.confirm(&second_hash).unwrap();
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::Confirmed(_)
+        ));
+        let outcome = next.settle(locals.refs());
+        assert!(outcome.restored, "{:?}", outcome.error);
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+        assert_eq!(
+            locals.config.eval_events_path,
+            Some(locals.old_events.clone())
+        );
+        assert!(next.begin(locals.refs(), BeginKind::PlainRequest).is_ok());
+    }
+
+    #[test]
+    fn settle_and_rollback_with_missing_snapshot_do_nothing() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(None);
+        let outcome = next.settle(locals.refs());
+        assert!(!outcome.restored);
+        assert!(outcome.error.is_none());
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+        let outcome = next.take_rollback(locals.refs());
+        assert!(!outcome.restored);
+        assert!(outcome.error.is_none());
+    }
+
+    #[test]
+    fn settle_reports_the_rollback_error_when_clients_cannot_rebuild() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        add_gate_one_card(&mut locals, "second card");
+        locals.config.provider = crate::config::Provider::LmStudio;
+        locals.config.model = "changed-model".to_string();
+        locals.config.lm_studio_host = "://not a url".to_string();
+        let outcome = next.settle(locals.refs());
+        assert!(!outcome.restored);
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("could not rebuild provider clients")),
+            "{:?}",
+            outcome.error
+        );
+    }
+
+    #[test]
+    fn missing_confirmation_record_keeps_dispatch_closure_uncalled_and_settles() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        let (_identity, hash) = add_gate_one_card(&mut locals, "second card");
+        locals.boundary_shell.confirm(&hash).unwrap();
+        let record = match locals.boundary_shell.state() {
+            BoundaryState::Confirmed(confirmed) => confirmed.record_path().to_path_buf(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+        std::fs::remove_file(&record).unwrap();
+        let mut run_started = false;
+        let result = locals.boundary_shell.dispatch(|_| {
+            run_started = true;
+            Ok("must not run".to_string())
+        });
+        assert!(result.is_err());
+        assert!(!run_started, "the closure must not be called");
+        let reason = crate::tui::repl::keep_open::result_error_text(&result);
+        let outcome = next.settle(locals.refs());
+        let notice = crate::tui::repl::keep_open::dispatch_not_started_notice(
+            crate::tui::boundary_shell::locale::GateOneLocale::En,
+            &reason,
+            &outcome,
+        );
+        assert!(notice.contains("the run was not started"), "{notice}");
+        assert!(!notice.contains("already started"), "{notice}");
+        assert!(outcome.restored, "{:?}", outcome.error);
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+        assert!(next.begin(locals.refs(), BeginKind::PlainRequest).is_ok());
+    }
+
+    #[test]
+    fn missing_continuation_plan_keeps_dispatch_directive_closure_uncalled_and_settles() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::DirectiveStart)
+            .unwrap();
+        let directive = locals
+            .boundary_shell
+            .begin_directive("repair the report", "run-1", 1)
+            .unwrap()
+            .clone();
+        locals
+            .boundary_shell
+            .confirm_directive(directive.hash())
+            .unwrap();
+        let continuation = crate::tui::boundary_shell::directive::DirectiveContinuation {
+            plan_path: locals.workspace.join("missing-continuation-plan.yaml"),
+            plan_workspace_path: ".commandagent/plans/missing-continuation-plan.yaml".to_string(),
+            target_run_id: directive.artifact().target_run_id.clone(),
+            directive_round: directive.artifact().round,
+            directive_hash: directive.hash().to_string(),
+            regression_freeze: None,
+        };
+        let mut ran = false;
+        let result = locals.boundary_shell.dispatch_directive(&continuation, || {
+            ran = true;
+            Ok("must not run".to_string())
+        });
+        assert!(result.is_err());
+        assert!(!ran, "the closure must not be called");
+        let outcome = next.settle(locals.refs());
+        assert!(outcome.restored, "{:?}", outcome.error);
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+        assert!(next.begin(locals.refs(), BeginKind::PlainRequest).is_ok());
+    }
+
+    #[test]
+    fn unwritable_start_event_keeps_dispatch_directive_closure_uncalled_and_settles() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::DirectiveStart)
+            .unwrap();
+        let directive = locals
+            .boundary_shell
+            .begin_directive("repair the report", "run-1", 1)
+            .unwrap()
+            .clone();
+        locals
+            .boundary_shell
+            .confirm_directive(directive.hash())
+            .unwrap();
+        let plan_path = locals.workspace.join("continuation-plan.yaml");
+        std::fs::write(&plan_path, "goal: continuation\n").unwrap();
+        let continuation = crate::tui::boundary_shell::directive::DirectiveContinuation {
+            plan_path,
+            plan_workspace_path: "continuation-plan.yaml".to_string(),
+            target_run_id: directive.artifact().target_run_id.clone(),
+            directive_round: directive.artifact().round,
+            directive_hash: directive.hash().to_string(),
+            regression_freeze: None,
+        };
+        std::fs::remove_file(&locals.old_events).unwrap();
+        std::fs::create_dir_all(&locals.old_events).unwrap();
+        let mut ran = false;
+        let result = locals.boundary_shell.dispatch_directive(&continuation, || {
+            ran = true;
+            Ok("must not run".to_string())
+        });
+        assert!(result.is_err());
+        assert!(!ran, "the closure must not be called");
+        let outcome = next.settle(locals.refs());
+        assert!(outcome.restored, "{:?}", outcome.error);
+        assert!(matches!(
+            locals.boundary_shell.state(),
+            BoundaryState::FailureReady(_)
+        ));
+        assert!(next.begin(locals.refs(), BeginKind::PlainRequest).is_ok());
+    }
+
+    #[test]
+    fn discard_after_post_dispatch_failure_keeps_this_runs_settled_state() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let mut locals = finished_locals(temp.path(), false);
+        let old_state = format!("{:?}", locals.boundary_shell.state());
+        let mut next = NextRequest::new(Some(locals.old_events.clone()));
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        let (identity, hash) = add_gate_one_card(&mut locals, "second run");
+        locals.boundary_shell.confirm(&hash).unwrap();
+        locals
+            .boundary_shell
+            .dispatch(|_| Ok("failed".to_string()))
+            .unwrap();
+        locals
+            .boundary_shell
+            .present_terminal(
+                "# sheet\n\n## 5. Stop reason\nfailed".to_string(),
+                false,
+                Some("failed".to_string()),
+            )
+            .unwrap();
+        let run_events = locals.config.eval_events_path.clone().unwrap();
+        assert_ne!(run_events, locals.old_events);
+        locals.active_identity = Some(identity);
+        let new_state = format!("{:?}", locals.boundary_shell.state());
+        assert_ne!(new_state, old_state);
+        next.discard();
+        assert!(
+            locals.active_identity.is_some(),
+            "/pack and /directive still see the failed confirmed run"
+        );
+        next.begin(locals.refs(), BeginKind::PlainRequest).unwrap();
+        add_gate_one_card(&mut locals, "third run");
+        next.restore(locals.refs(), RestoreTarget::Cancel).unwrap();
+        assert_eq!(format!("{:?}", locals.boundary_shell.state()), new_state);
+        assert_eq!(locals.config.eval_events_path, Some(run_events));
     }
 }

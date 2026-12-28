@@ -121,6 +121,51 @@ partial になることがあります。ワークスペースから setup コ�
 明示的な module 探索ディレクトリは `COMMANDAGENT_PLAYWRIGHT_DIR` または旧名の
 `ANVIL_PLAYWRIGHT_DIR` で指定できます。
 
+## Next.js の必須ブラウザチェックで partial になる
+
+Next.js create は Gate 1 カードに表示されるチェックを既定で必須にします。
+`browser_route`、`interaction_state`、`T1_testimony` などです。必須チェックが
+実行されていない run は `full` にならず、`partial` として
+`required_check_not_run:browser_route` や
+`required_check_not_run:interaction_state`（T1 が実行されていなければ
+`required_check_not_run:T1_testimony`）を名指しします。Playwright がない場合は
+カードと `/setup-interaction-probe` の案内に従ってください。
+
+カードと verdict から `interaction_state` を省略できるのは、依頼全体が最終的な
+閉じた静的形のいずれかと完全一致する場合だけです。カードは省略理由を英語／日本語で
+表示し、`full` の意味にも interaction が不要であることを表示します。開いた画面は
+共通の操作要素 selector で検査し、操作要素があれば
+`required_check_not_run:interaction_state` を名指しして `partial` のままにします。
+リンクだけでは数えません。semantic role や列挙された属性がなく click handler だけを
+持つ要素は検出できないという制限があります。画面専用の証跡は別ファイル
+`browser-screen.json` に保存され、interaction 証跡として読まれることはありません。
+静的形で画面証跡がない場合は `partial` となり
+`required_check_not_run:browser_route` を名指しします。
+
+recovery では記録された元の intent（`create` または `fix`）を使います。記録が
+ないか壊れている場合は `create` を使い、release-gate reasons に
+`recovery_original_intent_unavailable:missing` または
+`recovery_original_intent_unavailable:invalid_record` を記録します。overlay profile は
+base profile の必須チェックを引き継ぎます。
+
+設定された契約の capability または evidence が旧 interaction 要件名を含む場合は、
+カードと verdict の両方で `interaction_state` を追加します。読めない契約はカードで
+`interaction_state` を残します。verdict は同じ契約に対してカードより多くを要求しても
+少なくはしません。カードにないチェックを追加した場合は、結果シートに
+`check added by the contract's requirements`（日本語: `契約の求めで増えた確かめ`）を
+表示します。直接の `/plan-run` にはカードがなく、この行は表示しません。
+
+`/plan-run` は必須チェック表に `build` がある場合、最終検証の最後に本番ビルドを
+もう一度実行します。step のビルドは数えません。追加ビルドには最大約2分かかる場合が
+あります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした最終ビルドは
+run を失敗にし、依存不足・blocked・policy rejected の最終ビルドは
+`required_check_not_run:build` を名指しした `partial` のままになります。
+
+既知の制限:
+
+- model が command の実行や build の中で、作業場所の node_modules に偽の Playwright を置いた場合は、見分けられない。普通の使い方では、まれです。作業場所の外に入れた Playwright も、作業場所の後に探します。（#1625）
+- 契約の file で `browser_interaction` を求めた Next.js の実行（依頼から始めた ultra の実行、headless の `--ultra-plan-run`、回復の計画）は、画面の確かめに合格しても incomplete になり、最終の修理が上限まで走ります（#1626）。契約の file を渡さない普通の実行では起きません。以前は、作業フォルダに残った確かめの記録を読んで合格になる事がありましたが、その記録は判定に使わなくなりました。step plan（headless の `--plan-run`）でこの契約を使うと、最終の判定の前に step の契約の確かめで止まります（以前と同じ）。
+
 ## フッター描画の問題
 
 固定 footer が出力に重なる、cursor の跡が残る、terminal multiplexer 内で乱れる場合は、今回の

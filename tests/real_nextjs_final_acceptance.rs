@@ -8,16 +8,19 @@
 //! is reached. The package manager, the registry, and the build are real: the
 //! test fails, it does not skip, when `npm` is missing, the registry is
 //! unreachable, or the build fails. It is a normal integration test: nextest
-//! runs it with no path filter, it is not `#[ignore]`d, it does not return
-//! early, and it uses no shim.
+//! runs it with no path filter, it is not `#[ignore]`d, and it does not return
+//! early. The next build is real; the screen interaction check uses a fake
+//! Playwright module, so the test never depends on a machine-installed one.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use commandagent::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OpenAiApi, PlanPreset, PromptLayout,
     Provider,
 };
+use commandagent::minimal_loop::interaction_probe::{self, ProbeAvailability};
 use commandagent::planner::runner::run_ultra_plan;
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
 use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan};
@@ -26,12 +29,299 @@ use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
-const PORT: u16 = 3011;
+const LOGICAL_PORT: u16 = 3011;
+const FINAL_ACCEPTANCE_TEST: &str =
+    "final_acceptance_reconciles_dependencies_and_runs_the_real_next_build";
+const CHILD_WORKSPACE_ENV: &str = "COMMANDAGENT_REAL_NEXTJS_ACCEPTANCE_WORKSPACE";
+const FAKE_PLAYWRIGHT: &str = r##"
+const http = require("http");
+
+function fetchPage(url) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const request = http.get({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: `${parsed.pathname || "/"}${parsed.search || ""}`,
+      timeout: 10000,
+      headers: {
+        "Connection": "close",
+        "User-Agent": "commandagent-fake-playwright"
+      }
+    }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { body += chunk; });
+      response.on("error", (err) => {
+        reject(new Error(`fake_playwright_response_error:${err && err.message ? err.message : String(err)}`));
+      });
+      response.on("aborted", () => {
+        reject(new Error("fake_playwright_response_aborted"));
+      });
+      response.on("end", () => resolve({ status: response.statusCode || 0, html: body }));
+    });
+    request.on("timeout", () => request.destroy(new Error("fake_playwright_timeout")));
+    request.on("error", reject);
+  });
+}
+
+function parseClickableElements(scope) {
+  const elements = [];
+  const tagPattern = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g;
+  let match;
+  while ((match = tagPattern.exec(scope)) !== null) {
+    const tag = match[1].toLowerCase();
+    const attrs = {};
+    const attrPattern = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let attr;
+    while ((attr = attrPattern.exec(match[2])) !== null) {
+      const name = attr[1].toLowerCase();
+      const value = attr[2] !== undefined ? attr[2] : attr[3] !== undefined ? attr[3] : attr[4] !== undefined ? attr[4] : "";
+      attrs[name] = value;
+    }
+    const role = String(attrs.role || "").toLowerCase();
+    const clickable =
+      ["button", "input", "select", "textarea", "canvas", "summary"].includes(tag) ||
+      ["button", "checkbox", "switch", "tab"].includes(role) ||
+      Object.prototype.hasOwnProperty.call(attrs, "data-anvil-action") ||
+      Object.prototype.hasOwnProperty.call(attrs, "data-anvil-state") ||
+      Object.prototype.hasOwnProperty.call(attrs, "contenteditable");
+    if (!clickable) continue;
+    elements.push({
+      tagName: tag.toUpperCase(),
+      getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      getBoundingClientRect: () => ({ width: 120, height: 40, left: 0, top: 0, right: 120, bottom: 40 })
+    });
+  }
+  return elements;
+}
+
+function stripEmbeddedBlocks(html) {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
+}
+
+function pageDocument(html) {
+  const stripped = stripEmbeddedBlocks(html);
+  const main = stripped.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const body = stripped.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const scope = main
+    ? main[1]
+    : body
+      ? body[1]
+      : stripped
+        .replace(/<head\b[\s\S]*?<\/head>/gi, " ")
+        .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, " ");
+  const text = scope
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const clickable = parseClickableElements(stripped);
+  const document = {
+    title: (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i) || ["", ""])[1].replace(/<[^>]+>/g, "").trim(),
+    body: { innerText: text, innerHTML: html, textContent: text },
+    documentElement: { innerText: text, innerHTML: html },
+    querySelectorAll: (selector) => {
+      const value = String(selector);
+      if (value.includes("button") || value.includes("canvas") || value.includes("data-anvil-")) {
+        return clickable;
+      }
+      return [];
+    },
+    querySelector: (selector) => document.querySelectorAll(selector)[0] || null
+  };
+  return {
+    document,
+    window: {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      innerWidth: 1280,
+      innerHeight: 720
+    }
+  };
+}
+
+class FakePage {
+  constructor() {
+    this.urlValue = "";
+    this.html = "";
+    this.listeners = {};
+  }
+  on(name, handler) {
+    if (!this.listeners[name]) this.listeners[name] = [];
+    this.listeners[name].push(handler);
+  }
+  url() { return this.urlValue; }
+  async goto(url) {
+    this.urlValue = String(url);
+    const page = await fetchPage(this.urlValue);
+    if (page.status < 200 || page.status >= 300) {
+      throw new Error(`fake_playwright_http_${page.status}`);
+    }
+    this.html = page.html;
+  }
+  async reload() {
+    if (!this.urlValue) throw new Error("fake_playwright_no_url");
+    const page = await fetchPage(this.urlValue);
+    if (page.status < 200 || page.status >= 300) {
+      throw new Error(`fake_playwright_http_${page.status}`);
+    }
+    this.html = page.html;
+  }
+  async waitForTimeout(ms) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  async evaluate(fn, ...args) {
+    const globals = pageDocument(this.html);
+    global.document = globals.document;
+    global.window = globals.window;
+    return await fn(...args);
+  }
+}
+
+module.exports = {
+  chromium: {
+    launch: async () => ({
+      newPage: async () => new FakePage(),
+      close: async () => {}
+    })
+  }
+};
+"##;
+const FAKE_PLAYWRIGHT_PACKAGE: &str = "fake-playwright";
+
+fn install_fake_playwright(package_dir: &Path) {
+    std::fs::create_dir_all(package_dir).unwrap();
+    std::fs::write(
+        package_dir.join("package.json"),
+        "{\"name\":\"playwright\",\"version\":\"0.0.0-fake\",\"main\":\"index.js\"}\n",
+    )
+    .unwrap();
+    std::fs::write(package_dir.join("index.js"), FAKE_PLAYWRIGHT).unwrap();
+}
 
 fn package_json() -> String {
+    // The closed static goal has no explicit port, so the profile contract
+    // checks the scripts on the default 3011. `start` is omitted: the browser
+    // probe then starts the real Next server on the free port taken from the
+    // phase plan text (`npx --no-install next start -p <port>`).
+    //
+    // The next build is real; the screen interaction check uses a fake
+    // Playwright. The fake fetches the opened URL's real HTML and reports the
+    // real <main> text and whether anything clickable is present.
+    // `playwright` is a workspace-local file dependency so the real
+    // `npm install --ignore-scripts` after dependency reconciliation installs
+    // the fake module (an unlisted `node_modules/playwright` could be pruned).
     format!(
-        r#"{{"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}},"devDependencies":{{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","tailwindcss":"^3.4.19","postcss":"^8.5.15","autoprefixer":"^10.4.20"}},"scripts":{{"build":"next build","dev":"next dev -p {PORT}","start":"next start -p {PORT}"}}}}"#
+        r#"{{"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}},"devDependencies":{{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","tailwindcss":"^3.4.19","postcss":"^8.5.15","autoprefixer":"^10.4.20","playwright":"file:./fake-playwright"}},"scripts":{{"build":"next build","dev":"next dev -p {LOGICAL_PORT}"}}}}"#
     )
+}
+
+fn free_local_port() -> u16 {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if port != LOGICAL_PORT && port != 3000 {
+            return port;
+        }
+    }
+}
+
+fn host_command_path(name: &str) -> PathBuf {
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {name}"))
+        .output()
+        .unwrap_or_else(|err| panic!("failed to resolve {name}: {err}"));
+    assert!(
+        output.status.success(),
+        "{name} must be available on PATH: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(
+        !text.is_empty(),
+        "{name} must resolve to an executable path"
+    );
+    let path = PathBuf::from(text);
+    assert!(
+        path.is_absolute(),
+        "{name} must resolve to an absolute path: {}",
+        path.display()
+    );
+    assert!(
+        path.is_file(),
+        "{name} must resolve to a file: {}",
+        path.display()
+    );
+    path
+}
+
+fn machine_independent_env(root: &Path) -> Vec<(&'static str, Option<OsString>)> {
+    let mut path_entries = Vec::new();
+    for name in ["node", "npm", "npx"] {
+        let path = host_command_path(name);
+        let parent = path
+            .parent()
+            .unwrap_or_else(|| panic!("{name} has no parent directory: {}", path.display()))
+            .to_path_buf();
+        if !path_entries.contains(&parent) {
+            path_entries.push(parent);
+        }
+    }
+    for fallback in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let path = PathBuf::from(fallback);
+        if path.is_dir() && !path_entries.contains(&path) {
+            path_entries.push(path);
+        }
+    }
+    let path = std::env::join_paths(path_entries.iter().map(|entry| entry.as_os_str()))
+        .expect("join PATH entries");
+    let home = root.join("empty-home");
+    let prefix = root.join("empty-prefix");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&prefix).unwrap();
+    vec![
+        ("PATH", Some(path)),
+        ("HOME", Some(home.into_os_string())),
+        ("COMMANDAGENT_PLAYWRIGHT_DIR", None),
+        ("ANVIL_PLAYWRIGHT_DIR", None),
+        ("NODE_PATH", None),
+        ("NODE_ENV", None),
+        ("npm_config_prefix", Some(prefix.into_os_string())),
+    ]
+}
+
+fn assert_workspace_fake_playwright(root: &Path) {
+    let resolution = match interaction_probe::playwright_availability(root) {
+        ProbeAvailability::Available(resolution) => resolution,
+        ProbeAvailability::Unavailable(reason) => {
+            panic!("expected the workspace fake Playwright, got unavailable: {reason}")
+        }
+    };
+    assert_eq!(resolution.location, "workspace_root", "{resolution:?}");
+    assert_eq!(resolution.version, "0.0.0-fake", "{resolution:?}");
+    let module_path = std::fs::canonicalize(&resolution.module_path).unwrap_or_else(|err| {
+        panic!(
+            "canonicalize resolved Playwright module {}: {err}",
+            resolution.module_path
+        )
+    });
+    let root = std::fs::canonicalize(root).expect("canonicalize workspace root");
+    assert!(
+        module_path.starts_with(&root),
+        "Playwright module {} must be inside the workspace {}",
+        module_path.display(),
+        root.display()
+    );
+}
+
+#[test]
+fn fake_playwright_resolution_is_machine_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    install_fake_playwright(&dir.path().join("node_modules").join("playwright"));
+    assert_workspace_fake_playwright(dir.path());
 }
 
 fn tsconfig_json() -> &'static str {
@@ -178,18 +468,56 @@ fn setup_step_plan(goal: &str, check_path: &str) -> String {
     .unwrap()
 }
 
+fn run_final_acceptance_in_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = machine_independent_env(dir.path());
+    let exe = std::env::current_exe().expect("locate the test binary");
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(FINAL_ACCEPTANCE_TEST)
+        .arg("--nocapture")
+        .env(CHILD_WORKSPACE_ENV, dir.path());
+    for (key, value) in env {
+        match value {
+            Some(value) => {
+                command.env(key, value);
+            }
+            None => {
+                command.env_remove(key);
+            }
+        }
+    }
+    let output = command.output().expect("spawn the child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = output.status.success()
+        && (stdout.contains("1 passed; 0 failed") || stderr.contains("1 passed; 0 failed"));
+    assert!(
+        passed,
+        "child test process failed (status: {}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        output.status
+    );
+}
+
 /// The final acceptance runs the real dependency reconciliation and the real
-/// build verification. A missing `npm`, an unreachable registry, or a failing
-/// build fails this test through the assertions below.
+/// build verification. The next build is real; the screen interaction check
+/// uses a fake Playwright. A missing `npm`, an unreachable registry, or a
+/// failing build fails this test through the assertions below.
 #[test]
 fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let mut cfg = config(dir.path().to_path_buf());
+    let Some(workspace) = std::env::var_os(CHILD_WORKSPACE_ENV).map(PathBuf::from) else {
+        run_final_acceptance_in_child();
+        return;
+    };
+    install_fake_playwright(&workspace.join(FAKE_PLAYWRIGHT_PACKAGE));
+    let port = free_local_port();
+    let events_path = workspace.join("events.jsonl");
+    let mut cfg = config(workspace.clone());
     cfg.eval_events_path = Some(events_path.clone());
 
     let package = package_json();
-    let goal = "Create a static Next.js page";
+    let goal = "Create a Next.js static page";
     let mut planner = ScriptedClient::new(
         "planner",
         vec![
@@ -232,11 +560,11 @@ fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
         phases: vec![
             UltraPhase {
                 id: "scaffold".to_string(),
-                prompt: "Scaffold the static page".to_string(),
+                prompt: format!("Scaffold the static page on port {port}"),
             },
             UltraPhase {
                 id: "finish".to_string(),
-                prompt: "Finish the static page".to_string(),
+                prompt: format!("Finish the static page on port {port}"),
             },
         ],
     };
@@ -250,17 +578,24 @@ fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
 
     // The real install and build left their artifacts in the workspace.
     assert!(
-        dir.path().join("node_modules/next/package.json").is_file(),
+        workspace.join("node_modules/next/package.json").is_file(),
         "npm install did not create node_modules/next"
     );
     assert!(
-        dir.path().join("node_modules/.bin/next").is_file(),
+        workspace.join("node_modules/.bin/next").is_file(),
         "npm install did not create node_modules/.bin/next"
     );
     assert!(
-        dir.path().join(".next").is_dir(),
+        workspace.join(".next").is_dir(),
         "next build did not create .next"
     );
+    assert!(
+        workspace
+            .join("node_modules/playwright/package.json")
+            .is_file(),
+        "npm install did not keep the workspace fake Playwright"
+    );
+    assert_workspace_fake_playwright(&workspace);
 
     let event_text = std::fs::read_to_string(&events_path).unwrap();
     let events = event_text

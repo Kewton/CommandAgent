@@ -1,5 +1,7 @@
 #[path = "repl/confirmed_scope.rs"]
 mod confirmed_scope;
+#[path = "repl/keep_open.rs"]
+mod keep_open;
 #[path = "repl/model_switch.rs"]
 pub mod model_switch;
 #[path = "repl/next_request.rs"]
@@ -29,17 +31,10 @@ use crate::tui::{InteractionUi, OutputRenderer, TerminalUi};
 
 pub fn run(config: Config) -> anyhow::Result<()> {
     let context = pack_selection::ReplPackContext::from_config(&config);
-    run_with_pack_context(config, context)
+    run_with_pack_context(config, context, None)
 }
 
 pub(crate) fn run_with_pack_context(
-    config: Config,
-    pack_context: pack_selection::ReplPackContext,
-) -> anyhow::Result<()> {
-    run_with_pack_context_and_summary(config, pack_context, None)
-}
-
-pub(crate) fn run_with_pack_context_and_summary(
     config: Config,
     pack_context: pack_selection::ReplPackContext,
     summary_source: Option<crate::headless_summary::SourceHandle>,
@@ -353,19 +348,64 @@ pub(crate) fn run_with_pack_context_and_summary(
                 }
             };
             let changed = changed.clone();
-            let full_card = render_gate_one_full_card(&config, &changed, &pack_context)?;
-            crate::tui::boundary_shell::transcript::append(
+            let full_card = match render_gate_one_full_card(&config, &changed, &pack_context) {
+                Ok(card) => card,
+                Err(error) => {
+                    let outcome = next_request.take_rollback(run_refs!());
+                    let notice = keep_open::card_failure_notice(
+                        &config,
+                        &pack_context,
+                        strict_confirmation,
+                        interactive_tty,
+                        &format!("{error:#}"),
+                        &outcome,
+                        boundary_shell.state(),
+                    );
+                    render_and_remember(&renderer, &mut last_result, notice)?;
+                    ui.reset_interrupt();
+                    continue;
+                }
+            };
+            let record_notice = match crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 pack change proposal",
                 &full_card,
-            )?;
-            let card = render_gate_one_card(
+            ) {
+                Ok(_) => None,
+                Err(error) => Some(keep_open::proposal_record_notice(
+                    pack_context.locale(),
+                    keep_open::ProposalKind::GateOnePackChange,
+                    &format!("{error:#}"),
+                )),
+            };
+            let card = match render_gate_one_card(
                 &config,
                 &changed,
                 &pack_context,
                 interactive_tty,
                 strict_confirmation,
-            )?;
+            ) {
+                Ok(card) => card,
+                Err(error) => {
+                    let outcome = next_request.take_rollback(run_refs!());
+                    let notice = keep_open::card_failure_notice(
+                        &config,
+                        &pack_context,
+                        strict_confirmation,
+                        interactive_tty,
+                        &format!("{error:#}"),
+                        &outcome,
+                        boundary_shell.state(),
+                    );
+                    render_and_remember(&renderer, &mut last_result, notice)?;
+                    ui.reset_interrupt();
+                    continue;
+                }
+            };
+            let card = match record_notice {
+                Some(notice) => format!("{notice}\n\n{card}"),
+                None => card,
+            };
             render_and_remember(&renderer, &mut last_result, card)?;
             active_pack_directory = changed_directory;
             ui.reset_interrupt();
@@ -425,11 +465,22 @@ pub(crate) fn run_with_pack_context_and_summary(
                 &directive.artifact().target_run_id,
                 directive.artifact().round,
             );
-            crate::tui::boundary_shell::transcript::append(
+            let record_notice = match crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 &format!("{gate_label} directive proposal"),
                 &proposal,
-            )?;
+            ) {
+                Ok(_) => None,
+                Err(error) => Some(keep_open::proposal_record_notice(
+                    pack_context.locale(),
+                    keep_open::ProposalKind::Directive,
+                    &format!("{error:#}"),
+                )),
+            };
+            let proposal = match record_notice {
+                Some(notice) => format!("{notice}\n\n{proposal}"),
+                None => proposal,
+            };
             render_and_remember(&renderer, &mut last_result, proposal)?;
             ui.reset_interrupt();
             continue;
@@ -467,28 +518,32 @@ pub(crate) fn run_with_pack_context_and_summary(
                     continue;
                 }
             };
-            let Some(events_path) = config.eval_events_path.as_deref() else {
-                render_and_remember(
-                    &renderer,
-                    &mut last_result,
+            let Some(events_path) = config.eval_events_path.clone() else {
+                let outcome = next_request.settle(run_refs!());
+                let message = keep_open::directive_continuation_refusal(
+                    pack_context.locale(),
                     "Directive continuation refused: the failed run has no event stream.",
-                )?;
+                    &outcome,
+                );
+                render_and_remember(&renderer, &mut last_result, message)?;
                 ui.reset_interrupt();
                 continue;
             };
             let continuation = match boundary_shell.prepare_confirmed_continuation(
                 &config.workspace_root,
-                events_path,
+                &events_path,
                 &identity,
                 &directive,
             ) {
                 Ok(continuation) => continuation,
                 Err(error) => {
-                    render_and_remember(
-                        &renderer,
-                        &mut last_result,
-                        format!("Directive continuation refused: {error}"),
-                    )?;
+                    let outcome = next_request.settle(run_refs!());
+                    let message = keep_open::directive_continuation_refusal(
+                        pack_context.locale(),
+                        &format!("Directive continuation refused: {error}"),
+                        &outcome,
+                    );
+                    render_and_remember(&renderer, &mut last_result, message)?;
                     ui.reset_interrupt();
                     continue;
                 }
@@ -507,17 +562,34 @@ pub(crate) fn run_with_pack_context_and_summary(
                 continuation.target_run_id,
                 continuation.directive_round,
             );
-            render_and_remember(&renderer, &mut last_result, confirmed_text.clone())?;
-            crate::tui::boundary_shell::transcript::append(
+            let transcript_label = if directive.artifact().issued_gate == "gate_3" {
+                "Gate 3 directive confirmation"
+            } else {
+                "Gate 4 directive confirmation"
+            };
+            if let Err(error) = crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
-                if directive.artifact().issued_gate == "gate_3" {
-                    "Gate 3 directive confirmation"
-                } else {
-                    "Gate 4 directive confirmation"
-                },
+                transcript_label,
                 &confirmed_text,
-            )?;
+            ) {
+                let reason = format!("{error:#}");
+                let failed: anyhow::Result<String> = Err(anyhow::Error::msg(reason.clone()));
+                run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &failed);
+                let outcome = next_request.settle(run_refs!());
+                let notice = keep_open::confirmation_transcript_notice(
+                    pack_context.locale(),
+                    keep_open::ConfirmationKind::Directive,
+                    &reason,
+                    &outcome,
+                );
+                render_and_remember(&renderer, &mut last_result, notice)?;
+                ui.reset_interrupt();
+                continue;
+            }
+            render_and_remember(&renderer, &mut last_result, confirmed_text)?;
+            let mut run_started = false;
             let result = boundary_shell.dispatch_directive(&continuation, || {
+                run_started = true;
                 with_confirmed_pack_in(&pack_context, &dispatch_config, &identity, || {
                     crate::tui::slash::handle_command(
                         &command,
@@ -529,32 +601,49 @@ pub(crate) fn run_with_pack_context_and_summary(
                 })
             });
             run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &result);
-            let (generated, unmeasured_complete) =
-                next_request::sheet_for_result(&identity, &config, &result)?;
-            let generated = crate::tui::boundary_shell::sheet::with_directive_metadata(
-                generated,
-                &continuation,
-            );
-            let sheet_path = next_request.persist_directive_sheet(
-                &config.state_dir,
-                &identity,
-                &generated,
-                continuation.directive_round,
-                config.eval_events_path.as_deref(),
-            )?;
-            let terminal = boundary_shell.present_terminal_with_unmeasured_complete(
-                generated.markdown,
-                generated.full,
-                generated.section5,
-                unmeasured_complete,
-            )?;
-            let rendered = present_and_record_terminal(
+            if !run_started {
+                let reason = keep_open::result_error_text(&result);
+                let outcome = next_request.settle(run_refs!());
+                let notice = keep_open::dispatch_not_started_notice(
+                    pack_context.locale(),
+                    &reason,
+                    &outcome,
+                );
+                render_and_remember(&renderer, &mut last_result, notice)?;
+                ui.reset_interrupt();
+                continue;
+            }
+            let outcome = match next_request::sheet_for_result(&identity, &config, &result) {
+                Ok((generated, unmeasured_complete)) => {
+                    let generated = crate::tui::boundary_shell::sheet::with_directive_metadata(
+                        generated,
+                        &continuation,
+                    );
+                    let persisted = next_request
+                        .persist_directive_sheet(
+                            &config.state_dir,
+                            &identity,
+                            &generated,
+                            continuation.directive_round,
+                            config.eval_events_path.as_deref(),
+                        )
+                        .map_err(|error| format!("{error:#}"));
+                    keep_open::SheetOutcome::Ready {
+                        sheet: generated,
+                        unmeasured_complete,
+                        persisted,
+                    }
+                }
+                Err(error) => keep_open::SheetOutcome::BuildFailed(format!("{error:#}")),
+            };
+            let rendered = keep_open::present_dispatched_outcome(
+                &mut boundary_shell,
                 &config,
                 &identity,
-                terminal,
                 &pack_context,
-                &sheet_path,
-            )?;
+                &result,
+                outcome,
+            );
             render_and_remember(&renderer, &mut last_result, rendered)?;
             directive_round = continuation.directive_round;
             next_request.discard();
@@ -594,7 +683,6 @@ pub(crate) fn run_with_pack_context_and_summary(
                     continue;
                 }
             };
-            next_request.discard();
             let mut dispatch_config = config.clone();
             apply_confirmed_identity(&mut dispatch_config, &identity);
             let command = format!(
@@ -613,13 +701,30 @@ pub(crate) fn run_with_pack_context_and_summary(
                 "Persisted confirmation: `{}`\n\nDispatching {} × {} × {}.",
                 resolved_hash, identity.profile, identity.intent, identity.task_family
             );
-            render_and_remember(&renderer, &mut last_result, confirmed_text.clone())?;
-            crate::tui::boundary_shell::transcript::append(
+            if let Err(error) = crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 confirmation",
                 &confirmed_text,
-            )?;
+            ) {
+                let reason = format!("{error:#}");
+                let failed: anyhow::Result<String> = Err(anyhow::Error::msg(reason.clone()));
+                run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &failed);
+                keep_open::protect_current_stream(&config);
+                let outcome = next_request.settle(run_refs!());
+                let notice = keep_open::confirmation_transcript_notice(
+                    pack_context.locale(),
+                    keep_open::ConfirmationKind::GateOne,
+                    &reason,
+                    &outcome,
+                );
+                render_and_remember(&renderer, &mut last_result, notice)?;
+                ui.reset_interrupt();
+                continue;
+            }
+            render_and_remember(&renderer, &mut last_result, confirmed_text)?;
+            let mut run_started = false;
             let result = boundary_shell.dispatch(|_| {
+                run_started = true;
                 with_confirmed_pack_in(&pack_context, &dispatch_config, &identity, || {
                     crate::tui::slash::handle_command(
                         &command,
@@ -631,29 +736,48 @@ pub(crate) fn run_with_pack_context_and_summary(
                 })
             });
             run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &result);
-            let (generated, unmeasured_complete) =
-                next_request::sheet_for_result(&identity, &config, &result)?;
-            let sheet_path = next_request.persist_run_sheet(
-                &config.state_dir,
-                &identity,
-                &generated,
-                config.eval_events_path.as_deref(),
-            )?;
-            let terminal = boundary_shell.present_terminal_with_unmeasured_complete(
-                generated.markdown,
-                generated.full,
-                generated.section5,
-                unmeasured_complete,
-            )?;
-            let rendered = present_and_record_terminal(
+            if !run_started {
+                keep_open::protect_current_stream(&config);
+                let reason = keep_open::result_error_text(&result);
+                let outcome = next_request.settle(run_refs!());
+                let notice = keep_open::dispatch_not_started_notice(
+                    pack_context.locale(),
+                    &reason,
+                    &outcome,
+                );
+                render_and_remember(&renderer, &mut last_result, notice)?;
+                ui.reset_interrupt();
+                continue;
+            }
+            let outcome = match next_request::sheet_for_result(&identity, &config, &result) {
+                Ok((generated, unmeasured_complete)) => {
+                    let persisted = next_request
+                        .persist_run_sheet(
+                            &config.state_dir,
+                            &identity,
+                            &generated,
+                            config.eval_events_path.as_deref(),
+                        )
+                        .map_err(|error| format!("{error:#}"));
+                    keep_open::SheetOutcome::Ready {
+                        sheet: generated,
+                        unmeasured_complete,
+                        persisted,
+                    }
+                }
+                Err(error) => keep_open::SheetOutcome::BuildFailed(format!("{error:#}")),
+            };
+            let rendered = keep_open::present_dispatched_outcome(
+                &mut boundary_shell,
                 &config,
                 &identity,
-                terminal,
                 &pack_context,
-                &sheet_path,
-            )?;
+                &result,
+                outcome,
+            );
             render_and_remember(&renderer, &mut last_result, rendered)?;
             active_identity = Some(identity);
+            next_request.discard();
             ui.reset_interrupt();
             continue;
         }
@@ -707,6 +831,17 @@ pub(crate) fn run_with_pack_context_and_summary(
                     continue;
                 }
             };
+            if let Some(refusal) = keep_open::short_request_refusal(
+                &parsed_request.request,
+                boundary_shell.state(),
+                pack_context.locale(),
+                strict_confirmation,
+                interactive_tty,
+            ) {
+                render_and_remember(&renderer, &mut last_result, refusal)?;
+                ui.reset_interrupt();
+                continue;
+            }
             if let Err(error) = ensure_request_models_resolved(
                 &mut config,
                 &mut planner,
@@ -716,11 +851,10 @@ pub(crate) fn run_with_pack_context_and_summary(
                 &mut resolution_state,
                 summary_source.as_ref(),
             ) {
-                render_resolution_failure(
+                render_and_remember(
                     &renderer,
                     &mut last_result,
-                    pack_context.locale(),
-                    &error,
+                    render_resolution_failure(pack_context.locale(), &error),
                 )?;
                 ui.reset_interrupt();
                 continue;
@@ -774,6 +908,18 @@ pub(crate) fn run_with_pack_context_and_summary(
                 openai_compatible_base_url: None,
                 openai_compatible_context_budget: None,
             };
+            let card_profile = proposal
+                .selected
+                .as_ref()
+                .map(|selected| selected.profile.as_str())
+                .unwrap_or(config.profile.as_str());
+            let card_goal = crate::tui::boundary_shell::confirmation::card_goal_for_dispatch(
+                &config,
+                card_profile,
+                &parsed_request.request,
+            );
+            let contract_requirement =
+                crate::planner::required_checks::ContractRequirement::from_config(&config);
             let identity = match boundary_shell
                 .begin_gate_one_with_locator_and_recovery_and_declaration(
                     proposal,
@@ -788,43 +934,118 @@ pub(crate) fn run_with_pack_context_and_summary(
                         },
                         config.field_sources.declared_verify.commands.clone(),
                         suppressed_profile.unwrap_or_default(),
-                    ),
+                    )
+                    .with_contract_context(contract_requirement, card_goal),
                 ) {
-                Ok(identity) => identity,
+                Ok(identity) => (*identity).clone(),
                 Err(error) => {
-                    let _ =
-                        next_request.restore(run_refs!(), next_request::RestoreTarget::Rollback);
+                    let outcome = next_request.take_rollback(run_refs!());
                     let (heading, message) =
                         crate::tui::boundary_shell::next_request::refusal_output(&error);
-                    crate::tui::boundary_shell::transcript::append(
+                    let mut message = message;
+                    if let Err(record_error) = crate::tui::boundary_shell::transcript::append(
                         &config.state_dir,
                         heading,
                         &message,
-                    )?;
+                    ) {
+                        message.push('\n');
+                        message.push_str(&keep_open::proposal_record_notice(
+                            pack_context.locale(),
+                            keep_open::ProposalKind::RequestRefusal,
+                            &format!("{record_error:#}"),
+                        ));
+                        if outcome.restored {
+                            message.push(' ');
+                            message.push_str(match pack_context.locale() {
+                                crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                                    "The request was rolled back."
+                                }
+                                crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                                    "依頼を元に戻しました。"
+                                }
+                            });
+                        }
+                    }
+                    if let Some(rollback_error) = &outcome.error {
+                        message.push('\n');
+                        message.push_str(&match pack_context.locale() {
+                            crate::tui::boundary_shell::locale::GateOneLocale::En => {
+                                format!("Rolling back failed: {rollback_error}.")
+                            }
+                            crate::tui::boundary_shell::locale::GateOneLocale::Ja => {
+                                format!("元に戻す操作に失敗しました: {rollback_error}。")
+                            }
+                        });
+                    }
                     render_and_remember(&renderer, &mut last_result, message)?;
                     ui.reset_interrupt();
                     continue;
                 }
             };
-            let full_card = next_request::render_gate_one_full_card(
+            let full_card = match next_request::render_gate_one_full_card(
                 &config,
-                identity,
+                &identity,
                 &pack_context,
                 card_note.as_deref(),
-            )?;
-            crate::tui::boundary_shell::transcript::append(
+            ) {
+                Ok(card) => card,
+                Err(error) => {
+                    let outcome = next_request.take_rollback(run_refs!());
+                    let notice = keep_open::card_failure_notice(
+                        &config,
+                        &pack_context,
+                        strict_confirmation,
+                        interactive_tty,
+                        &format!("{error:#}"),
+                        &outcome,
+                        boundary_shell.state(),
+                    );
+                    render_and_remember(&renderer, &mut last_result, notice)?;
+                    ui.reset_interrupt();
+                    continue;
+                }
+            };
+            let record_notice = match crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
                 &full_card,
-            )?;
-            let card = next_request::render_gate_one_card(
+            ) {
+                Ok(_) => None,
+                Err(error) => Some(keep_open::proposal_record_notice(
+                    pack_context.locale(),
+                    keep_open::ProposalKind::GateOne,
+                    &format!("{error:#}"),
+                )),
+            };
+            let card = match next_request::render_gate_one_card(
                 &config,
-                identity,
+                &identity,
                 &pack_context,
                 interactive_tty,
                 strict_confirmation,
                 card_note.as_deref(),
-            )?;
+            ) {
+                Ok(card) => card,
+                Err(error) => {
+                    let outcome = next_request.take_rollback(run_refs!());
+                    let notice = keep_open::card_failure_notice(
+                        &config,
+                        &pack_context,
+                        strict_confirmation,
+                        interactive_tty,
+                        &format!("{error:#}"),
+                        &outcome,
+                        boundary_shell.state(),
+                    );
+                    render_and_remember(&renderer, &mut last_result, notice)?;
+                    ui.reset_interrupt();
+                    continue;
+                }
+            };
+            let card = match record_notice {
+                Some(notice) => format!("{notice}\n\n{card}"),
+                None => card,
+            };
             render_and_remember(&renderer, &mut last_result, card)?;
             // Keep the exact directory this card froze, so its confirmation
             // revalidates that directory rather than re-searching the selector.
@@ -844,7 +1065,11 @@ pub(crate) fn run_with_pack_context_and_summary(
                 summary_source.as_ref(),
             )
         {
-            render_resolution_failure(&renderer, &mut last_result, pack_context.locale(), &error)?;
+            render_and_remember(
+                &renderer,
+                &mut last_result,
+                render_resolution_failure(pack_context.locale(), &error),
+            )?;
             ui.reset_interrupt();
             continue;
         }
@@ -2257,8 +2482,9 @@ fn present_and_record_terminal(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     terminal: &crate::tui::boundary_shell::acceptance::TerminalPresentation,
     pack_context: &pack_selection::ReplPackContext,
-    sheet_path: &std::path::Path,
+    sheet: impl Into<keep_open::SheetRecord>,
 ) -> anyhow::Result<String> {
+    let sheet = sheet.into();
     let context = crate::sensitive_data::registered_for(config.eval_events_path.as_deref())
         .or_else(|| crate::sensitive_data::registered_for(Some(&config.workspace_root)))
         .or_else(crate::sensitive_data::current);
@@ -2282,7 +2508,14 @@ fn present_and_record_terminal(
     } else {
         (GATE4_TRANSCRIPT_FAIL_CLOSED, GATE4_DISPLAY_FAIL_CLOSED)
     };
-    let raw_body = format!("{rendered}\n\nSheet path: {}", sheet_path.display());
+    let raw_body = match &sheet {
+        keep_open::SheetRecord::Saved(path) => {
+            format!("{rendered}\n\nSheet path: {}", path.display())
+        }
+        keep_open::SheetRecord::Unsaved { error } => {
+            format!("{rendered}\n\nSheet: could not be saved ({error})")
+        }
+    };
     let body = crate::eval_events::final_sink_with_format(
         &raw_body,
         config.eval_events_path.as_deref(),
@@ -2350,11 +2583,25 @@ fn present_and_record_terminal(
             body,
             display,
         } => {
-            if let Some(separator) = separator {
-                append_transcript_separator(&transcript_path, &separator)?;
+            let mut record_error = None;
+            if let Some(separator) = separator
+                && let Err(error) = append_transcript_separator(&transcript_path, &separator)
+            {
+                record_error = Some(format!("{error:#}"));
             }
-            crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
-            Ok(display)
+            if record_error.is_none()
+                && let Err(error) =
+                    crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)
+            {
+                record_error = Some(format!("{error:#}"));
+            }
+            match record_error {
+                Some(error) => Ok(format!(
+                    "{display}\n\n{}",
+                    keep_open::terminal_record_notice(pack_context.locale(), &error)
+                )),
+                None => Ok(display),
+            }
         }
         // Fail closed: when no safe separator line or masking marker exists,
         // neither the transcript nor the display receives this entry.
@@ -2540,17 +2787,15 @@ fn ensure_request_models_resolved(
 }
 
 fn render_resolution_failure(
-    renderer: &dyn OutputRenderer,
-    last_result: &mut Option<String>,
     locale: crate::tui::boundary_shell::locale::GateOneLocale,
     error: &anyhow::Error,
-) -> anyhow::Result<()> {
+) -> String {
     let mut message = format!("{error:#}");
     if crate::config::cold_start::is_exhausted(error) {
         message.push_str("\n\n");
         message.push_str(&pending_model_used_up_notice(locale));
     }
-    render_and_remember(renderer, last_result, message)
+    message
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ impl ReplStart {
         let context = self
             .pack_context
             .unwrap_or_else(|| ReplPackContext::from_config(&config));
-        crate::tui::repl::run_with_pack_context_and_summary(config, context, self.summary_source)
+        crate::tui::repl::run_with_pack_context(config, context, self.summary_source)
     }
 }
 
@@ -37,7 +37,7 @@ pub(crate) fn run_repl_with_pack_context(
     context: Option<ReplPackContext>,
 ) -> anyhow::Result<()> {
     let context = context.unwrap_or_else(|| ReplPackContext::from_config(&config));
-    crate::tui::repl::run_with_pack_context(config, context)
+    crate::tui::repl::run_with_pack_context(config, context, None)
 }
 
 pub use crate::tui::slash::expand_goal_references;
