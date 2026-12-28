@@ -31,8 +31,6 @@ const CHOSEN_MAX_MODEL_LEN: usize = 65_536;
 const FIRST_SERVED_BUDGET: usize = 24_576;
 const CHOSEN_BUDGET: usize = 57_344;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 #[derive(Clone, Copy)]
 enum ServerMode {
     Normal,
@@ -498,81 +496,96 @@ fn call_role(config: &Config, provider: &FakeProvider, role: ProviderRole, row: 
 
 #[test]
 fn role_choice_sends_and_keeps_the_chosen_model() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test root");
-    let home = root.path().join("home");
-    std::fs::create_dir_all(&home).expect("fake home");
-    // SAFETY: this test binary holds ENV_LOCK for the whole run and no other
-    // thread in it reads or writes the environment.
-    unsafe {
-        std::env::remove_var("COMMANDINFER_BASE_URL");
-        std::env::remove_var("VLLM_BASE_URL");
-        std::env::set_var("HOME", &home);
+    let table = rows();
+    for index in 0..table.len() {
+        let workspace = root.path().join(format!("row-{index}"));
+        let home = workspace.join("home");
+        std::fs::create_dir_all(&home).expect("fake home");
+        let events = workspace.join("events.jsonl");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "role_choice_child", "--nocapture"])
+            .env_clear()
+            .env("HOME", &home)
+            .env("COMMANDAGENT_EVAL_EVENTS", &events)
+            .env("ISSUE1631_ROW", index.to_string())
+            .env("ISSUE1631_WORKSPACE", &workspace)
+            .output()
+            .expect("spawn row child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "`{}` child failed:\n{stdout}\n{stderr}",
+            table[index].name
+        );
+    }
+}
+
+#[test]
+fn role_choice_child() {
+    let Ok(index) = std::env::var("ISSUE1631_ROW") else {
+        return;
+    };
+    let index: usize = index.parse().expect("row index");
+    let workspace =
+        std::path::PathBuf::from(std::env::var("ISSUE1631_WORKSPACE").expect("row workspace"));
+    let row = rows().into_iter().nth(index).expect("row index in range");
+    let provider = FakeProvider::start(row.mode);
+    std::fs::create_dir_all(&workspace).expect("row workspace");
+    let mut config = resolve_config(&workspace, &provider.base_url(), &row);
+    if row.apply_model_transition {
+        apply_model_state(&mut config);
     }
 
-    for (index, row) in rows().into_iter().enumerate() {
-        let provider = FakeProvider::start(row.mode);
-        let workspace = root.path().join(format!("row-{index}"));
-        std::fs::create_dir_all(&workspace).expect("row workspace");
-        let events = workspace.join("events.jsonl");
-        // SAFETY: still under ENV_LOCK.
-        unsafe {
-            std::env::set_var("COMMANDAGENT_EVAL_EVENTS", &events);
-        }
-        let mut config = resolve_config(&workspace, &provider.base_url(), &row);
-        if row.apply_model_transition {
-            apply_model_state(&mut config);
-        }
-
-        let roles = [
-            ProviderRole::Executor,
-            ProviderRole::Planner,
-            ProviderRole::Classifier,
-        ];
-        let sources = [
-            config.field_sources.model.as_str(),
-            config.field_sources.planner_model.as_str(),
-            config.field_sources.classifier_model.as_str(),
-        ];
+    let roles = [
+        ProviderRole::Executor,
+        ProviderRole::Planner,
+        ProviderRole::Classifier,
+    ];
+    let sources = [
+        config.field_sources.model.as_str(),
+        config.field_sources.planner_model.as_str(),
+        config.field_sources.classifier_model.as_str(),
+    ];
+    assert_eq!(
+        sources, row.expected_sources,
+        "`{}` resolved sources",
+        row.name
+    );
+    for (position, role) in roles.iter().enumerate() {
         assert_eq!(
-            sources, row.expected_sources,
-            "`{}` resolved sources",
+            cold_start::renegotiate_default_model(&config, *role),
+            row.expected_renegotiate[position],
+            "`{}` {role:?} default-model renegotiation",
             row.name
         );
-        for (position, role) in roles.iter().enumerate() {
-            assert_eq!(
-                cold_start::renegotiate_default_model(&config, *role),
-                row.expected_renegotiate[position],
-                "`{}` {role:?} default-model renegotiation",
-                row.name
-            );
-        }
-        if let Some((budget, max_model_len_model)) = row.expected_budget {
-            let status = &config
-                .openai_compatible
-                .as_ref()
-                .expect("commandinfer compatible config")
-                .commandinfer;
-            assert_eq!(
-                config.context_budget, budget,
-                "`{}` context budget",
-                row.name
-            );
-            assert_eq!(
-                status.max_model_len_model.as_deref(),
-                Some(max_model_len_model),
-                "`{}` budget model",
-                row.name
-            );
-        }
+    }
+    if let Some((budget, max_model_len_model)) = row.expected_budget {
+        let status = &config
+            .openai_compatible
+            .as_ref()
+            .expect("commandinfer compatible config")
+            .commandinfer;
+        assert_eq!(
+            config.context_budget, budget,
+            "`{}` context budget",
+            row.name
+        );
+        assert_eq!(
+            status.max_model_len_model.as_deref(),
+            Some(max_model_len_model),
+            "`{}` budget model",
+            row.name
+        );
+    }
 
-        for (position, role) in roles.iter().enumerate() {
-            let sent = call_role(&config, &provider, *role, row.name);
-            assert_eq!(
-                sent, row.expected_sent[position],
-                "`{}` {role:?} sent model",
-                row.name
-            );
-        }
+    for (position, role) in roles.iter().enumerate() {
+        let sent = call_role(&config, &provider, *role, row.name);
+        assert_eq!(
+            sent, row.expected_sent[position],
+            "`{}` {role:?} sent model",
+            row.name
+        );
     }
 }
