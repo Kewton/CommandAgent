@@ -895,6 +895,82 @@ mod tests {
     }
 
     #[test]
+    fn issue1609_same_stream_second_round_hides_first_round_host_write_refusal() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let events_path = root.join("events.jsonl");
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let start = format!(
+            "{}\n",
+            json!({"event": "run_start", "workspace_root": root.display().to_string()}),
+        );
+        std::fs::write(&events_path, start).unwrap();
+
+        // Round 1: the scaffold write is refused and the round fails on the
+        // missing file, so its next action is approval_required.
+        super::mark_dispatch_start(Some(&events_path));
+        let _read_only = install(false, &[AllowTarget::Read]);
+        assert!(
+            !crate::tools::host_write::write_file(
+                &root,
+                &root.join("pyproject.toml"),
+                b"[project]\n",
+                "scaffold",
+            )
+            .unwrap()
+        );
+        for event in [
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "loop_stop",
+                "reason": "scaffold_artifact_follow_through_exhausted",
+                "missing_paths": ["pyproject.toml"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "scaffold_artifact_follow_through_exhausted: missing scaffold paths: pyproject.toml",
+            }),
+        ] {
+            crate::eval_events::emit(Some(&events_path), event);
+        }
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "round 1 must show approval_required and the scope reason"
+        );
+        drop(_read_only);
+
+        // Round 2 on the same stream starts here and fails for another reason,
+        // naming the same missing path. It must not inherit round 1's refusal.
+        super::mark_dispatch_start(Some(&events_path));
+        for event in [
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "loop_stop",
+                "reason": "step_failed",
+                "missing_paths": ["pyproject.toml"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "step failed: missing expected paths: pyproject.toml",
+            }),
+        ] {
+            crate::eval_events::emit(Some(&events_path), event);
+        }
+        assert!(
+            !super::approval_refusal_after_dispatch(Some(&events_path)),
+            "round 2 must not show round 1's approval_required or scope reason"
+        );
+    }
+
+    #[test]
     fn issue1601_real_repeated_allow_refusal_is_detected() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

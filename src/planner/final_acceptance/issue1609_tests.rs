@@ -189,3 +189,47 @@ fn read_only_refuses_nested_web_package_repair_and_keeps_bytes() {
     assert!(text.contains(r#""path":"web/package.json""#), "{text}");
     assert!(text.contains(r#""trigger":"manifest_repair""#), "{text}");
 }
+
+#[test]
+fn restore_regeneration_target_goes_through_the_host_write_entry() {
+    use crate::tools::allow_policy::{AllowTarget, install};
+    use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let config = config_for(&root);
+    let events_path = config.eval_events_path.clone().unwrap();
+    let target = root.join("src/app/page.tsx");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let generated = "export default function Page(){return <main>generated</main>;}\n";
+    let before = "export default function Page(){return <main>before</main>;}\n";
+    std::fs::write(&target, generated).unwrap();
+
+    let _events = TestEventsGuard::enter(&events_path);
+    reset_for_tests();
+    let _read_only = install(false, &[AllowTarget::Read]);
+    super::host_write_rollback::restore_regeneration_target(&config, &target, before.as_bytes());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), generated);
+    let text = std::fs::read_to_string(&events_path).unwrap_or_default();
+    assert_eq!(
+        text.matches(r#""event":"host_write_suppressed""#).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""trigger":"compile_regeneration_restore""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""path":"src/app/page.tsx""#), "{text}");
+    drop(_read_only);
+
+    let _write = install(false, &[AllowTarget::Read, AllowTarget::Write]);
+    super::host_write_rollback::restore_regeneration_target(&config, &target, before.as_bytes());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+    let text = std::fs::read_to_string(&events_path).unwrap_or_default();
+    assert_eq!(
+        text.matches(r#""event":"host_write_suppressed""#).count(),
+        1,
+        "the allowed restore must not emit another suppression: {text}"
+    );
+}
