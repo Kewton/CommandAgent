@@ -2566,11 +2566,22 @@ fn headless_error_line_leaves_unrelated_cardinality_failure_unprefixed() {
     );
     assert!(!reason.contains("--allow"), "{reason}");
     assert!(!run.stderr.contains("--allow"), "{}", run.stderr);
-    assert_eq!(run.stderr, format!("error: {reason}\n"), "{}", run.stderr);
+    let compared_stderr = run
+        .stderr
+        .lines()
+        .filter(|line| !line.starts_with("warning: workspace is not Git-managed;"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        compared_stderr,
+        format!("error: {reason}"),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]
-fn headless_refusal_error_line_redacts_secret_path_value() {
+fn headless_error_line_redacts_secret_value_in_path() {
     let canary = "h1609redactcanary7a";
     let workspace = scratch_workspace("fix6-redact");
     let entrypoint = workspace.join(format!("src/{canary}/main.py"));
@@ -2601,6 +2612,49 @@ fn headless_refusal_error_line_redacts_secret_path_value() {
     assert!(
         reason.contains("<redacted>") || reason.contains("message withheld"),
         "no redaction marker: {reason}"
+    );
+}
+
+#[test]
+fn headless_prefixed_error_line_redacts_secret_value_outside_path() {
+    let canary = "yaml_parse_ok=true";
+    let workspace = scratch_workspace("tests3-redact-reason");
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_read_only_responder_for(port));
+    let run = run_cli_with_env(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal.as_str(),
+        ],
+        &[("OPENAI_API_KEY", canary)],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    let screen = screen_error_reason(&run);
+    assert!(
+        screen.starts_with("host write refused by --allow read: "),
+        "{screen}"
+    );
+    assert_eq!(
+        screen.matches("host write refused by --allow read").count(),
+        1,
+        "{screen}"
+    );
+    assert!(
+        !run.stderr.contains(canary),
+        "secret reason value leaked:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("<redacted>"),
+        "no <redacted> marker:\n{}",
+        run.stderr
     );
 }
 
