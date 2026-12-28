@@ -464,13 +464,7 @@ fn run_config(
         if crate::tui::repl::run_exit::has_protected_paths() {
             let end = match &result {
                 Ok(()) => crate::tui::repl::run_exit::normal_end_or_exit(),
-                Err(error) => {
-                    let raw = error.to_string();
-                    crate::tui::repl::run_exit::EndKind::Error(match refusal_prefix.as_deref() {
-                        Some(prefix) => format!("{prefix}: {raw}"),
-                        None => raw,
-                    })
-                }
+                Err(error) => crate::tui::repl::run_exit::EndKind::Error(error.to_string()),
             };
             crate::tui::repl::run_exit::finish_process(end);
         } else {
@@ -2755,20 +2749,23 @@ mod tests {
     }
 
     #[test]
-    fn protected_path_end_kind_record_keeps_prefix_and_original_reason() {
+    fn protected_path_end_kind_record_keeps_raw_reason_without_prefix() {
         let _state = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let events = root.join("events-a.jsonl");
         let protected = root.join("events-b.jsonl");
-        std::fs::write(
-            &protected,
-            format!(
-                "{}\n",
-                json!({"event": "route_confirmed", "profile": "ingest"})
-            ),
-        )
-        .unwrap();
+        let protected_other = root.join("events-c.jsonl");
+        for path in [&protected, &protected_other] {
+            std::fs::write(
+                path,
+                format!(
+                    "{}\n",
+                    json!({"event": "route_confirmed", "profile": "ingest"})
+                ),
+            )
+            .unwrap();
+        }
         let _allow = crate::tools::allow_policy::install(
             false,
             &[crate::tools::allow_policy::AllowTarget::Read],
@@ -2797,27 +2794,38 @@ mod tests {
             "/run-plan missing-plan.yaml",
             None,
         );
-        let error = run_config(cfg, None, None).expect_err("missing plan must fail");
-        let event_text = std::fs::read_to_string(&protected).unwrap();
-        let stop: Value = event_text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .rfind(|event| event["event"] == "tui_command_stop")
-            .unwrap_or_else(|| panic!("no protected tui_command_stop: {event_text}"));
-        let reason = stop["stop_reason"].as_str().unwrap_or_default();
-        let prefix = "host write refused by --allow read: ";
-        assert!(reason.starts_with(prefix), "{reason}");
-        let unprefixed = &reason[prefix.len()..];
-        assert!(!unprefixed.starts_with("host write refused"), "{reason}");
-        assert!(unprefixed.contains("missing-plan.yaml"), "{reason}");
-        assert_eq!(
-            reason.matches("host write refused by --allow read").count(),
-            1,
-            "{reason}"
+        let mut protected_other_cfg = cfg.clone();
+        protected_other_cfg.eval_events_path = Some(protected_other.clone());
+        crate::tui::repl::run_exit::test_protect_failure_and_command(
+            &protected_other,
+            &protected_other_cfg,
+            "/other protected command",
+            None,
         );
+        let error = run_config(cfg, None, None).expect_err("missing plan must fail");
+        let raw_reason = error
+            .chain()
+            .nth(1)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| panic!("no original reason: {error:#}"));
+        let prefix = "host write refused by --allow read";
         let screen = format!("{error:#}");
-        assert!(screen.starts_with(prefix), "{screen}");
-        assert!(screen.contains(unprefixed), "{screen}");
+        assert!(screen.starts_with(&format!("{prefix}: ")), "{screen}");
+        assert_eq!(screen.matches(prefix).count(), 1, "{screen}");
+        assert!(screen.contains(&raw_reason), "{screen}");
+        assert!(raw_reason.contains("missing-plan.yaml"), "{raw_reason}");
+        for (path, label) in [(&protected, "first"), (&protected_other, "second")] {
+            let event_text = std::fs::read_to_string(path).unwrap();
+            let stop: Value = event_text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .rfind(|event| event["event"] == "tui_command_stop")
+                .unwrap_or_else(|| panic!("no {label} protected tui_command_stop: {event_text}"));
+            let reason = stop["stop_reason"].as_str().unwrap_or_default();
+            assert_eq!(reason, raw_reason, "{label}: {reason}");
+            assert!(!reason.contains("host write refused"), "{label}: {reason}");
+            assert!(reason.contains("missing-plan.yaml"), "{label}: {reason}");
+        }
     }
 
     #[test]
