@@ -2617,11 +2617,10 @@ fn headless_error_line_redacts_secret_value_in_path() {
 
 #[test]
 fn headless_prefixed_error_line_redacts_secret_value_outside_path() {
-    let canary = "yaml_parse_ok=true";
+    let canary = "product_visible_read_only_observation";
     let workspace = scratch_workspace("tests3-redact-reason");
-    let port = free_port();
-    let goal = nextjs_goal(port);
-    let server = Server::spawn(nextjs_read_only_responder_for(port));
+    prepare_python_workspace(&workspace, "644");
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
     let run = run_cli_with_env(
         &workspace,
         server,
@@ -2629,9 +2628,11 @@ fn headless_prefixed_error_line_redacts_secret_value_outside_path() {
             "--allow",
             "read",
             "--profile",
-            "nextjs",
+            "python-cli",
+            "--recovery-plan-auto-runs",
+            "1",
             "--ultra-plan-run",
-            goal.as_str(),
+            "Create a small Python CLI",
         ],
         &[("OPENAI_API_KEY", canary)],
     );
