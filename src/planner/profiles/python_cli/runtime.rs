@@ -3267,12 +3267,15 @@ if __name__ == "__main__":
             assert_eq!(run_key_for_events_file(&link).unwrap(), first_key);
         }
 
-        let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/scratch")
-            .join(format!("bcode4-path-spelling-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(scratch.join("nested")).unwrap();
-        let absolute = scratch.join("events.jsonl");
+        let target_directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target_directory).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("bcode4-path-spelling-")
+            .tempdir_in(&target_directory)
+            .unwrap();
+        let scratch_path = scratch.path();
+        std::fs::create_dir_all(scratch_path.join("nested")).unwrap();
+        let absolute = scratch_path.join("events.jsonl");
         std::fs::write(&absolute, "{\"event\":\"run_start\"}\n").unwrap();
         let canonical_absolute = std::fs::canonicalize(&absolute).unwrap();
         let canonical_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
@@ -3282,11 +3285,10 @@ if __name__ == "__main__":
         let absolute_key = run_key_for_events_file(&absolute).unwrap();
         assert_eq!(run_key_for_events_file(relative).unwrap(), absolute_key);
         assert_eq!(
-            run_key_for_events_file(&scratch.join("nested/../events.jsonl")).unwrap(),
+            run_key_for_events_file(&scratch_path.join("nested/../events.jsonl")).unwrap(),
             absolute_key
         );
-        assert!(!absolute_key.contains(scratch.to_string_lossy().as_ref()));
-        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(!absolute_key.contains(scratch_path.to_string_lossy().as_ref()));
     }
 
     #[test]
