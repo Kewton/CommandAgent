@@ -195,7 +195,7 @@ impl PlanFinalProbe {
         base: (&'static str, &'static str),
         verdicts_passed: bool,
     ) -> (String, String) {
-        if root.join("cli/main.py").is_file() {
+        if self.cli_assurance.is_some() && root.join("cli/main.py").is_file() {
             let (assurance, reason) = crate::completion_metadata::cli::completion_assurance(root);
             let assurance = assurance.as_str().to_string();
             if assurance == "full" && !verdicts_passed {

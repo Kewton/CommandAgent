@@ -264,6 +264,93 @@ fn generic_profile_final_probe_emits_no_final_check_started() {
 }
 
 #[test]
+fn generic_profile_with_cli_main_and_old_evidence_keeps_reduced_assurance() {
+    for old_evidence in [false, true] {
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+        std::fs::write(dir.path().join("notes.txt"), "note\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+        std::fs::write(dir.path().join("cli/main.py"), "print('legacy')\n").unwrap();
+        if old_evidence {
+            std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+            std::fs::write(
+                dir.path().join("evidence/cli-assurance.json"),
+                serde_json::json!({
+                    "status": "full",
+                    "assurance": "full",
+                    "evidence": {
+                        "probe_attempted": true,
+                        "binding_intact": true,
+                        "checks": {
+                            "cli_probe": "pass",
+                            "help_binding": "pass",
+                            "cli_output_claims": "pass",
+                            "cli_rerun_consistency": "pass"
+                        }
+                    },
+                    "reasons": []
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let mut cfg = Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--profile",
+            "generic",
+        ]))
+        .unwrap();
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        cfg.eval_events_path = Some(events.clone());
+        let plan = StepPlan {
+            goal: "Create notes".to_string(),
+            steps: vec![PlanStep {
+                id: "verify".to_string(),
+                kind: "verify".to_string(),
+                expected_result: "pass".to_string(),
+                instruction: "Verify notes".to_string(),
+                expected_paths: vec!["notes.txt".to_string()],
+                verify: vec![
+                    "python3 -c \"import pathlib; pathlib.Path('notes.txt').read_text()\""
+                        .to_string(),
+                ],
+            }],
+        };
+        let mut client = NoChatClient;
+        let result = crate::planner::runner::run_step_plan(&mut client, &plan, &cfg);
+        assert!(result.is_ok(), "old_evidence={old_evidence}: {result:?}");
+        let plan_final = latest_event(&cfg, "plan_final_contract");
+        assert_eq!(
+            plan_final["assurance_level"], "reduced",
+            "old_evidence={old_evidence}: {plan_final}"
+        );
+        let projection = crate::emit_direct_command_stop_with_status(
+            &cfg,
+            "--plan-run",
+            &Ok(()),
+            crate::DirectCommandStatus::Completed,
+        );
+        assert_eq!(
+            projection.assurance_level, "reduced",
+            "old_evidence={old_evidence}: {projection:?}"
+        );
+        crate::emit_run_stop(&cfg, &Ok(()));
+        let run_stop = latest_event(&cfg, "run_stop");
+        assert_eq!(
+            run_stop["assurance_level"], "reduced",
+            "old_evidence={old_evidence}: {run_stop}"
+        );
+        let summary = std::fs::read_to_string(dir.path().join("summary.md")).unwrap();
+        assert!(
+            summary.contains("Assurance: reduced"),
+            "old_evidence={old_evidence}: {summary}"
+        );
+    }
+}
+
+#[test]
 fn m1_forged_matching_record_never_overrides_probe_result_or_unrun_create_check() {
     use crate::planner::adjudication::contract::IntentId;
     use crate::planner::profile::{ProfileId, resolve_profile_runtime};
