@@ -72,6 +72,35 @@ impl Drop for StageDeadlineGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RenegotiationSettledSlot {
+    inner: Arc<Mutex<bool>>,
+}
+
+impl Default for RenegotiationSettledSlot {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+impl RenegotiationSettledSlot {
+    fn get(&self) -> bool {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set(&self, settled: bool) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settled;
+    }
+}
+
 /// The resolved cold-start wait ceiling for one run.
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -79,6 +108,7 @@ pub struct Resolved {
     timeout_secs: u64,
     source: String,
     stage_deadline: StageDeadlineSlot,
+    renegotiation_settled: RenegotiationSettledSlot,
 }
 
 impl Default for Resolved {
@@ -88,6 +118,7 @@ impl Default for Resolved {
             timeout_secs: 0,
             source: "default".to_string(),
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         }
     }
 }
@@ -141,6 +172,22 @@ impl Resolved {
         };
         guard.update(deadline);
         Some(guard)
+    }
+
+    /// Whether the before-display `/v1/models` read found no usable model for
+    /// this run or session. Every client built for it then keeps the configured
+    /// model instead of reading the list again, so the model sent equals the
+    /// model shown (Issue #1631).
+    pub(crate) fn renegotiation_settled(&self) -> bool {
+        self.renegotiation_settled.get()
+    }
+
+    pub(crate) fn mark_renegotiation_settled(&self) {
+        self.renegotiation_settled.set(true);
+    }
+
+    pub(crate) fn reset_renegotiation_settled(&self) {
+        self.renegotiation_settled.set(false);
     }
 }
 
@@ -310,6 +357,7 @@ pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow:
             timeout_secs,
             source,
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         });
     }
     if commandinfer::is_commandinfer(config) {
@@ -318,6 +366,7 @@ pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow:
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             source: AUTO_SOURCE.to_string(),
             stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
         });
     }
     Ok(Resolved::default())
@@ -400,22 +449,216 @@ pub fn retry_after_secs(value: Option<&str>) -> Option<u64> {
     value?.trim().parse::<u64>().ok()
 }
 
-/// Whether a resolved model source means the built-in default, not an explicit
-/// preset or flag choice.
-pub fn is_default_model_source(source: &str) -> bool {
-    matches!(source, "default" | "default:planner")
-}
-
 /// Whether this role's client should re-read `/v1/models` before its first
 /// chat request: cold-start enabled, declared CommandInfer, default model only.
+/// The model origin is derived from structure, so a model chosen by the user
+/// (or inherited from a chosen one) is never treated as the built-in default.
 pub fn renegotiate_default_model(config: &Config, role: ProviderRole) -> bool {
     if !config.field_sources.cold_start.enabled || !commandinfer::is_commandinfer(config) {
         return false;
     }
-    let source = match role {
-        ProviderRole::Executor => &config.field_sources.model,
-        ProviderRole::Planner => &config.field_sources.planner_model,
-        ProviderRole::Classifier => &config.field_sources.classifier_model,
-    };
-    is_default_model_source(source)
+    if config.field_sources.cold_start.renegotiation_settled() {
+        return false;
+    }
+    super::model_origin::role_is_builtin_default(config, role)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::commandinfer::Status;
+    use crate::config::{DEFAULT_MODEL, OpenAiCompatibleConfig};
+    use crate::tools::profile_tools::effects::config_for_test;
+
+    fn commandinfer_config() -> Config {
+        let mut config = config_for_test(Path::new("."));
+        config.openai_compatible = Some(OpenAiCompatibleConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key_env: None,
+            executor: true,
+            planner: true,
+            classifier: true,
+            openrouter_provider: None,
+            classifier_disable_thinking: false,
+            commandinfer: Status {
+                declared: true,
+                ..Status::default()
+            },
+        });
+        config.field_sources.cold_start = Resolved {
+            enabled: true,
+            timeout_secs: 5,
+            source: "preset:test".to_string(),
+            stage_deadline: StageDeadlineSlot::default(),
+            renegotiation_settled: RenegotiationSettledSlot::default(),
+        };
+        config
+    }
+
+    fn set_inherited_models(config: &mut Config, model: &str) {
+        config.model = model.to_string();
+        config.planner_model = model.to_string();
+        config.classifier_model = model.to_string();
+        config.field_sources.model = "default".to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.field_sources.classifier_model = "default:planner".to_string();
+    }
+
+    #[test]
+    fn default_chain_alone_may_renegotiate() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, DEFAULT_MODEL);
+        for role in [
+            ProviderRole::Executor,
+            ProviderRole::Planner,
+            ProviderRole::Classifier,
+        ] {
+            assert!(renegotiate_default_model(&config, role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_chosen_by_preset_or_flag_is_not_renegotiated_even_when_inherited() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, "chosen");
+        config.field_sources.model = "preset:ci".to_string();
+        for role in [
+            ProviderRole::Executor,
+            ProviderRole::Planner,
+            ProviderRole::Classifier,
+        ] {
+            assert!(!renegotiate_default_model(&config, role), "{role:?}");
+        }
+
+        let mut flagged = commandinfer_config();
+        set_inherited_models(&mut flagged, DEFAULT_MODEL);
+        flagged.field_sources.model = "flag".to_string();
+        for role in [
+            ProviderRole::Executor,
+            ProviderRole::Planner,
+            ProviderRole::Classifier,
+        ] {
+            assert!(!renegotiate_default_model(&flagged, role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn cold_start_must_be_enabled_and_commandinfer_declared() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, DEFAULT_MODEL);
+        config.field_sources.cold_start = Resolved::default();
+        assert!(!renegotiate_default_model(&config, ProviderRole::Executor));
+
+        let mut undeclared = commandinfer_config();
+        set_inherited_models(&mut undeclared, DEFAULT_MODEL);
+        undeclared.openai_compatible.as_mut().unwrap().commandinfer = Status::default();
+        assert!(!renegotiate_default_model(
+            &undeclared,
+            ProviderRole::Executor
+        ));
+    }
+
+    fn serve_models_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake provider");
+        let address = listener.local_addr().expect("fake address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = [0_u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn resolved_default_models_do_not_change_context_budget_or_status() {
+        use crate::config::commandinfer::{HostKind, Outcome};
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "first-served", "max_model_len": 32_768 },
+                { "id": "chosen", "max_model_len": 65_536 }
+            ]
+        })
+        .to_string();
+        let (url, server) = serve_models_once(body);
+        let mut config = commandinfer_config();
+        config.openai_compatible.as_mut().unwrap().base_url = url;
+        config.openai_compatible.as_mut().unwrap().commandinfer = Status {
+            declared: true,
+            host_kind: Some(HostKind::Loopback),
+            outcome: Outcome::NotNegotiated {
+                reason: "connection failed".to_string(),
+            },
+            ..Status::default()
+        };
+        set_inherited_models(&mut config, DEFAULT_MODEL);
+        config.context_budget = 12_345;
+        config.field_sources.context_budget = "flag".to_string();
+
+        let mut state = crate::providers::startup_model::PendingModelResolution::default();
+        let changed = crate::providers::startup_model::resolve_pending_default_models(
+            &mut config,
+            &|| false,
+            &mut state,
+        )
+        .expect("resolve pending models");
+        server.join().expect("fake provider");
+
+        assert!(changed);
+        assert_eq!(config.model, "first-served");
+        assert_eq!(config.planner_model, "first-served");
+        assert_eq!(config.classifier_model, "first-served");
+        assert_eq!(config.field_sources.model, "commandinfer:negotiated");
+        assert_eq!(
+            config.field_sources.planner_model,
+            "commandinfer:negotiated"
+        );
+        assert_eq!(
+            config.field_sources.classifier_model,
+            "commandinfer:negotiated"
+        );
+        assert_eq!(
+            config.context_budget, 12_345,
+            "the re-read must not change context_budget"
+        );
+        assert_eq!(config.field_sources.context_budget, "flag");
+        let status = &config.openai_compatible.as_ref().unwrap().commandinfer;
+        assert_eq!(status.max_model_len, None);
+        assert_eq!(status.max_model_len_model, None);
+        assert!(matches!(status.outcome, Outcome::NotNegotiated { .. }));
+    }
+
+    #[test]
+    fn a_chosen_inherited_model_is_not_resolved_by_the_startup_hook() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, "chosen");
+        config.field_sources.model = "preset:ci".to_string();
+        let started = Instant::now();
+        let mut state = crate::providers::startup_model::PendingModelResolution::default();
+        let changed = crate::providers::startup_model::resolve_pending_default_models(
+            &mut config,
+            &|| false,
+            &mut state,
+        )
+        .expect("no pending roles");
+        assert!(!changed);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(config.model, "chosen");
+        assert_eq!(config.planner_model, "chosen");
+        assert_eq!(config.classifier_model, "chosen");
+        assert_eq!(config.field_sources.model, "preset:ci");
+        assert_eq!(config.field_sources.planner_model, "default");
+        assert_eq!(config.field_sources.classifier_model, "default:planner");
+    }
 }

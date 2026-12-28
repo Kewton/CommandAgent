@@ -57,6 +57,7 @@ pub enum FullMeaningKey {
     DataCreate,
     IngestCreate,
     NextjsCreate,
+    NextjsStaticPage,
     Fix,
     Investigate,
 }
@@ -704,8 +705,8 @@ impl GateOneLocale {
                 "Reproducibility: rerunning ingest produces the same result",
             ),
             CheckKind::NextjsBuild => (
-                "ビルド: アプリケーションが正常にコンパイルできる",
-                "Build: the application compiles successfully",
+                "ビルド: アプリケーションが正常にコンパイルできる（/plan-run は最後にもう一度ビルドを実行し、最大約2分かかります）",
+                "Build: the application compiles successfully (/plan-run runs the build once more at the end, up to about 2 minutes)",
             ),
             CheckKind::NextjsBrowserRoute => (
                 "ブラウザ表示: 必須ページが実ブラウザで表示される",
@@ -754,8 +755,12 @@ impl GateOneLocale {
                 "All five checks above pass, including values tied to the input source and a complete candidate accounting",
             ),
             FullMeaningKey::NextjsCreate => (
-                "ビルド、実ブラウザ表示、操作、状態変化、記述の各チェックがすべて合格すること",
-                "Build, real-browser display, interaction, state change, and description checks all pass",
+                "ビルド、実ブラウザ表示、操作状態変化、記述の各チェックがすべて合格すること（/plan-run は最後にもう一度ビルドを実行し、最大約2分かかります）",
+                "Build, real-browser route display, interaction state change, and description checks all pass; /plan-run runs the build once more at the end (up to about 2 minutes)",
+            ),
+            FullMeaningKey::NextjsStaticPage => (
+                "ビルド、実ブラウザ表示、記述の各チェックがすべて合格すること（この静的な依頼では操作状態チェックは不要。開いた画面に操作要素があれば partial のまま。通信が終わらないため確かめていない場合も partial のまま。/plan-run は最後にもう一度ビルドを実行し、最大約2分かかります）",
+                "Build, real-browser display, and description checks all pass; interaction state is not required for this static request (an opened screen with interactive elements stays partial; not verified because network activity did not finish stays partial); /plan-run runs the build once more at the end (up to about 2 minutes)",
             ),
             FullMeaningKey::Fix => (
                 "修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと",
@@ -794,6 +799,24 @@ impl GateOneLocale {
         match self {
             Self::En => "the declared command passed on the final tree",
             Self::Ja => "宣言したコマンドが最終ツリーで合格していること",
+        }
+    }
+
+    pub fn contract_added_check_reason(self) -> &'static str {
+        match self {
+            Self::En => "check added by the contract's requirements",
+            Self::Ja => "契約の求めで増えた確かめ",
+        }
+    }
+
+    pub fn static_interaction_omitted_line(self) -> &'static str {
+        match self {
+            Self::En => {
+                "interaction_state omitted: the request is exactly one of the final closed static shapes; an opened screen with any interactive element keeps it required (partial)"
+            }
+            Self::Ja => {
+                "interaction_state を省略: 依頼が最終的な閉じた静的形のいずれかと完全一致しています。開いた画面に操作要素があれば interaction_state は必須のまま（partial）です"
+            }
         }
     }
 

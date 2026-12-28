@@ -234,6 +234,54 @@ Goal evidence takes precedence over workspace evidence. An inline
 when the explicit value is `generic`. The `data` profile is not inferred by
 this routine and must be selected explicitly.
 
+## Gate 1 required checks
+
+The Gate 1 card and the run verdict read the same profile-level required-checks
+decision. For a Next.js create, the card lists `build`, `browser_route`,
+`interaction_state`, and `T1_testimony` by default; wordless requests such as a
+quiz, calculator, counter, or dashboard still require the browser route and
+interaction checks. Model-written plan text does not lower these checks.
+
+Only a request whose whole text exactly matches one of the final closed static
+shapes drops `interaction_state`: English
+`[Create|Build|Make] [a|an|the] [Next.js|nextjs] static (page|site|website)`
+and Japanese
+`[Next.js で|Next.jsで] 静的な(ページ|サイト)を(作って|作成して)(ください)`,
+with at most one terminal `.`/`!` or `。`/`!`. Any trailing clause, extra word,
+negation, `about [...] page` request, or inferred capability keeps
+`interaction_state`. That list is final and does not grow.
+
+When a static shape drops interaction, the card shows the English/Japanese
+reason and its `full` meaning says interaction is not required. The screen is
+still opened in a real browser: a plain screen passes with `browser_route`
+only, while any interactive element on the opened screen keeps the run
+`partial` naming `required_check_not_run:interaction_state`. Missing Playwright
+or screen evidence is also `partial` naming `required_check_not_run:browser_route`
+and the `/setup-interaction-probe` remediation.
+
+The card and verdict use the same contract requirement table: a configured
+contract (flag or environment, flag first) whose capabilities or evidence name
+an old interaction requirement adds `interaction_state`, and an unreadable
+contract keeps it on the card. The verdict uses the bound contract and may
+require more than the card, never less for the same contract. When it adds a
+check the card did not list, the result sheet shows `check added by the
+contract's requirements` (`契約の求めで増えた確かめ` in Japanese); direct
+`/plan-run` has no card and shows no such line.
+
+`/plan-run` runs the production build once more at the end of final
+verification when the profile's required table contains `build`; step builds do
+not count. The extra build can add up to about 2 minutes (`DEFAULT_VERIFY_TIMEOUT`
+120 s). A failed, interrupted, or timed-out build fails the run; a
+dependency-missing, blocked, or policy-rejected build leaves the run `partial`
+naming `required_check_not_run:build`. On `/plan-run`, a build that ran and
+failed with a missing dependency (for example `Module not found`) is reported as
+not-run (`required_check_not_run:build`) and stays `partial`, never `full`.
+
+Known limits:
+
+- If the model, while running commands or a build, places a fake Playwright in the workspace's node_modules, CommandAgent cannot tell it apart. This is rare in normal use. A Playwright installed outside the workspace is still searched after the workspace. (#1625)
+- A Next.js run whose contract file requires `browser_interaction` (an ultra run started from a request or with headless `--ultra-plan-run`, and a recovery plan) ends incomplete even when the browser check passes, and the final repair runs up to its limit (#1626). Ordinary runs that pass no contract file are not affected. Before, a run could pass by reading a check record left in the workspace folder; that record is no longer used for the verdict. With a step plan (headless `--plan-run`) and such a contract, the run stops at the step contract check before the final verdict (as before).
+
 ## TUI notes
 
 - `/model`, `/provider`, and `/profile` persist only for the current REPL

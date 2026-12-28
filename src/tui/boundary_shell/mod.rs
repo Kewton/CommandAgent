@@ -29,6 +29,7 @@ use anyhow::{Context, bail};
 use serde_json::json;
 
 use crate::planner::pack::catalog::PackLocator;
+use crate::planner::required_checks::ContractRequirement;
 
 use self::acceptance::{NextAction, TerminalPresentation};
 use self::ambiguity::RouteProposal;
@@ -41,6 +42,12 @@ pub struct GateOneOptions<'a> {
     pub recovery_plan_auto_runs: u8,
 }
 
+#[derive(Debug, Clone)]
+pub struct GateOneContractContext {
+    pub requirement: ContractRequirement,
+    pub goal: String,
+}
+
 /// Declaration fields carried alongside `GateOneOptions`; kept separate so
 /// existing out-of-scope GUI `GateOneOptions` literals stay unchanged.
 #[derive(Debug, Clone)]
@@ -48,6 +55,7 @@ pub struct GateOneDeclarationOptions<'a> {
     pub options: GateOneOptions<'a>,
     pub declared_verify: Vec<String>,
     pub profile_inference_suppressed: String,
+    pub contract_context: Option<GateOneContractContext>,
 }
 
 impl<'a> GateOneDeclarationOptions<'a> {
@@ -60,7 +68,20 @@ impl<'a> GateOneDeclarationOptions<'a> {
             options,
             declared_verify,
             profile_inference_suppressed,
+            contract_context: None,
         }
+    }
+
+    pub fn with_contract_context(
+        mut self,
+        requirement: ContractRequirement,
+        goal: impl Into<String>,
+    ) -> Self {
+        self.contract_context = Some(GateOneContractContext {
+            requirement,
+            goal: goal.into(),
+        });
+        self
     }
 }
 
@@ -332,6 +353,7 @@ impl BoundaryShell {
             options,
             declared_verify,
             profile_inference_suppressed,
+            contract_context,
         } = declaration_options;
         if let Some(refusal) = next_request::shared_gate_one_refusal(&self.state) {
             return Err(anyhow::Error::new(refusal));
@@ -366,6 +388,7 @@ impl BoundaryShell {
         identity.recovery_plan_auto_runs = options.recovery_plan_auto_runs;
         identity.declared_verify = declared_verify;
         identity.profile_inference_suppressed = profile_inference_suppressed;
+        identity.apply_card_contract_context(contract_context.as_ref());
         if !identity.declared_verify.is_empty() {
             identity.full_meaning = generic_route::DECLARED_FULL_MEANING.to_string();
         }

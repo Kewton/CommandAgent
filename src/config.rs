@@ -21,6 +21,7 @@ pub mod declared_verify;
 pub(crate) mod default_preset;
 mod env_deferral;
 pub(crate) mod lang;
+pub(crate) mod model_origin;
 mod num_predict;
 pub(crate) mod ollama_host;
 pub mod openrouter_routing;

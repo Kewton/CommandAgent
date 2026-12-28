@@ -760,6 +760,89 @@ fn render_route_refusal_inner(
     lines.join("\n")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortRequestAwaiting {
+    None,
+    GateOneCard,
+    Directive { hash: String },
+}
+
+fn short_request_next_step(
+    locale: GateOneLocale,
+    awaiting: &ShortRequestAwaiting,
+    strict: bool,
+    is_tty: bool,
+) -> String {
+    match awaiting {
+        ShortRequestAwaiting::None => match locale {
+            GateOneLocale::En => "Type a complete request that adds what to create, fix, or investigate, then send it again (for example: Create a CLI tool that filters a list of files by name).".to_string(),
+            GateOneLocale::Ja => "作る・直す・調べたい内容を書き足した依頼を入力して、もう一度送ってください（例: ファイル一覧を名前で絞り込む CLI ツールを作って）。".to_string(),
+        },
+        ShortRequestAwaiting::GateOneCard => {
+            let approval = if strict {
+                "`/confirm sha256:<full hash>`"
+            } else if !is_tty {
+                "`/confirm sha256:<hash>`"
+            } else {
+                match locale {
+                    GateOneLocale::En => "`y`, `yes`, or `/confirm <hash>`",
+                    GateOneLocale::Ja => "`y`・`yes`・`/confirm <hash>`",
+                }
+            };
+            match locale {
+                GateOneLocale::En => format!(
+                    "The Gate 1 card is still waiting. To approve it, enter {approval}; to discard it, enter `n`, `no`, or `/cancel`. To ask something else, type a complete request and send it."
+                ),
+                GateOneLocale::Ja => format!(
+                    "Gate 1 の確認カードはまだ待機中です。承認するには {approval}、破棄するには `n`・`no`・`/cancel` を入力してください。別の依頼をするには、内容を書いた依頼を入力して送ってください。"
+                ),
+            }
+        }
+        ShortRequestAwaiting::Directive { hash } => match locale {
+            GateOneLocale::En => format!(
+                "The directive confirmation is still waiting. Enter `/confirm-directive {hash}` to confirm it."
+            ),
+            GateOneLocale::Ja => format!(
+                "directive の確認はまだ待機中です。確認するには `/confirm-directive {hash}` を入力してください。"
+            ),
+        },
+    }
+}
+
+/// Screen-only refusal for a request too short to be a real request. It shares the
+/// `Reason:` / `Next step:` line structure of route refusals and writes no event.
+pub fn render_short_request_refusal(
+    locale: GateOneLocale,
+    awaiting: &ShortRequestAwaiting,
+    strict: bool,
+    is_tty: bool,
+) -> String {
+    let heading = match locale {
+        GateOneLocale::En => "This input is not a request; Gate 1 has not started.",
+        GateOneLocale::Ja => "この入力は依頼ではないため、Gate 1 は開始していません。",
+    };
+    let reason_label = match locale {
+        GateOneLocale::En => "Reason: ",
+        GateOneLocale::Ja => "理由: ",
+    };
+    let reason = match locale {
+        GateOneLocale::En => {
+            "too short to be a request (a single word of 3 visible characters or fewer, or no letters or digits)"
+        }
+        GateOneLocale::Ja => {
+            "依頼として短すぎます（1 語で表示 3 文字以下、または文字・数字を含まない）"
+        }
+    };
+    let next_label = match locale {
+        GateOneLocale::En => "Next step: ",
+        GateOneLocale::Ja => "次の手順: ",
+    };
+    format!(
+        "{heading}\n{reason_label}{reason}\n{next_label}{}",
+        short_request_next_step(locale, awaiting, strict, is_tty)
+    )
+}
+
 pub fn emit_route_refused(events_path: Option<&Path>, refusal: &RouteRefusal) {
     let words = refusal
         .words_read
@@ -962,6 +1045,95 @@ mod tests {
         let event: serde_json::Value =
             serde_json::from_str(std::fs::read_to_string(&events).unwrap().trim()).unwrap();
         assert_eq!(event["reason"], "contradiction");
+    }
+
+    #[test]
+    fn short_request_refusal_is_localized_and_shows_a_usable_example() {
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let none =
+                render_short_request_refusal(locale, &ShortRequestAwaiting::None, false, true);
+            match locale {
+                GateOneLocale::En => {
+                    assert!(
+                        none.contains("This input is not a request; Gate 1 has not started."),
+                        "{none}"
+                    );
+                    assert!(
+                        none.contains(
+                            "Reason: too short to be a request (a single word of 3 visible characters or fewer, or no letters or digits)"
+                        ),
+                        "{none}"
+                    );
+                    assert!(none.contains("Next step:"), "{none}");
+                    assert!(
+                        none.contains("what to create, fix, or investigate"),
+                        "{none}"
+                    );
+                    assert!(
+                        none.contains("Create a CLI tool that filters a list of files by name"),
+                        "{none}"
+                    );
+                }
+                GateOneLocale::Ja => {
+                    assert!(
+                        none.contains("この入力は依頼ではないため、Gate 1 は開始していません。"),
+                        "{none}"
+                    );
+                    assert!(
+                        none.contains(
+                            "理由: 依頼として短すぎます（1 語で表示 3 文字以下、または文字・数字を含まない）"
+                        ),
+                        "{none}"
+                    );
+                    assert!(none.contains("次の手順:"), "{none}");
+                    assert!(none.contains("作る・直す・調べたい内容"), "{none}");
+                    assert!(
+                        none.contains("ファイル一覧を名前で絞り込む CLI ツールを作って"),
+                        "{none}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_request_refusal_keeps_awaiting_hints_in_both_locales() {
+        let card = ShortRequestAwaiting::GateOneCard;
+        let en = render_short_request_refusal(GateOneLocale::En, &card, false, true);
+        assert!(en.contains("Gate 1 card is still waiting"), "{en}");
+        assert!(en.contains("`y`, `yes`, or `/confirm <hash>`"), "{en}");
+        assert!(en.contains("`n`, `no`, or `/cancel`"), "{en}");
+        let en_strict = render_short_request_refusal(GateOneLocale::En, &card, true, true);
+        assert!(
+            en_strict.contains("`/confirm sha256:<full hash>`"),
+            "{en_strict}"
+        );
+        assert!(!en_strict.contains("`y`, `yes`"), "{en_strict}");
+        let en_non_tty = render_short_request_refusal(GateOneLocale::En, &card, false, false);
+        assert!(
+            en_non_tty.contains("`/confirm sha256:<hash>`"),
+            "{en_non_tty}"
+        );
+        let ja = render_short_request_refusal(GateOneLocale::Ja, &card, false, true);
+        assert!(ja.contains("Gate 1 の確認カードはまだ待機中です"), "{ja}");
+        assert!(ja.contains("`y`・`yes`・`/confirm <hash>`"), "{ja}");
+        assert!(ja.contains("`n`・`no`・`/cancel`"), "{ja}");
+        let ja_strict = render_short_request_refusal(GateOneLocale::Ja, &card, true, true);
+        assert!(
+            ja_strict.contains("`/confirm sha256:<full hash>`"),
+            "{ja_strict}"
+        );
+
+        let directive = ShortRequestAwaiting::Directive {
+            hash: "sha256:abc123".to_string(),
+        };
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let text = render_short_request_refusal(locale, &directive, false, true);
+            assert!(
+                text.contains("/confirm-directive sha256:abc123"),
+                "{locale:?}: {text}"
+            );
+        }
     }
 
     #[test]
