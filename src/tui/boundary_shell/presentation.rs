@@ -448,7 +448,7 @@ pub fn render_gate_three(
     identity: &ConfirmationIdentity,
     terminal: &TerminalPresentation,
 ) -> anyhow::Result<String> {
-    render_gate_three_with(identity, terminal, validate_terminal_identity)
+    render_gate_three_with(identity, terminal, validate_terminal_identity, &[])
 }
 
 /// [`render_gate_three`] whose identity is validated through a locator, for a
@@ -459,15 +459,30 @@ pub fn render_gate_three_with_locator(
     terminal: &TerminalPresentation,
     locator: &PackLocator,
 ) -> anyhow::Result<String> {
-    render_gate_three_with(identity, terminal, |identity, terminal| {
-        validate_terminal_identity_with_locator(identity, terminal, locator)
-    })
+    render_gate_three_with_locator_and_unverified(identity, terminal, locator, &[])
+}
+
+/// [`render_gate_three_with_locator`] with the run-key-matched unverified
+/// README line list supplied by a config-aware caller.
+pub fn render_gate_three_with_locator_and_unverified(
+    identity: &ConfirmationIdentity,
+    terminal: &TerminalPresentation,
+    locator: &PackLocator,
+    unverified: &[String],
+) -> anyhow::Result<String> {
+    render_gate_three_with(
+        identity,
+        terminal,
+        |identity, terminal| validate_terminal_identity_with_locator(identity, terminal, locator),
+        unverified,
+    )
 }
 
 fn render_gate_three_with(
     identity: &ConfirmationIdentity,
     terminal: &TerminalPresentation,
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
+    unverified_lines: &[String],
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
     if super::generic_route::is_generic_profile(&identity.profile)
@@ -488,7 +503,7 @@ fn render_gate_three_with(
     } else {
         "- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch"
     };
-    let unverified = unverified_readme_lines_note(identity, GateOneLocale::En);
+    let unverified = unverified_readme_lines_note(unverified_lines, GateOneLocale::En);
     let unverified = unverified
         .map(|line| format!("\n\n{line}"))
         .unwrap_or_default();
@@ -518,6 +533,7 @@ pub fn render_gate_four_with_locale(
         actions,
         validate_terminal_identity,
         locale,
+        &[],
     )
 }
 
@@ -545,12 +561,33 @@ pub fn render_gate_four_with_locator_and_locale(
     locator: &PackLocator,
     locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    render_gate_four_with_locator_and_locale_and_unverified(
+        identity,
+        terminal,
+        actions,
+        locator,
+        locale,
+        &[],
+    )
+}
+
+/// [`render_gate_four_with_locator_and_locale`] with the run-key-matched
+/// unverified README line list supplied by a config-aware caller.
+pub fn render_gate_four_with_locator_and_locale_and_unverified(
+    identity: &ConfirmationIdentity,
+    terminal: &TerminalPresentation,
+    actions: &[(NextAction, bool, &str)],
+    locator: &PackLocator,
+    locale: GateOneLocale,
+    unverified: &[String],
+) -> anyhow::Result<String> {
     render_gate_four_with(
         identity,
         terminal,
         actions,
         |identity, terminal| validate_terminal_identity_with_locator(identity, terminal, locator),
         locale,
+        unverified,
     )
 }
 
@@ -560,6 +597,7 @@ fn render_gate_four_with(
     actions: &[(NextAction, bool, &str)],
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
     locale: GateOneLocale,
+    unverified_lines: &[String],
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
     if !terminal.full && terminal.unmeasured_complete {
@@ -596,7 +634,7 @@ fn render_gate_four_with(
     } else {
         full_meaning(identity, locale)
     };
-    let unverified = unverified_readme_lines_note(identity, locale);
+    let unverified = unverified_readme_lines_note(unverified_lines, locale);
     let unverified = unverified
         .map(|line| format!("\n\n{line}"))
         .unwrap_or_default();
@@ -682,15 +720,9 @@ fn gate_four_summary(
     ]
 }
 
-fn unverified_readme_lines_note(
-    identity: &ConfirmationIdentity,
-    locale: GateOneLocale,
-) -> Option<String> {
-    let lines = crate::completion_metadata::cli::unverified_readme_lines_for_workspace(
-        std::path::Path::new(&identity.workspace),
-    );
+fn unverified_readme_lines_note(lines: &[String], locale: GateOneLocale) -> Option<String> {
     crate::completion_metadata::cli::unverified_readme_lines_note(
-        &lines,
+        lines,
         locale == GateOneLocale::Ja,
     )
 }
@@ -1113,7 +1145,20 @@ mod tests {
 
     #[test]
     fn unverified_readme_lines_note_is_appended_to_gate_three_and_gate_four() {
+        use clap::Parser;
+
         let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let mut config = crate::config::Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--profile",
+            "python-cli",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events);
         let evidence = dir.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&evidence).unwrap();
         std::fs::write(
@@ -1132,18 +1177,37 @@ mod tests {
                     "README.md:12",
                     "README.md:14",
                     "README.md:20"
-                ]
+                ],
+                "run_key": "run_start:1:0"
             }))
             .unwrap(),
         )
         .unwrap();
+        let lines = crate::completion_metadata::cli::unverified_readme_lines_for_config(&config);
+        assert_eq!(
+            lines,
+            vec![
+                "README.md:10".to_string(),
+                "README.md:12".to_string(),
+                "README.md:14".to_string(),
+                "README.md:20".to_string()
+            ]
+        );
         let mut identity = identity(PackSelection::None);
         identity.workspace = dir.path().to_string_lossy().to_string();
+        let locator = PackLocator::new(Path::new(env!("CARGO_MANIFEST_DIR")));
         let sheet = "# Acceptance sheet\n\nverdict: full".to_string();
         let terminal =
             TerminalPresentation::new(identity.card_hash().unwrap(), sheet.clone(), true, None)
                 .unwrap();
-        let rendered = render_gate_three(&identity, &terminal).unwrap();
+        let without_config = render_gate_three(&identity, &terminal).unwrap();
+        assert!(
+            !without_config.contains("README lines not verified:"),
+            "{without_config}"
+        );
+        let rendered =
+            render_gate_three_with_locator_and_unverified(&identity, &terminal, &locator, &lines)
+                .unwrap();
         assert!(
             rendered.contains(
                 "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"
@@ -1160,15 +1224,32 @@ mod tests {
         )
         .unwrap();
         let actions = [(NextAction::Close, true, "records no further action")];
-        let ja = render_gate_four(&identity, &terminal, &actions).unwrap();
+        let without_config = render_gate_four(&identity, &terminal, &actions).unwrap();
+        assert!(!without_config.contains("README.md:10"), "{without_config}");
+        let ja = render_gate_four_with_locator_and_locale_and_unverified(
+            &identity,
+            &terminal,
+            &actions,
+            &locator,
+            GateOneLocale::Ja,
+            &lines,
+        )
+        .unwrap();
         assert!(
             ja.contains(
                 "README のうち、確かめていない行：4 行（先頭 3 件：README.md:10, README.md:12, README.md:14）"
             ),
             "{ja}"
         );
-        let en = render_gate_four_with_locale(&identity, &terminal, &actions, GateOneLocale::En)
-            .unwrap();
+        let en = render_gate_four_with_locator_and_locale_and_unverified(
+            &identity,
+            &terminal,
+            &actions,
+            &locator,
+            GateOneLocale::En,
+            &lines,
+        )
+        .unwrap();
         assert!(
             en.contains(
                 "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"

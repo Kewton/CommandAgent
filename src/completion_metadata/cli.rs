@@ -83,7 +83,7 @@ pub(crate) fn apply_terminal_projection_runtime_for_config(
     projection.unverified_readme_lines = unverified_readme_lines_for_config(config);
 }
 
-fn unverified_readme_lines_for_config(config: &Config) -> Vec<String> {
+pub(crate) fn unverified_readme_lines_for_config(config: &Config) -> Vec<String> {
     let root = &config.workspace_root;
     if !is_cli_profile(&config.profile) || root.join("cli/main.py").is_file() {
         return Vec::new();
@@ -96,19 +96,6 @@ fn unverified_readme_lines_for_config(config: &Config) -> Vec<String> {
         return Vec::new();
     }
     summary.unverified_readme_lines
-}
-
-fn unverified_readme_lines_for_root(root: &Path) -> Vec<String> {
-    if root.join("cli/main.py").is_file() {
-        return Vec::new();
-    }
-    read_summary(root)
-        .map(|summary| summary.unverified_readme_lines)
-        .unwrap_or_default()
-}
-
-pub(crate) fn unverified_readme_lines_for_workspace(root: &Path) -> Vec<String> {
-    unverified_readme_lines_for_root(root)
 }
 
 pub(crate) fn unverified_readme_lines_note(lines: &[String], japanese: bool) -> Option<String> {
