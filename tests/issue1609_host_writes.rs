@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
 
-#[allow(dead_code)]
 #[path = "support/pty_wait.rs"]
+#[allow(dead_code, reason = "shared PTY wait helpers; this test uses a subset")]
 mod pty_wait;
 
 const MODEL: &str = "issue-1609-model";
