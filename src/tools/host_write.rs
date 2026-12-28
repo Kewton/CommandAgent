@@ -20,8 +20,14 @@ use serde_json::json;
 
 use super::allow_policy::{HostWritePermission, host_write_permission};
 
+mod phase_handoff;
+pub(crate) use phase_handoff::{
+    prefix_scope_refusal_handoff, prefix_verification_report_scope_refusal,
+};
+
 pub(crate) const HOST_WRITE_SUPPRESSED: &str = "host_write_suppressed";
 pub(crate) const REFUSAL_PREFIX: &str = "host write refused by --allow ";
+const MODEL_WRITE_REFUSAL_PREFIX: &str = "model write refused by --allow ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MutationOutcome {
@@ -448,7 +454,7 @@ pub(crate) fn permit_install(
 }
 
 pub(crate) fn is_refusal_reason(text: &str) -> bool {
-    text.contains(REFUSAL_PREFIX)
+    text.contains(REFUSAL_PREFIX) || text.contains(MODEL_WRITE_REFUSAL_PREFIX)
 }
 
 /// Whole-component match for a workspace-relative path in free text: the path
@@ -523,6 +529,475 @@ fn chmod_refusal_still_unchanged(workspace_root: &Path, relative: &str) -> bool 
     }
 }
 
+/// Failure kinds a loop emits while a step is still making normal progress.
+const BENIGN_LOOP_STOP_REASONS: &[&str] = &[
+    "step_tool_observation_completed",
+    "post_write_read_confirmation_completed",
+    "required_artifacts_satisfied_after_tool",
+    "policy_repetition",
+    "verify_repair_no_change",
+    "verify_repair_no_change_observed",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedRefusal {
+    path: String,
+    operation: String,
+    scope: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalRecords<'a> {
+    ForRoot,
+    ForEventPath(Option<&'a Path>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopeRefusalLink {
+    HostWrite { scope: String },
+    ModelWrite { scope: String },
+}
+
+fn scope_lacks_write(scope: &str) -> bool {
+    !scope.split(',').any(|part| part.trim() == "write")
+}
+
+fn path_matches(left: &str, right: &str) -> bool {
+    normalize_match_path(left) == normalize_match_path(right)
+}
+
+fn is_failure_descriptor(event: &serde_json::Value) -> bool {
+    match event_name(event) {
+        Some("loop_stop") => {
+            let reason = event
+                .get("reason")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            !reason.is_empty() && !BENIGN_LOOP_STOP_REASONS.contains(&reason)
+        }
+        Some("step_verify_failure") => true,
+        Some("step_verify_repair") => {
+            event.get("ok").and_then(|value| value.as_bool()) == Some(false)
+        }
+        Some("repair_unreachable")
+        | Some("final_acceptance_repair_exhausted")
+        | Some("final_acceptance_repair_failed")
+        | Some("ultra_final_acceptance_failed") => true,
+        Some("phase_verification_result") => {
+            event.get("ok").and_then(|value| value.as_bool()) == Some(false)
+        }
+        _ => false,
+    }
+}
+
+fn recorded_refusals(
+    events: &[serde_json::Value],
+    workspace_root: &Path,
+    records: RefusalRecords<'_>,
+) -> Vec<RecordedRefusal> {
+    let mut out = Vec::new();
+    for event in events {
+        if event_name(event) != Some(HOST_WRITE_SUPPRESSED) {
+            continue;
+        }
+        let Some(path) = event.get("path").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let operation = event
+            .get("operation")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        let scope = event
+            .get("allow_scope")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !out.iter().any(|entry: &RecordedRefusal| {
+            entry.path == path && entry.operation == operation && entry.scope == scope
+        }) {
+            out.push(RecordedRefusal {
+                path: path.to_string(),
+                operation,
+                scope,
+            });
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    let root = canonical_root(workspace_root);
+    let suppressed = SUPPRESSED.with(|list| list.borrow().clone());
+    for entry in suppressed {
+        if entry.root != root {
+            continue;
+        }
+        match records {
+            RefusalRecords::ForRoot => {}
+            RefusalRecords::ForEventPath(path) => {
+                if entry.events_path.as_deref() != path {
+                    continue;
+                }
+            }
+        }
+        out.push(RecordedRefusal {
+            path: entry.path,
+            operation: entry.operation.as_str().to_string(),
+            scope: entry.scope,
+        });
+    }
+    out
+}
+
+fn last_tool_call_path(events: &[serde_json::Value], end: usize, tool: &str) -> Option<String> {
+    events[..end.min(events.len())]
+        .iter()
+        .rev()
+        .find_map(|event| {
+            if !matches!(
+                event_name(event),
+                Some("tool_call_raw") | Some("tool_args_recovered")
+            ) {
+                return None;
+            }
+            if event.get("name").and_then(|value| value.as_str()) != Some(tool) {
+                return None;
+            }
+            let preview = event
+                .get("arguments")?
+                .get("argument_summaries")?
+                .get("path")?
+                .get("preview")?
+                .as_str()?;
+            (!preview.is_empty()).then(|| preview.to_string())
+        })
+}
+
+fn model_write_target_in_workspace(workspace_root: &Path, raw: &str) -> bool {
+    let root = canonical_root(workspace_root);
+    let path = Path::new(raw);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(workspace_root)
+            .or_else(|_| path.strip_prefix(&root))
+            .ok()
+            .map(Path::to_path_buf)
+    } else {
+        Some(path.to_path_buf())
+    };
+    relative
+        .and_then(|relative| normalize_relative(&relative))
+        .is_some_and(|relative| !relative.as_os_str().is_empty())
+}
+
+fn active_scope_without_write() -> Option<String> {
+    match host_write_permission() {
+        HostWritePermission::Refused { scope } if scope_lacks_write(&scope) => Some(scope),
+        _ => None,
+    }
+}
+
+fn contains_dependency_setup_kind(text: &str) -> bool {
+    text.contains("dependency_setup_")
+}
+
+fn event_primary_text(event: &serde_json::Value) -> Option<&str> {
+    ["primary_reason", "reason", "failure_summary"]
+        .into_iter()
+        .find_map(|key| event.get(key).and_then(|value| value.as_str()))
+}
+
+fn failure_is_compile_error(
+    events: &[serde_json::Value],
+    end: usize,
+    descriptor: Option<&serde_json::Value>,
+) -> bool {
+    if let Some(descriptor) = descriptor {
+        if descriptor
+            .get("compile_errors")
+            .and_then(|value| value.as_array())
+            .is_some_and(|errors| !errors.is_empty())
+        {
+            return true;
+        }
+        if event_primary_text(descriptor)
+            .is_some_and(|text| text.contains("implementation_compile_error"))
+        {
+            return true;
+        }
+    }
+    for event in events[..end.min(events.len())].iter().rev() {
+        if matches!(
+            event_name(event),
+            Some("step_verify_failure") | Some("step_verify_repair")
+        ) {
+            return event
+                .get("primary_reason")
+                .and_then(|value| value.as_str())
+                .is_some_and(|text| text.contains("implementation_compile_error"));
+        }
+    }
+    false
+}
+
+fn final_failed_step_id(events: &[serde_json::Value], end: usize) -> Option<String> {
+    events[..end.min(events.len())]
+        .iter()
+        .rev()
+        .find_map(|event| match event_name(event) {
+            Some("step_verify_failure" | "step_verify_repair") => event
+                .get("step_id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            Some("plan_step_failed") => event
+                .get("failed_step_id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            _ => None,
+        })
+}
+
+fn executable_check_command_path(command: &str) -> Option<String> {
+    let tokens = crate::planner::verify::shell_words_with_spans(command)?;
+    let words: Vec<&str> = tokens.iter().map(|word| word.value.as_str()).collect();
+    let path = match words.as_slice() {
+        ["test", "-x", path] => *path,
+        ["[", "-x", path, "]"] => *path,
+        _ => return None,
+    };
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+fn failure_text_names_executable_bit(text: &str, path: &str) -> bool {
+    text_names_path(text, path) && text.to_ascii_lowercase().contains("not executable")
+}
+
+fn failure_about_executable_bit(
+    events: &[serde_json::Value],
+    end: usize,
+    descriptor: Option<&serde_json::Value>,
+    final_failure_text: &str,
+    path: &str,
+    final_step_id: Option<&str>,
+) -> bool {
+    if failure_text_names_executable_bit(final_failure_text, path) {
+        return true;
+    }
+    if let Some(descriptor) = descriptor {
+        let mut texts = Vec::new();
+        for key in ["reason", "primary_reason"] {
+            if let Some(text) = descriptor.get(key).and_then(|value| value.as_str()) {
+                texts.push(text);
+            }
+        }
+        if let Some(failures) = descriptor
+            .get("profile_failures")
+            .and_then(|value| value.as_array())
+        {
+            for failure in failures {
+                if let Some(text) = failure.as_str() {
+                    texts.push(text);
+                }
+            }
+        }
+        if texts
+            .iter()
+            .any(|text| failure_text_names_executable_bit(text, path))
+        {
+            return true;
+        }
+    }
+    for event in events[..end.min(events.len())].iter().rev() {
+        if event_name(event) != Some("verify_command_observed") {
+            continue;
+        }
+        if event.get("status").and_then(|value| value.as_str()) != Some("failed") {
+            continue;
+        }
+        let step = event.get("step").and_then(|value| value.as_str());
+        if let Some(expected) = final_step_id
+            && step != Some(expected)
+        {
+            continue;
+        }
+        let Some(command) = event
+            .get("effective_command")
+            .and_then(|value| value.as_str())
+            .or_else(|| {
+                event
+                    .get("declared_command")
+                    .and_then(|value| value.as_str())
+            })
+        else {
+            continue;
+        };
+        if executable_check_command_path(command)
+            .is_some_and(|candidate| path_matches(&candidate, path))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn chmod_scope_refusal_link(
+    workspace_root: &Path,
+    events: &[serde_json::Value],
+    end: usize,
+    descriptor: Option<&serde_json::Value>,
+    final_failure_text: &str,
+    refusals: &[RecordedRefusal],
+) -> Option<ScopeRefusalLink> {
+    if refusals.iter().all(|entry| entry.operation != "chmod") {
+        return None;
+    }
+    let final_step_id = final_failed_step_id(events, end);
+    for entry in refusals.iter().rev() {
+        if entry.operation != "chmod" || !scope_lacks_write(&entry.scope) {
+            continue;
+        }
+        if !chmod_refusal_still_unchanged(workspace_root, &entry.path) {
+            continue;
+        }
+        if failure_about_executable_bit(
+            events,
+            end,
+            descriptor,
+            final_failure_text,
+            &entry.path,
+            final_step_id.as_deref(),
+        ) {
+            return Some(ScopeRefusalLink::HostWrite {
+                scope: entry.scope.clone(),
+            });
+        }
+    }
+    None
+}
+
+fn scope_refusal_decision(
+    workspace_root: &Path,
+    events: &[serde_json::Value],
+    records: RefusalRecords<'_>,
+    final_failure_text: &str,
+) -> Option<ScopeRefusalLink> {
+    let refusals = recorded_refusals(events, workspace_root, records);
+    let terminal = events
+        .iter()
+        .rposition(|event| event_name(event) == Some("tui_command_stop"));
+    let end = terminal.unwrap_or(events.len());
+    let descriptor_entry = events[..end]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| is_failure_descriptor(event));
+    let descriptor_index = descriptor_entry.map(|(index, _)| index);
+    let descriptor = descriptor_entry.map(|(_, event)| event);
+
+    if let Some(descriptor) = descriptor
+        && event_name(descriptor) == Some("loop_stop")
+        && descriptor.get("reason").and_then(|value| value.as_str())
+            == Some("recoverable_tool_error_repeated")
+    {
+        let error_kind = descriptor
+            .get("error_kind")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let tool = descriptor
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        match error_kind {
+            "allow_policy_rejected" => {
+                if matches!(tool, "Write" | "Edit")
+                    && let Some(scope) = active_scope_without_write()
+                    && let Some(path) =
+                        descriptor_index.and_then(|index| last_tool_call_path(events, index, tool))
+                    && model_write_target_in_workspace(workspace_root, &path)
+                {
+                    return Some(ScopeRefusalLink::ModelWrite { scope });
+                }
+                return None;
+            }
+            "read_path_missing" => {
+                let read_path =
+                    descriptor_index.and_then(|index| last_tool_call_path(events, index, "Read"));
+                if let Some(read_path) = read_path {
+                    for entry in refusals.iter().rev() {
+                        if !matches!(entry.operation.as_str(), "write" | "copy")
+                            || !scope_lacks_write(&entry.scope)
+                        {
+                            continue;
+                        }
+                        if workspace_path_is_missing(workspace_root, &entry.path)
+                            && path_matches(&entry.path, &read_path)
+                        {
+                            return Some(ScopeRefusalLink::HostWrite {
+                                scope: entry.scope.clone(),
+                            });
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+
+    if failure_is_compile_error(events, end, descriptor) {
+        return None;
+    }
+
+    if contains_dependency_setup_kind(final_failure_text) {
+        for entry in refusals.iter().rev() {
+            if !matches!(entry.operation.as_str(), "write" | "copy" | "install") {
+                continue;
+            }
+            if scope_lacks_write(&entry.scope) {
+                return Some(ScopeRefusalLink::HostWrite {
+                    scope: entry.scope.clone(),
+                });
+            }
+        }
+        return None;
+    }
+
+    if let Some(link) = chmod_scope_refusal_link(
+        workspace_root,
+        events,
+        end,
+        descriptor,
+        final_failure_text,
+        &refusals,
+    ) {
+        return Some(link);
+    }
+
+    let missing_paths = descriptor.and_then(|event| missing_paths_from_event(Some(event)));
+    for entry in refusals.iter().rev() {
+        if !matches!(entry.operation.as_str(), "write" | "copy") {
+            continue;
+        }
+        if !workspace_path_is_missing(workspace_root, &entry.path) {
+            continue;
+        }
+        let named = match &missing_paths {
+            Some(missing) => missing
+                .iter()
+                .any(|candidate| path_matches(candidate, &entry.path)),
+            None => text_names_path(final_failure_text, &entry.path),
+        };
+        if named {
+            return Some(ScopeRefusalLink::HostWrite {
+                scope: entry.scope.clone(),
+            });
+        }
+    }
+    None
+}
+
 /// Prefix a failure reason once, and only when a refused host write for this
 /// workspace is linked to what is still missing or failed. Dependency blocked
 /// reasons already carry the refusal text, so they are left unchanged.
@@ -534,54 +1009,21 @@ pub(crate) fn prefix_scope_refusal(
     if is_refusal_reason(rendered_reason) {
         return rendered_reason.to_string();
     }
-    let root = canonical_root(workspace_root);
-    let recorded_missing_paths = events_path.map(|path| {
-        let events = read_event_values(Some(path));
-        let prior = if events
-            .last()
-            .is_some_and(|event| event_name(event) == Some("tui_command_stop"))
-        {
-            latest_failure_event_before(&events, events.len().saturating_sub(1))
-        } else {
-            latest_failure_event_at_end(&events)
-        };
-        missing_paths_from_event(prior)
-    });
-    let suppressed = SUPPRESSED.with(|list| list.borrow().clone());
-    for entry in suppressed.into_iter().rev() {
-        if entry.root != root {
-            continue;
+    let events = read_event_values(events_path);
+    match scope_refusal_decision(
+        workspace_root,
+        &events,
+        RefusalRecords::ForEventPath(events_path),
+        rendered_reason,
+    ) {
+        Some(ScopeRefusalLink::HostWrite { scope }) => {
+            format!("{REFUSAL_PREFIX}{scope}: {rendered_reason}")
         }
-        if entry.events_path.as_deref() != events_path {
-            continue;
+        Some(ScopeRefusalLink::ModelWrite { scope }) => {
+            format!("{MODEL_WRITE_REFUSAL_PREFIX}{scope}: {rendered_reason}")
         }
-        let named_by_missing_paths = match recorded_missing_paths.as_ref().and_then(Option::as_ref)
-        {
-            Some(missing) => missing
-                .iter()
-                .any(|candidate| normalize_match_path(candidate) == entry.path),
-            None => text_names_path(rendered_reason, &entry.path),
-        };
-        let linked = match entry.operation {
-            Operation::Write | Operation::Copy => {
-                workspace_path_is_missing(workspace_root, &entry.path) && named_by_missing_paths
-            }
-            Operation::Chmod => {
-                chmod_refusal_still_unchanged(workspace_root, &entry.path)
-                    && text_names_path(rendered_reason, &entry.path)
-            }
-            Operation::Install => {
-                rendered_reason.contains("dependency_setup_blocked")
-                    || rendered_reason.contains("dependency_setup_lifecycle_failed")
-                    || rendered_reason.contains("host write refused by --allow")
-            }
-            Operation::Remove => false,
-        };
-        if linked {
-            return format!("{REFUSAL_PREFIX}{}: {rendered_reason}", entry.scope);
-        }
+        None => rendered_reason.to_string(),
     }
-    rendered_reason.to_string()
 }
 
 fn read_event_values(path: Option<&Path>) -> Vec<serde_json::Value> {
@@ -604,15 +1046,6 @@ fn latest_failure_event_before(
     end: usize,
 ) -> Option<&serde_json::Value> {
     events[..end.min(events.len())].iter().rev().find(|event| {
-        matches!(
-            event_name(event),
-            Some("loop_stop") | Some("step_verify_failure")
-        )
-    })
-}
-
-fn latest_failure_event_at_end(events: &[serde_json::Value]) -> Option<&serde_json::Value> {
-    events.iter().rev().find(|event| {
         matches!(
             event_name(event),
             Some("loop_stop") | Some("step_verify_failure")
@@ -675,55 +1108,14 @@ pub(crate) fn failure_names_host_write_refusal(
     {
         return false;
     }
-    let prior = latest_failure_event_before(events, terminal_index);
     let failure_text = failure_stop_reason_text(events, terminal_index);
-    if is_refusal_reason(&failure_text) {
-        return true;
-    }
-    let missing_paths = missing_paths_from_event(prior);
-    for event in events[..=terminal_index].iter().rev() {
-        if event_name(event) != Some(HOST_WRITE_SUPPRESSED) {
-            continue;
-        }
-        let operation = event
-            .get("operation")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let path = event
-            .get("path")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if path.is_empty() {
-            continue;
-        }
-        let linked = match operation {
-            "install" => {
-                failure_text.contains("dependency_setup_blocked")
-                    || failure_text.contains("dependency_setup_lifecycle_failed")
-                    || failure_text.contains("dependency_setup_reconciliation_failed")
-            }
-            "chmod" => {
-                chmod_refusal_still_unchanged(workspace_root, path)
-                    && text_names_path(&failure_text, path)
-            }
-            "write" | "copy" => {
-                if !workspace_path_is_missing(workspace_root, path) {
-                    continue;
-                }
-                match &missing_paths {
-                    Some(missing) => missing
-                        .iter()
-                        .any(|candidate| normalize_match_path(candidate) == path),
-                    None => text_names_path(&failure_text, path),
-                }
-            }
-            _ => false,
-        };
-        if linked {
-            return true;
-        }
-    }
-    false
+    scope_refusal_decision(
+        workspace_root,
+        events,
+        RefusalRecords::ForRoot,
+        &failure_text,
+    )
+    .is_some()
 }
 
 fn normalize_match_path(path: &str) -> String {
@@ -1219,6 +1611,114 @@ mod tests {
         std::fs::set_permissions(&path, restricted).unwrap();
         assert_eq!(prefix_scope_refusal(&root, Some(&events), reason), reason);
         assert!(!failure_names_host_write_refusal(&root, &linked));
+    }
+
+    #[test]
+    fn allow_policy_rejected_bash_is_not_linked_with_or_without_write_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events_path = root.join("events.jsonl");
+        std::fs::write(&events_path, "").unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let events = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "tool_call_raw",
+                "name": "Bash",
+                "arguments": {"argument_summaries": {"command": {"preview": "npm install"}}},
+            }),
+            json!({
+                "event": "loop_stop",
+                "reason": "recoverable_tool_error_repeated",
+                "name": "Bash",
+                "error_kind": "allow_policy_rejected",
+                "repeat_count": 2,
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "recoverable tool error repeated: allow_policy_rejected",
+            }),
+        ];
+        let reason = "recoverable tool error repeated: allow_policy_rejected";
+        for targets in [
+            vec![AllowTarget::Read],
+            vec![AllowTarget::Read, AllowTarget::Write],
+        ] {
+            let _policy = install(false, &targets);
+            assert!(
+                !failure_names_host_write_refusal(&root, &events),
+                "{targets:?}"
+            );
+            assert_eq!(
+                prefix_scope_refusal(&root, Some(&events_path), reason),
+                reason,
+                "{targets:?}"
+            );
+        }
+    }
+
+    fn allow_policy_write_events(path: &str) -> Vec<Value> {
+        vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "tool_call_raw",
+                "name": "Write",
+                "arguments": {"argument_summaries": {"path": {"preview": path}}},
+            }),
+            json!({
+                "event": "loop_stop",
+                "reason": "recoverable_tool_error_repeated",
+                "name": "Write",
+                "error_kind": "allow_policy_rejected",
+                "repeat_count": 2,
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "recoverable tool error repeated: allow_policy_rejected",
+            }),
+        ]
+    }
+
+    #[test]
+    fn allow_policy_rejected_model_write_links_only_inside_workspace_without_write_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events_path = root.join("events.jsonl");
+        std::fs::write(&events_path, "").unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+
+        let _read_only = install(false, &[AllowTarget::Read]);
+        assert!(failure_names_host_write_refusal(
+            &root,
+            &allow_policy_write_events("src/app/page.tsx")
+        ));
+        assert!(failure_names_host_write_refusal(
+            &root,
+            &allow_policy_write_events("./src/app/page.tsx")
+        ));
+        assert!(!failure_names_host_write_refusal(
+            &root,
+            &allow_policy_write_events("../escape.tsx")
+        ));
+        assert!(!failure_names_host_write_refusal(
+            &root,
+            &allow_policy_write_events("/tmp/escape.tsx")
+        ));
+        let events = allow_policy_write_events("src/app/page.tsx");
+        assert!(!failure_names_host_write_refusal(&root, &events[..3]));
+        drop(_read_only);
+
+        let _write_allowed = install(false, &[AllowTarget::Read, AllowTarget::Write]);
+        assert!(!failure_names_host_write_refusal(
+            &root,
+            &allow_policy_write_events("src/app/page.tsx")
+        ));
     }
 
     #[test]

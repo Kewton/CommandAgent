@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
@@ -176,6 +178,7 @@ fn openai_text(content: &str) -> String {
 
 struct Run {
     success: bool,
+    exit_code: Option<i32>,
     stdout: String,
     stderr: String,
     summary: Option<Value>,
@@ -235,6 +238,67 @@ fn run_cli(workspace: &Path, server: Server, args: &[&str]) -> Run {
         .collect();
     Run {
         success: output.status.success(),
+        exit_code: output.status.code(),
+        stdout,
+        stderr,
+        summary,
+        events,
+        requests,
+    }
+}
+
+fn run_cli_without_offline(workspace: &Path, server: Server, args: &[&str]) -> Run {
+    let base_url = format!("http://{}/v1", server.address);
+    let events_path = workspace.join(".commandagent/events.jsonl");
+    let state_dir = workspace.join(".commandagent/state");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+    command
+        .current_dir(workspace)
+        .env("HOME", workspace.join("home"))
+        .env("LC_ALL", "C")
+        .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "--no-preset",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            &base_url,
+            "--model",
+            MODEL,
+            "--planner-provider",
+            "openai-compatible",
+            "--planner-model",
+            MODEL,
+            "--chat-retries",
+            "0",
+            "--chat-timeout-secs",
+            "15",
+            "--no-footer",
+            "--summary-json",
+        ])
+        .args(args);
+    let output = command.output().expect("commandagent output");
+    let requests = server.finish();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let summary = stdout
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .and_then(|line| serde_json::from_str::<Value>(line).ok());
+    let events = std::fs::read_to_string(&events_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    Run {
+        success: output.status.success(),
+        exit_code: output.status.code(),
         stdout,
         stderr,
         summary,
@@ -1003,10 +1067,20 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn repl_pty_command_line(workspace: &Path, state_dir: &Path, base_url: &str) -> String {
+    repl_pty_command_line_for(workspace, state_dir, base_url, "python-cli", Some("2"))
+}
+
+fn repl_pty_command_line_for(
+    workspace: &Path,
+    state_dir: &Path,
+    base_url: &str,
+    profile: &str,
+    max_iterations: Option<&str>,
+) -> String {
     let bin = env!("CARGO_BIN_EXE_commandagent");
     let workspace = workspace.to_str().expect("workspace path");
     let state_dir = state_dir.to_str().expect("state path");
-    let args = [
+    let mut args = vec![
         "--cwd",
         workspace,
         "--state-dir",
@@ -1025,19 +1099,23 @@ fn repl_pty_command_line(workspace: &Path, state_dir: &Path, base_url: &str) -> 
         "0",
         "--chat-timeout-secs",
         "15",
-        "--max-iterations",
-        "2",
+    ];
+    if let Some(max_iterations) = max_iterations {
+        args.push("--max-iterations");
+        args.push(max_iterations);
+    }
+    args.extend([
         "--no-preset",
         "--no-footer",
         "--allow",
         "read",
         "--profile",
-        "python-cli",
+        profile,
         "--intent",
         "create",
         "--lang",
         "en",
-    ];
+    ]);
     let joined = args
         .iter()
         .map(|arg| shell_quote(arg))
@@ -1192,6 +1270,22 @@ fn second_repl_run_in_same_session_does_not_show_run_one_refusal() {
             "{:?}",
             refused[0]
         );
+        let second_stream = streams
+            .iter()
+            .find(|path| *path != refused[0])
+            .expect("run 2 event stream");
+        let second_events = std::fs::read_to_string(second_stream).unwrap_or_default();
+        let second_stop_reason = second_events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "tui_command_stop")
+            .last()
+            .and_then(|event| event["stop_reason"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        assert!(
+            !second_stop_reason.contains("--allow"),
+            "run 2 reason must not inherit run 1's scope refusal: {second_stop_reason}"
+        );
         session.send(b"/exit\r")?;
         Ok(())
     })();
@@ -1202,6 +1296,900 @@ fn second_repl_run_in_same_session_does_not_show_run_one_refusal() {
         "the fake provider received no request"
     );
     result.expect("repl two-run session");
+}
+
+fn direct_stop_reason(run: &Run) -> String {
+    events_of(run, "tui_command_stop")
+        .into_iter()
+        .last()
+        .and_then(|event| event["stop_reason"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn saved_repair_guides(workspace: &Path) -> Vec<(PathBuf, String)> {
+    let dir = workspace.join(".commandagent/repairs");
+    let mut guides = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                guides.push((path, text));
+            }
+        }
+    }
+    guides.sort();
+    guides
+}
+
+fn assert_saved_guides_name_scope_when_reason(workspace: &Path, reason: &str, scope: &str) {
+    let guides = saved_repair_guides(workspace);
+    let mut checked = false;
+    for (path, text) in &guides {
+        if text.contains(reason) {
+            checked = true;
+            assert!(
+                text.contains(scope),
+                "{} carries `{reason}` without `{scope}`:\n{text}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        checked,
+        "no saved repair guide carries `{reason}`; guides: {:#?}",
+        guides.iter().map(|(path, _)| path).collect::<Vec<_>>()
+    );
+}
+
+const FIX5_NEXTJS_GOAL: &str = "Create a small Next.js app on port 43117";
+const FIX5_NEXTJS_ULTRA_PLAN: &str = "goal: \"Create a small Next.js app on port 43117\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-setup\"\n    prompt: \"Create the Next.js page\"\n  - id: \"finish\"\n    prompt: \"Finish and verify the Next.js app\"\n";
+
+fn nextjs_read_only_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(NEXTJS_STEP_PLAN)
+    } else {
+        openai_tool_call("Read", json!({"path": "src/app/page.tsx"}))
+    }
+}
+
+#[test]
+fn headless_nextjs_read_only_repeated_missing_read_names_scope() {
+    let workspace = scratch_workspace("fix5-read-repeat");
+    let server = Server::spawn(nextjs_read_only_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert_eq!(run.exit_code, Some(1), "{stop_reason}");
+    assert!(
+        stop_reason.contains("recoverable tool error repeated: read_path_missing"),
+        "final reason must keep the original reason: {stop_reason}"
+    );
+    assert!(
+        stop_reason.contains("--allow read"),
+        "final reason must name the --allow scope: {stop_reason}"
+    );
+    assert!(
+        stop_reason.starts_with("host write refused by --allow read: "),
+        "CommandAgent's own refused host write must use the host-write sentence: {stop_reason}"
+    );
+    assert_eq!(
+        stop_reason
+            .matches("host write refused by --allow read")
+            .count(),
+        1,
+        "the scope part must appear once: {stop_reason}"
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert!(
+        summary["stop_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--allow read"),
+        "{summary}"
+    );
+    let run_stop = events_of(&run, "run_stop")
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no run_stop event"));
+    assert!(
+        run_stop["stop_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--allow read"),
+        "{run_stop}"
+    );
+    assert_saved_guides_name_scope_when_reason(&workspace, "read_path_missing", "--allow read");
+}
+
+fn nextjs_model_write_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(NEXTJS_STEP_PLAN)
+    } else {
+        openai_tool_call(
+            "Write",
+            json!({"path": "src/app/page.tsx", "content": "export default function Page(){return null;}\n"}),
+        )
+    }
+}
+
+#[test]
+fn headless_nextjs_read_only_model_write_refusal_names_scope() {
+    let workspace = scratch_workspace("fix5-model-write");
+    let server = Server::spawn(nextjs_model_write_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("recoverable tool error repeated: allow_policy_rejected"),
+        "final reason must keep the original reason: {stop_reason}"
+    );
+    assert!(
+        stop_reason.contains("--allow read"),
+        "final reason must name the --allow scope: {stop_reason}"
+    );
+    assert!(
+        stop_reason.starts_with("model write refused by --allow read: "),
+        "a refused model write must use the model-write sentence: {stop_reason}"
+    );
+    assert_eq!(
+        stop_reason
+            .matches("model write refused by --allow read")
+            .count(),
+        1,
+        "the scope part must appear once: {stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("host write refused"),
+        "a refused model write must not use the host-write sentence: {stop_reason}"
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert!(
+        summary["stop_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--allow read"),
+        "{summary}"
+    );
+    assert_saved_guides_name_scope_when_reason(&workspace, "allow_policy_rejected", "--allow read");
+    for (path, text) in saved_repair_guides(&workspace) {
+        if text.contains("allow_policy_rejected") {
+            assert!(
+                !text.contains("host write refused"),
+                "{} mixes the model-write refusal with the host-write sentence:\n{text}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn dependency_setup_authority_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_UI_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(
+            r#"{"goal":"Build the interface","steps":[{"id":"build","kind":"verify","expected_result":"pass","instruction":"Verify the Next.js build","expected_paths":[],"verify":["npm run build"]}]}"#,
+        )
+    } else if last_message_is_tool_result(body) {
+        openai_text("done")
+    } else {
+        openai_tool_call("Read", json!({"path": "src/app/page.js"}))
+    }
+}
+
+#[test]
+fn headless_nextjs_read_only_dependency_setup_failure_names_scope() {
+    let workspace = scratch_workspace("fix5-deps-authority");
+    std::fs::create_dir_all(workspace.join("src/app")).unwrap();
+    std::fs::write(
+        workspace.join("package.json"),
+        r#"{"name":"fix5-app","scripts":{"build":"next build","dev":"next dev -p 43117","start":"next start -p 43117"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/app/layout.js"),
+        "export default function Layout({children}){return children;}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/app/page.js"),
+        "export default function Page(){return <>ok</>;}\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("src/app/globals.css"), "body{margin:0}\n").unwrap();
+    let server = Server::spawn(dependency_setup_authority_responder);
+    let run = run_cli_without_offline(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("dependency_setup_missing"),
+        "final reason must keep the original reason: {stop_reason}"
+    );
+    assert!(
+        stop_reason.contains("dependency_setup_authority_required"),
+        "final reason must keep the dependency kind: {stop_reason}"
+    );
+    assert!(
+        stop_reason.contains("--allow read"),
+        "final reason must name the --allow scope: {stop_reason}"
+    );
+    let scope_at = stop_reason
+        .find("host write refused by --allow read: ")
+        .unwrap_or_else(|| panic!("missing host-write sentence: {stop_reason}"));
+    let reason_at = stop_reason
+        .find("dependency_setup_missing")
+        .unwrap_or_else(|| panic!("missing original reason: {stop_reason}"));
+    assert!(scope_at < reason_at, "{stop_reason}");
+    assert_eq!(
+        stop_reason
+            .matches("host write refused by --allow read")
+            .count(),
+        1,
+        "the scope part must appear once: {stop_reason}"
+    );
+    assert!(
+        !events_of(&run, "host_write_suppressed").is_empty(),
+        "{:#?}",
+        run.events
+    );
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", run.stdout));
+    assert!(
+        summary["stop_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--allow read"),
+        "{summary}"
+    );
+    assert_saved_guides_name_scope_when_reason(
+        &workspace,
+        "dependency_setup_missing",
+        "--allow read",
+    );
+}
+
+fn repl_nextjs_read_only_response(body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(NEXTJS_STEP_PLAN)
+    } else {
+        openai_tool_call("Read", json!({"path": "src/app/page.tsx"}))
+    }
+}
+
+#[test]
+fn repl_nextjs_read_only_repeated_missing_read_offers_approval_required() {
+    let workspace = scratch_workspace("fix5-repl-read-repeat");
+    let state_dir = workspace.join(".commandagent/state");
+    let server = Server::spawn(|_, body| repl_nextjs_read_only_response(body));
+    let base_url = format!("http://{}/v1", server.address);
+    let command_line = repl_pty_command_line_for(&workspace, &state_dir, &base_url, "nextjs", None);
+    let mut command = pty_wait::script_command(&command_line);
+    command
+        .env_clear()
+        .env("HOME", workspace.join("home"))
+        .env("TERM", "xterm")
+        .env("LC_ALL", "C")
+        .env("COMMANDAGENT_NO_SPINNER", "1")
+        .env("COMMANDAGENT_NO_MARKDOWN", "1")
+        .env("COMMANDAGENT_NO_INTERRUPT", "1");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let transcript = state_dir.join("boundary-transcript.md");
+    let mut session = pty_wait::PtySession::spawn(command).expect("spawn repl pty");
+    let result = (|| -> std::io::Result<()> {
+        session.wait_for_prompt(0, pty_wait::STARTUP_TIMEOUT)?;
+        let mark = session.mark();
+        let offset = pty_wait::file_len(&transcript);
+        session.send(format!("{FIX5_NEXTJS_GOAL}\r").as_bytes())?;
+        let hash = session.wait_for_gate_one_hash(&transcript, offset, pty_wait::STEP_TIMEOUT)?;
+        session.wait_for_text_then_prompt("Gate 1", mark, pty_wait::STEP_TIMEOUT)?;
+        let mark = session.mark();
+        let offset = pty_wait::file_len(&transcript);
+        session.send(format!("/confirm {hash}\r").as_bytes())?;
+        session.wait_for_transcript_text(
+            &transcript,
+            "## Gate 4",
+            offset,
+            Duration::from_secs(60),
+        )?;
+        session.wait_for_text_then_prompt(
+            "Failure and next action",
+            mark,
+            Duration::from_secs(60),
+        )?;
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        let section = text.get(offset..).unwrap_or_default().to_string();
+        assert!(
+            section.contains("- approval_required: available"),
+            "REPL Gate 4 must offer approval_required:\n{section}"
+        );
+        assert!(
+            section.contains(
+                "this run's confirmation grants: read; other commands are refused. The refusal message names that scope as --allow."
+            ),
+            "REPL Gate 4 must name the --allow scope:\n{section}"
+        );
+        assert!(
+            !section.contains("- elevated_model: available"),
+            "REPL Gate 4 must not fall back to retry with the same request:\n{section}"
+        );
+        session.send(b"/exit\r")?;
+        Ok(())
+    })();
+    let _ = session.finish(Duration::from_secs(30));
+    let requests = server.finish();
+    assert!(
+        !requests.is_empty(),
+        "the fake provider received no request"
+    );
+    result.expect("repl read-only repeated read session");
+}
+
+const FIX5_PYTHON_PLAN: &str = "goal: \"Create a small Python CLI\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"core\"\n    prompt: \"Implement the core behavior\"\n  - id: \"close-out\"\n    prompt: \"Report the result\"\n";
+const FIX5_PYTHON_COMPILE_STEP_PLAN: &str = r#"{"goal":"Validate the Python CLI","steps":[{"id":"validate-cli","kind":"verify","expected_result":"pass","instruction":"Validate the CLI","expected_paths":[],"verify":["python3 -m compileall -q src"]}]}"#;
+const FIX5_PYTHON_MARKER_STEP_PLAN: &str = r#"{"goal":"Verify unrelated marker","steps":[{"id":"marker","kind":"verify","expected_result":"pass","instruction":"Check an unrelated marker","expected_paths":[],"verify":["test -f unrelated-marker.txt"]}]}"#;
+
+fn fix5_python_responder(
+    step_plan: &'static str,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(FIX5_PYTHON_PLAN)
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(step_plan)
+        } else if last_message_is_tool_result(body) {
+            openai_text("done")
+        } else {
+            openai_tool_call("Read", json!({"path": "src/app/main.py"}))
+        }
+    }
+}
+
+fn nextjs_scaffold_done_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(NEXTJS_STEP_PLAN)
+    } else {
+        openai_text("done")
+    }
+}
+
+const FIX5_NEXTJS_UI_PLAN: &str = "goal: \"Create a small Next.js app on port 43117\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"render-ui\"\n    prompt: \"Build the interface for the app\"\n  - id: \"close-out\"\n    prompt: \"Report the result\"\n";
+const FIX5_NEXTJS_UI_STEP_PLAN: &str = r#"{"goal":"Wire the interface","steps":[{"id":"wire","kind":"implement","instruction":"Wire the UI","expected_paths":[],"verify":[]}]}"#;
+
+fn nextjs_model_bash_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_UI_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(FIX5_NEXTJS_UI_STEP_PLAN)
+    } else if last_message_is_tool_result(body) {
+        openai_text("done")
+    } else {
+        openai_tool_call("Bash", json!({"command": "npm install"}))
+    }
+}
+
+fn nextjs_read_unrelated_missing_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(NEXTJS_STEP_PLAN)
+    } else {
+        openai_tool_call("Read", json!({"path": "src/app/unrelated.tsx"}))
+    }
+}
+
+fn nextjs_model_write_outside_responder(_index: usize, body: &Value) -> String {
+    let text = request_text(body);
+    if text.contains("Create an UltraPlan YAML for this task") {
+        openai_text(FIX5_NEXTJS_UI_PLAN)
+    } else if text.contains("Create a step plan for this task") {
+        openai_text(FIX5_NEXTJS_UI_STEP_PLAN)
+    } else if last_message_is_tool_result(body) {
+        openai_text("done")
+    } else {
+        openai_tool_call(
+            "Write",
+            json!({"path": "../escape.tsx", "content": "export default function Page(){return null;}\n"}),
+        )
+    }
+}
+
+fn write_two_python_packages(workspace: &Path) {
+    for package in ["app", "b"] {
+        let entrypoint = workspace.join(format!("src/{package}/main.py"));
+        std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+        exec_fixture::stage(&entrypoint, Some(PYTHON_WORKSPACE_MAIN), "644");
+    }
+    std::fs::write(workspace.join("pyproject.toml"), PYTHON_WORKSPACE_PYPROJECT).unwrap();
+}
+
+#[test]
+fn headless_allow_policy_bash_refusal_is_not_linked_to_host_writes() {
+    let workspace = scratch_workspace("fix5-bash-read");
+    let server = Server::spawn(nextjs_model_bash_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("recoverable tool error repeated: allow_policy_rejected"),
+        "{stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("--allow"),
+        "a refused Bash command must not name the host-write scope: {stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("host write refused") && !stop_reason.contains("model write refused"),
+        "a refused Bash command must not use a write-refusal sentence: {stop_reason}"
+    );
+}
+
+#[test]
+fn headless_allow_policy_write_outside_workspace_is_not_linked() {
+    let workspace = scratch_workspace("fix5-write-outside");
+    let server = Server::spawn(nextjs_model_write_outside_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("recoverable tool error repeated: allow_policy_rejected"),
+        "{stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("--allow")
+            && !stop_reason.contains("model write refused")
+            && !stop_reason.contains("host write refused"),
+        "a write outside the workspace must not be linked: {stop_reason}"
+    );
+    assert!(!workspace.parent().unwrap().join("escape.tsx").exists());
+}
+
+#[test]
+fn headless_read_only_unrelated_missing_read_is_not_linked() {
+    let workspace = scratch_workspace("fix5-read-unrelated");
+    let server = Server::spawn(nextjs_read_unrelated_missing_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("recoverable tool error repeated: read_path_missing"),
+        "{stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("--allow") && !stop_reason.contains("host write refused"),
+        "a read of a path that was not refused must not be linked: {stop_reason}"
+    );
+}
+
+#[test]
+fn read_only_two_package_cardinality_failure_does_not_name_scope() {
+    let variants: [(&str, Vec<&str>); 2] =
+        [("read", vec!["--allow", "read"]), ("yes", vec!["--yes"])];
+    for (label, policy) in variants {
+        let workspace = scratch_workspace(&format!("fix5-two-packages-{label}"));
+        write_two_python_packages(&workspace);
+        let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
+        let mut args = policy;
+        args.extend([
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ]);
+        let run = run_cli(&workspace, server, &args);
+        let stop_reason = direct_stop_reason(&run);
+        assert!(!run.success, "{label}: {stop_reason}");
+        assert!(
+            stop_reason.contains("must have exactly one src/<package>/main.py"),
+            "{label}: {stop_reason}"
+        );
+        assert!(
+            !stop_reason.contains("--allow"),
+            "{label}: the cardinality failure must not name a refused chmod: {stop_reason}"
+        );
+        if label == "read" {
+            assert!(
+                events_of(&run, "host_write_suppressed")
+                    .iter()
+                    .any(|event| event["operation"] == "chmod"),
+                "{label}: expected a refused chmod: {:#?}",
+                run.events
+            );
+        }
+        for package in ["app", "b"] {
+            assert_eq!(
+                std::fs::read_to_string(workspace.join(format!("src/{package}/main.py"))).unwrap(),
+                PYTHON_WORKSPACE_MAIN
+            );
+        }
+    }
+}
+
+#[test]
+fn read_only_compile_error_while_refused_path_missing_does_not_name_scope() {
+    let workspace = scratch_workspace("fix5-compile-error");
+    let entrypoint = workspace.join("src/app/main.py");
+    std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+    std::fs::write(&entrypoint, "def broken(:\n    pass\n").unwrap();
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("implementation_compile_error"),
+        "{stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("--allow"),
+        "a compile-error failure must not name the refused write/path: {stop_reason}"
+    );
+    let suppressed = events_of(&run, "host_write_suppressed");
+    assert!(
+        suppressed
+            .iter()
+            .any(|event| event["path"] == "pyproject.toml" && event["operation"] == "write"),
+        "{suppressed:#?}"
+    );
+    assert!(
+        !workspace.join("pyproject.toml").exists(),
+        "refused pyproject.toml must stay missing"
+    );
+}
+
+#[test]
+fn read_only_unrelated_verify_failure_does_not_name_scope() {
+    let workspace = scratch_workspace("fix5-verify-failure");
+    let entrypoint = workspace.join("src/app/main.py");
+    std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+    exec_fixture::stage(&entrypoint, Some(PYTHON_WORKSPACE_MAIN), "755");
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_MARKER_STEP_PLAN));
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("test -f unrelated-marker.txt"),
+        "{stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("--allow"),
+        "an unrelated verify-command failure must not name the refused host write: {stop_reason}"
+    );
+    assert!(
+        events_of(&run, "host_write_suppressed")
+            .iter()
+            .any(|event| event["path"] == "pyproject.toml"),
+        "{:#?}",
+        run.events
+    );
+}
+
+#[test]
+fn read_only_invalid_user_build_script_does_not_name_scope() {
+    let workspace = scratch_workspace("fix5-c4-invalid-script");
+    std::fs::create_dir_all(workspace.join("src/app")).unwrap();
+    let user_package = r#"{"name":"user-web","version":"1.0.0","private":true,"scripts":{"build":"node build.js","dev":"next dev -p 43117","start":"next start -p 43117"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#;
+    std::fs::write(workspace.join("package.json"), user_package).unwrap();
+    std::fs::write(
+        workspace.join("src/app/layout.js"),
+        "export default function Layout({children}){return children;}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/app/page.js"),
+        "export default function Page(){return <>ok</>;}\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("src/app/globals.css"), "body{margin:0}\n").unwrap();
+    let server = Server::spawn(nextjs_scaffold_done_responder);
+    let run = run_cli(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            FIX5_NEXTJS_GOAL,
+        ],
+    );
+    let stop_reason = direct_stop_reason(&run);
+    assert!(!run.success, "{stop_reason}");
+    assert!(
+        stop_reason.contains("scripts.build must be exactly `next build`"),
+        "{stop_reason}"
+    );
+    assert!(
+        !stop_reason.contains("--allow"),
+        "C4: an invalid script failure must not name the refused package.json repair: {stop_reason}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("package.json")).unwrap(),
+        user_package,
+        "the user's package.json must stay byte-for-byte unchanged"
+    );
+    assert!(
+        events_of(&run, "host_write_suppressed")
+            .iter()
+            .any(|event| {
+                event["path"] == "package.json"
+                    && event["operation"] == "write"
+                    && event["trigger"] == "manifest_repair"
+            }),
+        "{:#?}",
+        run.events
+    );
+}
+
+fn fix5_keep_key(key: &str) -> bool {
+    const EXACT_DROP: &[&str] = &[
+        "occurred_at_epoch_ms",
+        "build_commit",
+        "build_dirty",
+        "build_timestamp",
+        "provider_created_epoch",
+        "time_profile",
+        "estimated_prompt_tokens_sent",
+    ];
+    !EXACT_DROP.contains(&key)
+        && !key.starts_with("time_profile_")
+        && !key.ends_with("_ms")
+        && !key.ends_with("_seconds")
+}
+
+fn fix5_drop_event_key(event_name: &str, key: &str) -> bool {
+    match event_name {
+        "bash_sandbox_status" => matches!(key, "backend" | "applied" | "reason"),
+        "host_env_contamination" => key == "contamination",
+        "host_env_normalized" => key == "variables",
+        _ => false,
+    }
+}
+
+fn fix5_normalize_text(text: &str, workspace_root: &str, uuid: &Regex) -> String {
+    let normalized = uuid.replace_all(text, "<uuid>");
+    if workspace_root.is_empty() {
+        normalized.into_owned()
+    } else {
+        normalized.replace(workspace_root, "<workspace>")
+    }
+}
+
+fn fix5_normalize_events(events: &[Value], workspace_root: &str) -> String {
+    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("uuid regex");
+    fn clean(value: &Value, event_name: &str, uuid: &Regex, workspace_root: &str) -> Value {
+        match value {
+            Value::String(text) => Value::String(fix5_normalize_text(text, workspace_root, uuid)),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| clean(item, event_name, uuid, workspace_root))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, value) in map {
+                    if !fix5_keep_key(key) || fix5_drop_event_key(event_name, key) {
+                        continue;
+                    }
+                    out.insert(key.clone(), clean(value, event_name, uuid, workspace_root));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    let normalized: Vec<Value> = events
+        .iter()
+        .map(|event| {
+            let event_name = event["event"].as_str().unwrap_or("");
+            clean(event, event_name, &uuid, workspace_root)
+        })
+        .collect();
+    serde_json::to_string(&normalized).expect("normalized events serialize")
+}
+
+const FIX5_WRITE_ALLOWED_EVENT_DIGEST: &str =
+    "4d12cf102cee9752d6a85a60b770daf0bf1145feb1fa4fc545ffbce0bd2b59b6";
+
+const FIX5_WRITE_ALLOWED_STOP_REASON: &str = "phase render-ui failed: dependency_setup_blocked_offline; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-render-ui-<uuid>.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml";
+
+fn write_fix5_dependency_workspace(workspace: &Path) {
+    std::fs::create_dir_all(workspace.join("src/app")).unwrap();
+    std::fs::write(
+        workspace.join("package.json"),
+        r#"{"name":"fix5-app","scripts":{"build":"next build","dev":"next dev -p 43117","start":"next start -p 43117"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/app/layout.js"),
+        "export default function Layout({children}){return children;}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("src/app/page.js"),
+        "export default function Page(){return <>ok</>;}\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("src/app/globals.css"), "body{margin:0}\n").unwrap();
+}
+
+#[test]
+fn write_allowed_failing_run_matches_a685045a_reason_events_and_exit_code() {
+    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("uuid regex");
+    let variants: [(&str, Vec<&str>); 3] = [
+        (
+            "yes",
+            vec![
+                "--yes",
+                "--profile",
+                "nextjs",
+                "--ultra-plan-run",
+                FIX5_NEXTJS_GOAL,
+            ],
+        ),
+        (
+            "no-option",
+            vec!["--profile", "nextjs", "--ultra-plan-run", FIX5_NEXTJS_GOAL],
+        ),
+        (
+            "read-write-verify",
+            vec![
+                "--allow",
+                "read,write,bash:verify",
+                "--profile",
+                "nextjs",
+                "--ultra-plan-run",
+                FIX5_NEXTJS_GOAL,
+            ],
+        ),
+    ];
+    for (label, args) in variants {
+        let workspace = scratch_workspace(&format!("fix5-pin-{label}"));
+        write_fix5_dependency_workspace(&workspace);
+        let server = Server::spawn(dependency_setup_authority_responder);
+        let run = run_cli(&workspace, server, &args);
+        let stop_reason = direct_stop_reason(&run);
+        assert!(!run.success, "{label}: {stop_reason}");
+        assert_eq!(run.exit_code, Some(1), "{label}: {stop_reason}");
+        let workspace_root = run
+            .events
+            .iter()
+            .find(|event| event["event"] == "run_start")
+            .and_then(|event| event["workspace_root"].as_str())
+            .unwrap_or_default();
+        assert_eq!(
+            fix5_normalize_text(&stop_reason, workspace_root, &uuid),
+            FIX5_WRITE_ALLOWED_STOP_REASON,
+            "{label}: stop reason changed from a685045a"
+        );
+        assert!(
+            events_of(&run, "host_write_suppressed").is_empty(),
+            "{label}: write-allowed run recorded a host-write refusal: {:#?}",
+            run.events
+        );
+        let canonical = fix5_normalize_events(&run.events, workspace_root);
+        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        assert_eq!(
+            digest, FIX5_WRITE_ALLOWED_EVENT_DIGEST,
+            "{label}: normalized events changed from a685045a"
+        );
+    }
 }
 
 const MUTATION_VERBS: &[&str] = &[

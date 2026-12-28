@@ -2229,11 +2229,13 @@ pub(super) fn run_step(
             }
         }
     }
+    let prefixed_report =
+        crate::tools::host_write::prefix_verification_report_scope_refusal(config, &current_report);
     Err(StepFailureHandoff {
         config,
         plan_goal: &plan.goal,
         step_id: &step.id,
-        report: &current_report,
+        report: &prefixed_report,
         context: &context,
         failure_kind: &final_failure_kind,
         repair_target: final_repair_target,
@@ -3266,17 +3268,19 @@ pub(super) fn save_ultra_phase_recovery_handoff_with_evidence(
     request: UltraPhaseRecoveryRequest<'_>,
     failure_evidence: &[String],
 ) -> Option<eval_events::StopReasonParts> {
+    let (prefixed_reason, prefixed_evidence) =
+        crate::tools::host_write::prefix_scope_refusal_handoff(
+            config,
+            request.reason,
+            failure_evidence,
+        );
     let handoff = RecoveryHandoff {
         profile: plan.profile.clone(),
         original_goal: plan.goal.clone(),
         failed_phase: Some(phase.id.clone()),
         failed_step: None,
         failure_kind: request.failure_kind.to_string(),
-        failure_evidence: if failure_evidence.is_empty() {
-            vec![request.reason.to_string()]
-        } else {
-            failure_evidence.to_vec()
-        },
+        failure_evidence: prefixed_evidence,
         missing_paths: request.missing_paths.to_vec(),
         missing_capabilities: request.missing_signals.to_vec(),
         verify_commands: handoff_commands(config, request.verify_commands),
@@ -3284,7 +3288,7 @@ pub(super) fn save_ultra_phase_recovery_handoff_with_evidence(
         repair_targets: request.repair_targets.to_vec(),
     };
     let failure_kind = request.failure_kind;
-    let reason = request.reason;
+    let reason = prefixed_reason.as_str();
     let scope = format!("phase-{}", recovery_scope_token(&phase.id));
     let path = match save_ultra_recovery_prompt(&config.workspace_root, &scope, &handoff) {
         Ok(path) => path,
