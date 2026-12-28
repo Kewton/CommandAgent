@@ -47,6 +47,41 @@ fn scratch_workspace(label: &str) -> ScratchWorkspace {
     ScratchWorkspace { _dir: dir, root }
 }
 
+static RESERVED_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+fn free_port() -> u16 {
+    #[cfg(target_os = "macos")]
+    const EPHEMERAL_START: u16 = 49_152;
+    #[cfg(target_os = "macos")]
+    const RANGE_START: u16 = 30_000;
+    #[cfg(target_os = "macos")]
+    const RANGE_SPAN: u16 = 16_384;
+    #[cfg(not(target_os = "macos"))]
+    const EPHEMERAL_START: u16 = 32_768;
+    #[cfg(not(target_os = "macos"))]
+    const RANGE_START: u16 = 2_000;
+    #[cfg(not(target_os = "macos"))]
+    const RANGE_SPAN: u16 = 28_232;
+    for _ in 0..RANGE_SPAN {
+        let seed = TcpListener::bind("127.0.0.1:0")
+            .expect("free port seed listener")
+            .local_addr()
+            .expect("free port seed address")
+            .port();
+        let offset = seed.saturating_sub(EPHEMERAL_START) % RANGE_SPAN;
+        let port = RANGE_START + offset;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            let mut reserved = RESERVED_PORTS.lock().expect("reserved ports");
+            if !reserved.contains(&port) {
+                reserved.push(port);
+                return port;
+            }
+        }
+    }
+    panic!("no free port in range");
+}
+
 struct Server {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -58,7 +93,18 @@ impl Server {
     where
         F: Fn(usize, &Value) -> String + Send + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let listener = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            let port = listener.local_addr().expect("address").port();
+            if !RESERVED_PORTS
+                .lock()
+                .expect("reserved ports")
+                .contains(&port)
+            {
+                break listener;
+            }
+            drop(listener);
+        };
         let address = listener.local_addr().expect("address");
         listener.set_nonblocking(true).expect("nonblocking");
         let stop = Arc::new(AtomicBool::new(false));
@@ -423,20 +469,30 @@ fn headless_cli_main_layout_read_only_keeps_legacy_entrypoint() {
     );
 }
 
-const NEXTJS_ULTRA_PLAN: &str = "goal: \"Create a small Next.js app\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-setup\"\n    prompt: \"Create the Next.js page\"\n  - id: \"finish\"\n    prompt: \"Finish and verify the Next.js app\"\n";
+fn nextjs_goal(port: u16) -> String {
+    format!("Create a small Next.js app on port {port}")
+}
+
+fn nextjs_ultra_plan(port: u16) -> String {
+    format!(
+        "goal: \"Create a small Next.js app on port {port}\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-setup\"\n    prompt: \"Create the Next.js page\"\n  - id: \"finish\"\n    prompt: \"Finish and verify the Next.js app\"\n"
+    )
+}
 
 const NEXTJS_STEP_PLAN: &str = r#"{"goal":"Scaffold Next.js app","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create the Next.js app shell","expected_paths":["package.json","src/app/page.tsx"],"verify":[]}]}"#;
 
-fn nextjs_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(NEXTJS_ULTRA_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(NEXTJS_STEP_PLAN)
-    } else if text.contains("Execute exactly one StepPlan step") {
-        openai_text("I cannot create files while writes are refused.")
-    } else {
-        openai_text("noted")
+fn nextjs_responder_for(port: u16) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&nextjs_ultra_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(NEXTJS_STEP_PLAN)
+        } else if text.contains("Execute exactly one StepPlan step") {
+            openai_text("I cannot create files while writes are refused.")
+        } else {
+            openai_text("noted")
+        }
     }
 }
 
@@ -444,8 +500,11 @@ fn nextjs_responder(_index: usize, body: &Value) -> String {
 fn headless_ultra_plan_entries_read_only_block_nextjs_scaffold_and_stay_non_full() {
     for kind in ["run-ultra-plan", "ultra-plan-run"] {
         let workspace = scratch_workspace(&format!("nextjs-{kind}"));
+        let port = free_port();
+        let plan_text = nextjs_ultra_plan(port);
+        let goal = nextjs_goal(port);
         let plan_path = workspace.join("ultra-plan.yaml");
-        std::fs::write(&plan_path, NEXTJS_ULTRA_PLAN).unwrap();
+        std::fs::write(&plan_path, &plan_text).unwrap();
         let args: Vec<&str> = if kind == "run-ultra-plan" {
             vec![
                 "--allow",
@@ -466,10 +525,10 @@ fn headless_ultra_plan_entries_read_only_block_nextjs_scaffold_and_stay_non_full
                 "--max-iterations",
                 "1",
                 "--ultra-plan-run",
-                "Create a small Next.js app",
+                goal.as_str(),
             ]
         };
-        let server = Server::spawn(nextjs_responder);
+        let server = Server::spawn(nextjs_responder_for(port));
         let run = run_cli(&workspace, server, &args);
         assert!(
             !run.success,
@@ -523,8 +582,10 @@ fn headless_nextjs_scaffold_still_writes_when_write_scope_is_granted() {
     ];
     for (label, extra) in variants {
         let workspace = scratch_workspace(&format!("nextjs-allowed-{label}"));
+        let port = free_port();
+        let plan_text = nextjs_ultra_plan(port);
         let plan_path = workspace.join("ultra-plan.yaml");
-        std::fs::write(&plan_path, NEXTJS_ULTRA_PLAN).unwrap();
+        std::fs::write(&plan_path, plan_text).unwrap();
         let args: Vec<&str> = extra
             .into_iter()
             .chain([
@@ -536,7 +597,7 @@ fn headless_nextjs_scaffold_still_writes_when_write_scope_is_granted() {
                 plan_path.to_str().unwrap(),
             ])
             .collect();
-        let server = Server::spawn(nextjs_responder);
+        let server = Server::spawn(nextjs_responder_for(port));
         let run = run_cli(&workspace, server, &args);
         assert!(
             events_of(&run, "host_write_suppressed").is_empty(),
@@ -840,7 +901,11 @@ fn two_package_python_workspace_is_not_modified_under_read_only() {
     }
 }
 
-const NEXTJS_WORK_PHASE_PLAN: &str = "goal: \"Create a Next.js app\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-work\"\n    prompt: \"Build the page component\"\n  - id: \"finish-work\"\n    prompt: \"Confirm the page component\"\n";
+fn nextjs_work_phase_plan(port: u16) -> String {
+    format!(
+        "goal: \"Create a Next.js app on port {port}\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-work\"\n    prompt: \"Build the page component\"\n  - id: \"finish-work\"\n    prompt: \"Confirm the page component\"\n"
+    )
+}
 const NEXTJS_PAGE_STEP_PLAN: &str = r#"{"goal":"Build the page component","steps":[{"id":"page-component","kind":"implement","expected_result":"pass","instruction":"Create src/app/page.tsx for the page","expected_paths":["src/app/page.tsx"],"verify":[]}]}"#;
 const NEXTJS_NESTED_PAGE_STEP_PLAN: &str = r#"{"goal":"Build the nested page component","steps":[{"id":"nested-page-component","kind":"implement","expected_result":"pass","instruction":"Create web/src/app/page.js for the nested page","expected_paths":["web/src/app/page.js"],"verify":[]}]}"#;
 
@@ -862,7 +927,12 @@ fn nextjs_page_responder(
 #[test]
 fn headless_nextjs_read_only_stop_reason_names_scope() {
     let workspace = scratch_workspace("nextjs-root-stop");
-    std::fs::write(workspace.join("ultra-plan.yaml"), NEXTJS_WORK_PHASE_PLAN).unwrap();
+    let port = free_port();
+    std::fs::write(
+        workspace.join("ultra-plan.yaml"),
+        nextjs_work_phase_plan(port),
+    )
+    .unwrap();
     let server = Server::spawn(nextjs_page_responder(NEXTJS_PAGE_STEP_PLAN));
     let run = run_cli(
         &workspace,
@@ -907,10 +977,16 @@ fn headless_nextjs_read_only_stop_reason_names_scope() {
 fn headless_nextjs_nested_web_read_only_names_scope_and_keeps_package() {
     let workspace = scratch_workspace("nextjs-nested-web");
     let web = workspace.join("web");
+    let port = free_port();
     std::fs::create_dir_all(web.join("src/app")).unwrap();
-    let user_package = r#"{"name":"nested-web","scripts":{"dev":"next dev -p 4010"}}"#;
-    std::fs::write(web.join("package.json"), user_package).unwrap();
-    std::fs::write(workspace.join("ultra-plan.yaml"), NEXTJS_WORK_PHASE_PLAN).unwrap();
+    let user_package =
+        format!(r#"{{"name":"nested-web","scripts":{{"dev":"next dev -p {port}"}}}}"#);
+    std::fs::write(web.join("package.json"), &user_package).unwrap();
+    std::fs::write(
+        workspace.join("ultra-plan.yaml"),
+        nextjs_work_phase_plan(port),
+    )
+    .unwrap();
     let server = Server::spawn(nextjs_page_responder(NEXTJS_NESTED_PAGE_STEP_PLAN));
     let run = run_cli(
         &workspace,
@@ -1241,8 +1317,7 @@ fn second_repl_run_in_same_session_does_not_show_run_one_refusal() {
         let second_stop_reason = second_events
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|event| event["event"] == "tui_command_stop")
-            .last()
+            .rfind(|event| event["event"] == "tui_command_stop")
             .and_then(|event| event["stop_reason"].as_str().map(str::to_string))
             .unwrap_or_default();
         assert!(
@@ -1305,24 +1380,25 @@ fn assert_saved_guides_name_scope_when_reason(workspace: &Path, reason: &str, sc
     );
 }
 
-const FIX5_NEXTJS_GOAL: &str = "Create a small Next.js app on port 43117";
-const FIX5_NEXTJS_ULTRA_PLAN: &str = "goal: \"Create a small Next.js app on port 43117\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"page-setup\"\n    prompt: \"Create the Next.js page\"\n  - id: \"finish\"\n    prompt: \"Finish and verify the Next.js app\"\n";
-
-fn nextjs_read_only_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(NEXTJS_STEP_PLAN)
-    } else {
-        openai_tool_call("Read", json!({"path": "src/app/page.tsx"}))
+fn nextjs_read_only_responder_for(port: u16) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&nextjs_ultra_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(NEXTJS_STEP_PLAN)
+        } else {
+            openai_tool_call("Read", json!({"path": "src/app/page.tsx"}))
+        }
     }
 }
 
 #[test]
 fn headless_nextjs_read_only_repeated_missing_read_names_scope() {
     let workspace = scratch_workspace("fix5-read-repeat");
-    let server = Server::spawn(nextjs_read_only_responder);
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_read_only_responder_for(port));
     let run = run_cli(
         &workspace,
         server,
@@ -1332,7 +1408,7 @@ fn headless_nextjs_read_only_repeated_missing_read_names_scope() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -1382,24 +1458,30 @@ fn headless_nextjs_read_only_repeated_missing_read_names_scope() {
     assert_saved_guides_name_scope_when_reason(&workspace, "read_path_missing", "--allow read");
 }
 
-fn nextjs_model_write_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(NEXTJS_STEP_PLAN)
-    } else {
-        openai_tool_call(
-            "Write",
-            json!({"path": "src/app/page.tsx", "content": "export default function Page(){return null;}\n"}),
-        )
+fn nextjs_model_write_responder_for(
+    port: u16,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&nextjs_ultra_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(NEXTJS_STEP_PLAN)
+        } else {
+            openai_tool_call(
+                "Write",
+                json!({"path": "src/app/page.tsx", "content": "export default function Page(){return null;}\n"}),
+            )
+        }
     }
 }
 
 #[test]
 fn headless_nextjs_read_only_model_write_refusal_names_scope() {
     let workspace = scratch_workspace("fix5-model-write");
-    let server = Server::spawn(nextjs_model_write_responder);
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_model_write_responder_for(port));
     let run = run_cli(
         &workspace,
         server,
@@ -1409,7 +1491,7 @@ fn headless_nextjs_read_only_model_write_refusal_names_scope() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -1460,28 +1542,42 @@ fn headless_nextjs_read_only_model_write_refusal_names_scope() {
     }
 }
 
-fn dependency_setup_authority_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_UI_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(
-            r#"{"goal":"Build the interface","steps":[{"id":"build","kind":"verify","expected_result":"pass","instruction":"Verify the Next.js build","expected_paths":[],"verify":["npm run build"]}]}"#,
-        )
-    } else if last_message_is_tool_result(body) {
-        openai_text("done")
-    } else {
-        openai_tool_call("Read", json!({"path": "src/app/page.js"}))
+fn fix5_nextjs_ui_plan(port: u16) -> String {
+    format!(
+        "goal: \"Create a small Next.js app on port {port}\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"render-ui\"\n    prompt: \"Build the interface for the app\"\n  - id: \"close-out\"\n    prompt: \"Report the result\"\n"
+    )
+}
+
+fn dependency_setup_authority_responder_for(
+    port: u16,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&fix5_nextjs_ui_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(
+                r#"{"goal":"Build the interface","steps":[{"id":"build","kind":"verify","expected_result":"pass","instruction":"Verify the Next.js build","expected_paths":[],"verify":["npm run build"]}]}"#,
+            )
+        } else if last_message_is_tool_result(body) {
+            openai_text("done")
+        } else {
+            openai_tool_call("Read", json!({"path": "src/app/page.js"}))
+        }
     }
 }
 
 #[test]
 fn headless_nextjs_read_only_dependency_setup_failure_names_scope() {
     let workspace = scratch_workspace("fix5-deps-authority");
+    let port = free_port();
+    let goal = nextjs_goal(port);
     std::fs::create_dir_all(workspace.join("src/app")).unwrap();
     std::fs::write(
         workspace.join("package.json"),
-        r#"{"name":"fix5-app","scripts":{"build":"next build","dev":"next dev -p 43117","start":"next start -p 43117"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+        format!(
+            r#"{{"name":"fix5-app","scripts":{{"build":"next build","dev":"next dev -p {port}","start":"next start -p {port}"}},"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}}}"#
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -1495,7 +1591,7 @@ fn headless_nextjs_read_only_dependency_setup_failure_names_scope() {
     )
     .unwrap();
     std::fs::write(workspace.join("src/app/globals.css"), "body{margin:0}\n").unwrap();
-    let server = Server::spawn(dependency_setup_authority_responder);
+    let server = Server::spawn(dependency_setup_authority_responder_for(port));
     let run = run_cli_without_offline(
         &workspace,
         server,
@@ -1505,7 +1601,7 @@ fn headless_nextjs_read_only_dependency_setup_failure_names_scope() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -1559,14 +1655,18 @@ fn headless_nextjs_read_only_dependency_setup_failure_names_scope() {
     );
 }
 
-fn repl_nextjs_read_only_response(body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(NEXTJS_STEP_PLAN)
-    } else {
-        openai_tool_call("Read", json!({"path": "src/app/page.tsx"}))
+fn repl_nextjs_read_only_response_for(
+    port: u16,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&nextjs_ultra_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(NEXTJS_STEP_PLAN)
+        } else {
+            openai_tool_call("Read", json!({"path": "src/app/page.tsx"}))
+        }
     }
 }
 
@@ -1574,7 +1674,9 @@ fn repl_nextjs_read_only_response(body: &Value) -> String {
 fn repl_nextjs_read_only_repeated_missing_read_offers_approval_required() {
     let workspace = scratch_workspace("fix5-repl-read-repeat");
     let state_dir = workspace.join(".commandagent/state");
-    let server = Server::spawn(|_, body| repl_nextjs_read_only_response(body));
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(repl_nextjs_read_only_response_for(port));
     let base_url = format!("http://{}/v1", server.address);
     let command_line = repl_pty_command_line_for(&workspace, &state_dir, &base_url, "nextjs", None);
     let mut command = pty_wait::script_command(&command_line);
@@ -1595,7 +1697,7 @@ fn repl_nextjs_read_only_repeated_missing_read_offers_approval_required() {
         session.wait_for_prompt(0, pty_wait::STARTUP_TIMEOUT)?;
         let mark = session.mark();
         let offset = pty_wait::file_len(&transcript);
-        session.send(format!("{FIX5_NEXTJS_GOAL}\r").as_bytes())?;
+        session.send(format!("{goal}\r").as_bytes())?;
         let hash = session.wait_for_gate_one_hash(&transcript, offset, pty_wait::STEP_TIMEOUT)?;
         session.wait_for_text_then_prompt("Gate 1", mark, pty_wait::STEP_TIMEOUT)?;
         let mark = session.mark();
@@ -1661,57 +1763,70 @@ fn fix5_python_responder(
     }
 }
 
-fn nextjs_scaffold_done_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(NEXTJS_STEP_PLAN)
-    } else {
-        openai_text("done")
+fn nextjs_scaffold_done_responder_for(
+    port: u16,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&nextjs_ultra_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(NEXTJS_STEP_PLAN)
+        } else {
+            openai_text("done")
+        }
     }
 }
 
-const FIX5_NEXTJS_UI_PLAN: &str = "goal: \"Create a small Next.js app on port 43117\"\nprofile: \"nextjs\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"render-ui\"\n    prompt: \"Build the interface for the app\"\n  - id: \"close-out\"\n    prompt: \"Report the result\"\n";
 const FIX5_NEXTJS_UI_STEP_PLAN: &str = r#"{"goal":"Wire the interface","steps":[{"id":"wire","kind":"implement","instruction":"Wire the UI","expected_paths":[],"verify":[]}]}"#;
 
-fn nextjs_model_bash_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_UI_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(FIX5_NEXTJS_UI_STEP_PLAN)
-    } else if last_message_is_tool_result(body) {
-        openai_text("done")
-    } else {
-        openai_tool_call("Bash", json!({"command": "npm install"}))
+fn nextjs_model_bash_responder_for(port: u16) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&fix5_nextjs_ui_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(FIX5_NEXTJS_UI_STEP_PLAN)
+        } else if last_message_is_tool_result(body) {
+            openai_text("done")
+        } else {
+            openai_tool_call("Bash", json!({"command": "npm install"}))
+        }
     }
 }
 
-fn nextjs_read_unrelated_missing_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_ULTRA_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(NEXTJS_STEP_PLAN)
-    } else {
-        openai_tool_call("Read", json!({"path": "src/app/unrelated.tsx"}))
+fn nextjs_read_unrelated_missing_responder_for(
+    port: u16,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&nextjs_ultra_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(NEXTJS_STEP_PLAN)
+        } else {
+            openai_tool_call("Read", json!({"path": "src/app/unrelated.tsx"}))
+        }
     }
 }
 
-fn nextjs_model_write_outside_responder(_index: usize, body: &Value) -> String {
-    let text = request_text(body);
-    if text.contains("Create an UltraPlan YAML for this task") {
-        openai_text(FIX5_NEXTJS_UI_PLAN)
-    } else if text.contains("Create a step plan for this task") {
-        openai_text(FIX5_NEXTJS_UI_STEP_PLAN)
-    } else if last_message_is_tool_result(body) {
-        openai_text("done")
-    } else {
-        openai_tool_call(
-            "Write",
-            json!({"path": "../escape.tsx", "content": "export default function Page(){return null;}\n"}),
-        )
+fn nextjs_model_write_outside_responder_for(
+    port: u16,
+) -> impl Fn(usize, &Value) -> String + Send + 'static {
+    move |_index, body| {
+        let text = request_text(body);
+        if text.contains("Create an UltraPlan YAML for this task") {
+            openai_text(&fix5_nextjs_ui_plan(port))
+        } else if text.contains("Create a step plan for this task") {
+            openai_text(FIX5_NEXTJS_UI_STEP_PLAN)
+        } else if last_message_is_tool_result(body) {
+            openai_text("done")
+        } else {
+            openai_tool_call(
+                "Write",
+                json!({"path": "../escape.tsx", "content": "export default function Page(){return null;}\n"}),
+            )
+        }
     }
 }
 
@@ -1727,7 +1842,9 @@ fn write_two_python_packages(workspace: &Path) {
 #[test]
 fn headless_allow_policy_bash_refusal_is_not_linked_to_host_writes() {
     let workspace = scratch_workspace("fix5-bash-read");
-    let server = Server::spawn(nextjs_model_bash_responder);
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_model_bash_responder_for(port));
     let run = run_cli(
         &workspace,
         server,
@@ -1737,7 +1854,7 @@ fn headless_allow_policy_bash_refusal_is_not_linked_to_host_writes() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -1759,7 +1876,9 @@ fn headless_allow_policy_bash_refusal_is_not_linked_to_host_writes() {
 #[test]
 fn headless_allow_policy_write_outside_workspace_is_not_linked() {
     let workspace = scratch_workspace("fix5-write-outside");
-    let server = Server::spawn(nextjs_model_write_outside_responder);
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_model_write_outside_responder_for(port));
     let run = run_cli(
         &workspace,
         server,
@@ -1769,7 +1888,7 @@ fn headless_allow_policy_write_outside_workspace_is_not_linked() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -1790,7 +1909,9 @@ fn headless_allow_policy_write_outside_workspace_is_not_linked() {
 #[test]
 fn headless_read_only_unrelated_missing_read_is_not_linked() {
     let workspace = scratch_workspace("fix5-read-unrelated");
-    let server = Server::spawn(nextjs_read_unrelated_missing_responder);
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_read_unrelated_missing_responder_for(port));
     let run = run_cli(
         &workspace,
         server,
@@ -1800,7 +1921,7 @@ fn headless_read_only_unrelated_missing_read_is_not_linked() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -1942,9 +2063,13 @@ fn read_only_unrelated_verify_failure_does_not_name_scope() {
 #[test]
 fn read_only_invalid_user_build_script_does_not_name_scope() {
     let workspace = scratch_workspace("fix5-c4-invalid-script");
+    let port = free_port();
+    let goal = nextjs_goal(port);
     std::fs::create_dir_all(workspace.join("src/app")).unwrap();
-    let user_package = r#"{"name":"user-web","version":"1.0.0","private":true,"scripts":{"build":"node build.js","dev":"next dev -p 43117","start":"next start -p 43117"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#;
-    std::fs::write(workspace.join("package.json"), user_package).unwrap();
+    let user_package = format!(
+        r#"{{"name":"user-web","version":"1.0.0","private":true,"scripts":{{"build":"node build.js","dev":"next dev -p {port}","start":"next start -p {port}"}},"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}}}"#
+    );
+    std::fs::write(workspace.join("package.json"), &user_package).unwrap();
     std::fs::write(
         workspace.join("src/app/layout.js"),
         "export default function Layout({children}){return children;}\n",
@@ -1956,7 +2081,7 @@ fn read_only_invalid_user_build_script_does_not_name_scope() {
     )
     .unwrap();
     std::fs::write(workspace.join("src/app/globals.css"), "body{margin:0}\n").unwrap();
-    let server = Server::spawn(nextjs_scaffold_done_responder);
+    let server = Server::spawn(nextjs_scaffold_done_responder_for(port));
     let run = run_cli(
         &workspace,
         server,
@@ -1966,7 +2091,7 @@ fn read_only_invalid_user_build_script_does_not_name_scope() {
             "--profile",
             "nextjs",
             "--ultra-plan-run",
-            FIX5_NEXTJS_GOAL,
+            goal.as_str(),
         ],
     );
     let stop_reason = direct_stop_reason(&run);
@@ -2007,15 +2132,6 @@ fn fix5_drop_event_field(event_name: &str, key: &str) -> bool {
         "time_profile",
         "estimated_prompt_tokens_sent",
         "tokens_per_second_eval",
-        "workspace_root",
-        "plan_execution_id",
-        "session_id",
-        "step_execution_id",
-        "recovery_prompt_path",
-        "recovery_ultra_plan_path",
-        "suggested_recovery_command",
-        "suggested_recovery_yaml_command",
-        "stop_reason",
     ];
     if EXACT_DROP.contains(&key)
         || key.starts_with("time_profile_")
@@ -2033,19 +2149,80 @@ fn fix5_drop_event_field(event_name: &str, key: &str) -> bool {
     }
 }
 
-fn fix5_normalize_events(events: &[Value]) -> Vec<Value> {
-    fn clean(value: &Value, event_name: &str) -> Value {
+fn fix5_canonical_workspace(workspace_root: &str) -> Option<String> {
+    if workspace_root.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(workspace_root)
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_string))
+        .filter(|canonical| canonical != workspace_root)
+}
+
+fn fix5_normalize_text(
+    text: &str,
+    workspace_root: &str,
+    canonical_workspace: Option<&str>,
+    port: Option<u16>,
+    uuid: &Regex,
+) -> String {
+    let mut normalized = uuid.replace_all(text, "<uuid>").into_owned();
+    if !workspace_root.is_empty() {
+        normalized = normalized.replace(workspace_root, "<workspace>");
+    }
+    if let Some(canonical) = canonical_workspace.filter(|canonical| !canonical.is_empty()) {
+        normalized = normalized.replace(canonical, "<workspace>");
+    }
+    if let Some(port) = port {
+        normalized = normalized.replace(&format!("port {port}"), "port <port>");
+        normalized = normalized.replace(&format!("{port} (goal)"), "<port> (goal)");
+    }
+    normalized
+}
+
+fn fix5_normalize_events(
+    events: &[Value],
+    workspace_root: &str,
+    port: u16,
+    uuid: &Regex,
+) -> Vec<Value> {
+    let canonical = fix5_canonical_workspace(workspace_root);
+    fn clean(
+        value: &Value,
+        event_name: &str,
+        workspace_root: &str,
+        canonical: Option<&str>,
+        port: u16,
+        uuid: &Regex,
+    ) -> Value {
         match value {
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| clean(item, event_name)).collect())
-            }
+            Value::String(text) => Value::String(fix5_normalize_text(
+                text,
+                workspace_root,
+                canonical,
+                Some(port),
+                uuid,
+            )),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| clean(item, event_name, workspace_root, canonical, port, uuid))
+                    .collect(),
+            ),
             Value::Object(map) => {
                 let mut out = serde_json::Map::new();
                 for (key, value) in map {
                     if fix5_drop_event_field(event_name, key) {
                         continue;
                     }
-                    out.insert(key.clone(), clean(value, event_name));
+                    if key == "requested_port_value" && value.as_u64() == Some(u64::from(port)) {
+                        out.insert(key.clone(), Value::String("<port>".to_string()));
+                    } else {
+                        out.insert(
+                            key.clone(),
+                            clean(value, event_name, workspace_root, canonical, port, uuid),
+                        );
+                    }
                 }
                 Value::Object(out)
             }
@@ -2056,7 +2233,14 @@ fn fix5_normalize_events(events: &[Value]) -> Vec<Value> {
         .iter()
         .map(|event| {
             let event_name = event["event"].as_str().unwrap_or("");
-            clean(event, event_name)
+            clean(
+                event,
+                event_name,
+                workspace_root,
+                canonical.as_deref(),
+                port,
+                uuid,
+            )
         })
         .collect()
 }
@@ -2134,15 +2318,6 @@ fn fix5_assert_events_match_baseline(label: &str, baseline: &[Value], actual: &[
     }
 }
 
-fn fix5_normalize_text(text: &str, workspace_root: &str, uuid: &Regex) -> String {
-    let normalized = uuid.replace_all(text, "<uuid>");
-    if workspace_root.is_empty() {
-        normalized.into_owned()
-    } else {
-        normalized.replace(workspace_root, "<workspace>")
-    }
-}
-
 fn fix5_baseline_events() -> Vec<Value> {
     FIX5_WRITE_ALLOWED_EVENTS
         .lines()
@@ -2151,7 +2326,7 @@ fn fix5_baseline_events() -> Vec<Value> {
         .collect()
 }
 
-const FIX5_WRITE_ALLOWED_EVENTS: &str = r#"{"action":"UltraPlanRun(\"Create a small Next.js app on port 43117\")","chat_timeout_secs":15,"chat_timeout_source":"flag","eval_events_override":true,"event":"run_start","model":"issue-1609-model","plan_preset":"none","plan_preset_origin":"default","plan_preset_source":"default","planner_model":"issue-1609-model","planner_provider":"openai-compatible","profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","provider":"openai-compatible","schema_version":"1","style":"default"}
+const FIX5_WRITE_ALLOWED_EVENTS: &str = r#"{"action":"UltraPlanRun(\"Create a small Next.js app on port <port>\")","chat_timeout_secs":15,"chat_timeout_source":"flag","eval_events_override":true,"event":"run_start","model":"issue-1609-model","plan_preset":"none","plan_preset_origin":"default","plan_preset_source":"default","planner_model":"issue-1609-model","planner_provider":"openai-compatible","profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","provider":"openai-compatible","schema_version":"1","style":"default","workspace_root":"<workspace>"}
 {"event":"bash_sandbox_status","mode":"auto","schema_version":"1"}
 {"event":"intent_resolved","origin":"default","schema_version":"1","source":"","value":"create"}
 {"event":"plan_preset_resolved","origin":"default","plan_preset":"none","schema_version":"1","source":"default"}
@@ -2161,10 +2336,10 @@ const FIX5_WRITE_ALLOWED_EVENTS: &str = r#"{"action":"UltraPlanRun(\"Create a sm
 {"api":"chat_completions","event":"provider_request","model":"issue-1609-model","provider":"openai-compatible","schema_version":"1","tools":0}
 {"api":"chat_completions","attempt":1,"event":"provider_response","model":"issue-1609-model","provider":"openai-compatible","response_model":"issue-1609-model","schema_version":"1","system_fingerprint":null,"tool_calls":0}
 {"aborted_by_user":false,"caller_scope":"planner_ultra","estimated_stable_prefix_chars":0,"eval_count":5,"event":"provider_turn_duration","finish_reason":"stop","model":"issue-1609-model","native_tools_enabled":false,"ok":true,"prompt_eval_count":10,"prompt_layout":"legacy","provider":"openai-compatible","provider_finish_reason":"stop","provider_model_id":"issue-1609-model","provider_response_id":"chatcmpl-1609","provider_service_tier":null,"schema_version":"1","system_fingerprint":null,"think":"omitted","timed_out":false,"timeout_secs":15,"timeout_source":"flag","tool_calls_in_response":0,"tools":0,"write_or_edit_succeeded":false}
-{"attempt":1,"contains_goal_key":true,"contains_intent_key":true,"contains_phases_key":true,"contains_profile_key":true,"contains_style_key":true,"content_len":227,"event":"ultra_plan_raw_output_shape","has_yaml_fence":false,"planner_model":"issue-1609-model","planner_provider":"openai-compatible","preview":"goal: \"Create a small Next.js app on port 43117\" profile: \"nextjs\" style: \"default\" intent: \"create\" phases: - id: \"render-ui\" prompt: \"Build the interface for the app\" - id: \"close-out\" prompt: \"Report the result\"","schema_version":"1"}
+{"attempt":1,"contains_goal_key":true,"contains_intent_key":true,"contains_phases_key":true,"contains_profile_key":true,"contains_style_key":true,"content_len":227,"event":"ultra_plan_raw_output_shape","has_yaml_fence":false,"planner_model":"issue-1609-model","planner_provider":"openai-compatible","preview":"goal: \"Create a small Next.js app on port <port>\" profile: \"nextjs\" style: \"default\" intent: \"create\" phases: - id: \"render-ui\" prompt: \"Build the interface for the app\" - id: \"close-out\" prompt: \"Report the result\"","schema_version":"1"}
 {"degraded":false,"event":"ultra_plan_generation_succeeded","phase_count":2,"planner_model":"issue-1609-model","planner_provider":"openai-compatible","repair_attempt":1,"schema_version":"1"}
 {"completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-ultra-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"event":"completion_contract_bound","evidence_hint_tokens":["small"],"external_contract_checked":true,"external_contract_required":true,"required_capabilities":[],"required_evidence":["nextjs_route_evidence","build_command_or_dependency_missing_boundary"],"required_obligations":["implementation"],"required_paths":["package.json","src/app/layout.js","src/app/page.js","src/app/globals.css"],"schema_version":"1","session_scope":"ultra-plan-run"}
-{"context_truncated":false,"event":"ultra_context_initialized","pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"profile":"nextjs","requested_port":"43117 (goal)","requested_port_value":43117,"schema_version":"1","session_message_count":0,"shared_execution_session":true,"total_phases":2}
+{"context_truncated":false,"event":"ultra_context_initialized","pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"profile":"nextjs","requested_port":"<port> (goal)","requested_port_value":"<port>","schema_version":"1","session_message_count":0,"shared_execution_session":true,"total_phases":2}
 {"event":"ultra_phase_start","final_phase":false,"ok":null,"phase_id":"render-ui","phase_index":1,"reason":"","schema_version":"1","stage":"start","step_count":null,"total_phases":2}
 {"changed_path_count":0,"completed_phase_count":0,"context_truncated":false,"event":"ultra_phase_context_attached","has_previous_context":false,"pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"phase_id":"render-ui","phase_index":1,"schema_version":"1","session_message_count":0,"shared_execution_session":true,"total_phases":2,"unresolved_repair_target_count":0}
 {"api":"chat_completions","event":"provider_request","model":"issue-1609-model","provider":"openai-compatible","schema_version":"1","tools":0}
@@ -2176,7 +2351,7 @@ const FIX5_WRITE_ALLOWED_EVENTS: &str = r#"{"action":"UltraPlanRun(\"Create a sm
 {"event":"ultra_phase_scaffold_complete","final_phase":false,"ok":true,"phase_id":"render-ui","phase_index":1,"reason":"","schema_version":"1","stage":"scaffold","step_count":1,"total_phases":2}
 {"event":"ultra_phase_plan_validated","final_phase":false,"ok":true,"phase_id":"render-ui","phase_index":1,"reason":"","schema_version":"1","stage":"lint","step_count":1,"total_phases":2}
 {"completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"event":"completion_contract_bound","evidence_hint_tokens":["interface"],"external_contract_checked":true,"external_contract_required":true,"required_capabilities":[],"required_evidence":["nextjs_route_evidence","build_command_or_dependency_missing_boundary"],"required_obligations":["implementation"],"required_paths":[],"schema_version":"1","session_scope":"plan-run"}
-{"event":"plan_step_started","mode":"ultra-plan-run","phase_id":"render-ui","plan_step_schema_version":1,"schema_version":"1","step_id":"build","step_index":1,"step_kind":"verify","total_steps":1}
+{"event":"plan_step_started","mode":"ultra-plan-run","phase_id":"render-ui","plan_execution_id":"<uuid>","plan_step_schema_version":1,"schema_version":"1","session_id":"<uuid>","step_execution_id":"<uuid>","step_id":"build","step_index":1,"step_kind":"verify","total_steps":1}
 {"event":"step_prompt_contract","has_bounded_repair_policy":true,"has_expected_paths":true,"has_expected_result":true,"has_overall_goal":true,"has_prior_artifact_context":false,"has_required_final_artifacts":true,"has_required_final_capabilities":true,"has_required_final_evidence":true,"has_verify_commands":true,"prior_artifact_context_applicable":false,"prompt_body_saved":false,"prompt_contract_version":1,"required_final_capabilities":[],"required_final_evidence":["nextjs_route_evidence","build_command_or_dependency_missing_boundary"],"schema_version":"1","step_id":"build","step_kind":"verify"}
 {"completion_contract_path_merge_enabled":false,"completion_contract_paths":[],"completion_contract_verification_enabled":false,"contract_enforcement":"observe","contract_paths_merged":false,"effective_required_paths":[],"event":"step_obligation_scope","explicit_required_paths":[],"initially_missing_paths":[],"phase_scope":"render-ui","prompt_extracted_paths":[],"prompt_extracted_paths_enabled":false,"schema_version":"1","session_scope":"plan-run-step","step_kind":"verify"}
 {"api":"chat_completions","event":"provider_request","model":"issue-1609-model","provider":"openai-compatible","schema_version":"1","tools":6}
@@ -2187,22 +2362,24 @@ const FIX5_WRITE_ALLOWED_EVENTS: &str = r#"{"action":"UltraPlanRun(\"Create a sm
 {"event":"loop_stop","reason":"step_tool_observation_completed","schema_version":"1","tool_calls":1}
 {"after_attempted":false,"after_status":"","authority":"plan_setup_step","before_attempted":false,"before_status":"dependency_missing","build_rerun_attempted":false,"command":"dependency reconciliation","compile_errors":[],"event":"dependency_build_lifecycle","final_reason":"dependency_setup_blocked_offline","final_status":"blocked","lifecycle_stage":"dependency_setup_build","lifecycle_stages":["dependency_check","setup_authority_selected","setup_blocked","verification_blocked"],"mode":"ultra-plan-run","profile":"nextjs","required_for_completion":true,"requires_dependency_setup":true,"schema_version":"1","setup_attempted":false,"setup_authority":"plan_setup_step","setup_blocked_reason":"dependency_setup_blocked_offline","setup_changed_paths":[],"setup_command":"","setup_kind":"next_build_dependencies","setup_lockfile_created":null,"setup_lockfile_present_after":null,"setup_lockfile_present_before":null,"setup_status":"blocked","setup_timeout_classification":"","step_id":"manifest_repair"}
 {"added":[],"attempted":false,"authority":"plan_setup_step","classification":"","command":"","event":"dependency_setup_reconciliation","offline":true,"primary_reason":"dependency_setup_blocked_offline","profile":"nextjs","schema_version":"1","setup_kind":"next_build_dependencies","status":"blocked","trigger":"manifest_repair"}
-{"changed_path_count":0,"changed_paths":[],"changed_paths_truncated":false,"completion_count_delta":0,"event":"plan_step_failed","failed_step_id":"build","failure_summary":"dependency_setup_blocked_offline","mode":"ultra-plan-run","ok":false,"outcome":"execution_failed","phase_id":"render-ui","plan_step_schema_version":1,"repair_attempts":0,"rollback_applied":false,"schema_version":"1","step_id":"build","step_index":1,"step_kind":"verify","terminal_status":"failed","total_steps":1,"verification_failure_count":0,"verification_failures":[],"verification_failures_truncated":false,"verification_status":"not_run"}
+{"changed_path_count":0,"changed_paths":[],"changed_paths_truncated":false,"completion_count_delta":0,"event":"plan_step_failed","failed_step_id":"build","failure_summary":"dependency_setup_blocked_offline","mode":"ultra-plan-run","ok":false,"outcome":"execution_failed","phase_id":"render-ui","plan_execution_id":"<uuid>","plan_step_schema_version":1,"repair_attempts":0,"rollback_applied":false,"schema_version":"1","session_id":"<uuid>","step_execution_id":"<uuid>","step_id":"build","step_index":1,"step_kind":"verify","terminal_status":"failed","total_steps":1,"verification_failure_count":0,"verification_failures":[],"verification_failures_truncated":false,"verification_status":"not_run"}
 {"changed_path_count":0,"completed_phase_count":0,"context_truncated":false,"event":"ultra_phase_context_updated","partial_outcome_recorded":true,"pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"phase_id":"render-ui","phase_index":1,"recent_repair_changed_path_count":0,"recent_verify_failure_count":1,"schema_version":"1","session_message_count":3,"shared_execution_session":true,"total_phases":2,"unresolved_repair_target_count":0}
 {"event":"ultra_phase_failed","final_phase":false,"ok":false,"phase_id":"render-ui","phase_index":1,"reason":"dependency_setup_blocked_offline","schema_version":"1","stage":"execute","step_count":null,"total_phases":2}
-{"event":"recovery_prompt_saved","local_repair_exhausted":true,"phase_id":"render-ui","recovery_command_targets_valid":true,"recovery_handoff_kind":"phase_execute_error","recovery_profile":"nextjs","recovery_prompt_exists":true,"recovery_prompt_parse_error":"","recovery_prompt_parse_ok":true,"recovery_yaml_exists":true,"recovery_yaml_missing":false,"recovery_yaml_parse_error":"","recovery_yaml_parse_ok":true,"schema_version":"1","status":"incomplete"}
-{"completed_phase_ids":[],"event":"ultra_partial_artifact_summary","failed_phase_id":"render-ui","failure_kind":"phase_execute_error","pending_phase_ids":["close-out"],"recovery_command_targets_valid":true,"recovery_prompt_exists":true,"recovery_prompt_parse_ok":true,"recovery_yaml_exists":true,"recovery_yaml_missing":false,"recovery_yaml_parse_ok":true,"schema_version":"1","status":"incomplete"}
-{"assurance_level":"partial","assurance_reason":"acceptance_not_full_success","command":"--ultra-plan-run","command_completion_state":"failed","completion_status":"incomplete","contract_origin":"initial","effective_profile":"nextjs","event":"tui_command_stop","failure_kind":"direct_cli_command_failed","final_acceptance_status":"not_checked","lifecycle_stage":"direct_cli_command","next_action":"fix_command_failure","ok":false,"profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","recovery_next_action":"fix_command_failure","release_gate_status":"not_applicable","repl_status":"not_applicable","runtime_acceptance_status":"not_checked","schema_version":"1","session_status":"process_exited","status":"failed","task_status":"failed"}
+{"event":"recovery_prompt_saved","local_repair_exhausted":true,"phase_id":"render-ui","recovery_command_targets_valid":true,"recovery_handoff_kind":"phase_execute_error","recovery_profile":"nextjs","recovery_prompt_exists":true,"recovery_prompt_parse_error":"","recovery_prompt_parse_ok":true,"recovery_prompt_path":".commandagent/repairs/repair-phase-render-ui-<uuid>.md","recovery_ultra_plan_path":".commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","recovery_yaml_exists":true,"recovery_yaml_missing":false,"recovery_yaml_parse_error":"","recovery_yaml_parse_ok":true,"schema_version":"1","status":"incomplete","suggested_recovery_command":"/ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"","suggested_recovery_yaml_command":"/run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml"}
+{"completed_phase_ids":[],"event":"ultra_partial_artifact_summary","failed_phase_id":"render-ui","failure_kind":"phase_execute_error","pending_phase_ids":["close-out"],"recovery_command_targets_valid":true,"recovery_prompt_exists":true,"recovery_prompt_parse_ok":true,"recovery_prompt_path":".commandagent/repairs/repair-phase-render-ui-<uuid>.md","recovery_ultra_plan_path":".commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","recovery_yaml_exists":true,"recovery_yaml_missing":false,"recovery_yaml_parse_ok":true,"schema_version":"1","status":"incomplete","suggested_recovery_command":"/ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"","suggested_recovery_yaml_command":"/run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml"}
+{"assurance_level":"partial","assurance_reason":"acceptance_not_full_success","command":"--ultra-plan-run","command_completion_state":"failed","completion_status":"incomplete","contract_origin":"initial","effective_profile":"nextjs","event":"tui_command_stop","failure_kind":"direct_cli_command_failed","final_acceptance_status":"not_checked","lifecycle_stage":"direct_cli_command","next_action":"fix_command_failure","ok":false,"profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","recovery_next_action":"fix_command_failure","recovery_prompt_path":".commandagent/repairs/repair-phase-render-ui-<uuid>.md","recovery_ultra_plan_path":".commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","release_gate_status":"not_applicable","repl_status":"not_applicable","runtime_acceptance_status":"not_checked","schema_version":"1","session_status":"process_exited","status":"failed","stop_reason":"phase render-ui failed: dependency_setup_blocked_offline; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-render-ui-<uuid>.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","suggested_recovery_command":"/ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"","suggested_recovery_yaml_command":"/run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","task_status":"failed"}
 {"command":"--ultra-plan-run","event":"time_profile","lifecycle_stage":"direct_cli_command","profile":{"eval_count":15,"prompt_eval_count":30,"provider_usage_by_role":{"executor":{"generation_tokens":5,"prefill_ratio":null,"prompt_tokens":10,"thinking_tokens":null},"planner":{"generation_tokens":10,"prefill_ratio":null,"prompt_tokens":20,"thinking_tokens":null}}},"schema_version":"1"}
-{"action":"UltraPlanRun(\"Create a small Next.js app on port 43117\")","assurance_level":"partial","assurance_reason":"acceptance_not_full_success","browser_readiness_applicable":false,"browser_readiness_evidence_path":"","browser_readiness_execution_status":"not_applicable","browser_readiness_status":"not_applicable","command_completion_state":"failed","completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"completion_status":"failed","contract_origin":"initial","effective_profile":"nextjs","event":"run_stop","external_contract_checked":true,"external_contract_ok":false,"failure_kind":"process_failure","final_acceptance_status":"not_checked","interaction_evidence_applicable":false,"interaction_evidence_execution_status":"not_applicable","interaction_evidence_path":"","interaction_evidence_status":"not_applicable","lifecycle_stage":"process","next_action":"fix_command_failure","ok":false,"planner_quality_issue_count":0,"planner_quality_warning_count":1,"planner_release_risk":true,"planner_repaired":false,"planner_retry_count":0,"planner_verify_normalization_count":0,"process_completion_state":"failed","profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","recovery_next_action":"fix_command_failure","release_gate_reasons":[],"release_gate_status":"not_applicable","release_quality_completion":"not_checked","repl_status":"not_applicable","requested_port":"43117 (goal)","runtime_acceptance_status":"not_checked","schema_version":"1","session_status":"process_exited","status":"failed","task_status":"failed"}"#;
+{"action":"UltraPlanRun(\"Create a small Next.js app on port <port>\")","assurance_level":"partial","assurance_reason":"acceptance_not_full_success","browser_readiness_applicable":false,"browser_readiness_evidence_path":"","browser_readiness_execution_status":"not_applicable","browser_readiness_status":"not_applicable","command_completion_state":"failed","completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"completion_status":"failed","contract_origin":"initial","effective_profile":"nextjs","event":"run_stop","external_contract_checked":true,"external_contract_ok":false,"failure_kind":"process_failure","final_acceptance_status":"not_checked","interaction_evidence_applicable":false,"interaction_evidence_execution_status":"not_applicable","interaction_evidence_path":"","interaction_evidence_status":"not_applicable","lifecycle_stage":"process","next_action":"fix_command_failure","ok":false,"planner_quality_issue_count":0,"planner_quality_warning_count":1,"planner_release_risk":true,"planner_repaired":false,"planner_retry_count":0,"planner_verify_normalization_count":0,"process_completion_state":"failed","profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","recovery_next_action":"fix_command_failure","recovery_prompt_path":".commandagent/repairs/repair-phase-render-ui-<uuid>.md","recovery_ultra_plan_path":".commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","release_gate_reasons":[],"release_gate_status":"not_applicable","release_quality_completion":"not_checked","repl_status":"not_applicable","requested_port":"<port> (goal)","runtime_acceptance_status":"not_checked","schema_version":"1","session_status":"process_exited","status":"failed","stop_reason":"phase render-ui failed: dependency_setup_blocked_offline; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-render-ui-<uuid>.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","suggested_recovery_command":"/ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"","suggested_recovery_yaml_command":"/run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml","task_status":"failed"}"#;
 
 const FIX5_WRITE_ALLOWED_STOP_REASON: &str = "phase render-ui failed: dependency_setup_blocked_offline; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-render-ui-<uuid>.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml";
 
-fn write_fix5_dependency_workspace(workspace: &Path) {
+fn write_fix5_dependency_workspace(workspace: &Path, port: u16) {
     std::fs::create_dir_all(workspace.join("src/app")).unwrap();
     std::fs::write(
         workspace.join("package.json"),
-        r#"{"name":"fix5-app","scripts":{"build":"next build","dev":"next dev -p 43117","start":"next start -p 43117"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+        format!(
+            r#"{{"name":"fix5-app","scripts":{{"build":"next build","dev":"next dev -p {port}","start":"next start -p {port}"}},"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}}}"#
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -2222,39 +2399,21 @@ fn write_fix5_dependency_workspace(workspace: &Path) {
 fn write_allowed_failing_run_matches_a685045a_reason_events_and_exit_code() {
     let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         .expect("uuid regex");
-    let variants: [(&str, Vec<&str>); 3] = [
-        (
-            "yes",
-            vec![
-                "--yes",
-                "--profile",
-                "nextjs",
-                "--ultra-plan-run",
-                FIX5_NEXTJS_GOAL,
-            ],
-        ),
-        (
-            "no-option",
-            vec!["--profile", "nextjs", "--ultra-plan-run", FIX5_NEXTJS_GOAL],
-        ),
-        (
-            "read-write-verify",
-            vec![
-                "--allow",
-                "read,write,bash:verify",
-                "--profile",
-                "nextjs",
-                "--ultra-plan-run",
-                FIX5_NEXTJS_GOAL,
-            ],
-        ),
+    let variants: [(&str, &[&str]); 3] = [
+        ("yes", &["--yes"]),
+        ("no-option", &[]),
+        ("read-write-verify", &["--allow", "read,write,bash:verify"]),
     ];
     let baseline = fix5_baseline_events();
     assert_eq!(baseline.len(), 44, "baseline event count");
-    for (label, args) in variants {
+    for (label, extra) in variants {
         let workspace = scratch_workspace(&format!("fix5-pin-{label}"));
-        write_fix5_dependency_workspace(&workspace);
-        let server = Server::spawn(dependency_setup_authority_responder);
+        let port = free_port();
+        let goal = nextjs_goal(port);
+        write_fix5_dependency_workspace(&workspace, port);
+        let mut args = extra.to_vec();
+        args.extend(["--profile", "nextjs", "--ultra-plan-run", goal.as_str()]);
+        let server = Server::spawn(dependency_setup_authority_responder_for(port));
         let run = run_cli_with_pinned_host_env(&workspace, server, &args);
         let stop_reason = direct_stop_reason(&run);
         assert!(!run.success, "{label}: {stop_reason}");
@@ -2265,8 +2424,15 @@ fn write_allowed_failing_run_matches_a685045a_reason_events_and_exit_code() {
             .find(|event| event["event"] == "run_start")
             .and_then(|event| event["workspace_root"].as_str())
             .unwrap_or_default();
+        let canonical = fix5_canonical_workspace(workspace_root);
         assert_eq!(
-            fix5_normalize_text(&stop_reason, workspace_root, &uuid),
+            fix5_normalize_text(
+                &stop_reason,
+                workspace_root,
+                canonical.as_deref(),
+                Some(port),
+                &uuid
+            ),
             FIX5_WRITE_ALLOWED_STOP_REASON,
             "{label}: stop reason changed from a685045a"
         );
@@ -2275,7 +2441,7 @@ fn write_allowed_failing_run_matches_a685045a_reason_events_and_exit_code() {
             "{label}: write-allowed run recorded a host-write refusal: {:#?}",
             run.events
         );
-        let normalized = fix5_normalize_events(&run.events);
+        let normalized = fix5_normalize_events(&run.events, workspace_root, port, &uuid);
         fix5_assert_events_match_baseline(label, &baseline, &normalized);
     }
 }
