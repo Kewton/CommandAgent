@@ -1,0 +1,3 @@
+{"event":"plan_final_contract","profile":"nextjs","final_acceptance_status":"full_success","release_gate_status":"pass","contract_added_checks":["interaction_state"]}
+{"event":"ultra_final_acceptance","profile":"nextjs","final_acceptance_status":"full_success","release_gate_status":"pass","contract_added_checks":["interaction_state"]}
+{"event":"tui_command_stop","status":"completed","ok":true,"effective_profile":"nextjs","assurance_level":"full","assurance_reason":"","runtime_acceptance_status":"pass","final_acceptance_status":"full_success","release_gate_status":"pass"}

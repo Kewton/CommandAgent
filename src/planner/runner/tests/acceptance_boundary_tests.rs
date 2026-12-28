@@ -93,7 +93,7 @@ fn nextjs_dev_route_probe_disabled_records_lifecycle_stages() {
     let events = dir.path().join("events.jsonl");
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let evidence_path = nextjs_dev_route_evidence_path(&cfg);
-    let evidence = run_nextjs_dev_route_probe(&cfg, &evidence_path);
+    let evidence = test_transport::run_nextjs_dev_route_probe(&cfg, &evidence_path);
     assert_eq!(
         evidence.get("status").and_then(Value::as_str),
         Some("unavailable")
@@ -141,7 +141,9 @@ fn nextjs_dev_route_probe_disabled_records_lifecycle_stages() {
 #[cfg(unix)]
 const GRANDCHILD_READY_MARKER: &str = "grandchild-ready";
 #[cfg(unix)]
-const GRANDCHILD_PIPE_RELATIVE: &str = ".anvil/evidence/dev-server-grandchild.pipe";
+const GRANDCHILD_PIPE_RELATIVE: &str = ".commandagent/evidence/dev-server-grandchild.pipe";
+#[cfg(unix)]
+const GRANDCHILD_PIPE_FILE: &str = "dev-server-grandchild.pipe";
 
 #[cfg(unix)]
 fn create_grandchild_pipe(path: &Path) {
@@ -189,7 +191,7 @@ fn measured_cleanup_after_grandchild_ready(
         .stdout
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(GRANDCHILD_PIPE_RELATIVE);
+        .join(GRANDCHILD_PIPE_FILE);
     let ready = poll_grandchild_pipe(&pipe, true);
     let started = Instant::now();
     let cleanup = cleanup_dev_server_child(child, logs);
@@ -211,6 +213,7 @@ fn dev_server_cleanup_kills_grandchild_process_group_without_pipe_deadlock() {
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let evidence_path = nextjs_dev_route_evidence_path(&cfg);
     let pipe = dir.path().join(GRANDCHILD_PIPE_RELATIVE);
+    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
     create_grandchild_pipe(&pipe);
     let _pipe_reader = open_grandchild_pipe_reader(&pipe).expect("open grandchild pipe reader");
 
@@ -224,9 +227,13 @@ fn dev_server_cleanup_kills_grandchild_process_group_without_pipe_deadlock() {
     );
 
     assert_eq!(evidence.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(evidence_path, dir.path().join(".commandagent/evidence/browser-readiness.json"));
     assert!(evidence_path.is_file(), "browser readiness evidence");
     assert!(evidence_path.with_file_name("dev-server.out").is_file());
     assert!(evidence_path.with_file_name("dev-server.err").is_file());
+    for root_file in ["browser-readiness.json", "browser-interaction.json", "dev-server.out", "dev-server.err"] {
+        assert!(!dir.path().join(root_file).exists(), "unexpected workspace-root record {root_file}");
+    }
     let events_json = read_jsonl_events(&events);
     assert_eq!(
         dev_server_stage_names(&events_json),
@@ -372,14 +379,21 @@ fn interaction_probe_failure_evidence_notes_slow_cold_start() {
 #[test]
 fn issue421_startless_form_interaction_reaches_full_acceptance() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, contents) in [
-        ("browser-readiness.json", include_str!("../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-readiness.json")),
-        ("browser-interaction.json", include_str!("../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-interaction.json")),
-    ] {
-        std::fs::write(dir.path().join(name), contents).unwrap();
-    }
+    let browser: Value = serde_json::from_str(include_str!(
+        "../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-readiness.json"
+    ))
+    .unwrap();
+    let interaction: Value = serde_json::from_str(include_str!(
+        "../../../../tests/corpus/apps/issue421-nextjs-form-startless-interaction/fixtures/browser-interaction.json"
+    ))
+    .unwrap();
     let cfg = config(dir.path().to_path_buf());
-    let gate = browser_release_gate(&cfg);
+    let probe = test_probe_value(Some(browser), None, Some(interaction), true);
+    let checks = crate::planner::required_checks::RequiredChecks::new([
+        "browser_route",
+        "interaction_state",
+    ]);
+    let gate = browser_release_gate_from_value(&cfg, false, &checks, &probe);
 
     assert_eq!(gate.status, "pass", "{gate:?}");
     assert_eq!(gate.interaction_evidence_status, "passed");
@@ -861,18 +875,9 @@ fn overlay_only_restart_after_probe_success_is_partial_not_full() {
         .path()
         .join(".anvil/runs/overlay-restart-partial/events.jsonl");
     write_probe_nextjs_workspace(dir.path(), port, overlay_only_restart_game_page_source());
-    let run_dir = events.parent().unwrap();
-    std::fs::create_dir_all(run_dir).unwrap();
-    std::fs::write(
-        run_dir.join("browser-readiness.json"),
-        r#"{"ok":true,"status":"passed","http_status":200,"route_rendered":true}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        run_dir.join("browser-interaction.json"),
-        serde_json::to_string_pretty(&recovery_not_observed_probe_result()).unwrap(),
-    )
-    .unwrap();
+    enable_browser_probe_test_override(dir.path());
+    let _ = write_browser_probe_mock_command(dir.path(), "ok");
+    write_interaction_probe_override(dir.path(), &recovery_not_observed_probe_result());
     let cfg = nextjs_config_with_events(dir.path(), &events);
     let plan = single_final_acceptance_plan(port);
 

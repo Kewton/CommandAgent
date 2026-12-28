@@ -136,6 +136,53 @@ finish, then retry. The managed files remain under
 `.anvil/tools/interaction-probe`. An explicit module search directory can be
 set with `COMMANDAGENT_PLAYWRIGHT_DIR` or legacy `ANVIL_PLAYWRIGHT_DIR`.
 
+## Next.js required browser checks stay partial
+
+A Next.js create requires the checks on its Gate 1 card by default, including
+`browser_route`, `interaction_state`, and `T1_testimony`. A required check that
+did not run cannot produce `full`: the run reports `partial` and names
+`required_check_not_run:browser_route` or
+`required_check_not_run:interaction_state` (and
+`required_check_not_run:T1_testimony` when the T1 check did not run). Follow
+the card and the `/setup-interaction-probe` line when Playwright is missing.
+
+Only an exact final closed static shape request drops `interaction_state` from
+the card and verdict. The card shows the English/Japanese drop reason and its
+`full` meaning says interaction is not required. The opened screen is checked
+with the shared interactive-element selector; any interactive element found
+keeps the run `partial` naming `required_check_not_run:interaction_state`.
+Links alone do not count, and an element that only has a click handler with no
+semantic role or listed attribute cannot be detected. Screen-only evidence is
+stored in the separate `browser-screen.json` file and is never read as
+interaction evidence. A static shape whose screen evidence is missing is
+`partial` naming `required_check_not_run:browser_route`.
+
+Recovery uses the recorded original intent (`create` or `fix`) when available;
+if the record is missing or invalid it uses `create` and records
+`recovery_original_intent_unavailable:missing` or
+`recovery_original_intent_unavailable:invalid_record` in the release-gate
+reasons. Overlay profiles keep their base profile's required checks.
+
+A configured contract whose capabilities or evidence name an old interaction
+requirement adds `interaction_state` on card and verdict; an unreadable contract
+keeps it on the card. The verdict may require more than the card, never less for
+the same contract; when it adds a check the card did not list, the result sheet
+shows `check added by the contract's requirements` (Japanese:
+`契約の求めで増えた確かめ`). Direct `/plan-run` has no card and shows no such
+line.
+
+`/plan-run` runs the production build once more at the end of final verification
+when the required table has `build`; step builds never count. The extra build
+can add up to about 2 minutes (`DEFAULT_VERIFY_TIMEOUT` 120 s). A failed,
+interrupted, or timed-out final build fails the run; a dependency-missing,
+blocked, or policy-rejected final build stays `partial` naming
+`required_check_not_run:build`.
+
+Known limits:
+
+- If the model, while running commands or a build, places a fake Playwright in the workspace's node_modules, CommandAgent cannot tell it apart. This is rare in normal use. A Playwright installed outside the workspace is still searched after the workspace. (#1625)
+- A Next.js run whose contract file requires `browser_interaction` (an ultra run started from a request or with headless `--ultra-plan-run`, and a recovery plan) ends incomplete even when the browser check passes, and the final repair runs up to its limit (#1626). Ordinary runs that pass no contract file are not affected. Before, a run could pass by reading a check record left in the workspace folder; that record is no longer used for the verdict. With a step plan (headless `--plan-run`) and such a contract, the run stops at the step contract check before the final verdict (as before).
+
 ## Footer rendering problems
 
 If the fixed footer overlaps output, leaves cursor artifacts, or behaves badly

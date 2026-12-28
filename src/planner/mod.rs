@@ -84,7 +84,7 @@ pub mod profiles {
     pub mod python_cli;
     pub(crate) mod step_checks;
 }
-pub(crate) mod required_checks;
+pub mod required_checks;
 
 pub use runner::{
     generate_and_run_step_plan, generate_and_run_step_plan_with_ui, generate_and_run_ultra_plan,

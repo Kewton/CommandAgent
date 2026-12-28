@@ -1,5 +1,7 @@
 // Pure extraction from the E-5d responsibility map (pre-split runner.rs:5178-7299).
 // Event names, evidence fields, and emitted strings remain owned by the moved code.
+#[cfg(test)]
+use super::run_nextjs_dev_route_probe_with_interaction_options;
 use super::{
     APP_BEHAVIOR_PROBE_FAILURE_KINDS, BoundCompletionContract, BrowserInteractionProbeOptions,
     BrowserReadinessObservation, Child, CompileError, Config, DEV_SERVER_CLEANUP_KILL_TIMEOUT,
@@ -13,21 +15,19 @@ use super::{
     build_verifier, compile_error_repair_guidance, current_final_acceptance_cycle_index,
     dedup_strings, depth_profile, effective_requested_port, emit_depth_profile, eval_events,
     evidence_hint_tokens_for_goal, external_contract_ok_after_runtime_arbitration,
-    final_acceptance_evidence_arbitration, final_acceptance_release_gate_with_runtime,
     html_surface_markers_json, interaction_action_hooks_from_path,
     interaction_candidate_prompt_lines, interaction_probe, interaction_root_cause_repair_guidance,
     interaction_state_dimensions_changed_from_path, interaction_surface_fit_from_path,
     interaction_text_telemetry_from_path, json, merge_unique_strings, missing_final_artifacts,
     raw_bool_field_deep, raw_contract_hook_bool, raw_string_array_field_deep, raw_text_field_deep,
-    raw_u64_field_deep, raw_value_scopes, recovery_scope_token, release_evidence_extra_dirs,
-    release_gate_final_acceptance_status,
+    raw_u64_field_deep, recovery_scope_token, release_gate_final_acceptance_status,
     release_gate_has_interaction_probe_infrastructure_failure, release_gate_next_action,
     release_quality_completion_status, release_recovery_acceptance_layer, release_recovery_needed,
     resolve_profile_runtime, route_bound_unattached_ref_diagnostics, runtime_acceptance_status,
     save_release_recovery_handoff, surface_fit_guidance_lines_from_value, verifier_env,
-    verify_runtime_acceptance_with_browser_dirs_and_hints, write_release_evidence_json,
 };
 use super::{DEV_SERVER_LIFECYCLE_STAGES, ReleaseRecoveryHandoffSummary};
+use crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
 use crate::planner::adjudication::final_outcome::final_acceptance_status_for_outcome;
 use crate::planner::profile_contract_observations::non_recovery_failure_kind;
 use std::io::{Read, Write};
@@ -73,7 +73,6 @@ pub(super) mod test_transport;
 #[cfg(test)]
 pub(super) use test_transport::{
     inferred_required_capabilities, inferred_required_evidence, inferred_required_obligations,
-    run_nextjs_dev_route_probe,
 };
 pub(super) fn emit_browser_probe_event(
     config: &Config,
@@ -366,31 +365,20 @@ pub(super) struct HttpProbeResult {
     pub(super) body_excerpt: String,
 }
 
-pub(super) fn run_nextjs_dev_route_probe_with_interaction_options(
-    config: &Config,
-    evidence_path: &Path,
-    interaction_options: BrowserInteractionProbeOptions,
-    requested_port: Option<u16>,
-) -> Value {
-    run_nextjs_dev_route_probe_with_runtime(
-        config,
-        evidence_path,
-        dev_server_probe_runtime_enabled(config),
-        cleanup_dev_server_child,
-        interaction_options,
-        requested_port,
-    )
-}
-
 pub(super) type DevServerCleanupFn = fn(Child, &DevServerLogPaths) -> DevServerCleanup;
 
-pub(super) fn run_nextjs_dev_route_probe_with_runtime(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe runtime inputs are explicit"
+)]
+pub(super) fn run_nextjs_dev_route_probe_value_with_runtime(
     config: &Config,
     evidence_path: &Path,
     runtime_enabled: bool,
     cleanup_fn: DevServerCleanupFn,
     interaction_options: BrowserInteractionProbeOptions,
     requested_port: Option<u16>,
+    interaction_out: &mut Option<InteractionProbeOutcome>,
 ) -> Value {
     if !runtime_enabled {
         let failure_kind = if cfg!(test) {
@@ -658,7 +646,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                     &failure_kind,
                     &output_excerpt,
                 );
-                write_release_evidence_json(evidence_path, &evidence);
+                super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
                 let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
                 emit_dev_server_cleanup_lifecycle_stage(
                     config,
@@ -713,7 +701,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                     &failure_kind,
                     &output_excerpt,
                 );
-                write_release_evidence_json(evidence_path, &evidence);
+                super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
                 let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
                 emit_dev_server_cleanup_lifecycle_stage(
                     config,
@@ -799,7 +787,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                         &response.body_excerpt,
                     )
                 };
-                write_release_evidence_json(evidence_path, &evidence);
+                super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
                 if failure_kind.is_none() {
                     let interaction_path = evidence_path.with_file_name("browser-interaction.json");
                     let run_dir = evidence_path.parent().unwrap_or(&config.workspace_root);
@@ -813,6 +801,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
                             interaction_options,
                         );
                     emit_browser_interaction_probe_event(config, &interaction);
+                    *interaction_out = Some(interaction);
                 }
                 let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
                 emit_dev_server_cleanup_lifecycle_stage(
@@ -870,7 +859,7 @@ pub(super) fn run_nextjs_dev_route_probe_with_runtime(
         &failure_kind,
         &output_excerpt,
     );
-    write_release_evidence_json(evidence_path, &evidence);
+    super::write_final_acceptance_readiness_record(config, evidence_path, &evidence);
     let cleanup = cleanup_registered_dev_server_child(cleanup_fn, child, &logs);
     emit_dev_server_cleanup_lifecycle_stage(
         config,
@@ -2067,7 +2056,7 @@ pub(super) fn compile_errors_from_release_evidence_path(path: &str) -> Vec<Compi
             .unwrap_or_default();
     };
     let mut errors = Vec::new();
-    for output in release_evidence_compile_output_path_fields(&value, evidence_path) {
+    for output in super::release_evidence_compile_output_path_fields(&value, evidence_path) {
         for error in build_verifier::parse_compile_errors(&output) {
             if !errors.contains(&error) {
                 errors.push(error);
@@ -2075,41 +2064,6 @@ pub(super) fn compile_errors_from_release_evidence_path(path: &str) -> Vec<Compi
         }
     }
     errors
-}
-
-pub(super) fn release_evidence_compile_output_path_fields(
-    value: &Value,
-    evidence_path: &Path,
-) -> Vec<build_verifier::FullCommandOutput> {
-    let mut out: Vec<build_verifier::FullCommandOutput> = Vec::new();
-    let base_dir = evidence_path.parent().unwrap_or_else(|| Path::new("."));
-    for scope in raw_value_scopes(value) {
-        for key in [
-            "build_output_path",
-            "full_output_path",
-            "output_path",
-            "stdout_path",
-            "stderr_path",
-        ] {
-            if let Some(raw_path) = scope.get(key).and_then(Value::as_str) {
-                let path = Path::new(raw_path);
-                let path = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    base_dir.join(path)
-                };
-                if let Ok(output) = build_verifier::FullCommandOutput::read_from_path(path)
-                    && !output.as_str().trim().is_empty()
-                    && !out
-                        .iter()
-                        .any(|existing| existing.as_str() == output.as_str())
-                {
-                    out.push(output);
-                }
-            }
-        }
-    }
-    out
 }
 
 pub(super) fn release_recovery_verify_commands(
@@ -2220,16 +2174,40 @@ pub(super) fn verify_plan_final_contract(
         &runtime.required_evidence(&plan.goal, &required_capabilities),
     );
     let missing_final_artifacts = missing_final_artifacts(&config.workspace_root, &required_paths);
-    let external_report = bound_contract.map(|bound| {
-        bound
+    let contract_requirement = super::contract_requirement_for_bound(bound_contract);
+    let (required_checks, _recovery_reason, contract_added_checks) =
+        super::resolved_required_checks(
+            config,
+            runtime,
+            config.resolved_intent(&plan.goal),
+            &plan.goal,
+            &required_capabilities,
+            &required_evidence,
+            &contract_requirement,
+        );
+    super::clear_final_acceptance_browser_probe_evidence(config);
+    let mut external_build_lifecycles = Vec::new();
+    let mut external_report = bound_contract.map(|bound| {
+        let (report, lifecycles) = bound
             .contract
-            .verify_with_goal(&config.workspace_root, &plan.goal)
+            .verify_with_goal_observed_for_final_acceptance(&config.workspace_root, &plan.goal);
+        external_build_lifecycles = lifecycles;
+        report
     });
+    let build = super::observe_final_build(
+        config,
+        &config.profile,
+        &plan.goal,
+        &required_checks,
+        &mut external_report,
+        &external_build_lifecycles,
+    );
+    super::clear_final_acceptance_browser_probe_evidence(config);
     let runtime_acceptance_required = !required_capabilities.is_empty()
         || !required_evidence.is_empty()
         || !required_obligations.is_empty();
     let mut runtime_acceptance = runtime_acceptance_required.then(|| {
-        verify_runtime_acceptance_with_browser_dirs_and_hints(
+        verify_runtime_acceptance_with_explicit_browser_source_and_hints(
             &config.workspace_root,
             &required_paths,
             &verify_commands,
@@ -2237,32 +2215,45 @@ pub(super) fn verify_plan_final_contract(
             &required_evidence,
             &required_obligations,
             &deferred_commands,
-            &release_evidence_extra_dirs(config),
+            crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
             &evidence_hint_tokens,
         )
     });
     let evidence_arbitration = runtime_acceptance.as_mut().map(|report| {
-        final_acceptance_evidence_arbitration(
-            config,
+        crate::minimal_loop::behavior_evidence::arbitrate_final_acceptance_with_source(
             report,
+            None,
             &required_capabilities,
             &required_evidence,
             &required_obligations,
         )
     });
-    let mut release_gate = final_acceptance_release_gate_with_runtime(
+    let probe_value = super::run_plan_final_browser_probe(
         config,
         runtime,
         &plan.goal,
+        &required_checks,
         &required_capabilities,
+        runtime_acceptance.as_ref(),
+    );
+    let (mut release_gate, required_state) = super::final_acceptance_gate_with_checks(
+        config,
+        runtime,
+        super::FinalAcceptanceGateInputs {
+            goal: &plan.goal,
+            required_capabilities: &required_capabilities,
+            required_evidence: &required_evidence,
+            contract: &contract_requirement,
+            probe: &probe_value,
+        },
         runtime_acceptance.as_ref(),
         false,
     );
-    crate::planner::interaction_qualification::enforce_release_gate(
+    crate::planner::interaction_qualification::enforce_release_gate_value(
         &mut release_gate.status,
         &mut release_gate.reasons,
         &mut release_gate.interaction_evidence_status,
-        &release_gate.interaction_evidence_path,
+        probe_value.interaction_value(),
         crate::planner::interaction_qualification::contract_requires_restart(
             &required_capabilities,
             &required_evidence,
@@ -2304,6 +2295,7 @@ pub(super) fn verify_plan_final_contract(
         && runtime_ok
         && pack_checks_ok
         && !release_gate_failed;
+    let required_unmet = required_state.apply(config, &plan.goal, &mut release_gate, build);
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),
         ok,
@@ -2324,8 +2316,9 @@ pub(super) fn verify_plan_final_contract(
         && final_acceptance_status == "full_success"
         && runtime_acceptance_status == "pass"
         && profile_behavior_probe.event_status() == "pass";
-    let (assurance_level, assurance_reason) =
+    let (mut assurance_level, mut assurance_reason) =
         profile_behavior_probe.assurance(&config.workspace_root, base_assurance, verdicts_passed);
+    super::cap_required(&mut assurance_level, &mut assurance_reason, &required_unmet);
     let release_quality_completion =
         release_quality_completion_status(&release_gate, final_acceptance_status);
     let next_action = release_gate_next_action(&release_gate, final_acceptance_status);
@@ -2398,145 +2391,146 @@ pub(super) fn verify_plan_final_contract(
     } else {
         None
     };
-    eval_events::emit(
-        config.eval_events_path.as_deref(),
-        json!({
-            "event": "plan_final_contract",
-            "profile": config.profile,
-            "requested_port": requested_port.as_ref().map(|requested| requested.telemetry.clone()),
-            "required_final_artifacts": required_paths,
-            "missing_final_artifacts": missing_final_artifacts,
-            "completion_contract_verification_enabled": external_contract_checked,
-            "completion_contract_path_merge_enabled": external_contract_checked,
-            "completion_contract_path": bound_contract
-                .map(|bound| bound.path.clone())
-                .unwrap_or_default(),
-            "completion_contract_generated": bound_contract
-                .map(|bound| bound.generated)
-                .unwrap_or(false),
-            "external_contract_checked": external_contract_checked,
-            "external_contract_required": contract_required,
-            "external_contract_ok": external_ok,
-            "required_capabilities": required_capabilities,
-            "required_evidence": required_evidence,
-            "required_obligations": required_obligations,
-            "missing_capabilities": runtime_acceptance
-                .as_ref()
-                .map(|report| report.missing_capabilities.clone())
-                .unwrap_or_default(),
-            "missing_evidence": runtime_acceptance
-                .as_ref()
-                .map(|report| report.missing_evidence.clone())
-                .unwrap_or_default(),
-            "missing_obligations": runtime_acceptance
-                .as_ref()
-                .map(|report| report.missing_obligations.clone())
-                .unwrap_or_default(),
-            "weak_evidence": runtime_acceptance
-                .as_ref()
-                .map(|report| report.weak_evidence.clone())
-                .unwrap_or_default(),
-            "runtime_acceptance_diagnostics": runtime_acceptance
-                .as_ref()
-                .map(|report| report.diagnostics.clone())
-                .unwrap_or_default(),
-            "unverified_evidence": runtime_acceptance
-                .as_ref()
-                .map(|report| report.unverified_evidence.clone())
-                .unwrap_or_default(),
-            "evidence_tiers": runtime_acceptance
-                .as_ref()
-                .map(|report| report.evidence_tiers.clone())
-                .unwrap_or_default(),
-            "evidence_arbitration": evidence_arbitration
-                .as_ref()
-                .map(|report| report.records.clone())
-                .unwrap_or_default(),
-            "evidence_arbitration_summary": evidence_arbitration
-                .as_ref()
-                .map(|report| report.summary.clone())
-                .unwrap_or_default(),
-            "artifact_obligations": runtime_acceptance
-                .as_ref()
-                .map(|report| report.artifact_obligations.clone())
-                .unwrap_or_default(),
-            "capability_evidence_bindings": runtime_acceptance
-                .as_ref()
-                .map(|report| report.capability_evidence_bindings.clone())
-                .unwrap_or_default(),
-            "obligation_repair_targets": runtime_acceptance
-                .as_ref()
-                .map(|report| report.obligation_repair_targets.clone())
-                .unwrap_or_default(),
-            "inconclusive_reasons": runtime_acceptance
-                .as_ref()
-                .map(|report| report.inconclusive_reasons.clone())
-                .unwrap_or_default(),
-            "runtime_acceptance_inconclusive": runtime_acceptance
-                .as_ref()
-                .map(|report| report.inconclusive)
-                .unwrap_or(false),
-            "runtime_acceptance_passed": profile_behavior_probe.runtime_acceptance_passed(runtime_ok),
-            "runtime_acceptance_status": runtime_acceptance_status,
-            "final_acceptance_status": final_acceptance_status,
-            "assurance_level": assurance_level,
-            "assurance_reason": assurance_reason,
-            "release_quality_completion": release_quality_completion,
-            "release_gate_status": release_gate.status.clone(),
-            "release_gate_reasons": release_gate.reasons.clone(),
-            "profile_behavior_probe_status": profile_behavior_probe.event_status(),
-            "profile_behavior_probe_reasons": profile_behavior_probe.reasons(),
-            "profile_behavior_probe_evidence_path": profile_behavior_probe.evidence_path(),
-            "browser_readiness_status": release_gate.browser_readiness_status.clone(),
-            "browser_readiness_evidence_path": release_gate.browser_readiness_evidence_path.clone(),
-            "interaction_evidence_status": release_gate.interaction_evidence_status.clone(),
-            "interaction_evidence_path": release_gate.interaction_evidence_path.clone(),
-            "state_dimensions_changed": state_dimensions_changed,
-            "action_hooks": action_hooks,
-            "surface_fit": surface_fit.raw,
-            "surface_fit_summary": surface_fit.summary,
-            "surface_fit_guidance": surface_fit.guidance,
-            "text_entry": text_telemetry.text_entry,
-            "text_entry_target": text_telemetry.text_entry_target,
-            "typed_token": text_telemetry.typed_token,
-            "token_echoed": text_telemetry.token_echoed,
-            "echo_latency_ms": text_telemetry.echo_latency_ms,
-            "token_echoed_after_reload": text_telemetry.token_echoed_after_reload,
-            "token_echo_after_reload_latency_ms": text_telemetry.token_echo_after_reload_latency_ms,
-            "text_input_state_change": text_telemetry.text_input_state_change,
-            "next_action": next_action,
-            "recovery_handoff_kind": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.recovery_handoff_kind.as_str())
-                .unwrap_or_default(),
-            "acceptance_layer": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.acceptance_layer.as_str())
-                .unwrap_or_default(),
-            "recovery_prompt_path": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.recovery_prompt_path.as_str())
-                .unwrap_or_default(),
-            "recovery_ultra_plan_path": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.recovery_ultra_plan_path.as_str())
-                .unwrap_or_default(),
-            "suggested_recovery_command": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.suggested_recovery_command.as_str())
-                .unwrap_or_default(),
-            "suggested_recovery_yaml_command": recovery_handoff
-                .as_ref()
-                .map(|handoff| handoff.suggested_recovery_yaml_command.as_str())
-                .unwrap_or_default(),
-            "recovery_handoff_saved": recovery_handoff
-                .as_ref()
-                .is_some_and(ReleaseRecoveryHandoffSummary::has_artifact),
-            "handoff_saved_not_success": recovery_handoff.is_some(),
-            "ok": ok,
-            "primary_reason": eval_events::body_snippet(&primary_reason),
-        }),
-    );
+    let mut final_event = json!({
+        "event": "plan_final_contract",
+        "profile": config.profile,
+        "requested_port": requested_port.as_ref().map(|requested| requested.telemetry.clone()),
+        "required_final_artifacts": required_paths,
+        "missing_final_artifacts": missing_final_artifacts,
+        "completion_contract_verification_enabled": external_contract_checked,
+        "completion_contract_path_merge_enabled": external_contract_checked,
+        "completion_contract_path": bound_contract
+            .map(|bound| bound.path.clone())
+            .unwrap_or_default(),
+        "completion_contract_generated": bound_contract
+            .map(|bound| bound.generated)
+            .unwrap_or(false),
+        "external_contract_checked": external_contract_checked,
+        "external_contract_required": contract_required,
+        "external_contract_ok": external_ok,
+        "required_capabilities": required_capabilities,
+        "required_evidence": required_evidence,
+        "required_obligations": required_obligations,
+        "missing_capabilities": runtime_acceptance
+            .as_ref()
+            .map(|report| report.missing_capabilities.clone())
+            .unwrap_or_default(),
+        "missing_evidence": runtime_acceptance
+            .as_ref()
+            .map(|report| report.missing_evidence.clone())
+            .unwrap_or_default(),
+        "missing_obligations": runtime_acceptance
+            .as_ref()
+            .map(|report| report.missing_obligations.clone())
+            .unwrap_or_default(),
+        "weak_evidence": runtime_acceptance
+            .as_ref()
+            .map(|report| report.weak_evidence.clone())
+            .unwrap_or_default(),
+        "runtime_acceptance_diagnostics": runtime_acceptance
+            .as_ref()
+            .map(|report| report.diagnostics.clone())
+            .unwrap_or_default(),
+        "unverified_evidence": runtime_acceptance
+            .as_ref()
+            .map(|report| report.unverified_evidence.clone())
+            .unwrap_or_default(),
+        "evidence_tiers": runtime_acceptance
+            .as_ref()
+            .map(|report| report.evidence_tiers.clone())
+            .unwrap_or_default(),
+        "evidence_arbitration": evidence_arbitration
+            .as_ref()
+            .map(|report| report.records.clone())
+            .unwrap_or_default(),
+        "evidence_arbitration_summary": evidence_arbitration
+            .as_ref()
+            .map(|report| report.summary.clone())
+            .unwrap_or_default(),
+        "artifact_obligations": runtime_acceptance
+            .as_ref()
+            .map(|report| report.artifact_obligations.clone())
+            .unwrap_or_default(),
+        "capability_evidence_bindings": runtime_acceptance
+            .as_ref()
+            .map(|report| report.capability_evidence_bindings.clone())
+            .unwrap_or_default(),
+        "obligation_repair_targets": runtime_acceptance
+            .as_ref()
+            .map(|report| report.obligation_repair_targets.clone())
+            .unwrap_or_default(),
+        "inconclusive_reasons": runtime_acceptance
+            .as_ref()
+            .map(|report| report.inconclusive_reasons.clone())
+            .unwrap_or_default(),
+        "runtime_acceptance_inconclusive": runtime_acceptance
+            .as_ref()
+            .map(|report| report.inconclusive)
+            .unwrap_or(false),
+        "runtime_acceptance_passed": profile_behavior_probe.runtime_acceptance_passed(runtime_ok),
+        "runtime_acceptance_status": runtime_acceptance_status,
+        "final_acceptance_status": final_acceptance_status,
+        "assurance_level": assurance_level,
+        "assurance_reason": assurance_reason,
+        "release_quality_completion": release_quality_completion,
+        "release_gate_status": release_gate.status.clone(),
+        "release_gate_reasons": release_gate.reasons.clone(),
+        "profile_behavior_probe_status": profile_behavior_probe.event_status(),
+        "profile_behavior_probe_reasons": profile_behavior_probe.reasons(),
+        "profile_behavior_probe_evidence_path": profile_behavior_probe.evidence_path(),
+        "browser_readiness_status": release_gate.browser_readiness_status.clone(),
+        "browser_readiness_evidence_path": release_gate.browser_readiness_evidence_path.clone(),
+        "interaction_evidence_status": release_gate.interaction_evidence_status.clone(),
+        "interaction_evidence_path": release_gate.interaction_evidence_path.clone(),
+        "state_dimensions_changed": state_dimensions_changed,
+        "action_hooks": action_hooks,
+        "surface_fit": surface_fit.raw,
+        "surface_fit_summary": surface_fit.summary,
+        "surface_fit_guidance": surface_fit.guidance,
+        "text_entry": text_telemetry.text_entry,
+        "text_entry_target": text_telemetry.text_entry_target,
+        "typed_token": text_telemetry.typed_token,
+        "token_echoed": text_telemetry.token_echoed,
+        "echo_latency_ms": text_telemetry.echo_latency_ms,
+        "token_echoed_after_reload": text_telemetry.token_echoed_after_reload,
+        "token_echo_after_reload_latency_ms": text_telemetry.token_echo_after_reload_latency_ms,
+        "text_input_state_change": text_telemetry.text_input_state_change,
+        "next_action": next_action,
+        "recovery_handoff_kind": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.recovery_handoff_kind.as_str())
+            .unwrap_or_default(),
+        "acceptance_layer": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.acceptance_layer.as_str())
+            .unwrap_or_default(),
+        "recovery_prompt_path": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.recovery_prompt_path.as_str())
+            .unwrap_or_default(),
+        "recovery_ultra_plan_path": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.recovery_ultra_plan_path.as_str())
+            .unwrap_or_default(),
+        "suggested_recovery_command": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.suggested_recovery_command.as_str())
+            .unwrap_or_default(),
+        "suggested_recovery_yaml_command": recovery_handoff
+            .as_ref()
+            .map(|handoff| handoff.suggested_recovery_yaml_command.as_str())
+            .unwrap_or_default(),
+        "recovery_handoff_saved": recovery_handoff
+            .as_ref()
+            .is_some_and(ReleaseRecoveryHandoffSummary::has_artifact),
+        "handoff_saved_not_success": recovery_handoff.is_some(),
+        "ok": ok,
+        "primary_reason": eval_events::body_snippet(&primary_reason),
+    });
+    if !contract_added_checks.is_empty() {
+        final_event["contract_added_checks"] = json!(contract_added_checks);
+    }
+    eval_events::emit(config.eval_events_path.as_deref(), final_event);
     emit_depth_profile(
         config.eval_events_path.as_deref(),
         "plan_final_contract",

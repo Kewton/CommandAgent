@@ -19,6 +19,13 @@ use crate::tools::registry::ToolSpec;
 
 pub const PROVIDER_WAIT_SLICE: Duration = Duration::from_millis(250);
 pub const CLASSIFIER_NUM_PREDICT_CAP: usize = 64;
+/// Measured 2026-12-27 on local thinking models with the route prompt (30 requests each):
+/// a 35B-A3B thinking model answered 30/30 within 2048 tokens (median 1.8 s, max 12.8 s);
+/// a 9B thinking model stayed empty for 18/30 even at 4096, so the retry does not fix that
+/// case and the refusal points to classifier_disable_thinking.
+pub const CLASSIFIER_LENGTH_RETRY_NUM_PREDICT_CAP: usize = 2048;
+/// Time limit for the one classifier length retry (the 35B max was 12.8 s).
+pub const CLASSIFIER_LENGTH_RETRY_TIMEOUT_SECS: u64 = 20;
 const ABORTED_BY_USER_ERROR: &str = "aborted_by_user: interrupted by user";
 const CONTEXT_UNDERCUT_PERCENT: u64 = 70;
 const CONTEXT_UNDERCUT_PERSISTENCE: usize = 2;
@@ -212,6 +219,9 @@ pub struct ProviderCallOutcome {
     /// (Issue #1103). Set only when the call succeeded and its reply passed the
     /// response limit; a message built any other way stays empty.
     pub reasoning: Option<crate::providers::reasoning_replay::ReasoningCarry>,
+    /// Classifier-only provider length-cutoff signal (Issue #1622); never emitted
+    /// in existing events.
+    pub(crate) length_cutoff: bool,
 }
 
 pub struct ProviderChatRequest<'a> {
@@ -258,6 +268,26 @@ impl ProviderCallOverrides {
         overrides.display_scope = Some("classifier");
         overrides
     }
+
+    pub fn gate_one_classifier_with_num_predict(config: &Config, num_predict: usize) -> Self {
+        let mut overrides = Self::gate_one_classifier(config);
+        overrides.num_predict = num_predict;
+        overrides
+    }
+}
+
+/// Wider cap for the one classifier length retry, clamped by config/wallet. Returns None when
+/// the wider cap would not actually grow beyond the first cap (then no retry is sent).
+pub(crate) fn classifier_length_retry_num_predict(config: &Config) -> Option<usize> {
+    let first = config.num_predict.min(CLASSIFIER_NUM_PREDICT_CAP);
+    let mut widened = config
+        .num_predict
+        .min(CLASSIFIER_LENGTH_RETRY_NUM_PREDICT_CAP);
+    if let Some(handle) = config.field_sources.run_budget.as_ref() {
+        let ceiling = usize::try_from(handle.max_output_tokens()).unwrap_or(usize::MAX);
+        widened = widened.min(ceiling);
+    }
+    (widened > first).then_some(widened)
 }
 
 struct ProviderTurnTelemetry<'a> {
@@ -314,6 +344,7 @@ struct ProviderWorkerResult {
     /// carried here to the caller that stores the reply's assistant message
     /// (Issue #1103). `None` when the client carried none.
     reasoning: Option<crate::providers::reasoning_replay::ReasoningCarry>,
+    length_cutoff: bool,
 }
 
 enum ProviderWorkerMessage {
@@ -394,6 +425,7 @@ where
             ),
             response: None,
             reasoning: None,
+            length_cutoff: false,
         };
     }
     chat_with_cancel_inner(
@@ -576,6 +608,7 @@ where
                     ),
                     response: None,
                     reasoning: None,
+                    length_cutoff: false,
                 };
             }
         };
@@ -706,6 +739,7 @@ where
             ),
             response: None,
             reasoning: None,
+            length_cutoff: false,
         };
     }
     // Issue #1123: a review neither takes the parent's G2 schema-receive state
@@ -763,6 +797,7 @@ where
             // Only a replaying client holds one, and only after its parse
             // succeeded (Issue #1103 (1)).
             let reasoning = worker_client.take_reasoning_carry();
+            let length_cutoff = worker_client.take_length_cutoff();
             ProviderWorkerResult {
                 result,
                 timing,
@@ -770,6 +805,7 @@ where
                 response: take_settled_on_worker(),
                 cache_write: take_cache_write_on_worker(),
                 reasoning,
+                length_cutoff,
             }
         }));
         let message = match worker_result {
@@ -938,6 +974,7 @@ where
                     ),
                     response: None,
                     reasoning: None,
+                    length_cutoff: false,
                 };
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Chunk(chunk)) => {
@@ -1002,6 +1039,7 @@ where
                         ),
                         response: None,
                         reasoning: None,
+                        length_cutoff: false,
                     };
                 }
             }
@@ -1022,6 +1060,7 @@ where
                     response,
                     cache_write,
                     reasoning,
+                    length_cutoff,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
                 let elapsed = clock.elapsed();
@@ -1109,6 +1148,7 @@ where
                     stream_settlement: bounds.settlement(config.chat_timeout_secs),
                     response,
                     reasoning,
+                    length_cutoff,
                 };
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Panicked(payload)) => {
@@ -1222,6 +1262,7 @@ where
                     ),
                     response: None,
                     reasoning: None,
+                    length_cutoff: false,
                 };
             }
         }
@@ -1698,6 +1739,7 @@ fn provider_aborted_by_user(
         ),
         response: None,
         reasoning: None,
+        length_cutoff: false,
     }
 }
 
@@ -2227,6 +2269,7 @@ mod tests {
             stream_settlement: crate::providers::stream_deadline::Settlement::chat(60),
             response: None,
             reasoning: None,
+            length_cutoff: false,
         };
         assert!(quiet.turn_timed_out(60, quiet.elapsed));
         assert!(!quiet.deadline_after_first_chunk);
@@ -2244,6 +2287,7 @@ mod tests {
             stream_settlement: crate::providers::stream_deadline::Settlement::chat(60),
             response: None,
             reasoning: None,
+            length_cutoff: false,
         };
         assert!(!cut.turn_timed_out(60, cut.elapsed));
         assert!(cut.deadline_after_first_chunk);
@@ -4108,6 +4152,30 @@ mod tests {
             Some(120)
         );
         assert_eq!(next, Duration::from_secs(180));
+    }
+    #[test]
+    fn retry_overrides_only_raise_num_predict_and_clamp_to_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 30);
+        config.num_predict = 4096;
+        let first = ProviderCallOverrides::gate_one_classifier(&config);
+        assert_eq!(first.num_predict, CLASSIFIER_NUM_PREDICT_CAP);
+        assert_eq!(first.think, Some(crate::config::OllamaThink::False));
+        assert_eq!(first.display_scope, Some("classifier"));
+        let retry = ProviderCallOverrides::gate_one_classifier_with_num_predict(&config, 2048);
+        assert_eq!(retry.num_predict, 2048);
+        assert_eq!(retry.provider, first.provider);
+        assert_eq!(retry.think, first.think);
+        assert_eq!(retry.display_scope, first.display_scope);
+        assert_eq!(classifier_length_retry_num_predict(&config), Some(2048));
+        config.num_predict = 100;
+        assert_eq!(
+            classifier_length_retry_num_predict(&config),
+            Some(100),
+            "widened cap is clamped by config.num_predict"
+        );
+        config.num_predict = 64;
+        assert_eq!(classifier_length_retry_num_predict(&config), None);
     }
 }
 

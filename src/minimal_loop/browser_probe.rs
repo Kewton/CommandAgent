@@ -149,12 +149,93 @@ pub fn probe_browser_readiness_with_offline_and_interaction_options(
     offline: bool,
     interaction_options: interaction_probe::BrowserInteractionProbeOptions,
 ) -> BrowserReadinessObservation {
+    probe_browser_readiness_with_offline_and_interaction_options_and_build(
+        root,
+        profile,
+        port,
+        timeout,
+        offline,
+        interaction_options,
+        true,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe options are explicit at the call boundary"
+)]
+pub fn probe_browser_readiness_with_offline_and_interaction_options_and_build(
+    root: &Path,
+    profile: &str,
+    port: Option<u16>,
+    timeout: Duration,
+    offline: bool,
+    interaction_options: interaction_probe::BrowserInteractionProbeOptions,
+    require_build: bool,
+) -> BrowserReadinessObservation {
+    let mut interaction = None;
+    probe_browser_readiness_with_offline_and_interaction_options_and_build_inner(
+        root,
+        profile,
+        port,
+        timeout,
+        offline,
+        interaction_options,
+        require_build,
+        &mut interaction,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe options are explicit at the call boundary"
+)]
+pub fn probe_browser_readiness_value_with_offline_and_interaction_options_and_build(
+    root: &Path,
+    profile: &str,
+    port: Option<u16>,
+    timeout: Duration,
+    offline: bool,
+    interaction_options: interaction_probe::BrowserInteractionProbeOptions,
+    require_build: bool,
+) -> (
+    BrowserReadinessObservation,
+    Option<interaction_probe::InteractionProbeOutcome>,
+) {
+    let mut interaction = None;
+    let observation = probe_browser_readiness_with_offline_and_interaction_options_and_build_inner(
+        root,
+        profile,
+        port,
+        timeout,
+        offline,
+        interaction_options,
+        require_build,
+        &mut interaction,
+    );
+    (observation, interaction)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe options are explicit at the call boundary"
+)]
+fn probe_browser_readiness_with_offline_and_interaction_options_and_build_inner(
+    root: &Path,
+    profile: &str,
+    port: Option<u16>,
+    timeout: Duration,
+    offline: bool,
+    interaction_options: interaction_probe::BrowserInteractionProbeOptions,
+    require_build: bool,
+    interaction_out: &mut Option<interaction_probe::InteractionProbeOutcome>,
+) -> BrowserReadinessObservation {
     #[cfg(not(test))]
     let options = ProbeOptions {
         port,
         timeout,
         offline,
-        require_build: true,
+        require_build,
         command_override: None,
         interaction_options,
     };
@@ -163,7 +244,7 @@ pub fn probe_browser_readiness_with_offline_and_interaction_options(
         port,
         timeout,
         offline,
-        require_build: true,
+        require_build,
         command_override: None,
         interaction_options,
         dynamic_port: false,
@@ -175,13 +256,24 @@ pub fn probe_browser_readiness_with_offline_and_interaction_options(
         options.dynamic_port = override_command.dynamic_port;
         options.command_override = Some(override_command.command);
     }
-    probe_browser_readiness_with_options(root, profile, options)
+    probe_browser_readiness_with_options_value(root, profile, options, interaction_out)
 }
 
+#[cfg(test)]
 fn probe_browser_readiness_with_options(
     root: &Path,
     profile: &str,
     options: ProbeOptions,
+) -> BrowserReadinessObservation {
+    let mut interaction_out = None;
+    probe_browser_readiness_with_options_value(root, profile, options, &mut interaction_out)
+}
+
+fn probe_browser_readiness_with_options_value(
+    root: &Path,
+    profile: &str,
+    options: ProbeOptions,
+    interaction_out: &mut Option<interaction_probe::InteractionProbeOutcome>,
 ) -> BrowserReadinessObservation {
     let evidence_path = browser_readiness_evidence_path(root);
     let started = Instant::now();
@@ -331,13 +423,15 @@ fn probe_browser_readiness_with_options(
                     let run_dir = evidence_path.parent().unwrap_or(root);
                     let interaction_path =
                         interaction_probe::browser_interaction_evidence_path(root);
-                    let _ = interaction_probe::probe_browser_interaction_against_running_server_with_options(
-                        root,
-                        poll_port,
-                        run_dir,
-                        &interaction_path,
-                        Duration::from_secs(60),
-                        options.interaction_options,
+                    *interaction_out = Some(
+                        interaction_probe::probe_browser_interaction_against_running_server_with_options(
+                            root,
+                            poll_port,
+                            run_dir,
+                            &interaction_path,
+                            Duration::from_secs(60),
+                            options.interaction_options,
+                        ),
                     );
                     let cleanup = child.finish();
                     let output = first_non_empty(&cleanup.output_excerpt, &response.body_excerpt);
@@ -665,7 +759,7 @@ pub fn write_browser_readiness_evidence(root: &Path, observation: &BrowserReadin
     }
 }
 
-fn browser_readiness_evidence_json(observation: &BrowserReadinessObservation) -> Value {
+pub(crate) fn browser_readiness_evidence_json(observation: &BrowserReadinessObservation) -> Value {
     let mut value = json!({
         "status": observation.status,
         "route": observation.route,

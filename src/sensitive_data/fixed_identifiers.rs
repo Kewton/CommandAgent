@@ -663,6 +663,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "retry_once",
     "route_confirmed",
     "route_proposed",
+    "route_refused",
     "route_unbound_recovery",
     "row_status",
     "run_acceptance_or_review_changes",

@@ -249,6 +249,12 @@ pub trait ChatClient: Send {
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         None
     }
+    /// Classifier-only length-cutoff signal (Issue #1622). Providers that can
+    /// tell whether their last reply was cut by the output limit return true;
+    /// it is never added to existing provider events.
+    fn take_length_cutoff(&mut self) -> bool {
+        false
+    }
     /// The reasoning this client parsed from the reply of the call it just
     /// served, taken once (Issue #1103). A client that does not replay, or that
     /// has not completed such a call, returns `None`. The carry belongs to the

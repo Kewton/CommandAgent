@@ -218,6 +218,16 @@ pub fn generate_with_outcome(
         summary_display,
         stop_reason_display,
     );
+    let added_checks = contract_added_checks(identity, events_path);
+    if !added_checks.is_empty() {
+        let locale =
+            crate::config::lang::resolve(Path::new(&identity.workspace), None).unwrap_or_default();
+        let reason = locale.contract_added_check_reason();
+        markdown.push_str("\n## Contract-added checks\n\n");
+        for check in added_checks {
+            markdown.push_str(&format!("- {check}: {reason}\n"));
+        }
+    }
     if let Some(projection) = &follow_up {
         markdown.push_str(&follow_up_section(projection));
     }
@@ -359,6 +369,53 @@ fn persist_named_sheet(
     std::fs::write(path, content.as_bytes())
         .with_context(|| format!("write acceptance sheet {}", path.display()))?;
     Ok(path.to_path_buf())
+}
+
+fn contract_added_checks(
+    identity: &ConfirmationIdentity,
+    events_path: Option<&Path>,
+) -> Vec<String> {
+    let path = match events_path {
+        Some(path) => path,
+        None => return Vec::new(),
+    };
+    let events = crate::eval_events::terminal_report::read_events(Some(path));
+    let Some(end) = events
+        .iter()
+        .rposition(|event| event_name(event) == Some("tui_command_stop"))
+    else {
+        return Vec::new();
+    };
+    let start = events[..end]
+        .iter()
+        .rposition(|event| event_name(event) == Some("tui_command_stop"))
+        .map_or(0, |index| index + 1);
+    let Some(final_event) = events[start..=end].iter().rev().find(|event| {
+        matches!(
+            event_name(event),
+            Some("ultra_final_acceptance" | "plan_final_contract")
+        )
+    }) else {
+        return Vec::new();
+    };
+    let mut added = Vec::new();
+    if let Some(items) = final_event
+        .get("contract_added_checks")
+        .and_then(Value::as_array)
+    {
+        for id in items.iter().filter_map(Value::as_str) {
+            if !identity.contract_checks.iter().any(|check| check == id)
+                && !added.iter().any(|check| check == id)
+            {
+                added.push(id.to_string());
+            }
+        }
+    }
+    added
+}
+
+fn event_name(event: &Value) -> Option<&str> {
+    event.get("event").and_then(Value::as_str)
 }
 
 fn string<'a>(event: &'a Value, key: &str) -> Option<&'a str> {

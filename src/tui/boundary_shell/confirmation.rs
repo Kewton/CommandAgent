@@ -7,9 +7,11 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::OllamaThink;
+use crate::config::{Config, OllamaThink};
 use crate::planner::pack::catalog::PackLocator;
 use crate::planner::pack::catalog::PackSource;
+use crate::planner::profile::{ProfileId, ProfileRuntimeRegistry};
+use crate::planner::required_checks::{ContractRequirement, resolve_required_checks_with_contract};
 
 use super::band_catalog::BandValue;
 use super::route::RouteCandidate;
@@ -133,6 +135,12 @@ impl ConfirmationIdentity {
         let workspace = workspace
             .canonicalize()
             .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+        let contract_checks = contract_checks(
+            &route.profile,
+            route.intent.as_str(),
+            &request,
+            &ContractRequirement::None,
+        );
         Ok(Self {
             request,
             workspace: workspace.to_string_lossy().into_owned(),
@@ -145,7 +153,7 @@ impl ConfirmationIdentity {
                 .map(|basis| format!("{}={}", basis.rule, basis.observation))
                 .collect(),
             contract_ref: route.contract_ref.to_string(),
-            contract_checks: contract_checks(route),
+            contract_checks,
             band_full: band.full,
             band_denominator: band.denominator,
             band_rate: band.display_rate.to_string(),
@@ -242,6 +250,21 @@ impl ConfirmationIdentity {
         })
     }
 
+    pub fn apply_card_contract_context(&mut self, context: Option<&super::GateOneContractContext>) {
+        if self.draft_manifest.is_some() {
+            return;
+        }
+        let Some(context) = context else {
+            return;
+        };
+        self.contract_checks = contract_checks(
+            &ProfileId::parse(&self.profile),
+            &self.intent,
+            &context.goal,
+            &context.requirement,
+        );
+    }
+
     pub fn card_hash(&self) -> anyhow::Result<String> {
         // Preserve schema-v1 admitted-pin hashes. The source is still explicit
         // in new records and is fixed indirectly by exact catalog admission;
@@ -334,36 +357,30 @@ struct LegacyConfirmationIdentity<'a> {
     pack: LegacyPackSelection<'a>,
 }
 
-fn contract_checks(route: &RouteCandidate) -> Vec<String> {
-    if route.intent == crate::planner::adjudication::contract::IntentId::Create {
-        return match route.profile.as_str() {
-            "nextjs" => vec![
-                "build".to_string(),
-                "browser_route".to_string(),
-                "interaction_state".to_string(),
-                "T1_testimony".to_string(),
-            ],
-            "data" => vec!["E1".into(), "E2".into(), "E3".into(), "E4".into()],
-            "python-cli" => vec!["C1".into(), "C2".into(), "C3".into(), "C4".into()],
-            "ingest" => vec![
-                "N1".into(),
-                "N2".into(),
-                "N3".into(),
-                "N4".into(),
-                "N5".into(),
-            ],
-            _ => vec!["create_acceptance".to_string()],
-        };
-    }
-    crate::planner::adjudication::contract::intent_contract(route.intent.as_str())
-        .map(|contract| {
-            contract
-                .requirements
-                .iter()
-                .map(|requirement| requirement.id.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+fn contract_checks(
+    profile: &ProfileId,
+    intent: &str,
+    goal: &str,
+    contract: &ContractRequirement,
+) -> Vec<String> {
+    let base = ProfileRuntimeRegistry::resolve(profile).required_checks(intent, goal);
+    let (capabilities, evidence): (&[String], &[String]) = match contract {
+        ContractRequirement::Known {
+            capabilities,
+            evidence,
+        } => (capabilities, evidence),
+        ContractRequirement::None | ContractRequirement::Unreadable => (&[], &[]),
+    };
+    resolve_required_checks_with_contract(base, capabilities, evidence, contract)
+        .0
+        .into_ids()
+}
+
+pub fn card_goal_for_dispatch(config: &Config, profile: &str, request: &str) -> String {
+    let line = format!("/ultra-plan-run --profile {profile} {request}");
+    crate::tui::slash::parse_slash(&line, config)
+        .map(|parsed| parsed.goal)
+        .unwrap_or_else(|_| request.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,6 +714,81 @@ fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_checks_depend_on_profile_and_intent_not_family() {
+        use crate::planner::profile::ProfileId;
+        use crate::tui::boundary_shell::family_catalog::TASK_FAMILY_CATALOG;
+        use crate::tui::boundary_shell::route::RouteCandidate;
+
+        let make =
+            |profile: &str, intent: crate::planner::adjudication::contract::IntentId, family| {
+                RouteCandidate {
+                    profile: ProfileId::parse(profile),
+                    intent,
+                    family,
+                    bases: Vec::new(),
+                    contract_ref: "fixture",
+                }
+            };
+        let request = "fixture";
+        for entry in TASK_FAMILY_CATALOG {
+            let route = make(entry.profile, entry.intent, entry.id);
+            let family_checks = contract_checks(
+                &route.profile,
+                route.intent.as_str(),
+                request,
+                &ContractRequirement::None,
+            );
+            let route = make(
+                entry.profile,
+                entry.intent,
+                crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
+            );
+            let unknown_checks = contract_checks(
+                &route.profile,
+                route.intent.as_str(),
+                request,
+                &ContractRequirement::None,
+            );
+            assert_eq!(family_checks, unknown_checks, "{entry:?}");
+        }
+        let expected = |profile: &str, intent: crate::planner::adjudication::contract::IntentId| {
+            let route = make(
+                profile,
+                intent,
+                crate::tui::boundary_shell::family_catalog::TaskFamilyId::Unknown,
+            );
+            contract_checks(
+                &route.profile,
+                route.intent.as_str(),
+                request,
+                &ContractRequirement::None,
+            )
+        };
+        use crate::planner::adjudication::contract::IntentId;
+        assert_eq!(
+            expected("nextjs", IntentId::Create),
+            vec![
+                "build",
+                "browser_route",
+                "interaction_state",
+                "T1_testimony"
+            ]
+        );
+        assert_eq!(
+            expected("python-cli", IntentId::Create),
+            vec!["C1", "C2", "C3", "C4"]
+        );
+        assert_eq!(
+            expected("data", IntentId::Create),
+            vec!["E1", "E2", "E3", "E4"]
+        );
+        assert_eq!(
+            expected("ingest", IntentId::Create),
+            vec!["N1", "N2", "N3", "N4", "N5"]
+        );
+    }
 
     #[test]
     fn legacy_execution_pins_round_trip_without_a_think_field() {

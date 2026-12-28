@@ -12,6 +12,8 @@ use commandagent::tui::status::UiStatus;
 use commandagent::tui::{InteractionUi, UiGuard};
 use serde_json::{Value, json};
 
+static CONFORMANCE_SERVER_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(unix)]
 #[path = "../support/exec_fixture.rs"]
 mod exec_fixture;
@@ -207,6 +209,12 @@ fn python_cli_workspace_reply(include_readme: bool, readme: Option<&str>) -> Ass
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeededInteractionEvidence {
+    Contract,
+    Heuristic,
+}
+
 #[test]
 fn conformance_matrix_runs_ultra_lifecycle_paths() {
     for scenario in [
@@ -251,6 +259,133 @@ fn conformance_matrix_runs_ultra_lifecycle_paths() {
         }
         assert_conformance_contracts(&trace);
     }
+}
+
+#[test]
+fn conformance_nextjs_heuristic_interaction_evidence_stays_incomplete_after_repair_attempt() {
+    let trace = run_matrix_scenario_expecting_failure(
+        MatrixScenario::Nextjs,
+        SeededInteractionEvidence::Heuristic,
+    );
+    assert_no_browser_probe_timeout(&trace);
+    assert!(
+        !trace.output.contains("ultra-plan-run complete"),
+        "nextjs output:\n{}",
+        trace.output
+    );
+    assert!(
+        trace.output.contains("TASK FAILED"),
+        "nextjs output:\n{}",
+        trace.output
+    );
+
+    let final_acceptance = events_named(&trace.events, "ultra_final_acceptance");
+    assert_eq!(
+        final_acceptance.len(),
+        1,
+        "{}",
+        render_events(&trace.events)
+    );
+    let final_acceptance = final_acceptance[0];
+    assert_eq!(
+        string_field(final_acceptance, "final_acceptance_status"),
+        Some("incomplete"),
+        "{final_acceptance}"
+    );
+    assert_eq!(
+        string_field(final_acceptance, "release_gate_status"),
+        Some("failed"),
+        "{final_acceptance}"
+    );
+    assert!(
+        string_array(final_acceptance, "release_gate_reasons")
+            .iter()
+            .any(|reason| reason == "contract_instrumentation_missing:primary"),
+        "{final_acceptance}"
+    );
+    assert_eq!(
+        string_field(final_acceptance, "interaction_evidence_status"),
+        Some("interaction_verified_heuristic_only"),
+        "{final_acceptance}"
+    );
+    assert_ne!(
+        string_field(final_acceptance, "assurance_level"),
+        Some("full"),
+        "{final_acceptance}"
+    );
+
+    let acceptance_failed = events_named(&trace.events, "ultra_final_acceptance_failed");
+    assert_eq!(
+        acceptance_failed.len(),
+        1,
+        "{}",
+        render_events(&trace.events)
+    );
+    assert!(
+        string_field(acceptance_failed[0], "primary_reason")
+            .is_some_and(|reason| reason.contains("contract_instrumentation_missing:primary")),
+        "{}",
+        acceptance_failed[0]
+    );
+
+    let repair_starts = events_named(&trace.events, "final_acceptance_repair_start");
+    assert!(
+        !repair_starts.is_empty(),
+        "expected a final acceptance repair attempt; events:\n{}",
+        render_events(&trace.events)
+    );
+    assert_eq!(
+        u64_field(repair_starts[0], "attempt"),
+        Some(1),
+        "{}",
+        repair_starts[0]
+    );
+    let repair_failed = events_named(&trace.events, "final_acceptance_repair_failed");
+    assert_eq!(repair_failed.len(), 1, "{}", render_events(&trace.events));
+    assert!(
+        string_field(repair_failed[0], "reason")
+            .is_some_and(|reason| reason.contains("execution fake replies exhausted")),
+        "{}",
+        repair_failed[0]
+    );
+    assert_eq!(
+        bool_field(repair_failed[0], "bounded_repair_exhausted"),
+        Some(true),
+        "{}",
+        repair_failed[0]
+    );
+
+    let stops = events_named(&trace.events, "tui_command_stop");
+    assert_eq!(stops.len(), 1, "{}", render_events(&trace.events));
+    let stop = stops[0];
+    assert_eq!(bool_field(stop, "ok"), Some(false), "{stop}");
+    assert_eq!(string_field(stop, "status"), Some("failed"), "{stop}");
+    assert_eq!(
+        string_field(stop, "final_acceptance_status"),
+        Some("incomplete"),
+        "{stop}"
+    );
+    assert_eq!(
+        string_field(stop, "release_gate_status"),
+        Some("failed"),
+        "{stop}"
+    );
+    assert!(
+        string_array(stop, "release_gate_reasons")
+            .iter()
+            .any(|reason| reason == "contract_instrumentation_missing:primary"),
+        "{stop}"
+    );
+    assert_ne!(
+        string_field(stop, "assurance_level"),
+        Some("full"),
+        "{stop}"
+    );
+    assert_eq!(
+        string_field(stop, "assurance_reason"),
+        Some("contract_instrumentation_missing:primary"),
+        "{stop}"
+    );
 }
 
 #[test]
@@ -1718,12 +1853,102 @@ fn emit_conformance_run_start(cfg: &Config) {
 }
 
 fn run_matrix_scenario(scenario: MatrixScenario) -> Trace {
+    run_matrix_scenario_with_interaction_evidence(scenario, SeededInteractionEvidence::Contract)
+}
+
+fn run_matrix_scenario_with_interaction_evidence(
+    scenario: MatrixScenario,
+    interaction_evidence: SeededInteractionEvidence,
+) -> Trace {
+    let (trace, failure) = execute_matrix_scenario(scenario, interaction_evidence);
+    if let Some(err) = failure {
+        let timeout_detail = browser_probe_timeout_detail(&trace)
+            .map(|detail| format!("{detail}\n"))
+            .unwrap_or_default();
+        panic!(
+            "{} failed: {err}\n{timeout_detail}events:\n{}",
+            scenario.name(),
+            render_events(&trace.events)
+        );
+    }
+    assert_no_browser_probe_timeout(&trace);
+    trace
+}
+
+fn browser_probe_timeout_detail(trace: &Trace) -> Option<String> {
+    events_named(&trace.events, "browser_probe")
+        .into_iter()
+        .find(|event| string_field(event, "failure_kind") == Some("timeout"))
+        .map(|event| {
+            format!(
+                "browser probe timed out; last connection error (output_excerpt): {}",
+                string_field(event, "output_excerpt").unwrap_or("<missing>")
+            )
+        })
+}
+
+fn assert_no_browser_probe_timeout(trace: &Trace) {
+    if let Some(detail) = browser_probe_timeout_detail(trace) {
+        panic!("{detail}\nevents:\n{}", render_events(&trace.events));
+    }
+}
+
+fn run_matrix_scenario_expecting_failure(
+    scenario: MatrixScenario,
+    interaction_evidence: SeededInteractionEvidence,
+) -> Trace {
+    let (mut trace, failure) = execute_matrix_scenario(scenario, interaction_evidence);
+    let failure = failure.unwrap_or_else(|| {
+        panic!(
+            "{} unexpectedly succeeded: {}\nevents:\n{}",
+            scenario.name(),
+            trace.output,
+            render_events(&trace.events)
+        )
+    });
+    trace.output = failure;
+    trace
+}
+
+fn free_local_port() -> u16 {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if port != 3011 && port != 3000 {
+            return port;
+        }
+    }
+}
+
+fn execute_matrix_scenario(
+    scenario: MatrixScenario,
+    interaction_evidence: SeededInteractionEvidence,
+) -> (Trace, Option<String>) {
+    let _server_guard = CONFORMANCE_SERVER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let events_path = root.join(".anvil/runs/conformance/events.jsonl");
-    let plan = scenario.plan();
+    let mut plan = scenario.plan();
+    if matches!(
+        scenario,
+        MatrixScenario::Nextjs | MatrixScenario::GenericPromoted
+    ) {
+        // Keep the closed goal text and package scripts logical; the browser
+        // probes take the free port from the existing phase plan text.
+        let port = free_local_port();
+        for phase in &mut plan.phases {
+            phase.prompt = format!("{} Use port {port}.", phase.prompt);
+        }
+    }
     std::fs::write(root.join("ultra.yaml"), render_ultra_plan(&plan)).unwrap();
-    scenario_prepare_workspace(scenario, root, events_path.parent().unwrap());
+    scenario_prepare_workspace(
+        scenario,
+        root,
+        events_path.parent().unwrap(),
+        interaction_evidence,
+    );
 
     let mut cfg = config(root.to_path_buf());
     cfg.eval_events_path = Some(events_path.clone());
@@ -1734,45 +1959,49 @@ fn run_matrix_scenario(scenario: MatrixScenario) -> Trace {
     let mut planner = FakeClient::new("planner", scenario_planner_replies(scenario));
     let mut execution = FakeClient::new("execution", scenario_execution_replies(scenario));
     let ui = FakeUi::default();
-    let output = match commandagent::tui::slash::handle_command(
+    let (output, failure) = match commandagent::tui::slash::handle_command(
         "/run-ultra-plan ultra.yaml",
         &cfg,
         &mut planner,
         &mut execution,
         &ui,
     ) {
-        Ok(output) => output,
-        Err(err) => {
-            let events = read_events(&events_path);
-            panic!(
-                "{} failed: {err}\nevents:\n{}",
-                scenario.name(),
-                render_events(&events)
-            );
-        }
+        Ok(output) => (output, None),
+        Err(err) => (String::new(), Some(err.to_string())),
     };
 
     let events = read_events(&events_path);
     let summary = std::fs::read_to_string(events_path.parent().unwrap().join("summary.md"))
         .unwrap_or_default();
-    Trace {
-        scenario,
-        events,
-        summary,
-        output,
-    }
+    (
+        Trace {
+            scenario,
+            events,
+            summary,
+            output,
+        },
+        failure,
+    )
 }
 
-fn scenario_prepare_workspace(scenario: MatrixScenario, root: &Path, run_dir: &Path) {
+fn scenario_prepare_workspace(
+    scenario: MatrixScenario,
+    root: &Path,
+    _run_dir: &Path,
+    interaction_evidence: SeededInteractionEvidence,
+) {
     match scenario {
         MatrixScenario::Nextjs => {
             write_fake_npm_dependency_installer(root);
             write_fake_nextjs_dependencies_ready(root);
-            write_browser_release_evidence(run_dir);
+            install_fake_playwright(
+                root,
+                matches!(interaction_evidence, SeededInteractionEvidence::Heuristic),
+            );
         }
         MatrixScenario::GenericPromoted => {
             write_fake_npm_dependency_installer(root);
-            write_browser_release_evidence(run_dir);
+            install_fake_playwright(root, false);
         }
         MatrixScenario::ExternalDraft => external_draft_registry(),
         MatrixScenario::PythonCli | MatrixScenario::GenericStatic => {}
@@ -1991,19 +2220,13 @@ fn scenario_execution_replies(scenario: MatrixScenario) -> Vec<AssistantReply> {
         MatrixScenario::Nextjs => vec![
             AssistantReply {
                 content: String::new(),
-                tool_calls: nextjs_tool_calls()
-                    .into_iter()
-                    .chain(browser_release_evidence_tool_calls())
-                    .collect(),
+                tool_calls: nextjs_tool_calls(),
                 prompt_tokens: None,
                 completion_tokens: None,
             },
             AssistantReply {
                 content: String::new(),
-                tool_calls: nextjs_tool_calls()
-                    .into_iter()
-                    .chain(browser_release_evidence_tool_calls())
-                    .collect(),
+                tool_calls: nextjs_tool_calls(),
                 prompt_tokens: None,
                 completion_tokens: None,
             },
@@ -2070,7 +2293,6 @@ fn scenario_execution_replies(scenario: MatrixScenario) -> Vec<AssistantReply> {
                     .filter(|call| {
                         call.arguments.get("path").and_then(Value::as_str) != Some("package.json")
                     })
-                    .chain(browser_release_evidence_tool_calls())
                     .collect(),
                 prompt_tokens: None,
                 completion_tokens: None,
@@ -2312,31 +2534,23 @@ fn nextjs_tool_calls() -> Vec<ToolCall> {
     ]
 }
 
-fn browser_release_evidence_tool_calls() -> Vec<ToolCall> {
-    vec![
-        ToolCall::new(
-            "Write",
-            json!({"path":"browser-readiness.json","content":r#"{"ok":true,"http_status":200,"route_rendered":true}"#}),
-        ),
-        ToolCall::new(
-            "Write",
-            json!({"path":"browser-interaction.json","content":r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"surface_visible":true,"start_transition":true,"input_state_change":true,"input_state_evaluated_after_start":true,"input_event_observed":true,"state_changed":true,"canvas_found":true}"#}),
-        ),
-    ]
-}
-
-fn write_browser_release_evidence(run_dir: &Path) {
-    std::fs::create_dir_all(run_dir).unwrap();
+fn install_fake_playwright(root: &Path, heuristic: bool) {
+    let package = root.join("node_modules").join("playwright");
+    std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
-        run_dir.join("browser-readiness.json"),
-        r#"{"ok":true,"http_status":200,"route_rendered":true}"#,
+        package.join("package.json"),
+        "{\"name\":\"playwright\",\"version\":\"0.0.0-fake\",\"main\":\"index.js\"}\n",
     )
     .unwrap();
-    std::fs::write(
-        run_dir.join("browser-interaction.json"),
-        r#"{"ok":true,"status":"passed","interaction_success":true,"interaction_performed":true,"surface_visible":true,"start_transition":true,"input_state_change":true,"input_state_evaluated_after_start":true,"input_event_observed":true,"state_changed":true,"canvas_found":true}"#,
-    )
-    .unwrap();
+    let mut source =
+        include_str!("../corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs")
+            .replace("__SCENARIO__", "recorded_content_q");
+    if heuristic {
+        source = source
+            .replace("data-anvil-action", "data-disabled-action")
+            .replace("data-anvil-state", "data-disabled-state");
+    }
+    std::fs::write(package.join("index.js"), source).unwrap();
 }
 
 fn nextjs_expected_paths() -> Vec<String> {
@@ -2543,10 +2757,10 @@ if [ "$1" = "run" ] && [ "$2" = "build" ]; then
   exit 0
 fi
 if [ "$1" = "run" ] && [ "$2" = "dev" ]; then
-  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT=3011 exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
+  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture >/dev/null
 fi
 if [ "$1" = "run" ] && [ "$2" = "start" ]; then
-  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT=3011 exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture
+  COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_CHILD=1 COMMANDAGENT_CONFORMANCE_FAKE_DEV_SERVER_PORT="${PORT:-3011}" exec __CONFORMANCE_TEST_EXE__ --ignored --exact suite::conformance_fake_dev_server_child --nocapture >/dev/null
 fi
 echo "unexpected fake npm args: $*" >&2
 exit 2
@@ -2601,8 +2815,39 @@ fn conformance_fake_dev_server_child() {
         .parse::<u16>()
         .unwrap();
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    const REQUEST_HEAD_LIMIT: usize = 64 * 1024;
+    const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
+        let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
+        // Like a real HTTP server, read the request head before writing the response.
+        let mut request_head = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let remaining = REQUEST_HEAD_LIMIT - request_head.len();
+            if remaining == 0 {
+                break;
+            }
+            let limit = remaining.min(buffer.len());
+            match std::io::Read::read(&mut stream, &mut buffer[..limit]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    request_head.extend_from_slice(&buffer[..read]);
+                    if request_head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         let body = r#"<!doctype html><html><head><title>Conformance</title></head><body><main data-anvil-state="{&quot;score&quot;:0}"><button data-anvil-action="primary">Start</button><button>Restart</button><canvas></canvas><p>score 0 enemy collision playing</p></main></body></html>"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

@@ -163,11 +163,11 @@ pub(crate) fn browser_interaction_probe_options(
     }
 }
 
-pub(crate) fn enforce_release_gate(
+pub(crate) fn enforce_release_gate_value(
     release_gate_status: &mut String,
     release_gate_reasons: &mut Vec<String>,
     interaction_evidence_status: &mut String,
-    interaction_evidence_path: &str,
+    interaction_value: Option<&Value>,
     restart_required: bool,
     root: &Path,
     profile: &str,
@@ -175,7 +175,7 @@ pub(crate) fn enforce_release_gate(
     if interaction_evidence_status != "passed" {
         return;
     }
-    let qualification = read_qualification(interaction_evidence_path, restart_required);
+    let qualification = qualification_from_value(interaction_value, restart_required);
     if qualification.full_eligible {
         return;
     }
@@ -205,20 +205,51 @@ pub(crate) fn enforce_release_gate(
     }
 }
 
-fn read_qualification(path: &str, restart_required: bool) -> InteractionFullQualification {
-    let value = Path::new(path)
+#[cfg(test)]
+pub(crate) fn enforce_release_gate(
+    release_gate_status: &mut String,
+    release_gate_reasons: &mut Vec<String>,
+    interaction_evidence_status: &mut String,
+    interaction_evidence_path: &str,
+    restart_required: bool,
+    root: &Path,
+    profile: &str,
+) {
+    let value = Path::new(interaction_evidence_path)
         .is_file()
-        .then(|| std::fs::read_to_string(path).ok())
+        .then(|| std::fs::read_to_string(interaction_evidence_path).ok())
         .flatten()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    value
-        .as_ref()
-        .map(|value| qualify_interaction_evidence(value, restart_required))
-        .unwrap_or_else(|| InteractionFullQualification {
+    enforce_release_gate_value(
+        release_gate_status,
+        release_gate_reasons,
+        interaction_evidence_status,
+        value.as_ref(),
+        restart_required,
+        root,
+        profile,
+    );
+}
+
+fn qualification_from_value(
+    value: Option<&Value>,
+    restart_required: bool,
+) -> InteractionFullQualification {
+    match value {
+        Some(value) if value.get("ok").and_then(Value::as_bool) == Some(false) => {
+            InteractionFullQualification {
+                full_eligible: false,
+                evidence_status: "failed:interaction_probe_failed".to_string(),
+                release_gate_reasons: vec!["interaction_probe_failed".to_string()],
+            }
+        }
+        Some(value) => qualify_interaction_evidence(value, restart_required),
+        None => InteractionFullQualification {
             full_eligible: false,
             evidence_status: "failed:contract_instrumentation_evidence_unreadable".to_string(),
             release_gate_reasons: vec!["contract_instrumentation_evidence_unreadable".to_string()],
-        })
+        },
+    }
 }
 
 fn text_field_deep<'a>(value: &'a Value, details: Option<&'a Value>, key: &str) -> Option<&'a str> {

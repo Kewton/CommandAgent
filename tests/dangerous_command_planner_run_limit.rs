@@ -468,6 +468,27 @@ fn ultra(goal: &str, profile: &str, phases: &[&str]) -> UltraPlan {
     }
 }
 
+fn free_local_port() -> u16 {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if port != 3011 && port != 3000 {
+            return port;
+        }
+    }
+}
+
+/// Keep the request goal and the profile-checked scripts logical; the browser
+/// probes read the free port from the existing phase plan text.
+fn ultra_on_free_port(goal: &str, profile: &str, phases: &[&str]) -> UltraPlan {
+    let port = free_local_port();
+    let mut plan = ultra(goal, profile, phases);
+    for phase in &mut plan.phases {
+        phase.prompt = format!("{} Use port {port}.", phase.prompt);
+    }
+    plan
+}
+
 fn step_plan_reply(steps: Vec<PlanStep>) -> anyhow::Result<AssistantReply> {
     Ok(AssistantReply::text(serde_json::to_string(&plan(steps))?))
 }
@@ -797,7 +818,7 @@ fn a_cap_stop_in_invariant_repair_ends_the_ultra_run() {
     let outcome = run_ultra(
         dir,
         &cfg,
-        &ultra("Create a static Next.js page", "nextjs", &["one", "two"]),
+        &ultra_on_free_port("Create a static Next.js page", "nextjs", &["one", "two"]),
         vec![step_plan_reply(vec![scaffold])],
         execution,
     );
@@ -851,7 +872,7 @@ fn run_static_final_acceptance(
     run_ultra(
         dir,
         &cfg,
-        &ultra("Create a static Next.js page", "nextjs", &["one", "two"]),
+        &ultra_on_free_port("Create a static Next.js page", "nextjs", &["one", "two"]),
         vec![static_phase("setup"), static_phase("setup")],
         execution,
     )

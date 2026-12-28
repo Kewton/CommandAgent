@@ -19,6 +19,39 @@ mod moved {
     }
 
     #[test]
+    fn unadmitted_profile_caps_ultra_final_assurance_without_failing_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.eval_events_path = Some(events.clone());
+        cfg.profile = "external-draft".to_string();
+        std::fs::write(dir.path().join("artifact.txt"), "measured output\n").unwrap();
+        let plan = UltraPlan::deterministic(
+            "Create artifact.txt with measured output",
+            "external-draft",
+            "default",
+            "create",
+        );
+
+        let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
+
+        assert!(report.is_pass(), "{report:?}");
+        let event = latest_event(&events, "ultra_final_acceptance");
+        assert_eq!(
+            event.get("final_acceptance_status").and_then(Value::as_str),
+            Some("full_success")
+        );
+        assert_eq!(
+            event.get("assurance_level").and_then(Value::as_str),
+            Some("static")
+        );
+        assert_eq!(
+            event.get("assurance_reason").and_then(Value::as_str),
+            Some(crate::planner::profile_admission::PROFILE_NOT_ADMITTED_REASON)
+        );
+    }
+
+    #[test]
     fn ultra_run_setup_authority_falls_back_for_later_verify_and_contract_steps() {
         let plan = StepPlan {
             goal: "verify promoted app".to_string(),
@@ -384,18 +417,10 @@ Phase task: Implement paddle movement, collisions, score, and canvas behavior";
             goal: "Ensure the Next.js port scripts".to_string(),
             steps: vec![step.clone()],
         };
-        let mut fake = FakeClient::new(vec![AssistantReply {
-            content: String::new(),
-            tool_calls: vec![crate::state::ToolCall::new(
-                "Write",
-                serde_json::json!({
-                    "path": "package.json",
-                    "content": "{\"scripts\":{\"dev\":\"next dev -p 3011\",\"start\":\"next start -p 3011\",\"build\":\"next build\"}}"
-                }),
-            )],
-            prompt_tokens: None,
-            completion_tokens: None,
-        }]);
+        let mut fake = FakeClient::new(vec![write_reply(
+            "package.json",
+            "{\"scripts\":{\"dev\":\"next dev -p 3011\",\"start\":\"next start -p 3011\",\"build\":\"next build\"}}",
+        )]);
         let mut session = SessionSnapshot::new();
         let context = StepPromptContext {
             overall_goal: "Build a Next.js app on port 3011".to_string(),
@@ -883,6 +908,9 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
         write_fake_npm_dependency_installer(dir.path());
+        enable_browser_probe_test_override(dir.path());
+        let _ = write_browser_probe_mock_command(dir.path(), "ok");
+        write_interaction_probe_override(dir.path(), &interaction_state_changed_probe_result());
         let goal = "Build an interactive browser game on port 3011";
         let plan = two_phase_ultra_plan(goal, "generic");
         let mut planner = FakeClient::new(vec![
@@ -897,20 +925,8 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
         let contract_page = contract_interactive_game_page_source();
         let mut final_calls = nextjs_interactive_app_tool_calls(&contract_page);
         final_calls.remove(0);
-        final_calls.extend(browser_release_evidence_tool_calls());
         let mut execution = FakeClient::new(vec![
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path": "package.json",
-                        "content": nextjs_complete_package_json()
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply("package.json", nextjs_complete_package_json()),
             AssistantReply {
                 content: String::new(),
                 tool_calls: final_calls,
@@ -1510,11 +1526,12 @@ if __name__ == "__main__":
     fn ultra_final_acceptance_probe_does_not_promote_missing_restart_contract() {
         let _probe_guard = dev_server_probe_test_guard();
         let dir = tempfile::tempdir().unwrap();
-        let events = dir.path().join("events.jsonl");
+        let events = dir.path().join(".anvil/runs/restart/events.jsonl");
         let port = free_local_port();
         enable_dev_server_probe_test_override(dir.path());
         test_transport::enable(dir.path());
         write_fake_nextjs_package_manager(dir.path(), false);
+        write_interaction_probe_override(dir.path(), &recovery_not_observed_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -1559,42 +1576,18 @@ if __name__ == "__main__":
                 prompt_tokens: None,
                 completion_tokens: None,
             },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"src/app/page.tsx",
-                        "content":contract_interactive_game_page_without_restart_variant(1)
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"src/app/page.tsx",
-                        "content":contract_interactive_game_page_without_restart_variant(2)
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"src/app/page.tsx",
-                        "content":contract_interactive_game_page_without_restart_variant(3)
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply(
+                "src/app/page.tsx",
+                &contract_interactive_game_page_without_restart_variant(1),
+            ),
+            write_reply(
+                "src/app/page.tsx",
+                &contract_interactive_game_page_without_restart_variant(2),
+            ),
+            write_reply(
+                "src/app/page.tsx",
+                &contract_interactive_game_page_without_restart_variant(3),
+            ),
         ]);
         let plan = UltraPlan {
             goal: explicit_port_goal("Create an interactive browser game", port),
@@ -1914,6 +1907,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_final_acceptance_report_records_browser_probe_failure() {
+        let _probe_3011_guard = acquire_probe_3011_guard();
         let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
@@ -3395,8 +3389,12 @@ if __name__ == "__main__":
         assert!(postcss.contains("tailwindcss"));
         assert!(postcss.contains("autoprefixer"));
         assert!(dir.path().join("check_finish.py").is_file());
-        assert!(!dir.path().join(".commandagent/repairs").exists());
+        assert!(dir.path().join(".commandagent/repairs").is_dir());
         let event_text = std::fs::read_to_string(events).unwrap();
+        assert!(
+            event_text.contains("\"final_acceptance_status\":\"partial\""),
+            "{event_text}"
+        );
         assert!(event_text.contains("\"event\":\"profile_invariant_repair\""));
         assert!(event_text.contains("\"method\":\"deterministic\""));
         assert!(event_text.contains("\"ok\":true"));
@@ -3551,6 +3549,7 @@ if __name__ == "__main__":
         enable_dev_server_probe_test_override(dir.path());
         test_transport::enable(dir.path());
         write_fake_nextjs_package_manager(dir.path(), false);
+        write_interaction_probe_override(dir.path(), &interaction_state_changed_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -3602,18 +3601,10 @@ if __name__ == "__main__":
                 prompt_tokens: None,
                 completion_tokens: None,
             },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"interaction-evidence.json",
-                        "content":contract_interaction_pass_json()
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply(
+                "interaction-evidence.json",
+                &contract_interaction_pass_json(),
+            ),
         ];
         execution_replies.extend(
             (0..8).map(|_| AssistantReply::text("final app artifacts and evidence are ready")),
@@ -3675,11 +3666,7 @@ if __name__ == "__main__":
         let events = dir.path().join(".anvil/runs/order/events.jsonl");
         enable_dev_server_probe_test_override(dir.path());
         write_probe_nextjs_workspace(dir.path(), port, interactive_game_page_source());
-        interaction_probe::write_test_availability_override(dir.path(), true);
-        interaction_probe::write_test_result_override(
-            dir.path(),
-            &interaction_state_missing_probe_result(),
-        );
+        write_interaction_probe_override(dir.path(), &interaction_state_missing_probe_result());
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
         cfg.eval_events_path = Some(events.clone());
@@ -3840,18 +3827,10 @@ export default function Page(){
         cfg.eval_events_path = Some(events.clone());
         cfg.completion_contract_path = Some(contract);
 
-        let mut fake = FakeClient::new(vec![AssistantReply {
-            content: String::new(),
-            tool_calls: vec![crate::state::ToolCall::new(
-                "Write",
-                serde_json::json!({
-                    "path": "src/app/page.tsx",
-                    "content": interactive_game_page_source()
-                }),
-            )],
-            prompt_tokens: None,
-            completion_tokens: None,
-        }]);
+        let mut fake = FakeClient::new(vec![write_reply(
+            "src/app/page.tsx",
+            interactive_game_page_source(),
+        )]);
         let mut session = SessionSnapshot::new();
         run_session_with_outcome_with_options(
             &mut fake,
@@ -4104,15 +4083,10 @@ export default function Page() {
             AssistantReply::text(verify_plan),
         ]);
         let mut execution = FakeClient::new(vec![
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({"path":"src/app/page.tsx","content":"export default function Page(){return <main>recovered</main>;}\n"}),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply(
+                "src/app/page.tsx",
+                "export default function Page(){return <main>recovered</main>;}\n",
+            ),
             AssistantReply {
                 content: String::new(),
                 tool_calls: vec![crate::state::ToolCall::new(
