@@ -1,8 +1,11 @@
 //! Issue #1613 terminal redaction: path tests run in child processes with
 //! made-up canary values. No real credential or environment mutation is used.
 
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CANARY: &str = "H1613_CANARY_TERMINAL_7f3a2b";
 const CANARY_EQUALS_END: &str = "Zk9QxLm4Rt7WvB2cQQ==";
@@ -15,6 +18,67 @@ fn scratch_root(label: &str) -> PathBuf {
         .join(format!("{}-{label}", std::process::id()));
     std::fs::create_dir_all(&root).expect("scratch root");
     root
+}
+
+struct LoopbackOllama {
+    host: String,
+    hits: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackOllama {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback provider");
+        let address = listener.local_addr().expect("loopback address");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_hits = Arc::clone(&hits);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        thread_hits.fetch_add(1, Ordering::AcqRel);
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            host: format!("http://{address}"),
+            hits,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for LoopbackOllama {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn commandagent() -> Command {
@@ -187,6 +251,7 @@ fn cli_final_error_line_redacts_registered_env_value_before_scope() {
     let root = scratch_root("final-error");
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
+    let ollama = LoopbackOllama::start();
     let missing = root.join(format!("{CANARY}.yaml"));
     let mut command = commandagent();
     command
@@ -199,6 +264,8 @@ fn cli_final_error_line_redacts_registered_env_value_before_scope() {
             "ollama",
             "--planner-provider",
             "ollama",
+            "--ollama-host",
+            ollama.host(),
             "--model",
             "m",
             "--planner-model",
@@ -220,6 +287,7 @@ fn cli_final_error_line_redacts_registered_env_value_before_scope() {
         "missing final error prefix:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(ollama.hits(), 0, "unexpected loopback ollama request");
 }
 
 #[test]
@@ -478,6 +546,7 @@ fn cli_credential_start_does_not_print_non_text_values_or_arguments() {
 fn cli_error_in_empty_staging_window_redacts_base_value() {
     let root = scratch_root("staging-window");
     let workspace = root.join(format!("workspace-{CANARY}"));
+    let ollama = LoopbackOllama::start();
     let config_dir = workspace.join(".commandagent");
     std::fs::create_dir_all(&config_dir).expect("config dir");
     std::fs::write(config_dir.join("config.toml"), "unknown_top_level = 1\n").expect("config file");
@@ -490,6 +559,8 @@ fn cli_error_in_empty_staging_window_redacts_base_value() {
             root.join("state").to_str().expect("state"),
             "--provider",
             "ollama",
+            "--ollama-host",
+            ollama.host(),
             "--model",
             "m",
             "--no-preset",
@@ -503,6 +574,7 @@ fn cli_error_in_empty_staging_window_redacts_base_value() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(ollama.hits(), 0, "unexpected loopback ollama request");
 }
 
 #[test]
@@ -510,6 +582,7 @@ fn short_credential_keeps_the_original_refusal_text() {
     let root = scratch_root("short-key");
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
+    let ollama = LoopbackOllama::start();
     let mut command = commandagent();
     command
         .args([
@@ -521,6 +594,8 @@ fn short_credential_keeps_the_original_refusal_text() {
             "openai",
             "--planner-provider",
             "ollama",
+            "--ollama-host",
+            ollama.host(),
             "--model",
             "m",
             "--planner-model",
@@ -541,6 +616,7 @@ fn short_credential_keeps_the_original_refusal_text() {
     );
     assert!(stderr.contains("shorter than 8 characters"), "{stderr}");
     assert!(!stderr.contains("message withheld"), "{stderr}");
+    assert_eq!(ollama.hits(), 0, "unexpected loopback ollama request");
 }
 
 #[cfg(unix)]

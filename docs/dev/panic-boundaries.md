@@ -79,14 +79,19 @@ Known limits, kept as behaviour limits rather than weakened gates:
   thread, which is unchanged.
 - **Thread identity.** The hook redacts the thread name and always prints the
   panic location. Rust's current numeric thread id in the panic line is not
-  available through a stable API and is omitted.
+  available through a stable API and is omitted. The empty line that the
+  standard hook prints before the panic text is not printed either.
 - **Exact values only.** Matching is exact against registered values, same as
   record redaction. A value whose spelling changes (URL percent-encoding,
   JSON escapes) or is split across formatted lines/causes is not decoded or
   reconstructed. Values shorter than 8 characters are not registered and are
   not redacted. On an argument error clap shows only the part before the first
   `=`. That part is also redacted when it is 8 characters or longer; a shorter
-  part can still appear.
+  part can still appear. `--allow` is split at `,`, so on an error only one part
+  of the value is shown and it is not matched against the whole value. A key
+  value that is not valid text is not registered, so its readable part can
+  appear in an argument error when the same value is also written as an
+  argument.
 - **Backtrace.** `Backtrace::capture()` output is passed through the same
   entry; when the entry is unavailable no backtrace (or backtrace note) is
   printed.
@@ -94,6 +99,12 @@ Known limits, kept as behaviour limits rather than weakened gates:
   compatible key env, and any registered scopes. Per-root workspace `.env`
   values exist only in per-request projections and are not part of the
   process-wide terminal catalog.
+- **GUI trial token.** The GUI server's trial token is not in the values for
+  its terminal; the same value written as an argument can appear in an
+  argument error.
+- **Shell completion entry.** The shell completion entry (`COMPLETE` in the
+  environment) prints its own error before the argument handling, outside this
+  redaction; a value placed in that variable can appear.
 - **Workspace `.env` before configuration completion.** A workspace `.env`
   value enters the catalog only after the configuration files have been read.
   On an argument error or a configuration-file error, that value is not yet in
