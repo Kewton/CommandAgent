@@ -368,7 +368,13 @@ fn run_config(
             headless_summary::lock_source(source).refresh_model_metadata(&config);
         }
         crate::minimal_loop::declared_verify::startup(&config);
-        direct_action_dispatch::run(&config, repl_pack_context, summary_source)
+        direct_action_dispatch::run(
+            &config,
+            crate::repl::ReplStart {
+                pack_context: repl_pack_context,
+                summary_source,
+            },
+        )
     })();
     crate::minimal_loop::declared_verify::finalize_run(&config, &mut result);
     if let Some(guard) = direct_command_guard.as_ref() {
