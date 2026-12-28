@@ -30,6 +30,9 @@ use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
 const LOGICAL_PORT: u16 = 3011;
+const FINAL_ACCEPTANCE_TEST: &str =
+    "final_acceptance_reconciles_dependencies_and_runs_the_real_next_build";
+const CHILD_WORKSPACE_ENV: &str = "COMMANDAGENT_REAL_NEXTJS_ACCEPTANCE_WORKSPACE";
 const FAKE_PLAYWRIGHT: &str = r##"
 const http = require("http");
 
@@ -188,8 +191,6 @@ module.exports = {
 "##;
 const FAKE_PLAYWRIGHT_PACKAGE: &str = "fake-playwright";
 
-static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
-
 fn install_fake_playwright(package_dir: &Path) {
     std::fs::create_dir_all(package_dir).unwrap();
     std::fs::write(
@@ -292,42 +293,6 @@ fn machine_independent_env(root: &Path) -> Vec<(&'static str, Option<OsString>)>
     ]
 }
 
-struct EnvRestore {
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl EnvRestore {
-    fn apply(changes: Vec<(&'static str, Option<OsString>)>) -> Self {
-        let mut saved = Vec::with_capacity(changes.len());
-        for (key, value) in changes {
-            saved.push((key, std::env::var_os(key)));
-            // SAFETY: callers hold PROCESS_ENV_LOCK; this test binary has no
-            // other test thread reading these variables while the guard lives.
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        // SAFETY: PROCESS_ENV_LOCK is still held while this guard is dropped.
-        unsafe {
-            for (key, value) in &self.saved {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
 fn assert_workspace_fake_playwright(root: &Path) {
     let resolution = match interaction_probe::playwright_availability(root) {
         ProbeAvailability::Available(resolution) => resolution,
@@ -354,9 +319,6 @@ fn assert_workspace_fake_playwright(root: &Path) {
 
 #[test]
 fn fake_playwright_resolution_is_machine_independent() {
-    let _env_lock = PROCESS_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     install_fake_playwright(&dir.path().join("node_modules").join("playwright"));
     assert_workspace_fake_playwright(dir.path());
@@ -506,21 +468,52 @@ fn setup_step_plan(goal: &str, check_path: &str) -> String {
     .unwrap()
 }
 
+fn run_final_acceptance_in_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = machine_independent_env(dir.path());
+    let exe = std::env::current_exe().expect("locate the test binary");
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(FINAL_ACCEPTANCE_TEST)
+        .arg("--nocapture")
+        .env(CHILD_WORKSPACE_ENV, dir.path());
+    for (key, value) in env {
+        match value {
+            Some(value) => {
+                command.env(key, value);
+            }
+            None => {
+                command.env_remove(key);
+            }
+        }
+    }
+    let output = command.output().expect("spawn the child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = output.status.success()
+        && (stdout.contains("1 passed; 0 failed") || stderr.contains("1 passed; 0 failed"));
+    assert!(
+        passed,
+        "child test process failed (status: {}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        output.status
+    );
+}
+
 /// The final acceptance runs the real dependency reconciliation and the real
 /// build verification. The next build is real; the screen interaction check
 /// uses a fake Playwright. A missing `npm`, an unreachable registry, or a
 /// failing build fails this test through the assertions below.
 #[test]
 fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
-    let _env_lock = PROCESS_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = tempfile::tempdir().unwrap();
-    let _env = EnvRestore::apply(machine_independent_env(dir.path()));
-    install_fake_playwright(&dir.path().join(FAKE_PLAYWRIGHT_PACKAGE));
+    let Some(workspace) = std::env::var_os(CHILD_WORKSPACE_ENV).map(PathBuf::from) else {
+        run_final_acceptance_in_child();
+        return;
+    };
+    install_fake_playwright(&workspace.join(FAKE_PLAYWRIGHT_PACKAGE));
     let port = free_local_port();
-    let events_path = dir.path().join("events.jsonl");
-    let mut cfg = config(dir.path().to_path_buf());
+    let events_path = workspace.join("events.jsonl");
+    let mut cfg = config(workspace.clone());
     cfg.eval_events_path = Some(events_path.clone());
 
     let package = package_json();
@@ -585,24 +578,24 @@ fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
 
     // The real install and build left their artifacts in the workspace.
     assert!(
-        dir.path().join("node_modules/next/package.json").is_file(),
+        workspace.join("node_modules/next/package.json").is_file(),
         "npm install did not create node_modules/next"
     );
     assert!(
-        dir.path().join("node_modules/.bin/next").is_file(),
+        workspace.join("node_modules/.bin/next").is_file(),
         "npm install did not create node_modules/.bin/next"
     );
     assert!(
-        dir.path().join(".next").is_dir(),
+        workspace.join(".next").is_dir(),
         "next build did not create .next"
     );
     assert!(
-        dir.path()
+        workspace
             .join("node_modules/playwright/package.json")
             .is_file(),
         "npm install did not keep the workspace fake Playwright"
     );
-    assert_workspace_fake_playwright(dir.path());
+    assert_workspace_fake_playwright(&workspace);
 
     let event_text = std::fs::read_to_string(&events_path).unwrap();
     let events = event_text
