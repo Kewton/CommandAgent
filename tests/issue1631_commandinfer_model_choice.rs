@@ -498,7 +498,7 @@ fn call_role(config: &Config, provider: &FakeProvider, role: ProviderRole, row: 
 fn role_choice_sends_and_keeps_the_chosen_model() {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test root");
     let table = rows();
-    for index in 0..table.len() {
+    for (index, row) in table.iter().enumerate() {
         let workspace = root.path().join(format!("row-{index}"));
         let home = workspace.join("home");
         std::fs::create_dir_all(&home).expect("fake home");
@@ -517,7 +517,7 @@ fn role_choice_sends_and_keeps_the_chosen_model() {
         assert!(
             output.status.success() && stdout.contains("1 passed"),
             "`{}` child failed:\n{stdout}\n{stderr}",
-            table[index].name
+            row.name
         );
     }
 }
