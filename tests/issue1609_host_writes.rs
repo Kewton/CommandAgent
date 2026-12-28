@@ -2458,11 +2458,13 @@ fn shared_event_file_does_not_link_earlier_refusal_to_later_failure() {
     assert!(!first_guide_paths.is_empty(), "first run saved no guide");
     assert!(first.stderr.contains("--allow"), "{}", first.stderr);
 
+    let second_workspace = scratch_workspace("fix6-shared-fail-two");
     let port_two = free_port();
     let goal_two = nextjs_goal(port_two);
-    let server_two = Server::spawn(nextjs_read_unrelated_missing_responder_for(port_two));
+    write_fix5_dependency_workspace(&second_workspace, port_two);
+    let server_two = Server::spawn(dependency_setup_authority_responder_for(port_two));
     let second = run_cli_with_shared_events(
-        &workspace,
+        &second_workspace,
         server_two,
         &[
             "--yes",
@@ -2477,7 +2479,7 @@ fn shared_event_file_does_not_link_earlier_refusal_to_later_failure() {
     assert!(!second.success, "{}\n{}", second.stdout, second.stderr);
     let run_stop = latest_event_of(&second, "run_stop");
     let reason = run_stop["stop_reason"].as_str().unwrap_or_default();
-    assert!(!reason.is_empty(), "{run_stop}");
+    assert!(reason.contains("dependency_setup_"), "{run_stop}");
     assert!(!reason.contains("--allow"), "{reason}");
     let screen = screen_error_reason(&second);
     assert!(!screen.is_empty(), "{}", second.stderr);
@@ -2489,11 +2491,8 @@ fn shared_event_file_does_not_link_earlier_refusal_to_later_failure() {
         "write-allowed stderr changed: {}",
         second.stderr
     );
-    let new_guides: Vec<(PathBuf, String)> = saved_repair_guides(&workspace)
-        .into_iter()
-        .filter(|(path, _)| !first_guide_paths.contains(path))
-        .collect();
-    assert!(!new_guides.is_empty(), "second run saved no new guide");
+    let new_guides = saved_repair_guides(&second_workspace);
+    assert!(!new_guides.is_empty(), "second run saved no guide");
     for (path, text) in new_guides {
         assert!(
             !text.contains("--allow"),
