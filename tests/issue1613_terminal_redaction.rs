@@ -326,6 +326,8 @@ const CREDENTIAL_START_FILES: &[&str] = &[
     "src/minimal_loop/request_pattern/mod.rs",
     "src/structured_budget/entry.rs",
     "src/env_compat.rs",
+    "src/sensitive_data.rs",
+    "src/sensitive_data/fixed_identifiers.rs",
 ];
 
 #[test]
