@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
@@ -253,6 +254,25 @@ fn run_cli_without_offline_without_summary_json(
     args: &[&str],
 ) -> Run {
     run_cli_inner(workspace, server, args, false, false, false, None, &[])
+}
+
+fn run_cli_with_shared_events(
+    workspace: &Path,
+    server: Server,
+    args: &[&str],
+    events_path: &Path,
+    summary_json: bool,
+) -> Run {
+    run_cli_inner(
+        workspace,
+        server,
+        args,
+        true,
+        false,
+        summary_json,
+        Some(events_path),
+        &[],
+    )
 }
 
 fn run_cli_with_env(
@@ -2389,6 +2409,513 @@ fn headless_refusal_error_line_redacts_secret_path_value() {
     );
 }
 
+fn events_since_last_start(events: &[Value]) -> Vec<Value> {
+    let start = events
+        .iter()
+        .rposition(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some(
+                    "run_start"
+                        | "human_directive_continuation_started"
+                        | "tui_command_start"
+                        | "resume_start"
+                )
+            )
+        })
+        .unwrap_or(0);
+    events[start..].to_vec()
+}
+
+#[test]
+fn shared_event_file_does_not_link_earlier_refusal_to_later_failure() {
+    let workspace = scratch_workspace("fix6-shared-fail");
+    let events_path = workspace.join(".commandagent/runs/shared-fail/events.jsonl");
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_read_only_responder_for(port));
+    let first = run_cli_with_shared_events(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal.as_str(),
+        ],
+        &events_path,
+        false,
+    );
+    assert!(!first.success, "{}\n{}", first.stdout, first.stderr);
+    let first_guide_paths: Vec<PathBuf> = saved_repair_guides(&workspace)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert!(!first_guide_paths.is_empty(), "first run saved no guide");
+    assert!(first.stderr.contains("--allow"), "{}", first.stderr);
+
+    let port_two = free_port();
+    let goal_two = nextjs_goal(port_two);
+    let server_two = Server::spawn(nextjs_read_unrelated_missing_responder_for(port_two));
+    let second = run_cli_with_shared_events(
+        &workspace,
+        server_two,
+        &[
+            "--yes",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal_two.as_str(),
+        ],
+        &events_path,
+        false,
+    );
+    assert!(!second.success, "{}\n{}", second.stdout, second.stderr);
+    let run_stop = latest_event_of(&second, "run_stop");
+    let reason = run_stop["stop_reason"].as_str().unwrap_or_default();
+    assert!(!reason.is_empty(), "{run_stop}");
+    assert!(!reason.contains("--allow"), "{reason}");
+    let screen = screen_error_reason(&second);
+    assert!(!screen.is_empty(), "{}", second.stderr);
+    assert!(!screen.contains("--allow"), "{screen}");
+    assert!(
+        second
+            .stderr
+            .ends_with(&format!("error: {}\n", reason.trim_end())),
+        "write-allowed stderr changed: {}",
+        second.stderr
+    );
+    let new_guides: Vec<(PathBuf, String)> = saved_repair_guides(&workspace)
+        .into_iter()
+        .filter(|(path, _)| !first_guide_paths.contains(path))
+        .collect();
+    assert!(!new_guides.is_empty(), "second run saved no new guide");
+    for (path, text) in new_guides {
+        assert!(
+            !text.contains("--allow"),
+            "{}: second run guide inherited the prefix:\n{text}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn shared_event_file_second_success_has_no_allow_anywhere() {
+    let workspace = scratch_workspace("fix6-shared-success");
+    let events_path = workspace.join(".commandagent/runs/shared-success/events.jsonl");
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_read_only_responder_for(port));
+    let first = run_cli_with_shared_events(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal.as_str(),
+        ],
+        &events_path,
+        false,
+    );
+    assert!(!first.success, "{}\n{}", first.stdout, first.stderr);
+    assert!(first.stderr.contains("--allow"), "{}", first.stderr);
+
+    prepare_python_workspace(&workspace, "755");
+    let plan_path = workspace.join("ultra-plan.yaml");
+    let server_two = Server::spawn(python_workspace_responder);
+    let second = run_cli_with_shared_events(
+        &workspace,
+        server_two,
+        &[
+            "--yes",
+            "--profile",
+            "python-cli",
+            "--max-iterations",
+            "1",
+            "--run-ultra-plan",
+            plan_path.to_str().unwrap(),
+        ],
+        &events_path,
+        true,
+    );
+    assert!(
+        second.success,
+        "second run must succeed:\nstdout: {}\nstderr: {}\nevents: {:#?}",
+        second.stdout, second.stderr, second.events
+    );
+    assert_eq!(
+        second.exit_code,
+        Some(0),
+        "{}\n{}",
+        second.stdout,
+        second.stderr
+    );
+    let summary = second
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("no summary JSON: {}", second.stdout));
+    assert!(
+        !summary.to_string().contains("--allow"),
+        "summary JSON leaked --allow: {summary}"
+    );
+    let summary_md =
+        std::fs::read_to_string(events_path.parent().unwrap().join("summary.md")).unwrap();
+    assert!(
+        !summary_md.contains("--allow"),
+        "summary.md leaked --allow:\n{summary_md}"
+    );
+    let second_events = events_since_last_start(&second.events);
+    let second_events_text: String = second_events
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !second_events_text.contains("--allow"),
+        "second-run events leaked --allow:\n{second_events_text}"
+    );
+    assert!(!second.stderr.contains("--allow"), "{}", second.stderr);
+
+    let server_three = Server::spawn(|_, _| "{}".to_string());
+    let runs =
+        run_cli_with_shared_events(&workspace, server_three, &["--runs"], &events_path, false);
+    assert!(
+        runs.success,
+        "runs must succeed:\nstdout: {}\nstderr: {}",
+        runs.stdout, runs.stderr
+    );
+    assert!(
+        !runs.stdout.contains("--allow") && !runs.stderr.contains("--allow"),
+        "runs row leaked --allow:\nstdout: {}\nstderr: {}",
+        runs.stdout,
+        runs.stderr
+    );
+}
+
+fn replace_workspace_forms(mut text: String, roots: &[String]) -> String {
+    for root in roots {
+        if !root.is_empty() {
+            text = text.replace(root, "<workspace>");
+        }
+    }
+    text
+}
+
+fn parity_normalize_json(
+    value: &Value,
+    workspace_root: &str,
+    canonical: Option<&str>,
+    roots: &[String],
+    port: u16,
+    uuid: &Regex,
+) -> Value {
+    match value {
+        Value::String(text) => Value::String(replace_workspace_forms(
+            fix5_normalize_text(text, workspace_root, canonical, Some(port), uuid),
+            roots,
+        )),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| {
+                    parity_normalize_json(item, workspace_root, canonical, roots, port, uuid)
+                })
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                if key == "duration_secs" || fix5_drop_event_field("summary", key) {
+                    continue;
+                }
+                out.insert(
+                    key.clone(),
+                    parity_normalize_json(item, workspace_root, canonical, roots, port, uuid),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn parity_normalize_summary_md(
+    text: &str,
+    workspace_root: &str,
+    canonical: Option<&str>,
+    roots: &[String],
+    port: u16,
+    uuid: &Regex,
+) -> String {
+    let text = text
+        .lines()
+        .filter(|line| !line.starts_with("Build:") && !line.starts_with("Time profile:"))
+        .map(|line| fix5_normalize_text(line, workspace_root, canonical, Some(port), uuid))
+        .collect::<Vec<_>>()
+        .join("\n");
+    replace_workspace_forms(text, roots)
+}
+
+fn parity_normalize_runs(
+    text: &str,
+    workspace_root: &str,
+    canonical: Option<&str>,
+    roots: &[String],
+    port: u16,
+    uuid: &Regex,
+) -> String {
+    let text = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("RUN ") {
+                fix5_normalize_text(line, workspace_root, canonical, Some(port), uuid)
+            } else if line.len() > 36 {
+                fix5_normalize_text(&line[36..], workspace_root, canonical, Some(port), uuid)
+            } else {
+                fix5_normalize_text(line, workspace_root, canonical, Some(port), uuid)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    replace_workspace_forms(text, roots)
+}
+
+fn parity_scene_digest<F>(
+    label: &str,
+    workspace: &ScratchWorkspace,
+    responder: F,
+    args: &[&str],
+    port: u16,
+    offline: bool,
+) -> String
+where
+    F: Fn(usize, &Value) -> String + Send + 'static,
+{
+    let events_path = workspace.join(format!(".commandagent/runs/{label}/events.jsonl"));
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    let server = Server::spawn(responder);
+    let run = run_cli_inner(
+        workspace,
+        server,
+        args,
+        offline,
+        false,
+        true,
+        Some(&events_path),
+        &[],
+    );
+    assert!(
+        !run.success,
+        "{label}: scene must fail:\nstdout: {}\nstderr: {}",
+        run.stdout, run.stderr
+    );
+    let workspace_root = run
+        .events
+        .iter()
+        .find(|event| event["event"] == "run_start")
+        .and_then(|event| event["workspace_root"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let canonical = fix5_canonical_workspace(&workspace_root);
+    let actual_workspace = workspace.to_path_buf().to_string_lossy().to_string();
+    let actual_canonical = std::fs::canonicalize(workspace.to_path_buf())
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_string));
+    let mut roots = vec![workspace_root.clone(), actual_workspace];
+    if let Some(path) = actual_canonical {
+        roots.push(path);
+    }
+    if let Some(path) = canonical.clone() {
+        roots.push(path);
+    }
+    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("uuid regex");
+    let mut normalized_events = fix5_normalize_events(&run.events, &workspace_root, port, &uuid);
+    fn strip_path_dependent(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("estimated_stable_prefix_chars");
+                for item in map.values_mut() {
+                    strip_path_dependent(item);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    strip_path_dependent(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    for event in &mut normalized_events {
+        strip_path_dependent(event);
+    }
+    normalized_events.sort_by_key(|event| serde_json::to_string(event).unwrap());
+    let events =
+        replace_workspace_forms(serde_json::to_string(&normalized_events).unwrap(), &roots);
+    let summary = run
+        .summary
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label}: no summary JSON: {}", run.stdout));
+    let summary = serde_json::to_string(&parity_normalize_json(
+        summary,
+        &workspace_root,
+        canonical.as_deref(),
+        &roots,
+        port,
+        &uuid,
+    ))
+    .unwrap();
+    let summary_md = std::fs::read_to_string(events_path.parent().unwrap().join("summary.md"))
+        .unwrap_or_else(|error| panic!("{label}: no summary.md: {error}"));
+    let summary_md = parity_normalize_summary_md(
+        &summary_md,
+        &workspace_root,
+        canonical.as_deref(),
+        &roots,
+        port,
+        &uuid,
+    );
+    let runs_server = Server::spawn(|_, _| "{}".to_string());
+    let runs = run_cli_with_shared_events(workspace, runs_server, &["--runs"], &events_path, false);
+    assert!(
+        runs.success,
+        "{label}: --runs failed:\nstdout: {}\nstderr: {}",
+        runs.stdout, runs.stderr
+    );
+    let runs = parity_normalize_runs(
+        &runs.stdout,
+        &workspace_root,
+        canonical.as_deref(),
+        &roots,
+        port,
+        &uuid,
+    );
+    let blob =
+        format!("EVENTS\n{events}\nSUMMARY\n{summary}\nSUMMARY_MD\n{summary_md}\nRUNS\n{runs}");
+    format!("{:x}", Sha256::digest(blob.as_bytes()))
+}
+
+#[test]
+fn fix6_scene_outputs_match_0d8917f7() {
+    let read_workspace = scratch_workspace("fix6-parity-read");
+    let read_port = free_port();
+    let read_goal = nextjs_goal(read_port);
+    let read = parity_scene_digest(
+        "parity-read",
+        &read_workspace,
+        nextjs_read_only_responder_for(read_port),
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            read_goal.as_str(),
+        ],
+        read_port,
+        true,
+    );
+    assert_eq!(
+        read, "5ee9d8896b24e6a23b0c9d1d68e5bc2a15ae44572087314526beb2722743df21",
+        "read scene outputs changed"
+    );
+    let model_workspace = scratch_workspace("fix6-parity-model");
+    let model_port = free_port();
+    let model_goal = nextjs_goal(model_port);
+    let model = parity_scene_digest(
+        "parity-model",
+        &model_workspace,
+        nextjs_model_write_responder_for(model_port),
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            model_goal.as_str(),
+        ],
+        model_port,
+        true,
+    );
+    assert_eq!(
+        model, "f6c69b0d0ae9b2a301db663ba816b76884d68d56fb49fd4d9468d1e508f3ac83",
+        "model write scene outputs changed"
+    );
+    let dep_workspace = scratch_workspace("fix6-parity-dependency");
+    let dep_port = free_port();
+    let dep_goal = nextjs_goal(dep_port);
+    write_fix5_dependency_workspace(&dep_workspace, dep_port);
+    let dependency = parity_scene_digest(
+        "parity-dependency",
+        &dep_workspace,
+        dependency_setup_authority_responder_for(dep_port),
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            dep_goal.as_str(),
+        ],
+        dep_port,
+        false,
+    );
+    assert_eq!(
+        dependency, "0eba5ba0702dbc636ee9f277c03e58092e34587e1277d59429889ea6d7d17c95",
+        "dependency scene outputs changed"
+    );
+    let chmod_workspace = scratch_workspace("fix6-parity-chmod");
+    prepare_python_workspace(&chmod_workspace, "644");
+    let chmod = parity_scene_digest(
+        "parity-chmod",
+        &chmod_workspace,
+        fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN),
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+        0,
+        true,
+    );
+    assert_eq!(
+        chmod, "e4515d5d12866ecdbf70ed76710a8f2062806fce3e8db954d391849fa068ea5a",
+        "chmod scene outputs changed"
+    );
+    let unrelated_workspace = scratch_workspace("fix6-parity-unrelated");
+    write_two_python_packages(&unrelated_workspace);
+    let unrelated = parity_scene_digest(
+        "parity-unrelated",
+        &unrelated_workspace,
+        fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN),
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+        0,
+        true,
+    );
+    assert_eq!(
+        unrelated, "c7a469effb5ae78d41a285df0bb6c2b5d8916b3494c1f6ad9c40c1a88fd0e82b",
+        "unrelated failure scene outputs changed"
+    );
+}
+
 fn fix5_drop_event_field(event_name: &str, key: &str) -> bool {
     const EXACT_DROP: &[&str] = &[
         "occurred_at_epoch_ms",
@@ -2440,9 +2967,14 @@ fn fix5_normalize_text(
     if let Some(canonical) = canonical_workspace.filter(|canonical| !canonical.is_empty()) {
         normalized = normalized.replace(canonical, "<workspace>");
     }
-    if let Some(port) = port {
+    if let Some(port) = port.filter(|port| *port != 0) {
         normalized = normalized.replace(&format!("port {port}"), "port <port>");
         normalized = normalized.replace(&format!("{port} (goal)"), "<port> (goal)");
+        normalized = normalized.replace(&format!(":{port}"), ":<port>");
+        normalized = normalized.replace(&format!("-p {port}"), "-p <port>");
+        normalized = normalized.replace(&format!("-p{port}"), "-p<port>");
+        normalized = normalized.replace(&format!("--port {port}"), "--port <port>");
+        normalized = normalized.replace(&format!("--port={port}"), "--port=<port>");
     }
     normalized
 }

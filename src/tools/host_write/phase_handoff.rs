@@ -64,3 +64,76 @@ pub(crate) fn prefix_scope_refusal_handoff(
     };
     (prefixed_reason, prefixed_evidence)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use serde_json::json;
+
+    fn config_for(root: &std::path::Path, events: &std::path::Path) -> Config {
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--no-preset",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--state-dir",
+            root.join("state").to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "m",
+            "--planner-provider",
+            "ollama",
+            "--planner-model",
+            "m",
+            "--offline",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events.to_path_buf());
+        config
+    }
+
+    #[test]
+    fn directive_continuation_guide_does_not_inherit_earlier_refusal_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let lines = [
+            json!({"event": "run_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/app/one.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "loop_stop", "missing_paths": ["src/app/one.tsx"]}),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "phase phase-1 failed: missing scaffold paths: src/app/one.tsx",
+            }),
+            json!({"event": "human_directive_continuation_started"}),
+        ];
+        std::fs::write(
+            &events,
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let config = config_for(&root, &events);
+        let raw = "phase phase-2 failed: dependency_setup_missing: missing build";
+        let (reason, evidence) = prefix_scope_refusal_handoff(&config, raw, &[]);
+        assert_eq!(
+            reason, raw,
+            "continuation guide inherited the earlier prefix"
+        );
+        assert_eq!(evidence, vec![raw.to_string()]);
+    }
+}

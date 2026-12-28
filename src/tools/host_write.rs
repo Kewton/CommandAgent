@@ -713,6 +713,8 @@ fn active_scope_without_write() -> Option<String> {
 }
 
 fn contains_dependency_setup_kind(text: &str) -> bool {
+    // Any `dependency_setup_` reason is linked to a refused write, copy or
+    // install of this run on purpose (the third scene of B1).
     text.contains("dependency_setup_")
 }
 
@@ -890,12 +892,28 @@ fn chmod_scope_refusal_link(
     None
 }
 
+fn slice_run_events(events: &[serde_json::Value]) -> &[serde_json::Value] {
+    let start = events.iter().rposition(|event| {
+        matches!(
+            event_name(event),
+            Some(
+                "run_start"
+                    | "human_directive_continuation_started"
+                    | "tui_command_start"
+                    | "resume_start"
+            )
+        )
+    });
+    start.map_or(events, |index| &events[index..])
+}
+
 fn scope_refusal_decision(
     workspace_root: &Path,
     events: &[serde_json::Value],
     records: RefusalRecords<'_>,
     final_failure_text: &str,
 ) -> Option<ScopeRefusalLink> {
+    let events = slice_run_events(events);
     let refusals = recorded_refusals(events, workspace_root, records);
     let terminal = events
         .iter()
@@ -1136,6 +1154,7 @@ pub(crate) fn failure_names_host_write_refusal(
     workspace_root: &Path,
     events: &[serde_json::Value],
 ) -> bool {
+    let events = slice_run_events(events);
     let Some(terminal_index) = events
         .iter()
         .rposition(|event| event_name(event) == Some("tui_command_stop"))
@@ -1774,5 +1793,97 @@ mod tests {
         clear_dispatch_state();
         assert!(!write_file(&root, &path, b"x", "scaffold").unwrap());
         assert_eq!(suppression_events(&events).len(), 2);
+    }
+
+    fn synthetic_suppression(path: &str) -> Value {
+        json!({
+            "event": HOST_WRITE_SUPPRESSED,
+            "operation": "write",
+            "path": path,
+            "trigger": "scaffold",
+            "allow_scope": "read",
+        })
+    }
+
+    #[test]
+    fn earlier_run_refusal_is_not_linked_after_a_new_run_start() {
+        let run_one_reason = "phase phase-1 failed: scaffold_artifact_follow_through_exhausted: missing scaffold paths: src/app/one.tsx";
+        for start in [
+            "run_start",
+            "human_directive_continuation_started",
+            "tui_command_start",
+            "resume_start",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let events_path = root.join("events.jsonl");
+            let run_one = vec![
+                json!({"event": "tui_command_start"}),
+                synthetic_suppression("src/app/one.tsx"),
+                json!({
+                    "event": "loop_stop",
+                    "missing_paths": ["src/app/one.tsx"],
+                    "reason": "scaffold_artifact_follow_through_exhausted",
+                }),
+                json!({
+                    "event": "tui_command_stop",
+                    "status": "failed",
+                    "ok": false,
+                    "stop_reason": run_one_reason,
+                }),
+                json!({"event": start}),
+            ];
+            let text = run_one
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&events_path, format!("{text}\n")).unwrap();
+            let unrelated = "phase phase-2 failed: compile error in src/app/other.tsx";
+            assert_eq!(
+                prefix_scope_refusal(&root, Some(&events_path), unrelated),
+                unrelated,
+                "{start}"
+            );
+            assert!(
+                !failure_names_host_write_refusal(&root, &run_one),
+                "{start}"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_in_the_latest_run_is_still_named() {
+        for start in ["run_start", "human_directive_continuation_started"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let events_path = root.join("events.jsonl");
+            let run_one_reason = "phase phase-1 failed: missing scaffold paths: src/app/one.tsx";
+            let run_two_reason = "phase phase-2 failed: missing scaffold paths: src/app/two.tsx";
+            let events = vec![
+                json!({"event": "run_start"}),
+                synthetic_suppression("src/app/one.tsx"),
+                json!({"event": "loop_stop", "missing_paths": ["src/app/one.tsx"]}),
+                json!({
+                    "event": "tui_command_stop",
+                    "status": "failed",
+                    "ok": false,
+                    "stop_reason": run_one_reason,
+                }),
+                json!({"event": start}),
+                synthetic_suppression("src/app/two.tsx"),
+                json!({"event": "loop_stop", "missing_paths": ["src/app/two.tsx"]}),
+            ];
+            let text = events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&events_path, format!("{text}\n")).unwrap();
+            let prefixed = prefix_scope_refusal(&root, Some(&events_path), run_two_reason);
+            assert!(prefixed.starts_with(REFUSAL_PREFIX), "{start}: {prefixed}");
+            assert!(prefixed.contains("src/app/two.tsx"), "{start}: {prefixed}");
+            assert!(!prefixed.contains("one.tsx"), "{start}: {prefixed}");
+        }
     }
 }
