@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
 
+#[allow(dead_code)]
+#[path = "support/pty_wait.rs"]
+mod pty_wait;
+
 const MODEL: &str = "issue-1609-model";
 
 struct ScratchWorkspace {
@@ -961,6 +965,243 @@ fn headless_prompt_read_only_keeps_tool_and_host_writes_blocked() {
         "the prompt run must stay bounded: {} requests",
         run.requests.len()
     );
+}
+
+fn repl_ultra_plan_text(text: &str) -> String {
+    let (goal, profile, phase_prompt) = if text.contains("hello") {
+        (
+            "Create a hello report",
+            "generic",
+            "Set up the hello report",
+        )
+    } else {
+        (
+            "Create a small Python CLI",
+            "python-cli",
+            "Scaffold the Python CLI",
+        )
+    };
+    format!(
+        "goal: \"{goal}\"\nprofile: \"{profile}\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"phase-1\"\n    prompt: \"{phase_prompt}\"\n  - id: \"phase-2\"\n    prompt: \"Report the result\"\n"
+    )
+}
+
+const REPL_STEP_PLAN: &str = r#"{"goal":"Scaffold a Python CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/app/main.py for the CLI","expected_paths":["pyproject.toml","src/app/main.py"],"verify":[]}]}"#;
+
+fn repl_provider_response(request_text: &str) -> String {
+    if request_text.contains("ultra planner") {
+        return openai_text(&repl_ultra_plan_text(request_text));
+    }
+    if request_text.contains("Create a step plan for this task:") {
+        return openai_text(REPL_STEP_PLAN);
+    }
+    openai_text("done")
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn repl_pty_command_line(workspace: &Path, state_dir: &Path, base_url: &str) -> String {
+    let bin = env!("CARGO_BIN_EXE_commandagent");
+    let workspace = workspace.to_str().expect("workspace path");
+    let state_dir = state_dir.to_str().expect("state path");
+    let args = [
+        "--cwd",
+        workspace,
+        "--state-dir",
+        state_dir,
+        "--provider",
+        "openai-compatible",
+        "--base-url",
+        base_url,
+        "--model",
+        MODEL,
+        "--planner-provider",
+        "openai-compatible",
+        "--planner-model",
+        MODEL,
+        "--chat-retries",
+        "0",
+        "--chat-timeout-secs",
+        "15",
+        "--max-iterations",
+        "2",
+        "--no-preset",
+        "--no-footer",
+        "--allow",
+        "read",
+        "--profile",
+        "python-cli",
+        "--intent",
+        "create",
+        "--lang",
+        "en",
+    ];
+    let joined = args
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("stty rows 24 cols 120; exec {} {joined}", shell_quote(bin))
+}
+
+fn run_event_streams(workspace: &Path) -> Vec<PathBuf> {
+    let runs = workspace.join(".commandagent/runs");
+    let mut streams: Vec<PathBuf> = std::fs::read_dir(runs)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path().join("events.jsonl"))
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    streams.sort();
+    streams
+}
+
+fn stream_contains(path: &Path, needle: &str) -> bool {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .contains(needle)
+}
+
+#[test]
+fn second_repl_run_in_same_session_does_not_show_run_one_refusal() {
+    let workspace = scratch_workspace("repl-two-runs");
+    let state_dir = workspace.join(".commandagent/state");
+    let server = Server::spawn(|_, body| repl_provider_response(&request_text(body)));
+    let base_url = format!("http://{}/v1", server.address);
+    let command_line = repl_pty_command_line(&workspace, &state_dir, &base_url);
+    let mut command = pty_wait::script_command(&command_line);
+    command
+        .env_clear()
+        .env("HOME", workspace.join("home"))
+        .env("TERM", "xterm")
+        .env("LC_ALL", "C")
+        .env("COMMANDAGENT_NO_SPINNER", "1")
+        .env("COMMANDAGENT_NO_MARKDOWN", "1")
+        .env("COMMANDAGENT_NO_INTERRUPT", "1");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let transcript = state_dir.join("boundary-transcript.md");
+    let mut session = pty_wait::PtySession::spawn(command).expect("spawn repl pty");
+    let result = (|| -> std::io::Result<()> {
+        session.wait_for_prompt(0, pty_wait::STARTUP_TIMEOUT)?;
+        // Run 1: the python-cli scaffold write is refused under --allow read.
+        let mark = session.mark();
+        let offset = pty_wait::file_len(&transcript);
+        session.send(b"Create a small Python CLI\r")?;
+        let first_hash =
+            session.wait_for_gate_one_hash(&transcript, offset, pty_wait::STEP_TIMEOUT)?;
+        session.wait_for_text_then_prompt("Gate 1", mark, pty_wait::STEP_TIMEOUT)?;
+        let mark = session.mark();
+        let offset = pty_wait::file_len(&transcript);
+        session.send(format!("/confirm {first_hash}\r").as_bytes())?;
+        session.wait_for_transcript_text(
+            &transcript,
+            "## Gate 4",
+            offset,
+            Duration::from_secs(60),
+        )?;
+        session.wait_for_text_then_prompt(
+            "Failure and next action",
+            mark,
+            Duration::from_secs(60),
+        )?;
+        let after_first = std::fs::read_to_string(&transcript).unwrap();
+        let first_section = after_first.get(offset..).unwrap_or_default().to_string();
+        assert!(
+            first_section.contains("- approval_required: available"),
+            "run 1 must show approval_required:\n{first_section}"
+        );
+        assert!(
+            first_section.contains(
+                "this run's confirmation grants: read; other commands are refused. The refusal message names that scope as --allow."
+            ),
+            "run 1 must name the --allow scope:\n{first_section}"
+        );
+        assert!(!workspace.join("pyproject.toml").exists());
+
+        // Run 2 in the same session: switch to generic so no host write is needed.
+        let mark = session.mark();
+        session.send(b"/profile generic\r")?;
+        session.wait_for_text_then_prompt(
+            "Profile set to `generic`",
+            mark,
+            pty_wait::STEP_TIMEOUT,
+        )?;
+        let mark = session.mark();
+        let offset = pty_wait::file_len(&transcript);
+        session.send(b"Create a hello report\r")?;
+        session.wait_for_text("Note: new run event stream:", mark, Duration::from_secs(30))?;
+        session.wait_for_text_then_prompt("Gate 1", mark, pty_wait::STEP_TIMEOUT)?;
+        let second_hash =
+            session.wait_for_gate_one_hash(&transcript, offset, pty_wait::STEP_TIMEOUT)?;
+        assert_ne!(first_hash, second_hash);
+        let mark = session.mark();
+        let offset = pty_wait::file_len(&transcript);
+        session.send(format!("/confirm {second_hash}\r").as_bytes())?;
+        session.wait_for_transcript_text(
+            &transcript,
+            "## Gate 4",
+            offset,
+            Duration::from_secs(60),
+        )?;
+        session.wait_for_text_then_prompt(
+            "Failure and next action",
+            mark,
+            Duration::from_secs(60),
+        )?;
+        let after_second = std::fs::read_to_string(&transcript).unwrap();
+        let second_section = after_second.get(offset..).unwrap_or_default().to_string();
+        assert!(
+            !second_section.contains("- approval_required: available"),
+            "run 2 must not inherit run 1's approval refusal:\n{second_section}"
+        );
+        assert!(
+            second_section.contains("- elevated_model: available"),
+            "run 2 must render its own non-refusal next action:\n{second_section}"
+        );
+        assert!(
+            !second_section.contains(
+                "this run's confirmation grants: read; other commands are refused. The refusal message names that scope as --allow."
+            ),
+            "run 2 must not inherit run 1's refusal reason:\n{second_section}"
+        );
+
+        let streams = run_event_streams(&workspace);
+        assert_eq!(
+            streams.len(),
+            2,
+            "expected two rotated run streams: {streams:?}"
+        );
+        let refused: Vec<&PathBuf> = streams
+            .iter()
+            .filter(|path| stream_contains(path, "\"event\":\"host_write_suppressed\""))
+            .collect();
+        assert_eq!(
+            refused.len(),
+            1,
+            "only the read-only run 1 stream may hold a host write refusal: {streams:?}"
+        );
+        assert!(
+            stream_contains(refused[0], "pyproject.toml"),
+            "{:?}",
+            refused[0]
+        );
+        session.send(b"/exit\r")?;
+        Ok(())
+    })();
+    let _ = session.finish(Duration::from_secs(30));
+    let requests = server.finish();
+    assert!(
+        !requests.is_empty(),
+        "the fake provider received no request"
+    );
+    result.expect("repl two-run session");
 }
 
 const MUTATION_VERBS: &[&str] = &[
