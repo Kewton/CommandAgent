@@ -370,6 +370,11 @@ mod tests {
     use clap::Parser;
     use serde_json::{Value, json};
 
+    fn events_run_key(path: &std::path::Path) -> String {
+        crate::planner::profiles::python_cli::runtime::run_key_for_events_file(path)
+            .expect("test events file has a run key")
+    }
+
     const FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/corpus/apps/test0725_cli_completion_projection/fixtures/projections.jsonl"
@@ -748,6 +753,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let events = root.path().join("events.jsonl");
         std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let key = events_run_key(&events);
         let config = cli_config(root.path(), events);
         let directory = root.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&directory).unwrap();
@@ -779,7 +785,7 @@ mod tests {
         assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
 
         let matching = CliCheckSummary {
-            run_key: Some("run_start:1:0".to_string()),
+            run_key: Some(key),
             ..mismatched
         };
         std::fs::write(
@@ -831,13 +837,9 @@ mod tests {
     #[test]
     fn m1_forged_matching_key_stale_and_check_not_run_records_never_give_full() {
         for (layout, profile) in [("src", "python-cli"), ("legacy", "cli")] {
-            for (case, run_key, verdicts_pass) in [
-                ("stale_without_run_key", None, true),
-                (
-                    "check_not_run_with_matching_key",
-                    Some("run_start:1:0"),
-                    false,
-                ),
+            for (case, matching_key, verdicts_pass) in [
+                ("stale_without_run_key", false, true),
+                ("check_not_run_with_matching_key", true, false),
             ] {
                 let root = tempfile::tempdir().unwrap();
                 if layout == "legacy" {
@@ -848,6 +850,7 @@ mod tests {
                 }
                 let events = root.path().join("events.jsonl");
                 std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+                let run_key = matching_key.then(|| events_run_key(&events));
                 let mut config = Config::from_cli(Cli::parse_from([
                     "commandagent",
                     "--cwd",
@@ -871,7 +874,7 @@ mod tests {
                     evidence,
                     reasons: Vec::new(),
                     unverified_readme_lines: Vec::new(),
-                    run_key: run_key.map(str::to_string),
+                    run_key,
                     missing_usage_example: false,
                     unreadable_usage_example_only: false,
                 };
@@ -898,7 +901,7 @@ mod tests {
                     snapshot.assurance_level, "full",
                     "{layout} {case}: {snapshot:?}"
                 );
-                if run_key.is_none() {
+                if !matching_key {
                     assert_eq!(snapshot.assurance_level, "static", "{layout} {case}");
                     assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
                 } else {
@@ -1012,9 +1015,12 @@ mod tests {
         std::fs::create_dir_all(root.path().join("cli")).unwrap();
         std::fs::write(root.path().join("cli/main.py"), "print('legacy: ok')\n").unwrap();
         // PM-approved expectation update (M1): the seeded legacy record carries
-        // this test's run_key ("run_start:1:0" from its events file). The full
-        // expectation is kept; a matching key alone never passes without the
-        // probe verdicts below.
+        // this test's run_key from its events file. The full expectation is
+        // kept; a matching key alone never passes without the probe verdicts
+        // below.
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let key = events_run_key(&events);
         write_evidence_with_run_key(
             root.path(),
             checks_state(
@@ -1023,10 +1029,8 @@ mod tests {
                 CheckStatus::Pass,
                 CheckStatus::Pass,
             ),
-            Some("run_start:1:0"),
+            Some(&key),
         );
-        let events = root.path().join("events.jsonl");
-        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         let mut config = cli_config(root.path(), events);
         config.profile_inference = None;
         let mut snapshot = cli_snapshot();
@@ -1093,9 +1097,12 @@ mod tests {
             std::fs::create_dir_all(root.path().join("cli")).unwrap();
             std::fs::write(root.path().join("cli/main.py"), "print('ok')\n").unwrap();
             // PM-approved expectation update (M1): the seeded record carries
-            // this test's run_key ("run_start:1:0" from its events file). The
-            // comparison with the legacy root hook is kept; a matching key alone
-            // never passes without the probe verdicts.
+            // this test's run_key from its events file. The comparison with the
+            // legacy root hook is kept; a matching key alone never passes
+            // without the probe verdicts.
+            let events = root.path().join("events.jsonl");
+            std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+            let key = events_run_key(&events);
             write_evidence_with_run_key(
                 root.path(),
                 checks_state(
@@ -1104,10 +1111,8 @@ mod tests {
                     CheckStatus::Pass,
                     CheckStatus::Pass,
                 ),
-                Some("run_start:1:0"),
+                Some(&key),
             );
-            let events = root.path().join("events.jsonl");
-            std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
             let mut config = Config::from_cli(Cli::parse_from([
                 "commandagent",
                 "--cwd",
@@ -1466,6 +1471,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let events = root.path().join("events.jsonl");
         std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let key = events_run_key(&events);
         let config = cli_config(root.path(), events);
         let directory = root.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&directory).unwrap();
@@ -1482,7 +1488,7 @@ mod tests {
             evidence: full,
             reasons: Vec::new(),
             unverified_readme_lines: vec!["README.md:10".to_string(), "README.md:12".to_string()],
-            run_key: Some("run_start:1:0".to_string()),
+            run_key: Some(key),
             missing_usage_example: false,
             unreadable_usage_example_only: false,
         };
@@ -1563,6 +1569,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let events = root.path().join("events.jsonl");
         std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let key = events_run_key(&events);
         let config = cli_config(root.path(), events);
         let directory = root.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&directory).unwrap();
@@ -1579,7 +1586,7 @@ mod tests {
             evidence: full,
             reasons: Vec::new(),
             unverified_readme_lines: vec!["README.md:9".to_string(), "README.md:10".to_string()],
-            run_key: Some("run_start:1:0".to_string()),
+            run_key: Some(key),
             missing_usage_example: false,
             unreadable_usage_example_only: false,
         };
@@ -1684,6 +1691,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let events = root.path().join("events.jsonl");
         std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let key = events_run_key(&events);
         let config = cli_config(root.path(), events);
         let directory = root.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&directory).unwrap();
@@ -1700,7 +1708,7 @@ mod tests {
             evidence,
             reasons: vec!["required_check_not_run:C3".to_string()],
             unverified_readme_lines: vec!["README.md:4".to_string()],
-            run_key: Some("run_start:1:0".to_string()),
+            run_key: Some(key),
             missing_usage_example: false,
             unreadable_usage_example_only: false,
         };
@@ -1720,6 +1728,175 @@ mod tests {
         crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
         assert_eq!(projection.unverified_readme_lines, vec!["README.md:4"]);
         assert_eq!(projection.assurance_level, "partial");
+    }
+
+    fn write_full_summary_record(
+        root: &Path,
+        run_key: Option<&str>,
+        unverified_readme_lines: &[&str],
+    ) {
+        let directory = root.join(".commandagent/evidence");
+        std::fs::create_dir_all(&directory).unwrap();
+        let evidence = checks_state(
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+            CheckStatus::Pass,
+        );
+        let assurance = classify(&evidence);
+        let summary = CliCheckSummary {
+            status: assurance.as_str().into(),
+            assurance,
+            evidence,
+            reasons: Vec::new(),
+            unverified_readme_lines: unverified_readme_lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect(),
+            run_key: run_key.map(str::to_string),
+            missing_usage_example: false,
+            unreadable_usage_example_only: false,
+        };
+        std::fs::write(
+            directory.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bcode4_previous_launch_record_never_reaches_gate_summary_or_reason() {
+        let root = tempfile::tempdir().unwrap();
+        write_src_entrypoint(root.path());
+        let old_events = root.path().join(".commandagent/runs/old/events.jsonl");
+        std::fs::create_dir_all(old_events.parent().unwrap()).unwrap();
+        std::fs::write(&old_events, "{\"event\":\"run_start\"}\n").unwrap();
+        let old_key = events_run_key(&old_events);
+        write_full_summary_record(
+            root.path(),
+            Some(&old_key),
+            &["README.md:9", "README.md:10"],
+        );
+
+        let new_events = root.path().join(".commandagent/runs/new/events.jsonl");
+        std::fs::create_dir_all(new_events.parent().unwrap()).unwrap();
+        std::fs::write(&new_events, "{\"event\":\"run_start\"}\n").unwrap();
+        let new_key = events_run_key(&new_events);
+        assert_ne!(old_key, new_key);
+        let config = cli_config(root.path(), new_events.clone());
+
+        assert!(
+            unverified_readme_lines_for_config(&config, "python-cli").is_empty(),
+            "previous launch lines must not reach Gate 3/4"
+        );
+        let mut snapshot = cli_snapshot();
+        allow_config_cli_hook(&mut snapshot);
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "static");
+        assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+        let mut projection = project_completion(false, &snapshot);
+        crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
+        assert_eq!(projection.assurance_level, "static");
+        assert_eq!(projection.assurance_reason, CLI_PROBE_NOT_RUN);
+        assert!(
+            projection.unverified_readme_lines.is_empty(),
+            "{projection:?}"
+        );
+
+        let card = crate::eval_events::render_terminal_summary_card(
+            Some(&new_events),
+            "completed",
+            &projection,
+        );
+        assert!(!card.contains("README.md:9"), "{card}");
+        assert!(!card.contains("README lines not verified"), "{card}");
+        crate::eval_events::append_completion_summary(
+            Some(&new_events),
+            "completed",
+            None,
+            None,
+            "",
+            "",
+            &projection,
+        );
+        let summary =
+            std::fs::read_to_string(new_events.parent().unwrap().join("summary.md")).unwrap();
+        assert!(!summary.contains("README.md:9"), "{summary}");
+        assert!(!summary.contains("README lines not verified"), "{summary}");
+        assert!(summary.contains("Assurance: static"), "{summary}");
+    }
+
+    fn allow_config_cli_hook(snapshot: &mut CompletionSnapshot) {
+        snapshot.profile = "cli".into();
+        snapshot.effective_profile = "cli".into();
+        snapshot.assurance_level = "partial".into();
+    }
+
+    #[test]
+    fn bcode4_previous_launch_full_then_failed_before_checks_is_static_not_partial() {
+        let root = tempfile::tempdir().unwrap();
+        write_src_entrypoint(root.path());
+        let old_events = root.path().join(".commandagent/runs/old/events.jsonl");
+        std::fs::create_dir_all(old_events.parent().unwrap()).unwrap();
+        std::fs::write(&old_events, "{\"event\":\"run_start\"}\n").unwrap();
+        let old_key = events_run_key(&old_events);
+        write_full_summary_record(root.path(), Some(&old_key), &[]);
+        assert_eq!(
+            read_summary(root.path()).map(|summary| summary.assurance),
+            Some(CliAssurance::Full)
+        );
+
+        let new_events = root.path().join(".commandagent/runs/new/events.jsonl");
+        std::fs::create_dir_all(new_events.parent().unwrap()).unwrap();
+        std::fs::write(&new_events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(root.path(), new_events);
+        let mut snapshot = CompletionSnapshot::empty();
+        snapshot.profile = "cli".into();
+        snapshot.effective_profile = "cli".into();
+        snapshot.assurance_level = "partial".into();
+        snapshot.runtime_acceptance_status = "not_checked".into();
+        snapshot.final_acceptance_status = "not_checked".into();
+        snapshot.release_gate_status = "not_checked".into();
+        snapshot.profile_behavior_probe_status = "not_checked".into();
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_eq!(snapshot.assurance_level, "static", "{snapshot:?}");
+        assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
+        assert_ne!(snapshot.assurance_level, "full");
+        assert_ne!(snapshot.assurance_level, "partial");
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+        let mut projection = project_completion(false, &snapshot);
+        crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
+        assert_eq!(projection.assurance_level, "static");
+        assert_eq!(projection.assurance_reason, CLI_PROBE_NOT_RUN);
+        assert!(
+            projection.unverified_readme_lines.is_empty(),
+            "{projection:?}"
+        );
+    }
+
+    #[test]
+    fn bcode4_old_form_run_key_record_is_not_current_run() {
+        let root = tempfile::tempdir().unwrap();
+        write_src_entrypoint(root.path());
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let config = cli_config(root.path(), events);
+        write_full_summary_record(root.path(), Some("run_start:1:0"), &["README.md:9"]);
+        assert!(unverified_readme_lines_for_config(&config, "python-cli").is_empty());
+
+        let mut snapshot = cli_snapshot();
+        allow_config_cli_hook(&mut snapshot);
+        crate::completion_metadata::apply_config_completion_metadata(&config, &mut snapshot);
+        assert_ne!(snapshot.assurance_level, "full");
+        assert_eq!(snapshot.assurance_level, "static");
+        assert_eq!(snapshot.assurance_reason, CLI_PROBE_NOT_RUN);
+        assert!(snapshot.unverified_readme_lines.is_empty(), "{snapshot:?}");
+        let mut projection = project_completion(false, &snapshot);
+        crate::completion_metadata::apply_config_completion_projection(&config, &mut projection);
+        assert_ne!(projection.assurance_level, "full");
+        assert_eq!(projection.assurance_level, "static");
+        assert_eq!(projection.assurance_reason, CLI_PROBE_NOT_RUN);
     }
 
     fn cli_snapshot() -> CompletionSnapshot {

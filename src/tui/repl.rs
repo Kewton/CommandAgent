@@ -7666,7 +7666,10 @@ mod tests {
         let gate_four = terminal_for(&identity, false);
         let gate_three = terminal_for(&identity, true);
 
-        write_record(Some("run_start:1:0"));
+        write_record(Some(
+            &crate::planner::profiles::python_cli::runtime::run_key_for_config(&config)
+                .expect("run key for test events"),
+        ));
         let rendered =
             present_and_record_terminal(&config, &identity, &gate_four, &context, &sheet_path)
                 .unwrap();
@@ -7679,7 +7682,12 @@ mod tests {
         assert!(rendered.contains("## Continued modification"), "{rendered}");
         assert!(rendered.contains("README.md:9, README.md:10"), "{rendered}");
 
-        write_record(Some("run_start:2:0"));
+        let other_events = workspace.join("other-events.jsonl");
+        std::fs::write(&other_events, "{\"event\":\"run_start\"}\n").unwrap();
+        let other_key =
+            crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&other_events)
+                .unwrap();
+        write_record(Some(&other_key));
         let rendered =
             present_and_record_terminal(&config, &identity, &gate_four, &context, &sheet_path)
                 .unwrap();
@@ -7715,7 +7723,10 @@ mod tests {
             "{rendered}"
         );
 
-        write_record(Some("run_start:1:0"));
+        write_record(Some(
+            &crate::planner::profiles::python_cli::runtime::run_key_for_config(&config)
+                .expect("run key for test events"),
+        ));
         let non_cli_config = config.clone();
         let mut non_cli_identity = selection_identity_for(&workspace, None, &PackSelection::None);
         non_cli_identity.profile = "data".to_string();
@@ -7745,6 +7756,78 @@ mod tests {
         assert!(rendered.contains("## Continued modification"), "{rendered}");
         assert!(
             !rendered.contains("README.md:9, README.md:10"),
+            "{rendered}"
+        );
+        crate::sensitive_data::reset_scopes_for_tests();
+    }
+
+    #[test]
+    fn bcode4_previous_launch_record_does_not_appear_on_gate_three_or_four() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let old_events = workspace.join("old-events.jsonl");
+        std::fs::write(&old_events, "{\"event\":\"run_start\"}\n").unwrap();
+        let old_key =
+            crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&old_events)
+                .unwrap();
+        let events = workspace.join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--profile",
+            "python-cli",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events);
+        config.state_dir = workspace.join("state");
+        config.profile = "generic".to_string();
+        config.profile_inference = None;
+        std::fs::create_dir_all(&config.state_dir).unwrap();
+        let evidence = workspace.join(".commandagent/evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(
+            evidence.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "status": "full",
+                "assurance": "full",
+                "evidence": {
+                    "probe_attempted": true,
+                    "binding_intact": true,
+                    "checks": {}
+                },
+                "reasons": [],
+                "unverified_readme_lines": ["README.md:9", "README.md:10"],
+                "run_key": old_key
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let context = pack_selection::ReplPackContext::new(workspace.clone(), None);
+        let sheet_path = workspace.join("sheet.md");
+        let identity = selection_identity_for(&workspace, None, &PackSelection::None);
+        let gate_four = terminal_for(&identity, false);
+        let gate_three = terminal_for(&identity, true);
+        let rendered =
+            present_and_record_terminal(&config, &identity, &gate_four, &context, &sheet_path)
+                .unwrap();
+        assert!(rendered.contains("## Typed next actions"), "{rendered}");
+        assert!(!rendered.contains("README.md:9"), "{rendered}");
+        assert!(
+            !rendered.contains("README lines not verified"),
+            "{rendered}"
+        );
+        let rendered =
+            present_and_record_terminal(&config, &identity, &gate_three, &context, &sheet_path)
+                .unwrap();
+        assert!(rendered.contains("# Gate 3"), "{rendered}");
+        assert!(rendered.contains("## Continued modification"), "{rendered}");
+        assert!(!rendered.contains("README.md:9"), "{rendered}");
+        assert!(
+            !rendered.contains("README lines not verified"),
             "{rendered}"
         );
         crate::sensitive_data::reset_scopes_for_tests();

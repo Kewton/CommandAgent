@@ -1159,6 +1159,8 @@ mod tests {
         ]))
         .unwrap();
         config.eval_events_path = Some(events);
+        let run_key = crate::planner::profiles::python_cli::runtime::run_key_for_config(&config)
+            .expect("run key for test events file");
         let evidence = dir.path().join(".commandagent/evidence");
         std::fs::create_dir_all(&evidence).unwrap();
         std::fs::write(
@@ -1178,7 +1180,7 @@ mod tests {
                     "README.md:14",
                     "README.md:20"
                 ],
-                "run_key": "run_start:1:0"
+                "run_key": run_key
             }))
             .unwrap(),
         )

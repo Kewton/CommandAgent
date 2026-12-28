@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::PythonCliProfile;
 use super::argv_probe::{self, Invocation};
@@ -130,7 +131,7 @@ pub(crate) fn run_manifest_checks_with(
     if context.freeze_binding && context.run_key.as_deref().is_none_or(str::is_empty) {
         return write_not_full_recovery_summary(
             root,
-            "cli_case_binding:run_key_missing: current run has no run_start identity".to_string(),
+            "cli_case_binding:run_key_missing: current run has no run identity".to_string(),
             None,
         );
     }
@@ -850,6 +851,84 @@ fn ensure_same_inputs(adapters: &[CliCapability], expected: &CliCapability) -> a
 
 pub(crate) const FINAL_CHECK_STARTED_EVENT: &str = "final_check_started";
 
+/// The event names that start a new CLI run. The last one in the events file
+/// identifies the current run; unconfirmed events such as auto-recovery,
+/// model actions, `resume_start` and `recovery_plan_auto_run_start` are not
+/// run boundaries.
+const RUN_BOUNDARY_EVENTS: [&str; 3] = [
+    // Process start: a headless launch, a GUI-delegated child, or REPL startup.
+    "run_start",
+    // Human-confirmed Gate 1 dispatch, including a /pack re-confirmation.
+    "route_confirmed",
+    // Human-confirmed /directive continuation dispatch.
+    "human_directive_continuation_started",
+];
+
+#[derive(Debug, Clone)]
+struct RunKeyScan {
+    key: String,
+    boundary_seen: bool,
+    final_check_starts: usize,
+    malformed_after_boundary: bool,
+}
+
+fn events_file_identity(path: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    Some(format!("{digest:x}"))
+}
+
+fn scan_run_key(path: &Path) -> Option<RunKeyScan> {
+    let identity = events_file_identity(path)?;
+    let bytes = std::fs::read(path).ok()?;
+    let mut offset = 0usize;
+    let mut boundary: Option<(&'static str, usize)> = None;
+    let mut final_check_starts = 0usize;
+    let mut malformed_after_boundary = false;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if trimmed.iter().all(u8::is_ascii_whitespace) {
+            offset += line.len();
+            continue;
+        }
+        match serde_json::from_slice::<serde_json::Value>(trimmed) {
+            Ok(value) => {
+                if let Some(event) = value.get("event").and_then(serde_json::Value::as_str) {
+                    if let Some(name) = RUN_BOUNDARY_EVENTS
+                        .into_iter()
+                        .find(|candidate| *candidate == event)
+                    {
+                        boundary = Some((name, offset));
+                        final_check_starts = 0;
+                        malformed_after_boundary = false;
+                    } else if boundary.is_some() && event == FINAL_CHECK_STARTED_EVENT {
+                        final_check_starts += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                if boundary.is_some() {
+                    malformed_after_boundary = true;
+                }
+            }
+        }
+        offset += line.len();
+    }
+    let (key, boundary_seen) = match boundary {
+        Some((event, boundary_offset)) => {
+            (format!("run:v2:{identity}:{event}:{boundary_offset}"), true)
+        }
+        None => (format!("run:v2:{identity}:file:0"), false),
+    };
+    Some(RunKeyScan {
+        key,
+        boundary_seen,
+        final_check_starts,
+        malformed_after_boundary,
+    })
+}
+
 pub(crate) fn run_key_for_config(config: &Config) -> Option<String> {
     config
         .eval_events_path
@@ -858,26 +937,7 @@ pub(crate) fn run_key_for_config(config: &Config) -> Option<String> {
 }
 
 pub(crate) fn run_key_for_events_file(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let mut offset = 0usize;
-    let mut ordinal = 0usize;
-    let mut last = None;
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
-        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-        if trimmed.iter().all(u8::is_ascii_whitespace) {
-            offset += line.len();
-            continue;
-        }
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed)
-            && value.get("event").and_then(serde_json::Value::as_str) == Some("run_start")
-        {
-            ordinal += 1;
-            last = Some(format!("run_start:{ordinal}:{offset}"));
-        }
-        offset += line.len();
-    }
-    last
+    scan_run_key(path).map(|scan| scan.key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -892,49 +952,15 @@ fn final_check_state(path: Option<&Path>, run_key: Option<&str>) -> FinalCheckSt
     let (Some(path), Some(run_key)) = (path, run_key) else {
         return FinalCheckState::Unknown;
     };
-    let Ok(bytes) = std::fs::read(path) else {
+    let Some(scan) = scan_run_key(path) else {
         return FinalCheckState::Unknown;
     };
-    let mut offset = 0usize;
-    let mut ordinal = 0usize;
-    let mut current_key = None;
-    let mut starts = 0usize;
-    let mut malformed_after_run_start = false;
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
-        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-        if trimmed.iter().all(u8::is_ascii_whitespace) {
-            offset += line.len();
-            continue;
-        }
-        match serde_json::from_slice::<serde_json::Value>(trimmed) {
-            Ok(value) => {
-                if value.get("event").and_then(serde_json::Value::as_str) == Some("run_start") {
-                    ordinal += 1;
-                    current_key = Some(format!("run_start:{ordinal}:{offset}"));
-                    starts = 0;
-                    malformed_after_run_start = false;
-                } else if current_key.is_some()
-                    && value.get("event").and_then(serde_json::Value::as_str)
-                        == Some(FINAL_CHECK_STARTED_EVENT)
-                {
-                    starts += 1;
-                }
-            }
-            Err(_) => {
-                if current_key.is_some() {
-                    malformed_after_run_start = true;
-                }
-            }
-        }
-        offset += line.len();
-    }
-    if current_key.as_deref() != Some(run_key) || malformed_after_run_start {
+    if !scan.boundary_seen || scan.key != run_key || scan.malformed_after_boundary {
         return FinalCheckState::Unknown;
     }
-    if starts >= 2 {
+    if scan.final_check_starts >= 2 {
         FinalCheckState::Ran
-    } else if starts == 1 {
+    } else if scan.final_check_starts == 1 {
         FinalCheckState::Started
     } else {
         FinalCheckState::NoFinalCheck
@@ -1314,7 +1340,7 @@ print(f"{args.name}:{data}")
         ] {
             let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
             let events = events_with(dir.path(), &lines);
-            let key = "run_start:1:0".to_string();
+            let key = run_key_for_events_file(&events).unwrap();
             // Freeze a valid record first when the case is about corruption.
             let _ = run_manifest_checks_with(
                 dir.path(),
@@ -3096,5 +3122,930 @@ if __name__ == "__main__":
                 "{name} second: {second:?}"
             );
         }
+    }
+
+    const BCODE4_ALTERNATE_README: &str =
+        "# app\n\n```console\n$ python3 src/app/main.py world\napp:world\n```\n";
+
+    fn bcode4_write_events(path: &Path, lines: &[&str]) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(path, text).unwrap();
+        path.to_path_buf()
+    }
+
+    fn bcode4_config(root: &Path, events: &Path) -> Config {
+        use clap::Parser;
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--profile",
+            "python-cli",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events.to_path_buf());
+        config.profile_inference = None;
+        config
+    }
+
+    fn bcode4_gate_one_confirm(root: &Path, events: &Path) {
+        use crate::planner::adjudication::contract::IntentId;
+        use crate::planner::profile::ProfileId;
+        use crate::tui::boundary_shell::BoundaryShell;
+        use crate::tui::boundary_shell::ambiguity::{
+            ClassifierProvenance, ProposalStatus, RouteProposal,
+        };
+        use crate::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
+        use crate::tui::boundary_shell::family_catalog::TaskFamilyId;
+        use crate::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
+
+        let proposal = RouteProposal {
+            selected: Some(RouteCandidate {
+                profile: ProfileId::Ingest,
+                intent: IntentId::Create,
+                family: TaskFamilyId::List,
+                bases: vec![RouteBasis {
+                    rule: "fixture",
+                    observation: "list".to_string(),
+                }],
+                contract_ref: "docs/ingest-profile-contract.md",
+            }),
+            alternatives: Vec::new(),
+            classifier: ClassifierProvenance {
+                used: false,
+                provider: "ollama".to_string(),
+                model: "planner".to_string(),
+                prompt_version: "fixture",
+                candidate_keys: Vec::new(),
+                raw_response_hash: None,
+                parse_reason: "deterministic_unique".to_string(),
+            },
+            status: ProposalStatus::AwaitingConfirmation,
+            confirmation_required: true,
+        };
+        let pins = ExecutionPins {
+            planner_provider: "ollama".to_string(),
+            planner_model: "planner".to_string(),
+            executor_provider: "ollama".to_string(),
+            executor_model: "executor".to_string(),
+            preset: "profile".to_string(),
+            think: None,
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
+        };
+        let mut shell = BoundaryShell::new(
+            root.join("boundary-confirmations"),
+            Some(events.to_path_buf()),
+        );
+        let identity = shell
+            .begin_gate_one(proposal, "request", root, pins, PackSelection::None)
+            .unwrap()
+            .clone();
+        let card_hash = identity.card_hash().unwrap();
+        shell.confirm(&card_hash).unwrap();
+    }
+
+    fn bcode4_event_names(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|value| {
+                value
+                    .get("event")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn bcode4_replace_readme_record_lines(root: &Path) {
+        let path = root.join(".commandagent/evidence/cli-assurance.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["unverified_readme_lines"] = serde_json::json!(["README.md:9"]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+
+    fn bcode4_stored_binding(
+        root: &Path,
+    ) -> crate::planner::profiles::python_cli::argv_probe::CaseBinding {
+        serde_json::from_slice(
+            &std::fs::read(root.join(".commandagent/evidence/cli-case-binding.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bcode4_run_key_identifies_events_file_through_canonical_path_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join(".commandagent/runs/first/events.jsonl");
+        let second = dir.path().join(".commandagent/runs/second/events.jsonl");
+        for path in [&first, &second] {
+            bcode4_write_events(path, &["{\"event\":\"run_start\"}"]);
+        }
+        let first_key = run_key_for_events_file(&first).unwrap();
+        let second_key = run_key_for_events_file(&second).unwrap();
+        assert_ne!(first_key, second_key);
+        assert!(!first_key.contains(first.to_string_lossy().as_ref()));
+        assert!(!first_key.contains('/'));
+
+        let dotdot = dir
+            .path()
+            .join(".commandagent/runs/first/../first/events.jsonl");
+        assert_eq!(run_key_for_events_file(&dotdot).unwrap(), first_key);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("events-link.jsonl");
+            std::os::unix::fs::symlink(&first, &link).unwrap();
+            assert_eq!(run_key_for_events_file(&link).unwrap(), first_key);
+        }
+
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch")
+            .join(format!("bcode4-path-spelling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join("nested")).unwrap();
+        let absolute = scratch.join("events.jsonl");
+        std::fs::write(&absolute, "{\"event\":\"run_start\"}\n").unwrap();
+        let canonical_absolute = std::fs::canonicalize(&absolute).unwrap();
+        let canonical_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let relative = canonical_absolute
+            .strip_prefix(&canonical_cwd)
+            .expect("test cwd is the repository root");
+        let absolute_key = run_key_for_events_file(&absolute).unwrap();
+        assert_eq!(run_key_for_events_file(relative).unwrap(), absolute_key);
+        assert_eq!(
+            run_key_for_events_file(&scratch.join("nested/../events.jsonl")).unwrap(),
+            absolute_key
+        );
+        assert!(!absolute_key.contains(scratch.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn bcode4_boundary_events_rotate_run_key_and_unconfirmed_events_keep_it() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let initial = run_key_for_events_file(&events).unwrap();
+        assert_eq!(
+            RUN_BOUNDARY_EVENTS,
+            [
+                "run_start",
+                "route_confirmed",
+                "human_directive_continuation_started"
+            ]
+        );
+        for event in [
+            "recovery_plan_auto_run_start",
+            "resume_start",
+            "model_action",
+            "step_verify_failure",
+            "final_check_started",
+            "tui_command_start",
+        ] {
+            crate::eval_events::emit(Some(&events), serde_json::json!({"event": event}));
+            assert_eq!(
+                run_key_for_events_file(&events).unwrap(),
+                initial,
+                "{event} must not start a new run"
+            );
+        }
+        let mut previous = initial.clone();
+        for event in [
+            "route_confirmed",
+            "human_directive_continuation_started",
+            "run_start",
+        ] {
+            crate::eval_events::emit(Some(&events), serde_json::json!({"event": event}));
+            let next = run_key_for_events_file(&events).unwrap();
+            assert_ne!(next, previous, "{event} must start a new run");
+            previous = next;
+        }
+
+        let no_start_a = dir
+            .path()
+            .join(".commandagent/runs/no-start-a/events.jsonl");
+        let no_start_b = dir
+            .path()
+            .join(".commandagent/runs/no-start-b/events.jsonl");
+        for path in [&no_start_a, &no_start_b] {
+            bcode4_write_events(path, &["{\"event\":\"route_confirmed\"}"]);
+        }
+        let a = run_key_for_events_file(&no_start_a).unwrap();
+        let b = run_key_for_events_file(&no_start_b).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, initial);
+
+        let boundaryless = dir
+            .path()
+            .join(".commandagent/runs/no-boundary/events.jsonl");
+        bcode4_write_events(&boundaryless, &["{\"event\":\"tui_command_start\"}"]);
+        let file_key = run_key_for_events_file(&boundaryless).unwrap();
+        assert_ne!(file_key, initial);
+    }
+
+    #[test]
+    fn bcode4_final_check_state_uses_same_boundary_key_and_rejects_old_form() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"final_check_started\"}",
+                "{\"event\":\"final_check_started\"}",
+            ],
+        );
+        let key = run_key_for_events_file(&events).unwrap();
+        assert_eq!(
+            final_check_state(Some(&events), Some(&key)),
+            FinalCheckState::Ran
+        );
+        assert_eq!(
+            final_check_state(Some(&events), Some("run_start:1:0")),
+            FinalCheckState::Unknown
+        );
+
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "route_confirmed"}),
+        );
+        let pack_key = run_key_for_events_file(&events).unwrap();
+        assert_ne!(pack_key, key);
+        assert_eq!(
+            final_check_state(Some(&events), Some(&key)),
+            FinalCheckState::Unknown
+        );
+        assert_eq!(
+            final_check_state(Some(&events), Some(&pack_key)),
+            FinalCheckState::NoFinalCheck
+        );
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+        );
+        assert_eq!(
+            final_check_state(Some(&events), Some(&pack_key)),
+            FinalCheckState::Started
+        );
+
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "human_directive_continuation_started"}),
+        );
+        let directive_key = run_key_for_events_file(&events).unwrap();
+        assert_ne!(directive_key, pack_key);
+        assert_eq!(
+            final_check_state(Some(&events), Some(&directive_key)),
+            FinalCheckState::NoFinalCheck
+        );
+        let mut text = std::fs::read_to_string(&events).unwrap();
+        text.push_str("{not-json\n");
+        std::fs::write(&events, text).unwrap();
+        assert_eq!(
+            final_check_state(Some(&events), Some(&directive_key)),
+            FinalCheckState::Unknown
+        );
+    }
+
+    #[test]
+    fn bcode4_real_repl_headless_gui_event_order_keeps_one_key_during_run() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        for kind in ["headless", "normal_repl", "gui"] {
+            let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+            let events = dir
+                .path()
+                .join(".commandagent/runs/bcode4-order/events.jsonl");
+            std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+            let config = bcode4_config(dir.path(), &events);
+            match kind {
+                "headless" => crate::emit_run_start(&config),
+                "normal_repl" => {
+                    crate::emit_run_start(&config);
+                    bcode4_gate_one_confirm(dir.path(), &events);
+                }
+                "gui" => {
+                    bcode4_gate_one_confirm(dir.path(), &events);
+                    crate::emit_run_start(&config);
+                }
+                _ => unreachable!(),
+            }
+            let names = bcode4_event_names(&events);
+            match kind {
+                "headless" => {
+                    assert_eq!(
+                        names.first().map(String::as_str),
+                        Some("run_start"),
+                        "{names:?}"
+                    );
+                    assert!(
+                        !names.iter().any(|name| name == "route_confirmed"),
+                        "{names:?}"
+                    );
+                }
+                "normal_repl" => {
+                    let run = names
+                        .iter()
+                        .position(|name| name == "run_start")
+                        .unwrap_or_else(|| panic!("{names:?}"));
+                    let confirmed = names
+                        .iter()
+                        .position(|name| name == "route_confirmed")
+                        .unwrap_or_else(|| panic!("{names:?}"));
+                    assert!(run < confirmed, "{names:?}");
+                }
+                "gui" => {
+                    let confirmed = names
+                        .iter()
+                        .position(|name| name == "route_confirmed")
+                        .unwrap_or_else(|| panic!("{names:?}"));
+                    let run = names
+                        .iter()
+                        .position(|name| name == "run_start")
+                        .unwrap_or_else(|| panic!("{names:?}"));
+                    assert!(confirmed < run, "{names:?}");
+                }
+                _ => unreachable!(),
+            }
+            let boundary_key = run_key_for_events_file(&events).unwrap();
+            let summary = run_manifest_checks_with(
+                dir.path(),
+                "create a CLI",
+                &context(
+                    Some(boundary_key.clone()),
+                    true,
+                    false,
+                    Some(events.clone()),
+                ),
+            )
+            .unwrap();
+            assert_eq!(summary.assurance, CliAssurance::Full, "{kind}: {summary:?}");
+            assert_eq!(
+                summary.run_key.as_deref(),
+                Some(boundary_key.as_str()),
+                "{kind}"
+            );
+            let binding = bcode4_stored_binding(dir.path());
+            assert_eq!(
+                binding.run_key.as_deref(),
+                Some(boundary_key.as_str()),
+                "{kind} binding"
+            );
+            let recorded: CliCheckSummary = serde_json::from_slice(
+                &std::fs::read(dir.path().join(".commandagent/evidence/cli-assurance.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                recorded.run_key.as_deref(),
+                Some(boundary_key.as_str()),
+                "{kind} record"
+            );
+            assert_eq!(
+                run_key_for_events_file(&events).unwrap(),
+                boundary_key,
+                "{kind} after checks"
+            );
+            crate::eval_events::emit(
+                Some(&events),
+                serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+            );
+            assert_eq!(
+                final_check_state(Some(&events), Some(&boundary_key)),
+                FinalCheckState::Started,
+                "{kind}"
+            );
+            assert_eq!(
+                run_key_for_events_file(&events).unwrap(),
+                boundary_key,
+                "{kind} after first final check start"
+            );
+            crate::eval_events::emit(
+                Some(&events),
+                serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+            );
+            assert_eq!(
+                final_check_state(Some(&events), Some(&boundary_key)),
+                FinalCheckState::Ran,
+                "{kind}"
+            );
+            assert_eq!(
+                run_key_for_events_file(&events).unwrap(),
+                boundary_key,
+                "{kind} after final check ran"
+            );
+            crate::eval_events::emit(
+                Some(&events),
+                serde_json::json!({"event": "ultra_final_acceptance"}),
+            );
+            assert_eq!(
+                run_key_for_config(&config).as_deref(),
+                Some(boundary_key.as_str()),
+                "{kind} result read"
+            );
+            assert_eq!(
+                run_key_for_events_file(&events).unwrap(),
+                boundary_key,
+                "{kind} after result event"
+            );
+        }
+    }
+
+    #[test]
+    fn bcode4_second_repl_run_without_run_start_reaches_full() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let first_events = dir.path().join(".commandagent/runs/run-1/events.jsonl");
+        bcode4_write_events(&first_events, &["{\"event\":\"run_start\"}"]);
+        let first_key = run_key_for_events_file(&first_events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(
+                Some(first_key.clone()),
+                true,
+                false,
+                Some(first_events.clone()),
+            ),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+
+        let second_events = dir.path().join(".commandagent/runs/run-2/events.jsonl");
+        std::fs::create_dir_all(second_events.parent().unwrap()).unwrap();
+        crate::eval_events::emit(
+            Some(&second_events),
+            serde_json::json!({"event": "bash_sandbox_status", "mode": "off"}),
+        );
+        bcode4_gate_one_confirm(dir.path(), &second_events);
+        assert!(!bcode4_event_names(&second_events).contains(&"run_start".to_string()));
+        let second_key = run_key_for_events_file(&second_events).expect("rotated stream key");
+        assert_ne!(second_key, first_key);
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(
+                Some(second_key.clone()),
+                true,
+                false,
+                Some(second_events.clone()),
+            ),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+        assert!(
+            second
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("run_key_missing")),
+            "{second:?}"
+        );
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(second_key.as_str())
+        );
+    }
+
+    #[test]
+    fn bcode4_restart_with_another_correct_example_reaches_full() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let first_events = dir.path().join(".commandagent/runs/launch-1/events.jsonl");
+        bcode4_write_events(&first_events, &["{\"event\":\"run_start\"}"]);
+        let first_key = run_key_for_events_file(&first_events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(
+                Some(first_key.clone()),
+                true,
+                false,
+                Some(first_events.clone()),
+            ),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(first_key.as_str())
+        );
+
+        std::fs::write(dir.path().join("README.md"), BCODE4_ALTERNATE_README).unwrap();
+        let second_events = dir.path().join(".commandagent/runs/launch-2/events.jsonl");
+        bcode4_write_events(&second_events, &["{\"event\":\"run_start\"}"]);
+        let second_key = run_key_for_events_file(&second_events).unwrap();
+        assert_ne!(second_key, first_key);
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(second_key.clone()), true, false, Some(second_events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+        assert!(
+            second
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("cli_case_binding_changed")),
+            "{second:?}"
+        );
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(second_key.as_str())
+        );
+    }
+
+    #[test]
+    fn bcode4_run_after_pack_confirmation_does_not_inherit_previous_records() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"route_confirmed\"}",
+            ],
+        );
+        let first_key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(first_key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+        );
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+        );
+        assert_eq!(
+            final_check_state(Some(&events), Some(&first_key)),
+            FinalCheckState::Ran
+        );
+        bcode4_replace_readme_record_lines(dir.path());
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(first_key.as_str())
+        );
+
+        std::fs::write(dir.path().join("README.md"), BCODE4_ALTERNATE_README).unwrap();
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "route_confirmed"}),
+        );
+        let next_key = run_key_for_events_file(&events).unwrap();
+        assert_ne!(next_key, first_key);
+        assert_eq!(
+            final_check_state(Some(&events), Some(&next_key)),
+            FinalCheckState::NoFinalCheck
+        );
+        let config = bcode4_config(dir.path(), &events);
+        assert!(
+            crate::completion_metadata::cli::unverified_readme_lines_for_config(
+                &config,
+                "python-cli"
+            )
+            .is_empty()
+        );
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(next_key.clone()), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+        assert!(
+            second
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("cli_case_binding_changed")),
+            "{second:?}"
+        );
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(next_key.as_str())
+        );
+    }
+
+    #[test]
+    fn bcode4_directive_continuation_does_not_inherit_previous_records() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"route_confirmed\"}",
+            ],
+        );
+        let first_key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(first_key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+        );
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+        );
+        assert_eq!(
+            final_check_state(Some(&events), Some(&first_key)),
+            FinalCheckState::Ran
+        );
+        bcode4_replace_readme_record_lines(dir.path());
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(first_key.as_str())
+        );
+
+        std::fs::write(dir.path().join("README.md"), BCODE4_ALTERNATE_README).unwrap();
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "human_directive_continuation_started"}),
+        );
+        let next_key = run_key_for_events_file(&events).unwrap();
+        assert_ne!(next_key, first_key);
+        assert_eq!(
+            final_check_state(Some(&events), Some(&next_key)),
+            FinalCheckState::NoFinalCheck
+        );
+        let config = bcode4_config(dir.path(), &events);
+        assert!(
+            crate::completion_metadata::cli::unverified_readme_lines_for_config(
+                &config,
+                "python-cli"
+            )
+            .is_empty()
+        );
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(next_key.clone()), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+        assert!(
+            second
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("cli_case_binding_changed")),
+            "{second:?}"
+        );
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(next_key.as_str())
+        );
+    }
+
+    #[test]
+    fn bcode4_auto_recovery_keeps_key_and_frozen_binding() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        let key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(key.as_str())
+        );
+
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "recovery_plan_auto_run_start"}),
+        );
+        crate::eval_events::emit(Some(&events), serde_json::json!({"event": "resume_start"}));
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": FINAL_CHECK_STARTED_EVENT}),
+        );
+        assert_eq!(run_key_for_events_file(&events).unwrap(), key);
+        assert_eq!(
+            final_check_state(Some(&events), Some(&key)),
+            FinalCheckState::Started
+        );
+
+        let added =
+            format!("{FULL_README}\n```console\n$ python3 src/app/main.py world\napp:world\n```\n");
+        std::fs::write(dir.path().join("README.md"), added).unwrap();
+        let recovered = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, true, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(recovered.assurance, CliAssurance::Full, "{recovered:?}");
+        assert_eq!(run_key_for_events_file(&events).unwrap(), key);
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(key.as_str())
+        );
+
+        std::fs::write(
+            dir.path().join("README.md"),
+            FULL_README.replace("app:hello", "app:WRONG"),
+        )
+        .unwrap();
+        let changed = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(key.clone()), true, true, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(changed.assurance, CliAssurance::Failed, "{changed:?}");
+        assert!(
+            changed
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_case_binding_changed")),
+            "{changed:?}"
+        );
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(key.as_str())
+        );
+    }
+
+    #[test]
+    fn bcode4_directive_continuation_with_wrong_readme_example_is_not_full() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let events = events_with(
+            dir.path(),
+            &[
+                "{\"event\":\"run_start\"}",
+                "{\"event\":\"route_confirmed\"}",
+            ],
+        );
+        let first_key = run_key_for_events_file(&events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(first_key.clone()), true, false, Some(events.clone())),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+
+        std::fs::write(
+            dir.path().join("README.md"),
+            FULL_README.replace("app:hello", "app:WRONG"),
+        )
+        .unwrap();
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "human_directive_continuation_started"}),
+        );
+        let next_key = run_key_for_events_file(&events).unwrap();
+        assert_ne!(next_key, first_key);
+        let continued = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(next_key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_ne!(continued.assurance, CliAssurance::Full, "{continued:?}");
+        assert_eq!(continued.assurance, CliAssurance::Failed, "{continued:?}");
+        assert!(
+            continued
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cli_output_claims:observed_stdout_mismatch")),
+            "{continued:?}"
+        );
+    }
+
+    #[test]
+    fn bcode4_directive_continuation_request_examples_stay_original() {
+        use crate::planner::ultra_plan::{
+            UltraPhase, UltraPlan, parse_ultra_plan, render_ultra_plan,
+        };
+        use crate::tui::boundary_shell::directive::{persist, prepare_continuation};
+
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let original_goal =
+            "Create a CLI\n\n```console\n$ python3 src/app/main.py world\napp:world\n```\n";
+        let plan = UltraPlan {
+            goal: original_goal.to_string(),
+            profile: "python-cli".to_string(),
+            style: "recovery".to_string(),
+            intent: "fix".to_string(),
+            phases: vec![UltraPhase {
+                id: "repair".to_string(),
+                prompt: "repair".to_string(),
+            }],
+        };
+        let source_plan = dir.path().join(".commandagent/plans/recovery.yaml");
+        std::fs::create_dir_all(source_plan.parent().unwrap()).unwrap();
+        std::fs::write(&source_plan, render_ultra_plan(&plan)).unwrap();
+        let events = events_with(dir.path(), &["{\"event\":\"run_start\"}"]);
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "recovery_ultra_plan_path": ".commandagent/plans/recovery.yaml",
+            }),
+        );
+        let directive = persist(
+            &dir.path().join("boundary-directives"),
+            "repair README\n\n```console\n$ python3 src/app/main.py hello\napp:WRONG\n```",
+            "run-001",
+            1,
+            Some(&events),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let continuation = prepare_continuation(dir.path(), &events, &directive).unwrap();
+        let derived = std::fs::read_to_string(&continuation.plan_path).unwrap();
+        let parsed = parse_ultra_plan(&derived).unwrap();
+        assert_eq!(parsed.goal, original_goal);
+        assert!(!parsed.goal.contains("app:WRONG"));
+        assert!(
+            parsed
+                .phases
+                .iter()
+                .any(|phase| phase.prompt.contains("app:WRONG")),
+            "{derived}"
+        );
+
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({"event": "human_directive_continuation_started"}),
+        );
+        let key = run_key_for_events_file(&events).unwrap();
+        let summary = run_manifest_checks_with(
+            dir.path(),
+            &parsed.goal,
+            &context(Some(key), true, false, Some(events)),
+        )
+        .unwrap();
+        assert_eq!(summary.assurance, CliAssurance::Full, "{summary:?}");
+    }
+
+    #[test]
+    fn bcode4_old_form_binding_record_is_not_current_run() {
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let first_events = dir.path().join(".commandagent/runs/launch-1/events.jsonl");
+        bcode4_write_events(&first_events, &["{\"event\":\"run_start\"}"]);
+        let first_key = run_key_for_events_file(&first_events).unwrap();
+        let first = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(
+                Some(first_key.clone()),
+                true,
+                false,
+                Some(first_events.clone()),
+            ),
+        )
+        .unwrap();
+        assert_eq!(first.assurance, CliAssurance::Full, "{first:?}");
+
+        let binding_path = dir
+            .path()
+            .join(".commandagent/evidence/cli-case-binding.json");
+        let mut binding: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&binding_path).unwrap()).unwrap();
+        binding["run_key"] = serde_json::json!("run_start:1:0");
+        std::fs::write(&binding_path, serde_json::to_vec_pretty(&binding).unwrap()).unwrap();
+
+        std::fs::write(dir.path().join("README.md"), BCODE4_ALTERNATE_README).unwrap();
+        let second_events = dir.path().join(".commandagent/runs/launch-2/events.jsonl");
+        bcode4_write_events(&second_events, &["{\"event\":\"run_start\"}"]);
+        let second_key = run_key_for_events_file(&second_events).unwrap();
+        assert_ne!(second_key, first_key);
+        let second = run_manifest_checks_with(
+            dir.path(),
+            "create a CLI",
+            &context(Some(second_key.clone()), true, false, Some(second_events)),
+        )
+        .unwrap();
+        assert_eq!(second.assurance, CliAssurance::Full, "{second:?}");
+        assert!(
+            second
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("cli_case_binding_changed")),
+            "{second:?}"
+        );
+        assert_eq!(
+            bcode4_stored_binding(dir.path()).run_key.as_deref(),
+            Some(second_key.as_str())
+        );
     }
 }

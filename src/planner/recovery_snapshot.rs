@@ -1432,12 +1432,11 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
         std::fs::write(dir.path().join("src/app/main.py"), "print('ok')\n").unwrap();
         std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
-        std::fs::write(
-            dir.path().join(".commandagent/events.jsonl"),
-            "{\"event\":\"run_start\"}\n",
-        )
-        .unwrap();
-        write_cli_recovery_binding(dir.path(), "run_start:1:0");
+        let events = dir.path().join(".commandagent/events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let key = crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
+            .unwrap();
+        write_cli_recovery_binding(dir.path(), &key);
         let captured = capture_for_transaction(dir.path(), 1).unwrap();
         let treatment = prepare_treatment(dir.path(), &captured, 1).unwrap();
 
@@ -1457,7 +1456,7 @@ mod tests {
         .unwrap();
         assert_eq!(record["outcome"], "carried");
         assert_eq!(record["carried"], true);
-        assert_eq!(record["run_key"], "run_start:1:0");
+        assert_eq!(record["run_key"], key);
     }
 
     #[test]
@@ -1466,12 +1465,21 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
         std::fs::write(dir.path().join("src/app/main.py"), "print('ok')\n").unwrap();
         std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
+        let events = dir.path().join(".commandagent/events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let first_key =
+            crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
+                .unwrap();
         std::fs::write(
-            dir.path().join(".commandagent/events.jsonl"),
+            &events,
             "{\"event\":\"run_start\"}\n{\"event\":\"run_start\"}\n",
         )
         .unwrap();
-        write_cli_recovery_binding(dir.path(), "run_start:1:0");
+        let next_key =
+            crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
+                .unwrap();
+        assert_ne!(first_key, next_key);
+        write_cli_recovery_binding(dir.path(), &first_key);
         let captured = capture_for_transaction(dir.path(), 1).unwrap();
         let treatment = prepare_treatment(dir.path(), &captured, 1).unwrap();
 

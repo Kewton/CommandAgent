@@ -166,7 +166,9 @@ list.
 
 A README output example error cannot be fixed within the same run (including
 recovery): same-run README edits fail with `cli_case_binding_changed`, so fix
-the example in a new run.
+the example in a new run. A `/directive` continuation binds the README examples
+again. Examples written in the request text still come from the ORIGINAL request
+in a continuation and do not change.
 
 Gate 1 の GUI カードでは ID を変えず、次の説明を併記する。
 
@@ -196,15 +198,22 @@ C4 not executed cannot earn `full`; any required check that did not run names
 from the required evidence. A static summary with no probe attempted keeps
 `cli_probe_not_run` and lists the required checks that did not run.
 
-Frozen case bindings last only within one run, identified by the current run's
-`run_start` identity (ordinal/byte offset, not the event path alone because
-`COMMANDAGENT_EVAL_EVENTS` may be reused). A run without a run key is never
-full (reason names `cli_case_binding:run_key_missing`) and neither persists nor
-compares a binding. Auto-recovery is the same run with the same key and carries
-the frozen binding record into the treatment workspace; the carry outcome is
-recorded under `.commandagent/recovery-runtime/`. Whether a final check ran is
-decided only from the dedicated `final_check_started` event tied to that same
-run key (started, failed, or interrupted counts as ran):
+Frozen case bindings last only within one run, identified by a hash of the
+canonical events-file path plus the last run boundary event in that file:
+`run_start` (process start), `route_confirmed` (human-confirmed Gate 1 dispatch,
+including a `/pack` re-confirmation) or `human_directive_continuation_started`
+(human-confirmed `/directive` continuation). The local absolute path is never
+written into the key. A second appended boundary is a new run and does not pick
+up the previous run's records; a record with the old
+`run_start:<ordinal>:<offset>` key is read as not this run. A run without a run
+key is never full (reason names `cli_case_binding:run_key_missing`) and neither
+persists nor compares a binding. Auto-recovery is the same run with the same key
+and carries the frozen binding record into the treatment workspace; the carry
+outcome is recorded under `.commandagent/recovery-runtime/`. Auto-recovery and
+model events (`recovery_plan_auto_run_start`, `resume_start`) are not run
+boundaries. Whether a final check ran is decided only from the dedicated
+`final_check_started` event tied to that same run key (started, failed, or
+interrupted counts as ran):
 
 - no final check yet in this run: the first recovery final check may freeze and
   full is allowed;
@@ -212,7 +221,7 @@ run key (started, failed, or interrupted counts as ran):
   record is missing or unreadable, the result is not full (reason names
   `required_check_not_run:C1` with the binding failure);
 - building the run key skips unreadable event lines, but if any unreadable line
-  (including a half-written last line) appears after this run's `run_start`,
+  (including a half-written last line) appears after this run's boundary,
   the "not run yet" answer is unknown: no new freeze is built from scratch and
   full is never earned. If a frozen record already exists with the matching
   key it is still compared, so a correct unchanged program is not failed. This
@@ -257,7 +266,7 @@ probe is tracked separately in Issue #1618 and is not worked around by tests.
 - reject C4 rerun mismatch;
 - reject shrinking or replacing the bound case set;
 - reject rewriting, removing or loosening a frozen output example (adding only
-  is allowed; within-run run_start identity, never shared across runs).
+  is allowed; within-run boundary identity, never shared across runs).
 
 ## 6. Permanent out of scope
 
