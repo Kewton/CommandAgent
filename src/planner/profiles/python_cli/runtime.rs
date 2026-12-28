@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -107,8 +108,8 @@ pub struct CliCheckSummary {
 /// content. Used to tie promoted recovery evidence to the workspace content
 /// that the last check evaluated.
 pub(crate) fn program_readme_sha256(root: &Path) -> Option<String> {
-    let files = crate::planner::recovery_snapshot::source_file_sha256(root).ok()?;
-    let mut selected = files
+    let files = crate::planner::recovery_snapshot::source_file_paths(root).ok()?;
+    let selected = files
         .into_iter()
         .filter(|(path, _)| {
             path == "README.md"
@@ -117,15 +118,29 @@ pub(crate) fn program_readme_sha256(root: &Path) -> Option<String> {
                 || path.ends_with(".py")
         })
         .collect::<Vec<_>>();
-    selected.sort();
     let mut digest = Sha256::new();
-    for (path, hash) in selected {
+    for (path, file_path) in selected {
+        let hash = stream_file_sha256(&file_path).ok()?;
         digest.update(path.as_bytes());
         digest.update([0]);
         digest.update(hash.as_bytes());
         digest.update([0]);
     }
     Some(format!("{:x}", digest.finalize()))
+}
+
+fn stream_file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
@@ -1127,6 +1142,42 @@ print(f"{args.name}:{data}")
         std::fs::write(dir.path().join(format!("src/{package}/main.py")), script).unwrap();
         std::fs::write(dir.path().join("README.md"), readme).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_readme_hash_does_not_read_an_unchosen_large_file() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
+        let unchosen = dir.path().join("data/huge.bin");
+        std::fs::create_dir_all(unchosen.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&unchosen).unwrap();
+        std::io::Write::write_all(&mut file, &vec![0u8; 2 * 1024 * 1024]).unwrap();
+        drop(file);
+        std::fs::set_permissions(&unchosen, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let actual = program_readme_sha256(dir.path()).expect("the unchosen file must not be read");
+        let mut selected = vec![
+            "README.md".to_string(),
+            "pyproject.toml".to_string(),
+            "src/app/main.py".to_string(),
+        ];
+        selected.sort();
+        let mut digest = Sha256::new();
+        for path in selected {
+            let hash = format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(dir.path().join(&path)).unwrap())
+            );
+            digest.update(path.as_bytes());
+            digest.update([0]);
+            digest.update(hash.as_bytes());
+            digest.update([0]);
+        }
+        assert_eq!(actual, format!("{:x}", digest.finalize()));
+        std::fs::set_permissions(&unchosen, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn package_workspace(package: &str, script: &str, readme: &str) -> tempfile::TempDir {

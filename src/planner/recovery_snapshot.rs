@@ -103,6 +103,15 @@ pub(crate) fn source_file_sha256(root: &Path) -> anyhow::Result<BTreeMap<String,
         .collect()
 }
 
+/// Source file paths under the same confinement and exclusions as the source
+/// snapshot. Callers choose by name before opening any file.
+pub(crate) fn source_file_paths(root: &Path) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+    Ok(files_by_relative_path(root)?
+        .into_iter()
+        .map(|(relative, path)| (display_relative(&relative), path))
+        .collect())
+}
+
 /// Hash source/config state while ignoring runtime evidence emitted by a
 /// read-only Recovery observation. Evidence is intentionally retained in the
 /// observation workspace for audit, but it must not make an otherwise
