@@ -358,6 +358,7 @@ fn run_config(
         preflight::run_for_action(&config)?;
         let mut resolution = crate::providers::startup_model::PendingModelResolution::default();
         if crate::providers::startup_model::action_resolves_default_models(&config)
+            && !crate::providers::startup_model::action_input_is_refused(&config)
             && crate::providers::startup_model::resolve_pending_default_models(
                 &mut config,
                 &|| false,

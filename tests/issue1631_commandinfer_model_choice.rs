@@ -42,6 +42,9 @@ enum UnusableRead {
 #[derive(Clone, Copy)]
 enum ServerMode {
     Normal,
+    /// Ready from the first read and serving only the built-in default model,
+    /// so a refused action's summary matches a never-ready server's.
+    ServingDefaultModel,
     ProbeNotFoundThenOk,
     ProbeNotFoundThenOkPlan,
     ColdStartBusyThenReady,
@@ -261,6 +264,15 @@ fn reply_for(
         let read = model_list_reads.fetch_add(1, Ordering::SeqCst) + 1;
         return match mode {
             ServerMode::Normal => ("200 OK", Vec::new(), models_body()),
+            ServerMode::ServingDefaultModel => (
+                "200 OK",
+                Vec::new(),
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{ "id": DEFAULT_MODEL }]
+                })
+                .to_string(),
+            ),
             ServerMode::ProbeNotFoundThenOk | ServerMode::ProbeNotFoundThenOkPlan => {
                 if read == 1 {
                     (
@@ -884,6 +896,155 @@ fn headless_unusable_before_display_read_keeps_summary_and_sent_model_equal() {
             summary["model_metadata"]["planner_model"], DEFAULT_MODEL,
             "{label}: {summary}"
         );
+    }
+}
+
+fn error_line(stderr: &str) -> String {
+    stderr
+        .lines()
+        .find(|line| line.starts_with("error: "))
+        .unwrap_or_else(|| panic!("no error line in stderr:\n{stderr}"))
+        .to_string()
+}
+
+fn event_names(events: &[serde_json::Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| event["event"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn summary_without_run_identity(mut summary: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = summary.as_object_mut() {
+        for key in [
+            "run_id",
+            "events_path",
+            "artifacts_dir",
+            "acceptance_sheet_path",
+            "duration_secs",
+        ] {
+            object.remove(key);
+        }
+    }
+    summary
+}
+
+fn run_missing_plan(
+    case: &CaseDirs,
+    provider: &FakeProvider,
+    flag: &str,
+) -> (
+    std::process::Output,
+    Vec<serde_json::Value>,
+    serde_json::Value,
+    String,
+) {
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 1\n"),
+    );
+    let output = commandagent(case, &["--summary-json", flag, "missing.json"])
+        .output()
+        .expect("run missing plan");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let events = read_events(&case.events);
+    let summary = last_json_line(&stdout);
+    (output, events, summary, error_line(&stderr))
+}
+
+#[test]
+fn headless_refused_plan_path_skips_the_model_wait_and_matches_a_ready_server() {
+    for (label, flag) in [
+        ("run-plan", "--run-plan"),
+        ("run-ultra-plan", "--run-ultra-plan"),
+    ] {
+        let never_case = case_dirs(&format!("issue1631-{label}-refused-never-"));
+        let never_provider = FakeProvider::start(ServerMode::Always503);
+        let (never_output, never_events, never_summary, never_error) =
+            run_missing_plan(&never_case, &never_provider, flag);
+        assert_eq!(
+            never_provider.get_count(),
+            1,
+            "{label}: only the start read; a refused path must skip the model wait"
+        );
+        assert_eq!(never_provider.post_count(), 0, "{label}");
+        assert_eq!(never_output.status.code(), Some(1), "{label}");
+        assert!(
+            never_error.contains("path does not exist: missing.json"),
+            "{label}: {never_error}"
+        );
+
+        let ready_case = case_dirs(&format!("issue1631-{label}-refused-ready-"));
+        let ready_provider = FakeProvider::start(ServerMode::ServingDefaultModel);
+        let (ready_output, ready_events, ready_summary, ready_error) =
+            run_missing_plan(&ready_case, &ready_provider, flag);
+        assert_eq!(
+            ready_provider.get_count(),
+            1,
+            "{label}: only the start read with a ready server"
+        );
+        assert_eq!(ready_provider.post_count(), 0, "{label}");
+        assert_eq!(ready_output.status.code(), Some(1), "{label}");
+
+        assert_eq!(never_error, ready_error, "{label}: refusal text");
+        assert_eq!(
+            event_names(&never_events),
+            event_names(&ready_events),
+            "{label}: event names in order"
+        );
+        assert!(
+            event_names(&never_events).contains(&"run_start".to_string()),
+            "{label}: {:?}",
+            event_names(&never_events)
+        );
+        assert_eq!(
+            summary_without_run_identity(never_summary),
+            summary_without_run_identity(ready_summary),
+            "{label}: summary"
+        );
+    }
+}
+
+#[test]
+fn headless_refused_plan_paths_cover_outside_and_invalid_paths_without_waiting() {
+    for (label, flag) in [
+        ("run-plan", "--run-plan"),
+        ("run-ultra-plan", "--run-ultra-plan"),
+    ] {
+        for (kind, expected) in [
+            ("outside", "plan path escapes workspace"),
+            ("invalid", "path may not contain .."),
+        ] {
+            let case = case_dirs(&format!("issue1631-{label}-refused-{kind}-"));
+            let outside = case.root.join("outside-plan.yaml");
+            std::fs::write(&outside, "goal: outside\n").expect("outside plan");
+            let input = if kind == "outside" {
+                outside.to_string_lossy().into_owned()
+            } else {
+                "../outside-plan.yaml".to_string()
+            };
+            let provider = FakeProvider::start(ServerMode::Always503);
+            write_preset(
+                &case.workspace,
+                &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 1\n"),
+            );
+            let output = commandagent(&case, &[flag, input.as_str()])
+                .output()
+                .expect("run refused plan");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{label} {kind}: {stderr}");
+            assert_eq!(
+                provider.get_count(),
+                1,
+                "{label} {kind}: only the start read; a refused path must skip the model wait"
+            );
+            assert_eq!(provider.post_count(), 0, "{label} {kind}");
+            assert!(
+                error_line(&stderr).contains(expected),
+                "{label} {kind}: {stderr}"
+            );
+        }
     }
 }
 

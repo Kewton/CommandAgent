@@ -52,6 +52,19 @@ pub(crate) fn action_resolves_default_models(config: &Config) -> bool {
     }
 }
 
+/// Whether the action's own input is already refused by the path resolver the
+/// `--run-plan` / `--run-ultra-plan` command uses (missing file, a path outside
+/// the workspace, or an invalid path). The run then skips the model-resolving
+/// wait and lets the command report its refusal itself (Issue #1631).
+pub(crate) fn action_input_is_refused(config: &Config) -> bool {
+    match &config.action {
+        Action::RunPlan(path) | Action::RunUltraPlan(path) => {
+            crate::planner::runner::resolve_plan_file_path(&config.workspace_root, path).is_err()
+        }
+        _ => false,
+    }
+}
+
 fn pending_roles(config: &Config) -> Vec<ProviderRole> {
     let Some(compatible) = config.openai_compatible.as_ref() else {
         return Vec::new();
