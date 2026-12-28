@@ -5,6 +5,11 @@ use super::freeze::{
 };
 use super::*;
 
+/// Upper bound for one README example input read from a regular file
+/// (`< file` or `cat file`). README examples are small human-written samples;
+/// this bound keeps a large file from entering probe evidence.
+pub(super) const MAX_EXAMPLE_STDIN_FILE_BYTES: u64 = 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExampleResult {
     Matched,
@@ -494,6 +499,36 @@ fn decode_cli_escapes(text: &str) -> String {
     out
 }
 
+fn read_example_input(
+    root: &Path,
+    file: &str,
+    kind: &str,
+    outside: &str,
+) -> Result<String, String> {
+    let path = Path::new(file);
+    if path.is_absolute() || file.split('/').any(|part| part == "..") {
+        return Err(outside.to_string());
+    }
+    let resolved = crate::tools::path_guard::resolve_existing(root, file)
+        .map_err(|_| format!("{kind} file missing: {file}"))?;
+    let metadata = std::fs::metadata(&resolved)
+        .map_err(|error| format!("{kind} file unreadable: {file}: {error}"))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{kind} file is not a regular file: {file}"));
+    }
+    if metadata.len() > MAX_EXAMPLE_STDIN_FILE_BYTES {
+        return Err(format!(
+            "{kind} file exceeds {MAX_EXAMPLE_STDIN_FILE_BYTES} bytes: {file}"
+        ));
+    }
+    let bytes = crate::planner::artifact_contract_checks::read_regular_bounded(
+        &resolved,
+        MAX_EXAMPLE_STDIN_FILE_BYTES,
+    )
+    .map_err(|error| format!("{kind} file unreadable: {file}: {error}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("{kind} file is not valid UTF-8: {file}"))
+}
+
 fn resolved_pipe_stdin(root: &Path, words: &[String]) -> Result<String, String> {
     let Some(first) = words.first() else {
         return Err("empty pipe source".to_string());
@@ -505,16 +540,12 @@ fn resolved_pipe_stdin(root: &Path, words: &[String]) -> Result<String, String> 
         }
         let mut out = String::new();
         for file in files {
-            let path = Path::new(file);
-            if path.is_absolute() || file.split('/').any(|part| part == "..") {
-                return Err("pipe file outside workspace".to_string());
-            }
-            let resolved = crate::tools::path_guard::resolve_existing(root, file)
-                .map_err(|_| format!("pipe file missing: {file}"))?;
-            out.push_str(
-                &std::fs::read_to_string(resolved)
-                    .map_err(|_| format!("pipe file unreadable: {file}"))?,
-            );
+            out.push_str(&read_example_input(
+                root,
+                file,
+                "pipe",
+                "pipe file outside workspace",
+            )?);
         }
         return Ok(out);
     }
@@ -718,16 +749,12 @@ fn parse_resolved_command(
         }
         let file = command_tokens[index + 1].text.clone();
         command_tokens.drain(index..index + 2);
-        let path = Path::new(&file);
-        if path.is_absolute() || file.split('/').any(|part| part == "..") {
-            return Err("redirection outside workspace".to_string());
-        }
-        let resolved = crate::tools::path_guard::resolve_existing(root, &file)
-            .map_err(|_| format!("redirection file missing: {file}"))?;
-        stdin_text = Some(
-            std::fs::read_to_string(resolved)
-                .map_err(|_| format!("redirection file unreadable: {file}"))?,
-        );
+        stdin_text = Some(read_example_input(
+            root,
+            &file,
+            "redirection",
+            "redirection outside workspace",
+        )?);
     }
     if let Some(index) = pipe_at {
         let left = tokens[..index]
@@ -1882,6 +1909,7 @@ pub(super) struct ExampleDecision {
     expected_claim: Vec<String>,
     claim_matched: bool,
     comment_unverified_lines: Vec<usize>,
+    standard_error: bool,
 }
 
 pub(super) fn decide_example_result(
@@ -1896,6 +1924,7 @@ pub(super) fn decide_example_result(
         expected_claim: Vec::new(),
         claim_matched: false,
         comment_unverified_lines: Vec::new(),
+        standard_error: false,
     };
     if example.p3 {
         decision.result = ExampleResult::P3Line;
@@ -1936,6 +1965,12 @@ pub(super) fn decide_example_result(
         .lines()
         .map(|line| line.trim_end().to_string())
         .collect::<Vec<_>>();
+    let stderr_lines = observation
+        .stderr
+        .text
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect::<Vec<_>>();
     let mut expected = example.expected.clone();
     for comment in &example.comments {
         if observation.exit_code == Some(0) && stdout_lines.iter().any(|line| line == &comment.body)
@@ -1946,12 +1981,33 @@ pub(super) fn decide_example_result(
         }
     }
     let exit_ok = observation.exit_code == Some(0);
+    let stdout_missing = expected
+        .iter()
+        .filter(|claim| !stdout_lines.iter().any(|line| line == *claim))
+        .collect::<Vec<_>>();
+    let all_missing_on_stderr = !stdout_missing.is_empty()
+        && stdout_missing
+            .iter()
+            .all(|claim| stderr_lines.iter().any(|line| line == *claim));
+    let some_missing_on_stderr = !stdout_missing.is_empty()
+        && stdout_missing
+            .iter()
+            .any(|claim| stderr_lines.iter().any(|line| line == *claim));
     let matched = exit_ok
         && expected
             .iter()
             .all(|claim| stdout_lines.iter().any(|line| line == claim));
     decision.expected_claim = expected.clone();
     decision.claim_matched = !expected.is_empty() && matched;
+    if all_missing_on_stderr {
+        decision.standard_error = true;
+        decision.result = ExampleResult::NotVerified;
+        return decision;
+    }
+    if some_missing_on_stderr {
+        decision.result = ExampleResult::Mismatched;
+        return decision;
+    }
     let has_unowned = !example.unowned_lines.is_empty();
     decision.result = if expected.is_empty() {
         if !decision.comment_unverified_lines.is_empty() || !exit_ok || has_unowned {
@@ -2336,6 +2392,17 @@ pub(super) fn run_resolved(root: &Path, config: &Config) -> anyhow::Result<Repor
                 });
             }
             ExampleResult::NotVerified => {
+                if decision.standard_error {
+                    summary
+                        .unverified_output_lines
+                        .push(format!("{location} (standard error)"));
+                    for comment_line in &decision.comment_unverified_lines {
+                        summary
+                            .unverified_output_lines
+                            .push(resolved_location(&example.source, *comment_line));
+                    }
+                    continue;
+                }
                 for unowned in &example.unowned_lines {
                     summary.unverified_lines.push(unowned.clone());
                     summary.unverified_output_lines.push(unowned.clone());

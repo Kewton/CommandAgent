@@ -541,8 +541,28 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
         crate::minimal_loop::probe_preflight::latest_interaction_probe_preflight(&events);
     let mut snapshot = CompletionSnapshot::empty();
     let mut latest_completion_index = None;
+    let mut latest_boundary_index = None;
     for (index, event) in events.iter().enumerate() {
+        if matches!(
+            event.get("event").and_then(Value::as_str),
+            Some("run_start" | "tui_command_start" | "resume_start")
+        ) {
+            latest_boundary_index = Some(index);
+        }
         if let Some(next) = snapshot_from_completion_event(event) {
+            let mut next = next;
+            let same_command = latest_completion_index.is_some_and(|completion| {
+                latest_boundary_index.is_none_or(|boundary| completion > boundary)
+            });
+            if same_command
+                && snapshot.assurance_level == "full"
+                && matches!(
+                    event.get("event").and_then(Value::as_str),
+                    Some("tui_command_stop" | "run_stop")
+                )
+            {
+                preserve_missing_contract_fields(&mut next, &snapshot, event);
+            }
             snapshot = next;
             latest_completion_index = Some(index);
         }
@@ -591,6 +611,39 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
         snapshot.profile_behavior_probe_evidence_path = evidence_path;
     }
     snapshot
+}
+
+fn preserve_missing_contract_fields(
+    next: &mut CompletionSnapshot,
+    previous: &CompletionSnapshot,
+    event: &Value,
+) {
+    if event
+        .get("completion_contract_verification_enabled")
+        .is_none()
+    {
+        next.completion_contract_verification_enabled =
+            previous.completion_contract_verification_enabled;
+    }
+    if event
+        .get("completion_contract_path_merge_enabled")
+        .is_none()
+    {
+        next.completion_contract_path_merge_enabled =
+            previous.completion_contract_path_merge_enabled;
+    }
+    if event.get("completion_contract_path").is_none() {
+        next.completion_contract_path = previous.completion_contract_path.clone();
+    }
+    if event.get("completion_contract_generated").is_none() {
+        next.completion_contract_generated = previous.completion_contract_generated;
+    }
+    if event.get("external_contract_checked").is_none() {
+        next.external_contract_checked = previous.external_contract_checked;
+    }
+    if event.get("external_contract_ok").is_none() {
+        next.external_contract_ok = previous.external_contract_ok;
+    }
 }
 
 fn latest_unfinalized_contract_binding(events: &[Value]) -> Option<&Value> {

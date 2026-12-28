@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 const GOAL: &str = "Build a Python CLI that reads a CSV file path argument and prints sum, average, max, and min for numeric columns.";
 
 const VALID_CLI: &str = r#"#!/usr/bin/env python3
+import argparse
 import csv
 import sys
 from pathlib import Path
@@ -30,10 +31,10 @@ def fmt(value: float) -> str:
         return str(int(value))
     return f"{value:.3f}".rstrip("0").rstrip(".")
 def main() -> None:
-    if len(sys.argv) != 2:
-        print("usage: csv-stats <file>", file=sys.stderr)
-        raise SystemExit(2)
-    path = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(prog="csv-stats")
+    parser.add_argument("file")
+    args = parser.parse_args()
+    path = Path(args.file)
     if not path.is_file():
         print(f"missing file: {path}", file=sys.stderr)
         raise SystemExit(1)
@@ -60,6 +61,12 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 "#;
+
+const VALID_CLI_README: &str = "# csv-stats\n\n```console\n$ python3 src/csv_stats/main.py data/sample.csv\ncolumn | sum | average | max | min\namount | 3 | 1.5 | 2 | 1\n```\n";
+
+const FIXTURE_MAIN_README: &str = "# csv-stats\n\n```console\n$ python3 src/csv_stats/main.py data/sample.csv\nColumn | Sum             | Average         | Max             | Min\n------------------------------------------------------------------------------\namount | 3.0000          | 1.5000          | 2.0000          | 1.0000\n```\n";
+
+const SAMPLE_CSV: &str = "name,amount\nalpha,1\nbeta,2\n";
 
 /// Valid syntax, but the output never depends on the input file.
 const CONSTANT_CLI: &str = r#"#!/usr/bin/env python3
@@ -287,6 +294,16 @@ fn run_flow(
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
     let events_path = dir.path().join(".commandagent/runs/issue851/events.jsonl");
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/sample.csv"), SAMPLE_CSV).unwrap();
+    let readme = if implement_main == fixture("main.py") {
+        FIXTURE_MAIN_README
+    } else {
+        VALID_CLI_README
+    };
+    std::fs::write(dir.path().join("README.md"), readme).unwrap();
     let cfg = config(dir.path().to_path_buf(), events_path.clone());
     let scaffold_plan = r#"{"goal":"Scaffold Python CSV CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/csv_stats/main.py for a CSV file argument CLI","expected_paths":["pyproject.toml","src/csv_stats/main.py"],"verify":[]}]}"#;
     let deps_plan = r#"{"goal":"Prepare Python CLI dependencies","steps":[{"id":"deps","kind":"verify","expected_result":"pass","instruction":"Verify dependency readiness and syntax","expected_paths":["pyproject.toml","src/csv_stats/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
@@ -480,7 +497,7 @@ fn seed_secret_and_dependency_files(root: &Path) {
 }
 
 #[test]
-fn l107_bash_rm_of_the_extra_entry_is_reverified_to_full_success() {
+fn l107_bash_rm_of_the_extra_entry_is_reverified_but_help_binding_fails_c2_not_full() {
     let case = case("reverified", "bash-rm-extra-entry");
     let command = case["command"].as_str().unwrap();
     let flow = run_flow(
@@ -504,8 +521,57 @@ fn l107_bash_rm_of_the_extra_entry_is_reverified_to_full_success() {
     assert_eq!(
         flow.named("final_acceptance_repair_complete").len(),
         1,
-        "the re-verification passes in cycle 1; no second repair is needed"
+        "the re-verification runs in cycle 1"
     );
+    let (status, assurance) = final_status(&flow);
+    assert_eq!(
+        (status.as_str(), assurance.as_str()),
+        ("incomplete", "partial"),
+        "{:?}",
+        flow.result
+    );
+    let last = flow
+        .named("ultra_final_acceptance")
+        .last()
+        .copied()
+        .unwrap();
+    assert_eq!(
+        last["assurance_reason"], "profile_behavior_probe_failed:help_binding:help_exit_nonzero",
+        "{last}"
+    );
+    assert_eq!(last["profile_behavior_probe_status"], "failed", "{last}");
+    assert!(
+        last["profile_behavior_probe_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "help_binding:help_exit_nonzero"),
+        "{last}"
+    );
+    assert!(
+        flow.result.is_err(),
+        "unrepaired C2 help-binding failure is not full success: {:?}",
+        flow.result
+    );
+}
+
+#[test]
+fn l107_bash_rm_of_the_extra_entry_with_valid_cli_is_reverified_to_full_success() {
+    let case = case("reverified", "bash-rm-extra-entry");
+    let command = case["command"].as_str().unwrap();
+    let flow = run_flow(
+        seed_secret_and_dependency_files,
+        &simple_scaffold(),
+        VALID_CLI,
+        vec![bash_reply(command), AssistantReply::text("done")],
+    );
+    assert_eq!(
+        flow.named("ultra_final_acceptance_failed").len(),
+        1,
+        "the two-entry tree is rejected first"
+    );
+    assert_reverified(&flow, &strings(&case["changed_paths"]));
+    assert!(!flow.path("src/app/main.py").exists());
     assert_full_success(&flow);
 }
 

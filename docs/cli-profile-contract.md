@@ -149,6 +149,30 @@ Documented invocation and output limits (never guessed into new readable forms):
   observed list, and the same expected line twice matches when stdout contains it
   once (documented limit, B8).
 
+The src-layout README reader does not read forms outside fences and does not
+list them as unverified lines: a fenced block inside a quote block, an indented
+code block, `<pre>`, tables, and inline code in a sentence. An example written
+only in one of those forms is ignored: a wrong example there does not prevent
+`full` and is not shown on the screen.
+
+For src layouts a README example stdin file read by `< file` or `cat file` must
+be a regular file. The reader checks the file type before opening, so a FIFO,
+directory, device, or other non-regular file is rejected without blocking, and
+the file size is limited to 1,048,576 bytes (1 MiB). A non-regular file or an
+over-limit file makes that example unreadable with its real reason: the example
+is partial (`required_check_not_run:C3`), and the file content is not written
+into the evidence. The limit is 1 MiB because README examples are small
+human-written samples; it bounds evidence while allowing ordinary sample inputs.
+
+For src layouts, when every expected line missing from standard output is,
+character for character, a line of standard error from the same execution, the
+example is not verified instead of failed: C3 is partial
+(`required_check_not_run:C3`) with the example line and the reason
+`standard error` (`README.md:N (standard error)`), and it never earns `full`. If
+any expected line missing from standard output is on neither standard output nor
+standard error, the example is failed. Legacy `cli/main.py` keeps its reader
+unchanged.
+
 Every non-blank fenced-body line in README/USAGE that is not owned by a verified
 example (one whose output was compared and matched in this check) is carried in
 the optional `unverified_readme_lines` field (`README.md:<line>`, sorted by line

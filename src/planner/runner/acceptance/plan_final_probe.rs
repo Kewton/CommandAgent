@@ -23,7 +23,7 @@ pub(in crate::planner::runner) fn run_profile_behavior_probe(
         emit_probe_event(config, profile, report);
         return report.clone();
     }
-    if requires_final_behavior_probe {
+    if requires_final_behavior_probe && !config.workspace_root.join("cli/main.py").is_file() {
         eval_events::emit(
             config.eval_events_path.as_deref(),
             json!({
@@ -195,6 +195,14 @@ impl PlanFinalProbe {
         base: (&'static str, &'static str),
         verdicts_passed: bool,
     ) -> (String, String) {
+        if root.join("cli/main.py").is_file() {
+            let (assurance, reason) = crate::completion_metadata::cli::completion_assurance(root);
+            let assurance = assurance.as_str().to_string();
+            if assurance == "full" && !verdicts_passed {
+                return ("failed".to_string(), "cli_assurance_failed".to_string());
+            }
+            return (assurance, reason.to_string());
+        }
         if let Some((assurance, reason)) = &self.cli_assurance {
             if assurance == "full" && !verdicts_passed {
                 return ("failed".to_string(), "cli_assurance_failed".to_string());

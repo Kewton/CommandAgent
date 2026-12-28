@@ -272,9 +272,18 @@ fn prepare_runtime_workspace(
     Ok(treatment)
 }
 
+#[cfg(test)]
 pub(crate) fn promote_treatment(
     root: &Path,
     treatment: &Path,
+) -> anyhow::Result<RecoveryRestoreReport> {
+    promote_treatment_with_events(root, treatment, None)
+}
+
+pub(crate) fn promote_treatment_with_events(
+    root: &Path,
+    treatment: &Path,
+    events_path: Option<&Path>,
 ) -> anyhow::Result<RecoveryRestoreReport> {
     let root = root
         .canonicalize()
@@ -286,7 +295,167 @@ pub(crate) fn promote_treatment(
     if !treatment.starts_with(&treatment_namespace) {
         bail!("Recovery treatment workspace escaped the evidence namespace");
     }
-    sync_source_tree(&root, &treatment)
+    let report = sync_source_tree(&root, &treatment)?;
+    promote_python_cli_evidence(&root, &treatment, events_path);
+    Ok(report)
+}
+
+const PYTHON_CLI_EVIDENCE_RECORDS: [&str; 5] = [
+    "cli-assurance.json",
+    "cli-probe.json",
+    "help-binding.json",
+    "cli-case-binding.json",
+    "python-cli-behavior.json",
+];
+
+fn promote_python_cli_evidence(root: &Path, treatment: &Path, events_path: Option<&Path>) {
+    if root.join("cli/main.py").is_file() || treatment.join("cli/main.py").is_file() {
+        return;
+    }
+    for name in PYTHON_CLI_EVIDENCE_RECORDS {
+        let _ = std::fs::remove_file(root.join("evidence").join(name));
+    }
+    let main_dir = root.join(".commandagent/evidence");
+    let treatment_dir = treatment.join(".commandagent/evidence");
+    let run_key = events_path
+        .and_then(crate::planner::profiles::python_cli::runtime::run_key_for_events_file);
+    let promotable = run_key
+        .as_deref()
+        .is_some_and(|run_key| python_cli_evidence_promotable(treatment, run_key, events_path));
+    if !promotable {
+        for name in PYTHON_CLI_EVIDENCE_RECORDS {
+            let _ = std::fs::remove_file(main_dir.join(name));
+        }
+        return;
+    }
+    let run_key = run_key.as_deref().unwrap_or_default();
+    for name in PYTHON_CLI_EVIDENCE_RECORDS {
+        let source = treatment_dir.join(name);
+        let target = main_dir.join(name);
+        let valid = source.is_file() && python_cli_record_matches_run_key(&source, name, run_key);
+        if valid {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&source, &target).is_err() {
+                let _ = std::fs::remove_file(&target);
+            } else if let Ok(metadata) = std::fs::metadata(&source) {
+                let _ = std::fs::set_permissions(&target, metadata.permissions());
+            }
+        } else {
+            let _ = std::fs::remove_file(&target);
+        }
+    }
+}
+
+fn python_cli_evidence_promotable(
+    treatment: &Path,
+    run_key: &str,
+    events_path: Option<&Path>,
+) -> bool {
+    let summary_path = treatment.join(".commandagent/evidence/cli-assurance.json");
+    let Ok(bytes) = std::fs::read(summary_path) else {
+        return false;
+    };
+    let Ok(summary) = serde_json::from_slice::<
+        crate::planner::profiles::python_cli::runtime::CliCheckSummary,
+    >(&bytes) else {
+        return false;
+    };
+    if summary.run_key.as_deref() != Some(run_key) {
+        return false;
+    }
+    let Some(expected) = summary.content_sha256.as_deref() else {
+        return false;
+    };
+    let Some(actual) =
+        crate::planner::profiles::python_cli::runtime::program_readme_sha256(treatment)
+    else {
+        return false;
+    };
+    if expected != actual {
+        return false;
+    }
+    let Some((event_status, event_reasons)) = latest_final_acceptance_probe(events_path) else {
+        return false;
+    };
+    if event_status == summary.assurance.behavior_status() {
+        return true;
+    }
+    if event_status == "partial"
+        && summary.assurance == crate::planner::profiles::python_cli::runtime::CliAssurance::Failed
+        && summary.reasons.iter().any(|reason| {
+            reason
+                == crate::planner::profiles::python_cli::runtime::CLI_USAGE_EXAMPLE_MISSING_REASON
+                || reason
+                    == crate::planner::profiles::python_cli::runtime::CLI_USAGE_EXAMPLE_UNREADABLE_REASON
+        })
+    {
+        return true;
+    }
+    event_status == "partial"
+        && summary.assurance == crate::planner::profiles::python_cli::runtime::CliAssurance::Full
+        && !event_reasons
+            .iter()
+            .any(|reason| is_cli_summary_failure_reason(reason))
+}
+
+fn is_cli_summary_failure_reason(reason: &str) -> bool {
+    reason.starts_with("required_check_not_run:")
+        || reason.starts_with("cli_output_claims:")
+        || reason.starts_with("cli_case_binding")
+        || reason.starts_with("cli_probe_")
+        || reason.starts_with("help_binding")
+        || reason.starts_with("cli_usage_example_")
+        || reason.starts_with("README lines not verified:")
+}
+
+fn python_cli_record_matches_run_key(path: &Path, name: &str, run_key: &str) -> bool {
+    if name == "help-binding.json" || name == "python-cli-behavior.json" {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let recorded = if name == "cli-probe.json" {
+        value.pointer("/binding/run_key")
+    } else {
+        value.get("run_key")
+    };
+    recorded.and_then(serde_json::Value::as_str) == Some(run_key)
+}
+
+fn latest_final_acceptance_probe(events_path: Option<&Path>) -> Option<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(events_path?).ok()?;
+    text.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|event| {
+            (event.get("event").and_then(serde_json::Value::as_str)
+                == Some("ultra_final_acceptance"))
+            .then(|| {
+                let status = event
+                    .get("profile_behavior_probe_status")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_string();
+                let reasons = event
+                    .get("profile_behavior_probe_reasons")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((status, reasons))
+            })
+            .flatten()
+        })
 }
 
 pub(crate) fn retain_control(

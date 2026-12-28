@@ -636,6 +636,7 @@ mod tests {
             unverified_readme_lines: Vec::new(),
             run_key: None,
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         let directory = root.path().join(".commandagent/evidence");
@@ -664,6 +665,7 @@ mod tests {
             unverified_readme_lines: Vec::new(),
             run_key: None,
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -694,6 +696,7 @@ mod tests {
             unverified_readme_lines: Vec::new(),
             run_key: None,
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -772,6 +775,7 @@ mod tests {
             unverified_readme_lines: Vec::new(),
             run_key: Some("run_start:2:99".to_string()),
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -876,6 +880,7 @@ mod tests {
                     unverified_readme_lines: Vec::new(),
                     run_key,
                     missing_usage_example: false,
+                    content_sha256: None,
                     unreadable_usage_example_only: false,
                 };
                 for path in [
@@ -1416,6 +1421,7 @@ mod tests {
             unverified_readme_lines: Vec::new(),
             run_key: run_key.map(str::to_string),
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -1490,6 +1496,7 @@ mod tests {
             unverified_readme_lines: vec!["README.md:10".to_string(), "README.md:12".to_string()],
             run_key: Some(key),
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -1588,6 +1595,7 @@ mod tests {
             unverified_readme_lines: vec!["README.md:9".to_string(), "README.md:10".to_string()],
             run_key: Some(key),
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -1710,6 +1718,7 @@ mod tests {
             unverified_readme_lines: vec!["README.md:4".to_string()],
             run_key: Some(key),
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(
@@ -1755,6 +1764,7 @@ mod tests {
                 .collect(),
             run_key: run_key.map(str::to_string),
             missing_usage_example: false,
+            content_sha256: None,
             unreadable_usage_example_only: false,
         };
         std::fs::write(

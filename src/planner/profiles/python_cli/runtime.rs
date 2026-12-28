@@ -87,6 +87,10 @@ pub struct CliCheckSummary {
     pub unverified_readme_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_key: Option<String>,
+    /// SHA-256 of the program source files, pyproject and README/USAGE at the
+    /// time this summary was produced. Optional for older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     /// True when the only probe failure is a missing/usage-only usage example
     /// (no readable normal case) so a repair adding a correct example can
     /// reach full. Not serialized; the decision uses the in-process result.
@@ -97,6 +101,31 @@ pub struct CliCheckSummary {
     /// full in the same run.
     #[serde(skip)]
     pub(crate) unreadable_usage_example_only: bool,
+}
+
+/// SHA-256 over the program source files, `pyproject.toml` and README/USAGE
+/// content. Used to tie promoted recovery evidence to the workspace content
+/// that the last check evaluated.
+pub(crate) fn program_readme_sha256(root: &Path) -> Option<String> {
+    let files = crate::planner::recovery_snapshot::source_file_sha256(root).ok()?;
+    let mut selected = files
+        .into_iter()
+        .filter(|(path, _)| {
+            path == "README.md"
+                || path == "USAGE.md"
+                || path == "pyproject.toml"
+                || path.ends_with(".py")
+        })
+        .collect::<Vec<_>>();
+    selected.sort();
+    let mut digest = Sha256::new();
+    for (path, hash) in selected {
+        digest.update(path.as_bytes());
+        digest.update([0]);
+        digest.update(hash.as_bytes());
+        digest.update([0]);
+    }
+    Some(format!("{:x}", digest.finalize()))
 }
 
 pub fn run_manifest_checks(root: &Path) -> anyhow::Result<CliCheckSummary> {
@@ -336,6 +365,7 @@ pub(crate) fn run_manifest_checks_with(
         reasons,
         unverified_readme_lines: probe.unverified_readme_lines.clone(),
         run_key: context.run_key.clone(),
+        content_sha256: program_readme_sha256(root),
         missing_usage_example,
         unreadable_usage_example_only,
     };
@@ -455,6 +485,7 @@ fn write_probe_error_summary(
         reasons,
         unverified_readme_lines: Vec::new(),
         run_key,
+        content_sha256: program_readme_sha256(root),
         missing_usage_example: false,
         unreadable_usage_example_only: false,
     };
@@ -490,6 +521,7 @@ fn write_not_full_recovery_summary(
         reasons,
         unverified_readme_lines: Vec::new(),
         run_key,
+        content_sha256: program_readme_sha256(root),
         missing_usage_example: false,
         unreadable_usage_example_only: false,
     };
@@ -626,6 +658,7 @@ fn run_legacy_manifest_checks(
         reasons,
         unverified_readme_lines: Vec::new(),
         run_key: context.run_key.clone(),
+        content_sha256: program_readme_sha256(root),
         missing_usage_example: false,
         unreadable_usage_example_only: false,
     };
@@ -648,6 +681,14 @@ pub(crate) fn run_python_cli_probe(
     let canonical_relative = argv_probe::evidence_relative(root, "cli-assurance.json");
     if root.join("cli/main.py").is_file() {
         let summary = run_manifest_checks_with(root, goal, context)?;
+        if let Some(error) = summary
+            .reasons
+            .iter()
+            .find_map(|reason| reason.strip_prefix("cli_probe_error: "))
+        {
+            clear_cli_assurance_records(root);
+            return Err(anyhow::anyhow!(error.to_string()));
+        }
         return Ok(crate::planner::profile::ProfileBehaviorProbeReport {
             status: summary.assurance.behavior_status(),
             reasons: summary.reasons,
@@ -2799,6 +2840,7 @@ if __name__ == "__main__":
             reasons: Vec::new(),
             unverified_readme_lines: Vec::new(),
             run_key: run_key.map(str::to_string),
+            content_sha256: None,
             missing_usage_example: false,
             unreadable_usage_example_only: false,
         };
