@@ -30,6 +30,7 @@ use crate::planner::profile_manifest::overlay::LoadedOverlay;
 use crate::planner::profile_manifest::{
     ArtifactCardinality, GuidanceTriggerCondition, ManifestV1, ResolvedCheck,
 };
+use crate::planner::required_checks::{RequiredChecks, default_required_checks};
 use crate::planner::ultra_plan::{UltraPhase, UltraPlan};
 use crate::planner::verify::VerificationReport;
 use crate::verification::report::artifact_diagnostics::ArtifactDiagnostics;
@@ -722,6 +723,13 @@ impl ProfileRuntime for ManifestDrivenProfile {
         ProfileId::parse(self.id)
     }
 
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        match self.base_runtime() {
+            Some(base) => base.required_checks(intent, request),
+            None => default_required_checks(self.id, intent, request),
+        }
+    }
+
     fn required_capabilities(&self, goal: &str) -> Vec<String> {
         match self.base_runtime() {
             Some(base) => base.required_capabilities(goal),
@@ -866,6 +874,22 @@ impl ProfileRuntime for ManifestDrivenProfile {
                 root,
                 browser_readiness_path,
                 interaction_evidence_path,
+            ),
+            None => Ok(None),
+        }
+    }
+
+    fn run_final_testimony_check_from_values(
+        &self,
+        root: &Path,
+        browser_readiness: Option<(&serde_json::Value, &str)>,
+        interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        match self.base_runtime() {
+            Some(base) => base.run_final_testimony_check_from_values(
+                root,
+                browser_readiness,
+                interaction_evidence,
             ),
             None => Ok(None),
         }

@@ -7,9 +7,10 @@ use std::path::Path;
 use clap::Parser;
 
 use super::{
-    Config, ProfileId, ProfileRuntimeRegistry, ReleaseGateSummary, RuntimeAcceptanceReport,
-    UltraPlan, VerificationReport, final_acceptance_release_gate_with_runtime,
-    ultra_final_acceptance_report_inner,
+    Config, FinalAcceptanceGateInputs, FinalProbeValue, ProfileId, ProfileRuntimeRegistry,
+    ReleaseGateSummary, RuntimeAcceptanceReport, UltraPlan, VerificationReport,
+    final_acceptance_gate_with_checks, final_acceptance_release_gate_with_runtime,
+    test_probe_value, ultra_final_acceptance_report_inner,
 };
 use crate::cli::Cli;
 use crate::minimal_loop::repair_target::{RepairTarget, classify_repair_target};
@@ -56,6 +57,7 @@ fn reached_workspace(root: &Path) {
 fn gate(root: &Path, goal: &str, capabilities: &[String]) -> ReleaseGateSummary {
     let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
     config.workspace_root = root.to_path_buf();
+    config.eval_events_path = Some(root.join(".commandagent/runs/test-gate/events.jsonl"));
     final_acceptance_release_gate_with_runtime(
         &config,
         ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
@@ -68,6 +70,36 @@ fn gate(root: &Path, goal: &str, capabilities: &[String]) -> ReleaseGateSummary 
         }),
         true,
     )
+}
+
+fn gate_with_probe(
+    root: &Path,
+    goal: &str,
+    capabilities: &[String],
+    probe: &FinalProbeValue,
+) -> ReleaseGateSummary {
+    let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
+    config.workspace_root = root.to_path_buf();
+    config.eval_events_path = Some(root.join(".commandagent/runs/test-gate/events.jsonl"));
+    let contract = crate::planner::required_checks::ContractRequirement::from_config(&config);
+    final_acceptance_gate_with_checks(
+        &config,
+        ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
+        FinalAcceptanceGateInputs {
+            goal,
+            required_capabilities: capabilities,
+            required_evidence: &[],
+            contract: &contract,
+            probe,
+        },
+        Some(&RuntimeAcceptanceReport {
+            passed: true,
+            primary_reason: "pass".to_string(),
+            ..RuntimeAcceptanceReport::default()
+        }),
+        true,
+    )
+    .0
 }
 
 fn has_reason(gate: &ReleaseGateSummary, reason: &str) -> bool {
@@ -87,15 +119,13 @@ fn partial_static_check_lowers_a_passing_gate_to_partial_and_adds_the_reason() {
 fn partial_static_check_keeps_an_already_partial_gate_partial() {
     let dir = tempfile::tempdir().unwrap();
     partial_workspace(dir.path());
-    write(
-        dir.path(),
-        "browser-readiness.json",
-        r#"{"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"}"#,
-    );
-    let result = gate(
+    let browser = serde_json::json!({"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"});
+    let probe = test_probe_value(Some(browser), None, None, false);
+    let result = gate_with_probe(
         dir.path(),
         "Create a canvas-based interactive browser game",
         &["player_control".to_string()],
+        &probe,
     );
     assert_eq!(result.status, "partial", "{result:?}");
     assert!(has_reason(&result, PARTIAL_REASON), "{result:?}");
@@ -122,8 +152,19 @@ fn reached_route_leaves_the_gate_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     reached_workspace(dir.path());
     let result = gate(dir.path(), ABOUT_GOAL, &[]);
-    assert_eq!(result.status, "pass", "{result:?}");
-    assert!(result.reasons.is_empty(), "{result:?}");
+    assert_eq!(result.status, "partial", "{result:?}");
+    assert!(
+        has_reason(&result, "required_check_not_run:browser_route"),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:interaction_state"),
+        "{result:?}"
+    );
+    assert!(
+        result.browser_readiness_status.starts_with("unavailable:"),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -134,15 +175,13 @@ fn static_check_never_raises_a_partial_or_failed_gate() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         workspace(dir.path());
-        write(
-            dir.path(),
-            "browser-readiness.json",
-            r#"{"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"}"#,
-        );
-        let result = gate(
+        let browser = serde_json::json!({"ok":true,"http_status":200,"route_rendered":true,"has_canvas":false,"interactive_control_count":1,"title_text_excerpt":"Start"});
+        let probe = test_probe_value(Some(browser), None, None, false);
+        let result = gate_with_probe(
             dir.path(),
             "Create a canvas-based interactive browser game",
             &["player_control".to_string()],
+            &probe,
         );
         assert_eq!(result.status, expected, "{result:?}");
     }
@@ -181,6 +220,7 @@ fn nextjs_lines(root: &Path, runtime_passed: bool, build_failed: bool) -> Vec<St
 fn failed_runtime_gate(root: &Path) -> ReleaseGateSummary {
     let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
     config.workspace_root = root.to_path_buf();
+    config.eval_events_path = Some(root.join(".commandagent/runs/test-gate/events.jsonl"));
     final_acceptance_release_gate_with_runtime(
         &config,
         ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs),
@@ -252,9 +292,27 @@ fn release_gate_for_a_failed_runtime_is_the_same_with_an_unreachable_page() {
     for dir in [&reachable_free, &unreachable] {
         let gate = failed_runtime_gate(dir.path());
         assert_eq!(gate.status, "failed", "{gate:?}");
-        assert_eq!(gate.reasons, vec![RUNTIME_FAILURE.to_string()], "{gate:?}");
-        assert_eq!(gate.browser_readiness_status, "not_checked", "{gate:?}");
-        assert_eq!(gate.interaction_evidence_status, "not_checked", "{gate:?}");
+        assert_eq!(
+            gate.reasons.first(),
+            Some(&RUNTIME_FAILURE.to_string()),
+            "{gate:?}"
+        );
+        assert!(
+            has_reason(&gate, "required_check_not_run:browser_route"),
+            "{gate:?}"
+        );
+        assert!(
+            has_reason(&gate, "required_check_not_run:interaction_state"),
+            "{gate:?}"
+        );
+        assert!(
+            gate.browser_readiness_status.starts_with("unavailable:"),
+            "{gate:?}"
+        );
+        assert!(
+            gate.interaction_evidence_status.starts_with("unavailable:"),
+            "{gate:?}"
+        );
     }
 }
 
@@ -341,16 +399,26 @@ fn failed_gate_report(root: &Path, gate: &ReleaseGateSummary) -> VerificationRep
 fn passed_runtime_release_gate_with_an_unreachable_page_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     unreachable_workspace(dir.path());
-    assert_eq!(
-        gate(dir.path(), ABOUT_GOAL, &[]),
-        ReleaseGateSummary {
-            status: "failed".to_string(),
-            reasons: vec![FAILED_REASON.to_string()],
-            browser_readiness_status: "not_applicable".to_string(),
-            browser_readiness_evidence_path: String::new(),
-            interaction_evidence_status: "not_applicable".to_string(),
-            interaction_evidence_path: String::new(),
-        }
+    let result = gate(dir.path(), ABOUT_GOAL, &[]);
+    assert_eq!(result.status, "failed", "{result:?}");
+    assert!(has_reason(&result, FAILED_REASON), "{result:?}");
+    assert!(
+        has_reason(&result, "required_check_not_run:browser_route"),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:interaction_state"),
+        "{result:?}"
+    );
+    assert!(
+        result.browser_readiness_status.starts_with("unavailable:"),
+        "{result:?}"
+    );
+    assert!(
+        result
+            .interaction_evidence_status
+            .starts_with("unavailable:"),
+        "{result:?}"
     );
 }
 
@@ -361,12 +429,26 @@ fn passed_runtime_unreachable_round_gets_one_guidance_line_after_the_gate_line()
     let result = gate(dir.path(), ABOUT_GOAL, &[]);
     let report = failed_gate_report(dir.path(), &result);
     assert_eq!(
-        report.profile_failures,
-        vec![
-            format!("release gate failed: {FAILED_REASON}"),
-            GUIDANCE_LINE.to_string(),
-        ]
+        report.profile_failures.len(),
+        2,
+        "{:?}",
+        report.profile_failures
     );
+    let gate_line = &report.profile_failures[0];
+    assert!(
+        gate_line.starts_with("release gate failed: "),
+        "{gate_line}"
+    );
+    assert!(gate_line.contains(FAILED_REASON), "{gate_line}");
+    assert!(
+        gate_line.contains("required_check_not_run:browser_route"),
+        "{gate_line}"
+    );
+    assert!(
+        gate_line.contains("required_check_not_run:interaction_state"),
+        "{gate_line}"
+    );
+    assert_eq!(report.profile_failures[1], GUIDANCE_LINE);
     assert_eq!(
         classify_repair_target(&report),
         RepairTarget::Implementation
@@ -389,9 +471,19 @@ fn passed_runtime_guidance_names_only_the_unreachable_page() {
     write(dir.path(), "src/app/orphan/page.tsx", HOOKED_PAGE);
     let result = gate(dir.path(), ABOUT_GOAL, &[]);
     assert_eq!(result.status, "failed", "{result:?}");
-    assert_eq!(
-        result.reasons,
-        vec!["route_unreachable_from_entry:/orphan".to_string()]
+    assert!(
+        result
+            .reasons
+            .contains(&"route_unreachable_from_entry:/orphan".to_string()),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:browser_route"),
+        "{result:?}"
+    );
+    assert!(
+        has_reason(&result, "required_check_not_run:interaction_state"),
+        "{result:?}"
     );
     assert_eq!(
         passed_runtime_lines(dir.path(), &result),
@@ -412,7 +504,19 @@ fn passed_runtime_guidance_is_empty_for_reached_unverified_and_unnamed_routes() 
     let unverified = tempfile::tempdir().unwrap();
     unverified_workspace(unverified.path());
     let unverified_gate = gate(unverified.path(), ABOUT_GOAL, &[]);
-    assert_eq!(unverified_gate.reasons, vec![PARTIAL_REASON.to_string()]);
+    assert!(
+        unverified_gate
+            .reasons
+            .contains(&PARTIAL_REASON.to_string())
+    );
+    assert!(has_reason(
+        &unverified_gate,
+        "required_check_not_run:browser_route"
+    ));
+    assert!(
+        has_reason(&unverified_gate, "required_check_not_run:interaction_state"),
+        "{unverified_gate:?}"
+    );
     assert!(passed_runtime_lines(unverified.path(), &unverified_gate).is_empty());
 
     let unnamed = tempfile::tempdir().unwrap();
@@ -461,3 +565,95 @@ fn failed_runtime_round_keeps_only_the_early_guidance_line() {
     ));
     assert_eq!(lines, vec![GUIDANCE_LINE.to_string()]);
 }
+
+fn commandagent_runtime_snapshot(root: &Path) -> Vec<(String, u64)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            out.push((relative, size));
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, root, &mut out);
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn gate_probe_writes_only_under_the_configured_workspace_root() {
+    let cwd_runtime = Path::new(".commandagent");
+    let before = commandagent_runtime_snapshot(cwd_runtime);
+    let dir = tempfile::tempdir().unwrap();
+    unreachable_workspace(dir.path());
+    let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
+    config.workspace_root = dir.path().to_path_buf();
+    config.eval_events_path = Some(dir.path().join(".commandagent/runs/test-gate/events.jsonl"));
+    let runtime = ProfileRuntimeRegistry::resolve(&ProfileId::Nextjs);
+    let checks = runtime.required_checks("create", ABOUT_GOAL);
+    let probe = super::run_plan_final_browser_probe(
+        &config,
+        runtime,
+        ABOUT_GOAL,
+        &checks,
+        &[],
+        Some(&RuntimeAcceptanceReport {
+            passed: true,
+            primary_reason: "pass".to_string(),
+            ..RuntimeAcceptanceReport::default()
+        }),
+    );
+    let contract = crate::planner::required_checks::ContractRequirement::from_config(&config);
+    let result = final_acceptance_gate_with_checks(
+        &config,
+        runtime,
+        FinalAcceptanceGateInputs {
+            goal: ABOUT_GOAL,
+            required_capabilities: &[],
+            required_evidence: &[],
+            contract: &contract,
+            probe: &probe,
+        },
+        Some(&RuntimeAcceptanceReport {
+            passed: true,
+            primary_reason: "pass".to_string(),
+            ..RuntimeAcceptanceReport::default()
+        }),
+        true,
+    )
+    .0;
+    assert_eq!(result.status, "failed", "{result:?}");
+    assert!(
+        dir.path()
+            .join(".commandagent/runs/test-gate/browser-readiness.json")
+            .is_file(),
+        "the probe evidence is written under the tempdir workspace"
+    );
+    assert!(
+        dir.path()
+            .join(".commandagent/runs/test-gate/events.jsonl")
+            .is_file(),
+        "the probe events are written under the tempdir workspace"
+    );
+    let after = commandagent_runtime_snapshot(cwd_runtime);
+    assert_eq!(
+        after, before,
+        "the gate probe wrote into the cwd .commandagent runtime"
+    );
+}
+
+#[path = "required_checks_tests.rs"]
+mod required_checks_tests;

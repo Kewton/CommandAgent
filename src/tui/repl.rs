@@ -742,6 +742,18 @@ pub(crate) fn run_with_pack_context(
                 openai_compatible_base_url: None,
                 openai_compatible_context_budget: None,
             };
+            let card_profile = proposal
+                .selected
+                .as_ref()
+                .map(|selected| selected.profile.as_str())
+                .unwrap_or(config.profile.as_str());
+            let card_goal = crate::tui::boundary_shell::confirmation::card_goal_for_dispatch(
+                &config,
+                card_profile,
+                &parsed_request.request,
+            );
+            let contract_requirement =
+                crate::planner::required_checks::ContractRequirement::from_config(&config);
             let identity = match boundary_shell
                 .begin_gate_one_with_locator_and_recovery_and_declaration(
                     proposal,
@@ -756,7 +768,8 @@ pub(crate) fn run_with_pack_context(
                         },
                         config.field_sources.declared_verify.commands.clone(),
                         suppressed_profile.unwrap_or_default(),
-                    ),
+                    )
+                    .with_contract_context(contract_requirement, card_goal),
                 ) {
                 Ok(identity) => identity,
                 Err(error) => {

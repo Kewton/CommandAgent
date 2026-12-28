@@ -215,6 +215,51 @@ CLI と選択した preset のどちらでも profile を明示していない�
 preset の `profile` のいずれかがあれば、明示値が `generic` でも推論を無効にします。
 この処理は `data` profile を推論しないため、明示的に選択する必要があります。
 
+## Gate 1 の必須チェック
+
+Gate 1 カードと実行 verdict は、同じ profile 単位の必須チェック決定を読みます。
+Next.js create では既定で `build`、`browser_route`、`interaction_state`、
+`T1_testimony` を一覧表示します。クイズ、電卓、カウンター、ダッシュボードなどの
+単語を含まない依頼でも、ブラウザ経路と操作状態のチェックは必要です。
+モデルが書いた plan のテキストで必須チェックを減らすことはありません。
+
+`interaction_state` を省略できるのは、依頼全体が最終的な閉じた静的形のいずれかと
+完全一致する場合だけです。英語は
+`[Create|Build|Make] [a|an|the] [Next.js|nextjs] static (page|site|website)`、
+日本語は
+`[Next.js で|Next.jsで] 静的な(ページ|サイト)を(作って|作成して)(ください)`で、
+末尾に `.`/`!` または `。`/`!` を最大 1 文字だけ付けられます。後ろに節や語が続く場合、
+否定、`about [...] page` の依頼、推論された capability がある場合は
+`interaction_state` を残します。この形の一覧は最終版で、増やしません。
+
+静的形で interaction を省略する場合、カードには理由を英語／日本語で表示し、
+`full` の意味にも interaction は不要と表示します。画面は実ブラウザで開き、操作要素の
+ない単純な画面なら `browser_route` だけで合格します。開いた画面に操作要素があれば
+`partial` のまま `required_check_not_run:interaction_state` を名指しします。
+Playwright や画面の証跡がない場合も `partial` で
+`required_check_not_run:browser_route` と `/setup-interaction-probe` の案内を表示します。
+
+カードと verdict は同じ契約要件の表を使います。設定された契約（flag が先、次に環境変数）の
+capability または evidence が旧 interaction 要件名を含む場合は `interaction_state` を追加し、
+読めない契約はカードで `interaction_state` を残します。verdict は bound 契約を使い、
+同じ契約に対してカードより多くのチェックを要求しても少なくはしません。カードにない
+チェックを追加した場合、結果シートは `check added by the contract's requirements`
+（日本語: `契約の求めで増えた確かめ`）を表示します。直接の `/plan-run` にはカードがなく、
+この行は表示しません。
+
+`/plan-run` は最終検証の最後に、profile の必須チェック表に `build` がある場合だけ
+本番ビルドをもう一度実行します。step のビルドは数えません。追加のビルドには最大約2分
+かかることがあります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした
+ビルドは run を失敗にします。依存不足・blocked・policy rejected のビルドは run を
+`partial` のまま `required_check_not_run:build` にします。`/plan-run` では、実行された
+ビルドが依存不足（例: `Module not found`）で失敗した場合も not-run
+（`required_check_not_run:build`）の `partial` として報告され、`full` にはなりません。
+
+既知の制限:
+
+- model が command の実行や build の中で、作業場所の node_modules に偽の Playwright を置いた場合は、見分けられない。普通の使い方では、まれです。作業場所の外に入れた Playwright も、作業場所の後に探します。（#1625）
+- 契約の file で `browser_interaction` を求めた Next.js の実行（依頼から始めた ultra の実行、headless の `--ultra-plan-run`、回復の計画）は、画面の確かめに合格しても incomplete になり、最終の修理が上限まで走ります（#1626）。契約の file を渡さない普通の実行では起きません。以前は、作業フォルダに残った確かめの記録を読んで合格になる事がありましたが、その記録は判定に使わなくなりました。step plan（headless の `--plan-run`）でこの契約を使うと、最終の判定の前に step の契約の確かめで止まります（以前と同じ）。
+
 ## TUI の注意点
 
 - `/model`、`/provider`、`/profile` は現在の REPL process 内だけで維持され、新しい Gate 1

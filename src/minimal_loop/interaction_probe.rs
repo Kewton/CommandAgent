@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -17,8 +17,10 @@ mod observation_decode;
 mod persistence_attribution_tests;
 #[cfg(test)]
 mod persistence_commit_tests;
+mod private_probe_dir;
 #[cfg(test)]
 mod recovery_attribution_tests;
+pub(crate) mod screen_only;
 #[cfg(test)]
 mod start_attribution_tests;
 
@@ -145,6 +147,8 @@ pub struct BrowserInteractionObservation {
     pub url: String,
     pub evidence_path: PathBuf,
     pub script_path: PathBuf,
+    #[serde(skip)]
+    pub evidence_value: Value,
     pub steps: Vec<String>,
     pub before_marker: String,
     pub after_marker: String,
@@ -666,13 +670,16 @@ pub fn probe_browser_interaction_against_running_server_with_options(
         };
         return InteractionProbeOutcome::Unavailable(reason);
     };
+    let screen_only = screen_only::active();
+    let effective_evidence_path = screen_only::effective_evidence_path(screen_only, evidence_path);
+    let script_display_path = run_dir.join(PROBE_SCRIPT_NAME);
     #[cfg(test)]
     if let Some(value) = load_test_result_override(root) {
         let observation = observation_from_value(
-            evidence_path,
-            &run_dir.join(PROBE_SCRIPT_NAME),
+            &effective_evidence_path,
+            &script_display_path,
             &format!("http://127.0.0.1:{port}/"),
-            value,
+            value.clone(),
             Instant::now(),
             String::new(),
             String::new(),
@@ -682,11 +689,7 @@ pub fn probe_browser_interaction_against_running_server_with_options(
             true,
             Some(resolution.clone()),
         );
-        write_interaction_value(
-            root,
-            evidence_path,
-            &interaction_observation_json(&observation),
-        );
+        screen_only::write_probe_result(root, screen_only, evidence_path, &value, &observation);
         return InteractionProbeOutcome::Observation(Box::new(observation));
     }
 
@@ -696,16 +699,39 @@ pub fn probe_browser_interaction_against_running_server_with_options(
     } else {
         timeout.min(INTERACTION_TIMEOUT)
     };
-    let script_path = run_dir.join(PROBE_SCRIPT_NAME);
-    if let Err(err) = write_probe_script(&script_path) {
+    let private_dir = match private_probe_dir::create_private_probe_dir(&resolution) {
+        Ok(dir) => dir,
+        Err(_) => {
+            let observation = failure_observation(
+                root,
+                evidence_path,
+                &script_display_path,
+                port,
+                started,
+                "probe_script_write_failed",
+                "probe private temp directory unavailable",
+                "",
+                "",
+                "",
+                "",
+                false,
+                true,
+                Some(resolution.clone()),
+            );
+            return InteractionProbeOutcome::Observation(Box::new(observation));
+        }
+    };
+    let script_path = private_dir.path().join(PROBE_SCRIPT_NAME);
+    let output_path = private_dir.path().join("probe-output.json");
+    if write_probe_script(&script_path).is_err() {
         let observation = failure_observation(
             root,
             evidence_path,
-            &script_path,
+            &script_display_path,
             port,
             started,
             "probe_script_write_failed",
-            &err.to_string(),
+            "probe script write failed",
             "",
             "",
             "",
@@ -717,59 +743,34 @@ pub fn probe_browser_interaction_against_running_server_with_options(
         return InteractionProbeOutcome::Observation(Box::new(observation));
     }
 
-    let (stdout_log, stderr_log) = match open_stdio_logs(run_dir) {
-        Ok(logs) => logs,
-        Err(err) => {
-            let observation = failure_observation(
-                root,
-                evidence_path,
-                &script_path,
-                port,
-                started,
-                "probe_stdio_open_failed",
-                &err.to_string(),
-                "",
-                "",
-                "",
-                "",
-                false,
-                true,
-                Some(resolution.clone()),
-            );
-            return InteractionProbeOutcome::Observation(Box::new(observation));
-        }
-    };
-
     let url = format!("http://127.0.0.1:{port}/");
     let node_program = node_program_for_root(root);
+    let probe_options = screen_only::probe_options(screen_only, options);
     let mut command = verifier_env::normalized_command_at_root(&node_program, root);
     command
         .arg(&script_path)
         .arg(&url)
-        .arg(evidence_path)
-        .arg(
-            serde_json::to_string(&options)
-                .unwrap_or_else(|_| "{\"persistence_required\":false}".to_string()),
-        )
+        .arg(&output_path)
+        .arg(probe_options.to_string())
         .current_dir(root)
         .envs(node_path_env(
             resolution.node_path.as_deref().map(Path::new),
         ))
         .envs(playwright_browsers_path_env())
         .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_log))
-        .stderr(Stdio::from(stderr_log));
-    let mut child = match bounded_process::spawn_child(&mut command) {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = match bounded_process::spawn_child(&mut command) {
         Ok(child) => child,
         Err(err) => {
             let observation = failure_observation(
                 root,
                 evidence_path,
-                &script_path,
+                &script_display_path,
                 port,
                 started,
                 "probe_spawn_failed",
-                &err.to_string(),
+                &sanitize_temp_text(&err.to_string(), private_dir.path()),
                 "",
                 "",
                 "",
@@ -781,123 +782,113 @@ pub fn probe_browser_interaction_against_running_server_with_options(
             return InteractionProbeOutcome::Observation(Box::new(observation));
         }
     };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let reaped = child.wait().is_ok();
-                let logs = interaction_stdio_logs(run_dir);
-                if status.success() {
-                    let value = read_interaction_value(evidence_path).unwrap_or_else(|| {
-                        interaction_failure_json(
-                            &url,
-                            "probe_evidence_missing",
-                            &logs.output_excerpt,
-                            started.elapsed().as_millis(),
-                        )
-                    });
-                    let observation = observation_from_value(
-                        evidence_path,
-                        &script_path,
-                        &url,
-                        value,
-                        started,
-                        logs.output_excerpt,
-                        logs.stdout_excerpt,
-                        logs.stderr_excerpt,
-                        String::new(),
-                        true,
-                        reaped,
-                        Some(resolution.clone()),
-                    );
-                    mirror_interaction_observation(root, evidence_path, &observation);
-                    return InteractionProbeOutcome::Observation(Box::new(observation));
-                }
-                if let Some(value) = read_interaction_value(evidence_path) {
-                    let value = merge_script_stdout_failure_value(value, &logs);
-                    let value = fail_ok_evidence_after_nonzero_exit(value, status.code());
-                    let observation = observation_from_value(
-                        evidence_path,
-                        &script_path,
-                        &url,
-                        value,
-                        started,
-                        logs.output_excerpt,
-                        logs.stdout_excerpt,
-                        logs.stderr_excerpt,
-                        String::new(),
-                        true,
-                        reaped,
-                        Some(resolution.clone()),
-                    );
-                    mirror_interaction_observation(root, evidence_path, &observation);
-                    return InteractionProbeOutcome::Observation(Box::new(observation));
-                }
-                let observation = failure_observation(
-                    root,
-                    evidence_path,
-                    &script_path,
-                    port,
-                    started,
-                    "probe_command_failed",
-                    &logs.output_excerpt,
-                    &logs.stdout_raw,
-                    &logs.stdout_excerpt,
-                    &logs.stderr_excerpt,
-                    &logs.raw_stdout_excerpt,
-                    true,
-                    reaped,
-                    Some(resolution.clone()),
-                );
-                return InteractionProbeOutcome::Observation(Box::new(observation));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                terminate_child_group(&mut child);
-                let reaped = child.wait().is_ok();
-                let observation = failure_observation(
-                    root,
-                    evidence_path,
-                    &script_path,
-                    port,
-                    started,
-                    "probe_status_unreadable",
-                    &err.to_string(),
-                    "",
-                    "",
-                    "",
-                    "",
-                    true,
-                    reaped,
-                    Some(resolution.clone()),
-                );
-                return InteractionProbeOutcome::Observation(Box::new(observation));
-            }
-        }
-        if Instant::now() >= deadline {
-            terminate_child_group(&mut child);
-            let reaped = child.wait().is_ok();
-            let logs = interaction_stdio_logs(run_dir);
+    let output = match bounded_process::wait_with_timeout(child, timeout) {
+        Ok(output) => output,
+        Err(err) => {
             let observation = failure_observation(
                 root,
                 evidence_path,
-                &script_path,
+                &script_display_path,
                 port,
                 started,
-                "probe_timeout",
-                &logs.output_excerpt,
-                &logs.stdout_raw,
-                &logs.stdout_excerpt,
-                &logs.stderr_excerpt,
-                &logs.raw_stdout_excerpt,
+                "probe_status_unreadable",
+                &sanitize_temp_text(&err.to_string(), private_dir.path()),
+                "",
+                "",
+                "",
+                "",
                 true,
-                reaped,
+                false,
                 Some(resolution.clone()),
             );
             return InteractionProbeOutcome::Observation(Box::new(observation));
         }
-        std::thread::sleep(Duration::from_millis(50));
+    };
+    let logs = interaction_stdio_from_output(&output.stdout, &output.stderr)
+        .redact_temp_path(private_dir.path());
+    if output.kind == BoundedProcessOutcomeKind::TimedOut {
+        let observation = failure_observation(
+            root,
+            evidence_path,
+            &script_display_path,
+            port,
+            started,
+            "probe_timeout",
+            &logs.output_excerpt,
+            &logs.stdout_raw,
+            &logs.stdout_excerpt,
+            &logs.stderr_excerpt,
+            &logs.raw_stdout_excerpt,
+            true,
+            true,
+            Some(resolution.clone()),
+        );
+        return InteractionProbeOutcome::Observation(Box::new(observation));
     }
+    if output.success() {
+        let value = read_interaction_value(&output_path).unwrap_or_else(|| {
+            interaction_failure_json(
+                &url,
+                "probe_evidence_missing",
+                &logs.output_excerpt,
+                started.elapsed().as_millis(),
+            )
+        });
+        let observation = observation_from_value(
+            &effective_evidence_path,
+            &script_display_path,
+            &url,
+            value.clone(),
+            started,
+            logs.output_excerpt,
+            logs.stdout_excerpt,
+            logs.stderr_excerpt,
+            String::new(),
+            true,
+            true,
+            Some(resolution.clone()),
+        );
+        screen_only::after_probe_result(root, screen_only, evidence_path, &value, &observation);
+        return InteractionProbeOutcome::Observation(Box::new(observation));
+    }
+    if let Some(value) = read_interaction_value(&output_path) {
+        let value = merge_script_stdout_failure_value(value, &logs);
+        let value =
+            fail_ok_evidence_after_nonzero_exit(value, output.status.and_then(|s| s.code()));
+        let observation = observation_from_value(
+            &effective_evidence_path,
+            &script_display_path,
+            &url,
+            value.clone(),
+            started,
+            logs.output_excerpt,
+            logs.stdout_excerpt,
+            logs.stderr_excerpt,
+            String::new(),
+            true,
+            true,
+            Some(resolution.clone()),
+        );
+        screen_only::after_probe_result(root, screen_only, evidence_path, &value, &observation);
+        return InteractionProbeOutcome::Observation(Box::new(observation));
+    }
+    let observation = failure_observation(
+        root,
+        evidence_path,
+        &script_display_path,
+        port,
+        started,
+        "probe_command_failed",
+        &logs.output_excerpt,
+        &logs.stdout_raw,
+        &logs.stdout_excerpt,
+        &logs.stderr_excerpt,
+        &logs.raw_stdout_excerpt,
+        true,
+        true,
+        Some(resolution.clone()),
+    );
+    InteractionProbeOutcome::Observation(Box::new(observation))
 }
 
 pub fn static_html_probe_selection(html: &str) -> StaticHtmlProbeSelection {
@@ -1198,14 +1189,6 @@ fn interaction_probe_script() -> &'static str {
     )
 }
 
-fn open_stdio_logs(run_dir: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
-    std::fs::create_dir_all(run_dir)?;
-    Ok((
-        std::fs::File::create(run_dir.join("browser-interaction.out"))?,
-        std::fs::File::create(run_dir.join("browser-interaction.err"))?,
-    ))
-}
-
 #[derive(Debug, Clone, Default)]
 struct InteractionStdio {
     output_excerpt: String,
@@ -1215,11 +1198,29 @@ struct InteractionStdio {
     raw_stdout_excerpt: String,
 }
 
-fn interaction_stdio_logs(run_dir: &Path) -> InteractionStdio {
-    let stdout =
-        std::fs::read_to_string(run_dir.join("browser-interaction.out")).unwrap_or_default();
-    let stderr =
-        std::fs::read_to_string(run_dir.join("browser-interaction.err")).unwrap_or_default();
+impl InteractionStdio {
+    fn redact_temp_path(mut self, private_dir: &Path) -> Self {
+        let temp = private_dir.to_string_lossy().to_string();
+        for field in [
+            &mut self.output_excerpt,
+            &mut self.stdout_raw,
+            &mut self.stdout_excerpt,
+            &mut self.stderr_excerpt,
+            &mut self.raw_stdout_excerpt,
+        ] {
+            *field = field.replace(&temp, "<probe-temp>");
+        }
+        self
+    }
+}
+
+fn sanitize_temp_text(text: &str, private_dir: &Path) -> String {
+    text.replace(&private_dir.to_string_lossy().to_string(), "<probe-temp>")
+}
+
+fn interaction_stdio_from_output(stdout: &[u8], stderr: &[u8]) -> InteractionStdio {
+    let stdout = String::from_utf8_lossy(stdout).to_string();
+    let stderr = String::from_utf8_lossy(stderr).to_string();
     let stdout_trimmed = stdout.trim();
     let stderr_tail = last_lines(&stderr, 20);
     InteractionStdio {
@@ -1460,6 +1461,7 @@ fn failure_observation(
         url: url.clone(),
         evidence_path: evidence_path.to_path_buf(),
         script_path: script_path.to_path_buf(),
+        evidence_value: Value::Null,
         steps: Vec::new(),
         before_marker: String::new(),
         after_marker: String::new(),
@@ -1677,7 +1679,7 @@ fn interaction_failure_category(failure_kind: &str, stage: &str) -> &'static str
     }
 }
 
-fn interaction_observation_json(observation: &BrowserInteractionObservation) -> Value {
+pub(crate) fn interaction_observation_json(observation: &BrowserInteractionObservation) -> Value {
     let mut value = json!({
         "ok": observation.ok,
         "status": observation.status,
@@ -1841,6 +1843,10 @@ fn mirror_interaction_observation(
 }
 
 pub fn write_interaction_value(root: &Path, evidence_path: &Path, value: &Value) {
+    if screen_only::active() {
+        screen_only::write_value(root, evidence_path, value);
+        return;
+    }
     let mut value = value.clone();
     if let Some(context) = crate::sensitive_data::active_for(Some(root)) {
         context.scrub_value_lenient(&mut value);
@@ -1859,10 +1865,6 @@ fn write_text(path: &Path, text: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, text);
-}
-
-fn terminate_child_group(child: &mut Child) {
-    bounded_process::terminate_process_group(child);
 }
 
 #[cfg(test)]
@@ -2068,7 +2070,7 @@ mod tests {
         let digest = Sha256::digest(interaction_probe_script().as_bytes());
         assert_eq!(
             format!("{digest:x}"),
-            "d0acdf146d66d3837f4efd25df171ddddd8c016a7f36c0fc4eadc6ad23fcc09a"
+            "632b79f90a5952effa3c2bacac5e07aa354e27d6961536a99a8ff9817bfedbd5"
         );
         let script = interaction_probe_script();
         assert!(script.contains("HELD_INPUT_OBSERVE_MS"));
@@ -2100,6 +2102,49 @@ mod tests {
             InteractionProbeOutcome::Unavailable("playwright_not_installed".to_string())
         );
         assert!(!path.exists(), "unavailable probe must not write evidence");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stale_record_and_missing_empty_or_corrupt_child_output_are_not_pass() {
+        for (label, write_output) in [
+            ("missing", ""),
+            ("empty", ": > \"$3\"\n"),
+            ("corrupt", "printf '{bad' > \"$3\"\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake_node = dir.path().join("fake-node.sh");
+            crate::exec_fixture::stage(
+                &fake_node,
+                Some(&format!("#!/bin/sh\n{write_output}exit 0\n")),
+                "755",
+            );
+            write_test_availability_override(dir.path(), true);
+            write_test_node_program_override(dir.path(), &fake_node);
+            let run_dir = dir.path().join(".anvil/runs/stale");
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let path = run_dir.join("browser-interaction.json");
+            let pass = "{\"ok\":true,\"status\":\"passed\",\"start_transition\":true,\"input_state_change\":true}";
+            std::fs::write(&path, pass).unwrap();
+            let workspace_path = browser_interaction_evidence_path(dir.path());
+            std::fs::create_dir_all(workspace_path.parent().unwrap()).unwrap();
+            std::fs::write(&workspace_path, pass).unwrap();
+            let outcome = probe_browser_interaction_against_running_server(
+                dir.path(),
+                34001,
+                &run_dir,
+                &path,
+                Duration::from_secs(1),
+            );
+            let observation = outcome.observation().expect("observation");
+            assert!(!observation.ok, "{label}: {observation:?}");
+            assert_eq!(
+                observation.failure_kind, "probe_infrastructure_failed:probe_evidence_missing",
+                "{label}: {observation:?}"
+            );
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(written.contains("\"ok\": false"), "{label}: {written}");
+        }
     }
 
     #[test]

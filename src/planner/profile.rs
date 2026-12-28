@@ -10,6 +10,7 @@ use crate::minimal_loop::dependency_setup::{
 use crate::minimal_loop::evidence::required_evidence_for_capability;
 use crate::planner::adjudication::contract::{ProbeOutcome, is_fix_intent};
 use crate::planner::profile_behavior::ProfileRuntime;
+use crate::planner::required_checks::{RequiredChecks, intent_required_checks};
 use crate::planner::signals;
 use crate::planner::step_plan::{PlanStep, StepPlan};
 use crate::planner::ultra_plan::UltraPlan;
@@ -545,6 +546,10 @@ impl ProfileRuntime for crate::planner::profiles::nextjs::NextjsProfile {
         ProfileId::Nextjs
     }
 
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        crate::planner::profiles::nextjs::required_checks::required_checks(intent, request)
+    }
+
     fn default_requested_port(&self) -> Option<u16> {
         Some(crate::planner::profiles::nextjs::DEFAULT_REQUESTED_PORT)
     }
@@ -563,6 +568,36 @@ impl ProfileRuntime for crate::planner::profiles::nextjs::NextjsProfile {
             root,
             browser_readiness_path,
             interaction_evidence_path,
+        )?;
+        crate::planner::profiles::nextjs::testimony_binding::write_evidence(root, &report)?;
+        let reachability = crate::planner::profiles::nextjs::route_reachability::evaluate(root);
+        crate::planner::profiles::nextjs::route_reachability::write_evidence(root, &reachability)?;
+        let (status, reasons) =
+            crate::planner::profiles::nextjs::route_reachability::merge_with_testimony(
+                report.failed(),
+                report.violations,
+                &reachability,
+            );
+        Ok(Some(ProfileBehaviorProbeReport {
+            status,
+            reasons,
+            evidence_path: Some(
+                crate::planner::profiles::nextjs::testimony_binding::EVIDENCE_RELATIVE_PATH
+                    .to_string(),
+            ),
+        }))
+    }
+
+    fn run_final_testimony_check_from_values(
+        &self,
+        root: &Path,
+        browser_readiness: Option<(&serde_json::Value, &str)>,
+        interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        let report = crate::planner::profiles::nextjs::testimony_binding::evaluate_from_records(
+            root,
+            browser_readiness,
+            interaction_evidence,
         )?;
         crate::planner::profiles::nextjs::testimony_binding::write_evidence(root, &report)?;
         let reachability = crate::planner::profiles::nextjs::route_reachability::evaluate(root);
@@ -743,6 +778,14 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         ProfileId::PythonCli
     }
 
+    fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
+        if intent == "create" {
+            RequiredChecks::new(["C1", "C2", "C3", "C4"])
+        } else {
+            intent_required_checks(intent)
+        }
+    }
+
     fn plan_final_behavior_probe_required(&self, _profile_id: &ProfileId) -> bool {
         true
     }
@@ -846,6 +889,14 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
 impl ProfileRuntime for DataProfile {
     fn profile_id(&self) -> ProfileId {
         ProfileId::Data
+    }
+
+    fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
+        if intent == "create" {
+            RequiredChecks::new(["E1", "E2", "E3", "E4"])
+        } else {
+            intent_required_checks(intent)
+        }
     }
 
     fn assurance_for_completion(
@@ -957,6 +1008,14 @@ impl ProfileRuntime for DataProfile {
 impl ProfileRuntime for crate::planner::profiles::ingest::IngestProfile {
     fn profile_id(&self) -> ProfileId {
         ProfileId::Ingest
+    }
+
+    fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
+        if intent == "create" {
+            RequiredChecks::new(["N1", "N2", "N3", "N4", "N5"])
+        } else {
+            intent_required_checks(intent)
+        }
     }
 
     fn apply_completion_snapshot(
