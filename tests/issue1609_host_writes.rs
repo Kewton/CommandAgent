@@ -51,6 +51,7 @@ fn scratch_workspace(label: &str) -> ScratchWorkspace {
 static RESERVED_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
 fn free_port() -> u16 {
+    // Five-digit ports keep the embedded baseline's port-derived lengths (such as content_len) identical on Linux and macOS.
     #[cfg(target_os = "macos")]
     const EPHEMERAL_START: u16 = 49_152;
     #[cfg(target_os = "macos")]
@@ -60,9 +61,9 @@ fn free_port() -> u16 {
     #[cfg(not(target_os = "macos"))]
     const EPHEMERAL_START: u16 = 32_768;
     #[cfg(not(target_os = "macos"))]
-    const RANGE_START: u16 = 2_000;
+    const RANGE_START: u16 = 10_000;
     #[cfg(not(target_os = "macos"))]
-    const RANGE_SPAN: u16 = 28_232;
+    const RANGE_SPAN: u16 = 22_768;
     for _ in 0..RANGE_SPAN {
         let seed = TcpListener::bind("127.0.0.1:0")
             .expect("free port seed listener")
