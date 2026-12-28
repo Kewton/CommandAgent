@@ -233,20 +233,64 @@ struct Run {
     requests: Vec<Value>,
 }
 
+#[derive(Default)]
+struct CliRunOptions<'a> {
+    offline: bool,
+    pinned_host_env: bool,
+    summary_json: bool,
+    events_override: Option<&'a Path>,
+    extra_env: &'a [(&'a str, &'a str)],
+}
+
 fn run_cli(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, true, false, true, None, &[])
+    run_cli_inner(
+        workspace,
+        server,
+        args,
+        CliRunOptions {
+            offline: true,
+            summary_json: true,
+            ..Default::default()
+        },
+    )
 }
 
 fn run_cli_without_offline(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, false, false, true, None, &[])
+    run_cli_inner(
+        workspace,
+        server,
+        args,
+        CliRunOptions {
+            summary_json: true,
+            ..Default::default()
+        },
+    )
 }
 
 fn run_cli_with_pinned_host_env(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, true, true, true, None, &[])
+    run_cli_inner(
+        workspace,
+        server,
+        args,
+        CliRunOptions {
+            offline: true,
+            pinned_host_env: true,
+            summary_json: true,
+            ..Default::default()
+        },
+    )
 }
 
 fn run_cli_without_summary_json(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, true, false, false, None, &[])
+    run_cli_inner(
+        workspace,
+        server,
+        args,
+        CliRunOptions {
+            offline: true,
+            ..Default::default()
+        },
+    )
 }
 
 fn run_cli_without_offline_without_summary_json(
@@ -254,7 +298,7 @@ fn run_cli_without_offline_without_summary_json(
     server: Server,
     args: &[&str],
 ) -> Run {
-    run_cli_inner(workspace, server, args, false, false, false, None, &[])
+    run_cli_inner(workspace, server, args, CliRunOptions::default())
 }
 
 fn run_cli_with_shared_events(
@@ -268,11 +312,12 @@ fn run_cli_with_shared_events(
         workspace,
         server,
         args,
-        true,
-        false,
-        summary_json,
-        Some(events_path),
-        &[],
+        CliRunOptions {
+            offline: true,
+            summary_json,
+            events_override: Some(events_path),
+            ..Default::default()
+        },
     )
 }
 
@@ -282,19 +327,31 @@ fn run_cli_with_env(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Run {
-    run_cli_inner(workspace, server, args, true, false, false, None, extra_env)
+    run_cli_inner(
+        workspace,
+        server,
+        args,
+        CliRunOptions {
+            offline: true,
+            extra_env,
+            ..Default::default()
+        },
+    )
 }
 
 fn run_cli_inner(
     workspace: &Path,
     server: Server,
     args: &[&str],
-    offline: bool,
-    pinned_host_env: bool,
-    summary_json: bool,
-    events_override: Option<&Path>,
-    extra_env: &[(&str, &str)],
+    options: CliRunOptions<'_>,
 ) -> Run {
+    let CliRunOptions {
+        offline,
+        pinned_host_env,
+        summary_json,
+        events_override,
+        extra_env,
+    } = options;
     let base_url = format!("http://{}/v1", server.address);
     let events_path = events_override
         .map(Path::to_path_buf)
@@ -2705,11 +2762,12 @@ where
         workspace,
         server,
         args,
-        offline,
-        false,
-        true,
-        Some(&events_path),
-        &[],
+        CliRunOptions {
+            offline,
+            summary_json: true,
+            events_override: Some(&events_path),
+            ..Default::default()
+        },
     );
     assert!(
         !run.success,

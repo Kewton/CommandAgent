@@ -1817,7 +1817,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let events_path = root.join("events.jsonl");
-            let run_one = vec![
+            let run_one = [
                 json!({"event": "tui_command_start"}),
                 synthetic_suppression("src/app/one.tsx"),
                 json!({
@@ -1860,7 +1860,7 @@ mod tests {
             let events_path = root.join("events.jsonl");
             let run_one_reason = "phase phase-1 failed: missing scaffold paths: src/app/one.tsx";
             let run_two_reason = "phase phase-2 failed: missing scaffold paths: src/app/two.tsx";
-            let events = vec![
+            let events = [
                 json!({"event": "run_start"}),
                 synthetic_suppression("src/app/one.tsx"),
                 json!({"event": "loop_stop", "missing_paths": ["src/app/one.tsx"]}),
