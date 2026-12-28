@@ -893,17 +893,25 @@ fn chmod_scope_refusal_link(
 }
 
 fn slice_run_events(events: &[serde_json::Value]) -> &[serde_json::Value] {
-    let start = events.iter().rposition(|event| {
-        matches!(
-            event_name(event),
-            Some(
-                "run_start"
-                    | "human_directive_continuation_started"
-                    | "tui_command_start"
-                    | "resume_start"
-            )
-        )
-    });
+    let mut start = None;
+    for (index, event) in events.iter().enumerate() {
+        match event_name(event) {
+            Some("run_start" | "human_directive_continuation_started" | "tui_command_start") => {
+                start = Some(index)
+            }
+            Some("resume_start") => {
+                let auto_recovery_start = events[..index].iter().rposition(|candidate| {
+                    event_name(candidate) == Some("recovery_plan_auto_run_start")
+                });
+                let from_auto_recovery = auto_recovery_start
+                    .is_some_and(|auto_recovery| start.is_none_or(|base| auto_recovery > base));
+                if !from_auto_recovery {
+                    start = Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
     start.map_or(events, |index| &events[index..])
 }
 
@@ -1877,5 +1885,60 @@ mod tests {
             assert!(prefixed.contains("src/app/two.tsx"), "{start}: {prefixed}");
             assert!(!prefixed.contains("one.tsx"), "{start}: {prefixed}");
         }
+    }
+
+    #[test]
+    fn automatic_recovery_resume_start_does_not_hide_earlier_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events_path = root.join("events.jsonl");
+        let events = [
+            json!({"event": "tui_command_start"}),
+            synthetic_suppression("src/app/two.tsx"),
+            json!({"event": "recovery_plan_auto_run_start"}),
+            json!({"event": "resume_start"}),
+        ];
+        let text = events
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&events_path, format!("{text}\n")).unwrap();
+        let reason = "phase phase-2 failed: missing scaffold paths: src/app/two.tsx";
+        let prefixed = prefix_scope_refusal(&root, Some(&events_path), reason);
+        assert!(prefixed.starts_with(REFUSAL_PREFIX), "{prefixed}");
+        assert!(prefixed.contains("src/app/two.tsx"), "{prefixed}");
+    }
+
+    #[test]
+    fn user_resume_after_automatic_recovery_does_not_link_earlier_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events_path = root.join("events.jsonl");
+        let events = [
+            json!({"event": "tui_command_start"}),
+            synthetic_suppression("src/app/two.tsx"),
+            json!({"event": "recovery_plan_auto_run_start"}),
+            json!({"event": "resume_start"}),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "phase phase-1 failed: missing scaffold paths: src/app/two.tsx",
+            }),
+            json!({"event": "tui_command_start"}),
+            json!({"event": "resume_start"}),
+        ];
+        let text = events
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&events_path, format!("{text}\n")).unwrap();
+        let unrelated = "phase phase-2 failed: compile error in src/app/other.tsx";
+        assert_eq!(
+            prefix_scope_refusal(&root, Some(&events_path), unrelated),
+            unrelated
+        );
     }
 }

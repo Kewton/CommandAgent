@@ -239,6 +239,7 @@ struct CliRunOptions<'a> {
     summary_json: bool,
     events_override: Option<&'a Path>,
     extra_env: &'a [(&'a str, &'a str)],
+    all_address_flags: bool,
 }
 
 fn run_cli(workspace: &Path, server: Server, args: &[&str]) -> Run {
@@ -342,6 +343,7 @@ fn run_cli_inner(
         summary_json,
         events_override,
         extra_env,
+        all_address_flags,
     } = options;
     let base_url = format!("http://{}/v1", server.address);
     let events_path = events_override
@@ -387,6 +389,29 @@ fn run_cli_inner(
     ]);
     if offline {
         command.arg("--offline");
+    }
+    if all_address_flags {
+        command.args([
+            "--ollama-host",
+            base_url.as_str(),
+            "--lm-studio-host",
+            base_url.as_str(),
+        ]);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for flag in ["--base-url", "--ollama-host", "--lm-studio-host"] {
+            let index = args
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("missing address flag {flag} in {args:?}"));
+            assert_eq!(
+                args[index + 1],
+                base_url,
+                "{flag} must point at the fake server before the run"
+            );
+        }
     }
     if summary_json {
         command.arg("--summary-json");
@@ -2768,11 +2793,11 @@ fn shared_event_file_second_success_has_no_allow_anywhere() {
     );
 }
 
-fn run_python_cli_auto_recovery_scene() -> Run {
+fn run_python_cli_auto_recovery_scene_with_address_flags(all_address_flags: bool) -> Run {
     let workspace = scratch_workspace("fix6b-auto-recovery");
     prepare_python_workspace(&workspace, "644");
     let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
-    run_cli_without_summary_json(
+    run_cli_inner(
         &workspace,
         server,
         &[
@@ -2785,7 +2810,16 @@ fn run_python_cli_auto_recovery_scene() -> Run {
             "--ultra-plan-run",
             "Create a small Python CLI",
         ],
+        CliRunOptions {
+            offline: true,
+            all_address_flags,
+            ..Default::default()
+        },
     )
+}
+
+fn run_python_cli_auto_recovery_scene() -> Run {
+    run_python_cli_auto_recovery_scene_with_address_flags(false)
 }
 
 const FIX6B_AUTO_RECOVERY_0D_RECORD_REASON: &str = "host write refused by --allow read: automatic Recovery Plan stopped: preflight unavailable: required_capability_has_no_product_visible_read_only_observation:input_output_contract";
@@ -2858,6 +2892,54 @@ fn headless_error_with_cause_records_first_message_and_screen_keeps_chain() {
         screen.starts_with(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
         "{screen}"
     );
+}
+
+#[test]
+fn headless_python_cli_auto_recovery_uses_only_fake_address_flags() {
+    let run = run_python_cli_auto_recovery_scene_with_address_flags(true);
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        !run.requests.is_empty(),
+        "the fake provider received no request"
+    );
+    assert_eq!(
+        direct_stop_reason(&run),
+        FIX6B_AUTO_RECOVERY_0D_RECORD_REASON
+    );
+    let run_stop_reason = latest_event_of(&run, "run_stop")["stop_reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(run_stop_reason, FIX6B_AUTO_RECOVERY_0D_RECORD_REASON);
+    let screen = screen_error_reason(&run);
+    assert_eq!(
+        screen.matches("host write refused by --allow read").count(),
+        1,
+        "{screen}"
+    );
+    assert!(
+        screen.starts_with(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
+        "{screen}"
+    );
+    let resumed = events_of(&run, "resume_start");
+    if resumed.is_empty() {
+        let stopped = latest_event_of(&run, "recovery_plan_auto_run_stopped");
+        assert_eq!(
+            stopped["recovery_plan_auto_run_stop_reason"].as_str(),
+            Some("preflight_unavailable"),
+            "{stopped}"
+        );
+        assert!(
+            run_stop_reason.contains(
+                "preflight unavailable: required_capability_has_no_product_visible_read_only_observation:input_output_contract"
+            ),
+            "{run_stop_reason}"
+        );
+    } else {
+        assert!(
+            !events_of(&run, "recovery_plan_auto_run_start").is_empty(),
+            "resume_start without automatic recovery start"
+        );
+    }
 }
 
 fn fix5_drop_event_field(event_name: &str, key: &str) -> bool {
