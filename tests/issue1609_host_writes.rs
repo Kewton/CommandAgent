@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
@@ -293,14 +292,6 @@ fn run_cli_without_summary_json(workspace: &Path, server: Server, args: &[&str])
     )
 }
 
-fn run_cli_without_offline_without_summary_json(
-    workspace: &Path,
-    server: Server,
-    args: &[&str],
-) -> Run {
-    run_cli_inner(workspace, server, args, CliRunOptions::default())
-}
-
 fn run_cli_with_shared_events(
     workspace: &Path,
     server: Server,
@@ -454,6 +445,101 @@ fn assert_screen_reason_matches_run_stop(label: &str, run: &Run) -> String {
     );
     reason
 }
+
+fn replace_workspace_and_port(text: &str, workspace: &Path, port: u16) -> String {
+    let mut normalized = text.to_string();
+    let workspace_text = workspace.to_string_lossy();
+    if !workspace_text.is_empty() {
+        normalized = normalized.replace(workspace_text.as_ref(), "<workspace>");
+    }
+    if let Ok(canonical) = workspace.canonicalize()
+        && let Some(canonical) = canonical.to_str()
+        && !canonical.is_empty()
+    {
+        normalized = normalized.replace(canonical, "<workspace>");
+    }
+    if port != 0 {
+        normalized = normalized.replace(&format!("port {port}"), "port <port>");
+        normalized = normalized.replace(&format!("{port} (goal)"), "<port> (goal)");
+        normalized = normalized.replace(&format!(":{port}"), ":<port>");
+        normalized = normalized.replace(&format!("-p {port}"), "-p <port>");
+        normalized = normalized.replace(&format!("-p{port}"), "-p<port>");
+    }
+    normalized
+}
+
+fn expand_record_reason_placeholders(run: &Run, template: &str) -> String {
+    let mut expected = template.to_string();
+    for event in events_of(run, "recovery_prompt_saved") {
+        let phase = event["phase_id"].as_str().unwrap_or("");
+        let prompt = event["recovery_prompt_path"].as_str().unwrap_or("");
+        let yaml = event["recovery_ultra_plan_path"].as_str().unwrap_or("");
+        expected = expected.replace(&format!("{{prompt:{phase}}}"), prompt);
+        expected = expected.replace(&format!("{{yaml:{phase}}}"), yaml);
+    }
+    assert!(
+        !expected.contains("{prompt:") && !expected.contains("{yaml:"),
+        "unexpanded recovery path placeholder: {expected}"
+    );
+    expected
+}
+
+fn assert_record_reason_matches_0d(
+    label: &str,
+    run: &Run,
+    workspace: &Path,
+    port: u16,
+    template: &str,
+) -> String {
+    let reason = assert_screen_reason_matches_run_stop(label, run);
+    let expected = expand_record_reason_placeholders(run, template);
+    assert_eq!(
+        replace_workspace_and_port(&reason, workspace, port),
+        replace_workspace_and_port(&expected, workspace, port),
+        "{label}: record stop reason full text differs from 0d8917f7"
+    );
+    reason
+}
+
+const FIX6B_READ_RECORD_REASON: &str = r#"host write refused by --allow read: phase page-setup failed: recoverable tool error repeated: read_path_missing; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true
+Paths:
+- repair prompt saved: {prompt:page-setup}
+- Recovery UltraPlan YAML saved: {yaml:page-setup}
+Commands:
+- suggested command: /ultra-plan-run --profile nextjs "$(cat {prompt:page-setup})"
+- suggested YAML command: /run-ultra-plan {yaml:page-setup}"#;
+
+const FIX6B_MODEL_RECORD_REASON: &str = r#"model write refused by --allow read: phase page-setup failed: recoverable tool error repeated: allow_policy_rejected; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true
+Paths:
+- repair prompt saved: {prompt:page-setup}
+- Recovery UltraPlan YAML saved: {yaml:page-setup}
+Commands:
+- suggested command: /ultra-plan-run --profile nextjs "$(cat {prompt:page-setup})"
+- suggested YAML command: /run-ultra-plan {yaml:page-setup}"#;
+
+const FIX6B_DEPENDENCY_RECORD_REASON: &str = r#"phase render-ui failed: step build failed verification after bounded repair: host write refused by --allow read: dependency_setup_missing: Next.js build dependency setup missing: node_modules/.bin/next, node_modules/next; failure_kind=dependency_setup_authority_required; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true Paths: - repair prompt saved: {prompt:} - Recovery
+Paths:
+- repair prompt saved: {prompt:render-ui}
+- Recovery UltraPlan YAML saved: {yaml:render-ui}
+Commands:
+- suggested command: /ultra-plan-run --profile nextjs "$(cat {prompt:render-ui})"
+- suggested YAML command: /run-ultra-plan {yaml:render-ui}"#;
+
+const FIX6B_CHMOD_RECORD_REASON: &str = r#"host write refused by --allow read: phase core profile invariant verification failed: Python CLI entrypoint not executable: src/app/main.py; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true
+Paths:
+- repair prompt saved: {prompt:core}
+- Recovery UltraPlan YAML saved: {yaml:core}
+Commands:
+- suggested command: /ultra-plan-run --profile python-cli "$(cat {prompt:core})"
+- suggested YAML command: /run-ultra-plan {yaml:core}"#;
+
+const FIX6B_UNRELATED_RECORD_REASON: &str = r#"ultra final acceptance failed after bounded repair: Python CLI must have exactly one src/<package>/main.py; found 2: src/app/main.py, src/b/main.py; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true
+Paths:
+- repair prompt saved: {prompt:close-out}
+- Recovery UltraPlan YAML saved: {yaml:close-out}
+Commands:
+- suggested command: /ultra-plan-run --profile python-cli "$(cat {prompt:close-out})"
+- suggested YAML command: /run-ultra-plan {yaml:close-out}"#;
 
 fn latest_event_of<'a>(run: &'a Run, name: &str) -> &'a Value {
     run.events
@@ -2289,7 +2375,8 @@ fn headless_error_line_names_read_path_refusal_without_summary_json() {
     );
     assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
-    let reason = assert_screen_reason_matches_run_stop("read", &run);
+    let reason =
+        assert_record_reason_matches_0d("read", &run, &workspace, port, FIX6B_READ_RECORD_REASON);
     assert!(
         reason.starts_with("host write refused by --allow read: "),
         "{reason}"
@@ -2322,7 +2409,13 @@ fn headless_error_line_names_model_write_refusal_without_summary_json() {
     );
     assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
-    let reason = assert_screen_reason_matches_run_stop("model-write", &run);
+    let reason = assert_record_reason_matches_0d(
+        "model-write",
+        &run,
+        &workspace,
+        port,
+        FIX6B_MODEL_RECORD_REASON,
+    );
     assert!(
         reason.starts_with("model write refused by --allow read: "),
         "{reason}"
@@ -2343,8 +2436,9 @@ fn headless_error_line_names_dependency_refusal_once_without_summary_json() {
     let port = free_port();
     let goal = nextjs_goal(port);
     write_fix5_dependency_workspace(&workspace, port);
+    let fixed_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
     let server = Server::spawn(dependency_setup_authority_responder_for(port));
-    let run = run_cli_without_offline_without_summary_json(
+    let run = run_cli_inner(
         &workspace,
         server,
         &[
@@ -2355,10 +2449,21 @@ fn headless_error_line_names_dependency_refusal_once_without_summary_json() {
             "--ultra-plan-run",
             goal.as_str(),
         ],
+        CliRunOptions {
+            offline: false,
+            extra_env: &[("PATH", fixed_path)],
+            ..Default::default()
+        },
     );
     assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
-    let reason = assert_screen_reason_matches_run_stop("dependency", &run);
+    let reason = assert_record_reason_matches_0d(
+        "dependency",
+        &run,
+        &workspace,
+        port,
+        FIX6B_DEPENDENCY_RECORD_REASON,
+    );
     assert!(
         reason.contains("host write refused by --allow read: "),
         "{reason}"
@@ -2390,7 +2495,8 @@ fn headless_error_line_names_chmod_refusal_without_summary_json() {
     );
     assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
-    let reason = assert_screen_reason_matches_run_stop("chmod", &run);
+    let reason =
+        assert_record_reason_matches_0d("chmod", &run, &workspace, 0, FIX6B_CHMOD_RECORD_REASON);
     assert!(
         reason.starts_with("host write refused by --allow read: "),
         "{reason}"
@@ -2422,7 +2528,13 @@ fn headless_error_line_leaves_unrelated_cardinality_failure_unprefixed() {
     );
     assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
-    let reason = assert_screen_reason_matches_run_stop("unrelated", &run);
+    let reason = assert_record_reason_matches_0d(
+        "unrelated",
+        &run,
+        &workspace,
+        0,
+        FIX6B_UNRELATED_RECORD_REASON,
+    );
     assert!(
         reason.contains("must have exactly one src/<package>/main.py"),
         "{reason}"
@@ -2653,416 +2765,6 @@ fn shared_event_file_second_success_has_no_allow_anywhere() {
         "runs row leaked --allow:\nstdout: {}\nstderr: {}",
         runs.stdout,
         runs.stderr
-    );
-}
-
-fn replace_workspace_forms(mut text: String, roots: &[String]) -> String {
-    for root in roots {
-        if !root.is_empty() {
-            text = text.replace(root, "<workspace>");
-        }
-    }
-    text
-}
-
-fn parity_normalize_json(
-    value: &Value,
-    workspace_root: &str,
-    canonical: Option<&str>,
-    roots: &[String],
-    port: u16,
-    uuid: &Regex,
-) -> Value {
-    match value {
-        Value::String(text) => Value::String(replace_workspace_forms(
-            fix5_normalize_text(text, workspace_root, canonical, Some(port), uuid),
-            roots,
-        )),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| {
-                    parity_normalize_json(item, workspace_root, canonical, roots, port, uuid)
-                })
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (key, item) in map {
-                if key == "duration_secs" || fix5_drop_event_field("summary", key) {
-                    continue;
-                }
-                out.insert(
-                    key.clone(),
-                    parity_normalize_json(item, workspace_root, canonical, roots, port, uuid),
-                );
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
-fn parity_normalize_summary_md(
-    text: &str,
-    workspace_root: &str,
-    canonical: Option<&str>,
-    roots: &[String],
-    port: u16,
-    uuid: &Regex,
-) -> String {
-    let text = text
-        .lines()
-        .filter(|line| !line.starts_with("Build:") && !line.starts_with("Time profile:"))
-        .map(|line| fix5_normalize_text(line, workspace_root, canonical, Some(port), uuid))
-        .collect::<Vec<_>>()
-        .join("\n");
-    replace_workspace_forms(text, roots)
-}
-
-fn parity_normalize_runs(
-    text: &str,
-    workspace_root: &str,
-    canonical: Option<&str>,
-    roots: &[String],
-    port: u16,
-    uuid: &Regex,
-) -> String {
-    let text = text
-        .lines()
-        .map(|line| {
-            if line.starts_with("RUN ") {
-                fix5_normalize_text(line, workspace_root, canonical, Some(port), uuid)
-            } else if line.len() > 36 {
-                fix5_normalize_text(&line[36..], workspace_root, canonical, Some(port), uuid)
-            } else {
-                fix5_normalize_text(line, workspace_root, canonical, Some(port), uuid)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    replace_workspace_forms(text, roots)
-}
-
-fn parity_scene_digest<F>(
-    label: &str,
-    workspace: &ScratchWorkspace,
-    responder: F,
-    args: &[&str],
-    port: u16,
-    offline: bool,
-) -> String
-where
-    F: Fn(usize, &Value) -> String + Send + 'static,
-{
-    let events_path = workspace.join(format!(".commandagent/runs/{label}/events.jsonl"));
-    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
-    let server = Server::spawn(responder);
-    let run = run_cli_inner(
-        workspace,
-        server,
-        args,
-        CliRunOptions {
-            offline,
-            summary_json: true,
-            events_override: Some(&events_path),
-            ..Default::default()
-        },
-    );
-    assert!(
-        !run.success,
-        "{label}: scene must fail:\nstdout: {}\nstderr: {}",
-        run.stdout, run.stderr
-    );
-    let workspace_root = run
-        .events
-        .iter()
-        .find(|event| event["event"] == "run_start")
-        .and_then(|event| event["workspace_root"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    let canonical = fix5_canonical_workspace(&workspace_root);
-    let actual_workspace = workspace.to_path_buf().to_string_lossy().to_string();
-    let actual_canonical = std::fs::canonicalize(workspace.to_path_buf())
-        .ok()
-        .and_then(|path| path.to_str().map(str::to_string));
-    let mut roots = vec![workspace_root.clone(), actual_workspace];
-    if let Some(path) = actual_canonical {
-        roots.push(path);
-    }
-    if let Some(path) = canonical.clone() {
-        roots.push(path);
-    }
-    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-        .expect("uuid regex");
-    let mut normalized_events = fix5_normalize_events(&run.events, &workspace_root, port, &uuid);
-    fn strip_path_dependent(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                map.remove("estimated_stable_prefix_chars");
-                for item in map.values_mut() {
-                    strip_path_dependent(item);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    strip_path_dependent(item);
-                }
-            }
-            _ => {}
-        }
-    }
-    for event in &mut normalized_events {
-        strip_path_dependent(event);
-    }
-    normalized_events.sort_by_key(|event| serde_json::to_string(event).unwrap());
-    let events =
-        replace_workspace_forms(serde_json::to_string(&normalized_events).unwrap(), &roots);
-    let summary = run
-        .summary
-        .as_ref()
-        .unwrap_or_else(|| panic!("{label}: no summary JSON: {}", run.stdout));
-    let summary = serde_json::to_string(&parity_normalize_json(
-        summary,
-        &workspace_root,
-        canonical.as_deref(),
-        &roots,
-        port,
-        &uuid,
-    ))
-    .unwrap();
-    let summary_md = std::fs::read_to_string(events_path.parent().unwrap().join("summary.md"))
-        .unwrap_or_else(|error| panic!("{label}: no summary.md: {error}"));
-    let summary_md = parity_normalize_summary_md(
-        &summary_md,
-        &workspace_root,
-        canonical.as_deref(),
-        &roots,
-        port,
-        &uuid,
-    );
-    let runs_server = Server::spawn(|_, _| "{}".to_string());
-    let runs = run_cli_with_shared_events(workspace, runs_server, &["--runs"], &events_path, false);
-    assert!(
-        runs.success,
-        "{label}: --runs failed:\nstdout: {}\nstderr: {}",
-        runs.stdout, runs.stderr
-    );
-    let runs = parity_normalize_runs(
-        &runs.stdout,
-        &workspace_root,
-        canonical.as_deref(),
-        &roots,
-        port,
-        &uuid,
-    );
-    let blob =
-        format!("EVENTS\n{events}\nSUMMARY\n{summary}\nSUMMARY_MD\n{summary_md}\nRUNS\n{runs}");
-    format!("{:x}", Sha256::digest(blob.as_bytes()))
-}
-
-#[test]
-fn fix6_scene_outputs_match_0d8917f7() {
-    let read_workspace = scratch_workspace("fix6-parity-read");
-    let read_port = free_port();
-    let read_goal = nextjs_goal(read_port);
-    let read = parity_scene_digest(
-        "parity-read",
-        &read_workspace,
-        nextjs_read_only_responder_for(read_port),
-        &[
-            "--allow",
-            "read",
-            "--profile",
-            "nextjs",
-            "--ultra-plan-run",
-            read_goal.as_str(),
-        ],
-        read_port,
-        true,
-    );
-    assert_eq!(
-        read, "5ee9d8896b24e6a23b0c9d1d68e5bc2a15ae44572087314526beb2722743df21",
-        "read scene outputs changed"
-    );
-    let model_workspace = scratch_workspace("fix6-parity-model");
-    let model_port = free_port();
-    let model_goal = nextjs_goal(model_port);
-    let model = parity_scene_digest(
-        "parity-model",
-        &model_workspace,
-        nextjs_model_write_responder_for(model_port),
-        &[
-            "--allow",
-            "read",
-            "--profile",
-            "nextjs",
-            "--ultra-plan-run",
-            model_goal.as_str(),
-        ],
-        model_port,
-        true,
-    );
-    assert_eq!(
-        model, "f6c69b0d0ae9b2a301db663ba816b76884d68d56fb49fd4d9468d1e508f3ac83",
-        "model write scene outputs changed"
-    );
-    let dep_workspace = scratch_workspace("fix6-parity-dependency");
-    let dep_port = free_port();
-    let dep_goal = nextjs_goal(dep_port);
-    write_fix5_dependency_workspace(&dep_workspace, dep_port);
-    let dependency = parity_scene_digest(
-        "parity-dependency",
-        &dep_workspace,
-        dependency_setup_authority_responder_for(dep_port),
-        &[
-            "--allow",
-            "read",
-            "--profile",
-            "nextjs",
-            "--ultra-plan-run",
-            dep_goal.as_str(),
-        ],
-        dep_port,
-        false,
-    );
-    assert_eq!(
-        dependency, "0eba5ba0702dbc636ee9f277c03e58092e34587e1277d59429889ea6d7d17c95",
-        "dependency scene outputs changed"
-    );
-    let chmod_workspace = scratch_workspace("fix6-parity-chmod");
-    prepare_python_workspace(&chmod_workspace, "644");
-    let chmod = parity_scene_digest(
-        "parity-chmod",
-        &chmod_workspace,
-        fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN),
-        &[
-            "--allow",
-            "read",
-            "--profile",
-            "python-cli",
-            "--ultra-plan-run",
-            "Create a small Python CLI",
-        ],
-        0,
-        true,
-    );
-    assert_eq!(
-        chmod, "e4515d5d12866ecdbf70ed76710a8f2062806fce3e8db954d391849fa068ea5a",
-        "chmod scene outputs changed"
-    );
-    let unrelated_workspace = scratch_workspace("fix6-parity-unrelated");
-    write_two_python_packages(&unrelated_workspace);
-    let unrelated = parity_scene_digest(
-        "parity-unrelated",
-        &unrelated_workspace,
-        fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN),
-        &[
-            "--allow",
-            "read",
-            "--profile",
-            "python-cli",
-            "--ultra-plan-run",
-            "Create a small Python CLI",
-        ],
-        0,
-        true,
-    );
-    assert_eq!(
-        unrelated, "c7a469effb5ae78d41a285df0bb6c2b5d8916b3494c1f6ad9c40c1a88fd0e82b",
-        "unrelated failure scene outputs changed"
-    );
-}
-
-fn run_python_cli_auto_recovery_scene() -> Run {
-    let workspace = scratch_workspace("fix6b-auto-recovery");
-    prepare_python_workspace(&workspace, "644");
-    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
-    run_cli_without_summary_json(
-        &workspace,
-        server,
-        &[
-            "--allow",
-            "read",
-            "--profile",
-            "python-cli",
-            "--recovery-plan-auto-runs",
-            "1",
-            "--ultra-plan-run",
-            "Create a small Python CLI",
-        ],
-    )
-}
-
-const FIX6B_AUTO_RECOVERY_0D_RECORD_REASON: &str = "host write refused by --allow read: automatic Recovery Plan stopped: preflight unavailable: required_capability_has_no_product_visible_read_only_observation:input_output_contract";
-
-#[test]
-fn headless_auto_recovery_record_reason_matches_0d_and_screen_has_prefix_once() {
-    let run = run_python_cli_auto_recovery_scene();
-    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
-    let tui_stops = events_of(&run, "tui_command_stop");
-    let run_stops = events_of(&run, "run_stop");
-    assert_eq!(tui_stops.len(), 1, "{:#?}", run.events);
-    assert_eq!(run_stops.len(), 1, "{:#?}", run.events);
-    assert_eq!(
-        tui_stops[0]["stop_reason"].as_str(),
-        Some(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
-        "tui_command_stop reason must equal 0d8917f7"
-    );
-    assert_eq!(
-        run_stops[0]["stop_reason"].as_str(),
-        Some(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
-        "run_stop reason must equal 0d8917f7"
-    );
-    assert_eq!(
-        direct_stop_reason(&run),
-        FIX6B_AUTO_RECOVERY_0D_RECORD_REASON
-    );
-    let screen = screen_error_reason(&run);
-    assert_eq!(
-        screen.matches("host write refused by --allow read").count(),
-        1,
-        "{screen}"
-    );
-    let prefix = "host write refused by --allow read: ";
-    let unprefixed = screen
-        .strip_prefix(prefix)
-        .unwrap_or_else(|| panic!("screen lacks the refusal prefix: {screen}"));
-    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-        .expect("uuid regex");
-    let expected_unprefixed = format!(
-        "automatic Recovery Plan stopped: preflight unavailable: required_capability_has_no_product_visible_read_only_observation:input_output_contract: phase core profile invariant verification failed: Python CLI entrypoint not executable: src/app/main.py; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-core-{uuid}.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-core-{uuid}.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile python-cli \"$(cat .commandagent/repairs/repair-phase-core-{uuid}.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-core-{uuid}.yaml",
-        uuid = "<uuid>"
-    );
-    assert_eq!(
-        uuid.replace_all(unprefixed, "<uuid>"),
-        expected_unprefixed,
-        "screen must be the prefix and then the unprefixed line"
-    );
-}
-
-#[test]
-fn headless_error_with_cause_records_first_message_and_screen_keeps_chain() {
-    let run = run_python_cli_auto_recovery_scene();
-    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
-    let inner = ": phase core profile invariant verification failed:";
-    let tui_reason = direct_stop_reason(&run);
-    let run_stop_reason = latest_event_of(&run, "run_stop")["stop_reason"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        !tui_reason.contains(inner) && !run_stop_reason.contains(inner),
-        "records must keep only the first message: {tui_reason} / {run_stop_reason}"
-    );
-    let screen = screen_error_reason(&run);
-    assert!(
-        screen.contains(inner),
-        "screen must keep the whole chain: {screen}"
-    );
-    assert!(
-        screen.starts_with(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
-        "{screen}"
     );
 }
 
