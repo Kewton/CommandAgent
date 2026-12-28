@@ -449,6 +449,13 @@ fn run_config(
         )
     })();
     crate::minimal_loop::declared_verify::finalize_run(&config, &mut result);
+    result = result.map_err(|error| {
+        tools::host_write::attach_scope_refusal_context(
+            &config.workspace_root,
+            config.eval_events_path.as_deref(),
+            error,
+        )
+    });
     if let Some(guard) = direct_command_guard.as_ref() {
         guard.finalize(&result);
     }
@@ -840,13 +847,14 @@ fn direct_stop_reason_for_result(
     match result {
         Ok(()) => "completed".to_string(),
         Err(err) => {
-            let raw = err.to_string();
-            let prefixed = tools::host_write::prefix_scope_refusal(
-                &config.workspace_root,
-                config.eval_events_path.as_deref(),
-                &raw,
-            );
-            let reason = eval_events::render_stop_reason_text(&prefixed);
+            let raw = tools::host_write::contextual_error_reason(err).unwrap_or_else(|| {
+                tools::host_write::prefix_scope_refusal(
+                    &config.workspace_root,
+                    config.eval_events_path.as_deref(),
+                    &err.to_string(),
+                )
+            });
+            let reason = eval_events::render_stop_reason_text(&raw);
             if terminal_status == DirectCommandStatus::Interrupted && reason.trim().is_empty() {
                 "interrupted by user".to_string()
             } else {
@@ -1068,14 +1076,17 @@ fn write_run_stop_record_body(config: &Config, result: &anyhow::Result<()>) {
             } else {
                 "process_failure"
             };
-            let prefixed = tools::host_write::prefix_scope_refusal(
-                &config.workspace_root,
-                config.eval_events_path.as_deref(),
-                &text,
-            );
+            let reason_text =
+                tools::host_write::contextual_error_reason(err).unwrap_or_else(|| {
+                    tools::host_write::prefix_scope_refusal(
+                        &config.workspace_root,
+                        config.eval_events_path.as_deref(),
+                        &text,
+                    )
+                });
             (
                 false,
-                eval_events::render_stop_reason_text(&prefixed),
+                eval_events::render_stop_reason_text(&reason_text),
                 failure_kind,
             )
         }
@@ -2736,6 +2747,69 @@ mod tests {
             assert_eq!(
                 sequences[0], sequences[1],
                 "{status:?}: the event sequence changed with the measured total"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_context_keeps_original_exit_code_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let events_text = format!(
+            "{}\n{}\n{}\n",
+            json!({"event": "run_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/interrupted.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({
+                "event": "loop_stop",
+                "missing_paths": ["src/interrupted.tsx"],
+                "reason": "scaffold_artifact_follow_through_exhausted",
+            }),
+        );
+        std::fs::write(&events, events_text).unwrap();
+        let cases = [
+            (
+                "argument",
+                cli_argument_error(anyhow::anyhow!("invalid argument")),
+                2,
+            ),
+            ("interrupted", anyhow::anyhow!("interrupted by user"), 130),
+            (
+                "refused path with interrupted word",
+                anyhow::anyhow!("missing scaffold paths: src/interrupted.tsx"),
+                1,
+            ),
+        ];
+        for (label, error, expected_code) in cases {
+            let original = format!("{error:#}");
+            let before = cli_error_exit_code(&error);
+            assert_eq!(before, expected_code, "{label}: before prefix: {error:#}");
+            let attached =
+                tools::host_write::attach_scope_refusal_context(&root, Some(&events), error);
+            assert_eq!(
+                cli_error_exit_code(&attached),
+                before,
+                "{label}: exit code changed after prefix: {attached:#}"
+            );
+            let prefixed = tools::host_write::contextual_error_reason(&attached)
+                .unwrap_or_else(|| panic!("{label}: no refusal context: {attached:#}"));
+            assert!(
+                prefixed.starts_with("host write refused by --allow read: "),
+                "{label}: {prefixed}"
+            );
+            assert!(prefixed.ends_with(&original), "{label}: {prefixed}");
+            assert_eq!(
+                prefixed
+                    .matches("host write refused by --allow read")
+                    .count(),
+                1,
+                "{label}: {prefixed}"
             );
         }
     }

@@ -232,15 +232,36 @@ struct Run {
 }
 
 fn run_cli(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, true, false)
+    run_cli_inner(workspace, server, args, true, false, true, None, &[])
 }
 
 fn run_cli_without_offline(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, false, false)
+    run_cli_inner(workspace, server, args, false, false, true, None, &[])
 }
 
 fn run_cli_with_pinned_host_env(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    run_cli_inner(workspace, server, args, true, true)
+    run_cli_inner(workspace, server, args, true, true, true, None, &[])
+}
+
+fn run_cli_without_summary_json(workspace: &Path, server: Server, args: &[&str]) -> Run {
+    run_cli_inner(workspace, server, args, true, false, false, None, &[])
+}
+
+fn run_cli_without_offline_without_summary_json(
+    workspace: &Path,
+    server: Server,
+    args: &[&str],
+) -> Run {
+    run_cli_inner(workspace, server, args, false, false, false, None, &[])
+}
+
+fn run_cli_with_env(
+    workspace: &Path,
+    server: Server,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Run {
+    run_cli_inner(workspace, server, args, true, false, false, None, extra_env)
 }
 
 fn run_cli_inner(
@@ -249,9 +270,14 @@ fn run_cli_inner(
     args: &[&str],
     offline: bool,
     pinned_host_env: bool,
+    summary_json: bool,
+    events_override: Option<&Path>,
+    extra_env: &[(&str, &str)],
 ) -> Run {
     let base_url = format!("http://{}/v1", server.address);
-    let events_path = workspace.join(".commandagent/events.jsonl");
+    let events_path = events_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| workspace.join(".commandagent/events.jsonl"));
     let state_dir = workspace.join(".commandagent/state");
     let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
     command
@@ -260,6 +286,9 @@ fn run_cli_inner(
         .env("LC_ALL", "C")
         .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
         .env_remove("OPENAI_API_KEY");
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     if pinned_host_env {
         command
             .env("NODE_ENV", "production")
@@ -290,7 +319,10 @@ fn run_cli_inner(
     if offline {
         command.arg("--offline");
     }
-    command.args(["--summary-json"]).args(args);
+    if summary_json {
+        command.arg("--summary-json");
+    }
+    command.args(args);
     let output = command.output().expect("commandagent output");
     let requests = server.finish();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -314,6 +346,43 @@ fn run_cli_inner(
         events,
         requests,
     }
+}
+
+fn screen_error_reason(run: &Run) -> String {
+    let marker = "error: ";
+    let start = run
+        .stderr
+        .rfind(marker)
+        .unwrap_or_else(|| panic!("no error line in stderr:\n{}", run.stderr));
+    run.stderr[start + marker.len()..].trim_end().to_string()
+}
+
+fn assert_screen_reason_matches_run_stop(label: &str, run: &Run) -> String {
+    let run_stop = latest_event_of(run, "run_stop");
+    let reason = run_stop["stop_reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        screen_error_reason(run),
+        reason.trim_end(),
+        "{label}: screen error reason differs from run_stop; stderr:\n{}\nrun_stop: {run_stop}",
+        run.stderr
+    );
+    assert_eq!(
+        direct_stop_reason(run),
+        reason,
+        "{label}: tui_command_stop stop_reason differs from run_stop"
+    );
+    reason
+}
+
+fn latest_event_of<'a>(run: &'a Run, name: &str) -> &'a Value {
+    run.events
+        .iter()
+        .rev()
+        .find(|event| event.get("event").and_then(Value::as_str) == Some(name))
+        .unwrap_or_else(|| panic!("no {name} event: {:#?}", run.events))
 }
 
 fn events_of<'a>(run: &'a Run, name: &str) -> Vec<&'a Value> {
@@ -2119,6 +2188,204 @@ fn read_only_invalid_user_build_script_does_not_name_scope() {
             }),
         "{:#?}",
         run.events
+    );
+}
+
+#[test]
+fn headless_error_line_names_read_path_refusal_without_summary_json() {
+    let workspace = scratch_workspace("fix6-error-read");
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_read_only_responder_for(port));
+    let run = run_cli_without_summary_json(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal.as_str(),
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let reason = assert_screen_reason_matches_run_stop("read", &run);
+    assert!(
+        reason.starts_with("host write refused by --allow read: "),
+        "{reason}"
+    );
+    assert!(reason.contains("read_path_missing"), "{reason}");
+    assert_eq!(
+        reason.matches("host write refused by --allow read").count(),
+        1,
+        "{reason}"
+    );
+}
+
+#[test]
+fn headless_error_line_names_model_write_refusal_without_summary_json() {
+    let workspace = scratch_workspace("fix6-error-model-write");
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    let server = Server::spawn(nextjs_model_write_responder_for(port));
+    let run = run_cli_without_summary_json(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal.as_str(),
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let reason = assert_screen_reason_matches_run_stop("model-write", &run);
+    assert!(
+        reason.starts_with("model write refused by --allow read: "),
+        "{reason}"
+    );
+    assert!(reason.contains("allow_policy_rejected"), "{reason}");
+    assert_eq!(
+        reason
+            .matches("model write refused by --allow read")
+            .count(),
+        1,
+        "{reason}"
+    );
+}
+
+#[test]
+fn headless_error_line_names_dependency_refusal_once_without_summary_json() {
+    let workspace = scratch_workspace("fix6-error-dependency");
+    let port = free_port();
+    let goal = nextjs_goal(port);
+    write_fix5_dependency_workspace(&workspace, port);
+    let server = Server::spawn(dependency_setup_authority_responder_for(port));
+    let run = run_cli_without_offline_without_summary_json(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "nextjs",
+            "--ultra-plan-run",
+            goal.as_str(),
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let reason = assert_screen_reason_matches_run_stop("dependency", &run);
+    assert!(
+        reason.contains("host write refused by --allow read: "),
+        "{reason}"
+    );
+    assert!(reason.contains("dependency_setup_missing"), "{reason}");
+    assert_eq!(
+        reason.matches("host write refused by --allow read").count(),
+        1,
+        "{reason}"
+    );
+}
+
+#[test]
+fn headless_error_line_names_chmod_refusal_without_summary_json() {
+    let workspace = scratch_workspace("fix6-error-chmod");
+    prepare_python_workspace(&workspace, "644");
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
+    let run = run_cli_without_summary_json(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let reason = assert_screen_reason_matches_run_stop("chmod", &run);
+    assert!(
+        reason.starts_with("host write refused by --allow read: "),
+        "{reason}"
+    );
+    assert!(reason.contains("main.py"), "{reason}");
+    assert_eq!(
+        reason.matches("host write refused by --allow read").count(),
+        1,
+        "{reason}"
+    );
+}
+
+#[test]
+fn headless_error_line_leaves_unrelated_cardinality_failure_unprefixed() {
+    let workspace = scratch_workspace("fix6-error-unrelated");
+    write_two_python_packages(&workspace);
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
+    let run = run_cli_without_summary_json(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let reason = assert_screen_reason_matches_run_stop("unrelated", &run);
+    assert!(
+        reason.contains("must have exactly one src/<package>/main.py"),
+        "{reason}"
+    );
+    assert!(!reason.contains("--allow"), "{reason}");
+    assert!(!run.stderr.contains("--allow"), "{}", run.stderr);
+    assert_eq!(run.stderr, format!("error: {reason}\n"), "{}", run.stderr);
+}
+
+#[test]
+fn headless_refusal_error_line_redacts_secret_path_value() {
+    let canary = "h1609redactcanary7a";
+    let workspace = scratch_workspace("fix6-redact");
+    let entrypoint = workspace.join(format!("src/{canary}/main.py"));
+    std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+    exec_fixture::stage(&entrypoint, Some(PYTHON_WORKSPACE_MAIN), "644");
+    std::fs::write(workspace.join("pyproject.toml"), PYTHON_WORKSPACE_PYPROJECT).unwrap();
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
+    let run = run_cli_with_env(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+        &[("OPENAI_API_KEY", canary)],
+    );
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.exit_code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let reason = assert_screen_reason_matches_run_stop("redact", &run);
+    assert!(
+        !reason.contains(canary),
+        "secret path value leaked: {reason}"
+    );
+    assert!(
+        reason.contains("<redacted>") || reason.contains("message withheld"),
+        "no redaction marker: {reason}"
     );
 }
 

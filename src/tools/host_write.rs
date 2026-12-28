@@ -29,6 +29,19 @@ pub(crate) const HOST_WRITE_SUPPRESSED: &str = "host_write_suppressed";
 pub(crate) const REFUSAL_PREFIX: &str = "host write refused by --allow ";
 const MODEL_WRITE_REFUSAL_PREFIX: &str = "model write refused by --allow ";
 
+#[derive(Debug, Clone)]
+pub(crate) struct ScopeRefusalContext {
+    prefix: String,
+}
+
+impl std::fmt::Display for ScopeRefusalContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.prefix)
+    }
+}
+
+impl std::error::Error for ScopeRefusalContext {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MutationOutcome {
     Applied,
@@ -1001,13 +1014,13 @@ fn scope_refusal_decision(
 /// Prefix a failure reason once, and only when a refused host write for this
 /// workspace is linked to what is still missing or failed. Dependency blocked
 /// reasons already carry the refusal text, so they are left unchanged.
-pub(crate) fn prefix_scope_refusal(
+fn scope_refusal_prefix(
     workspace_root: &Path,
     events_path: Option<&Path>,
     rendered_reason: &str,
-) -> String {
+) -> Option<String> {
     if is_refusal_reason(rendered_reason) {
-        return rendered_reason.to_string();
+        return None;
     }
     let events = read_event_values(events_path);
     match scope_refusal_decision(
@@ -1016,14 +1029,41 @@ pub(crate) fn prefix_scope_refusal(
         RefusalRecords::ForEventPath(events_path),
         rendered_reason,
     ) {
-        Some(ScopeRefusalLink::HostWrite { scope }) => {
-            format!("{REFUSAL_PREFIX}{scope}: {rendered_reason}")
-        }
+        Some(ScopeRefusalLink::HostWrite { scope }) => Some(format!("{REFUSAL_PREFIX}{scope}")),
         Some(ScopeRefusalLink::ModelWrite { scope }) => {
-            format!("{MODEL_WRITE_REFUSAL_PREFIX}{scope}: {rendered_reason}")
+            Some(format!("{MODEL_WRITE_REFUSAL_PREFIX}{scope}"))
         }
+        None => None,
+    }
+}
+
+pub(crate) fn prefix_scope_refusal(
+    workspace_root: &Path,
+    events_path: Option<&Path>,
+    rendered_reason: &str,
+) -> String {
+    match scope_refusal_prefix(workspace_root, events_path, rendered_reason) {
+        Some(prefix) => format!("{prefix}: {rendered_reason}"),
         None => rendered_reason.to_string(),
     }
+}
+
+pub(crate) fn attach_scope_refusal_context(
+    workspace_root: &Path,
+    events_path: Option<&Path>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let rendered_reason = error.to_string();
+    match scope_refusal_prefix(workspace_root, events_path, &rendered_reason) {
+        Some(prefix) => error.context(ScopeRefusalContext { prefix }),
+        None => error,
+    }
+}
+
+pub(crate) fn contextual_error_reason(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<ScopeRefusalContext>()
+        .map(|_| format!("{error:#}"))
 }
 
 fn read_event_values(path: Option<&Path>) -> Vec<serde_json::Value> {
