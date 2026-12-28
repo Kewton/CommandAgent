@@ -1696,7 +1696,7 @@ mod tests {
             .env(STDERR_RESULT_ENV, &result_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::from(stderr));
+            .stderr(stderr);
         let output = command.output().unwrap();
         let recorded = std::fs::read_to_string(&result_path).unwrap_or_default();
         let _ = std::fs::remove_file(&result_path);
