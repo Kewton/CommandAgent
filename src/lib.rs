@@ -883,12 +883,12 @@ fn direct_event_projection_for_status(
 }
 
 fn error_is_interrupted(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<cli_panic_boundary::InternalPanicError>()
-            .is_some_and(|panic| panic.is_interrupted())
-            || cause.to_string().contains("interrupted by user")
-    })
+    err.chain().any(
+        |cause| match cause.downcast_ref::<cli_panic_boundary::InternalPanicError>() {
+            Some(panic) => panic.is_interrupted(),
+            None => cause.to_string().contains("interrupted by user"),
+        },
+    )
 }
 
 fn emit_run_start(config: &Config) {

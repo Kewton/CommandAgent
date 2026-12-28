@@ -1048,6 +1048,84 @@ mod tests {
         assert!(status.success() && said.contains("1 passed"), "{said}");
     }
 
+    fn in_issue1613_process(test: &str, scenario: fn()) {
+        const MARKER: &str = "G3_ISSUE1613_OWN_PROCESS";
+        if std::env::var_os(MARKER).is_some() {
+            scenario();
+            return;
+        }
+        let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/issue1613-startup-unit")
+            .join(format!("{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env_clear()
+            .env(MARKER, "1")
+            .env("HOME", &scratch)
+            .env("TMPDIR", &scratch)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn issue1613_terminal_base_snapshot_includes_held_values() {
+        in_issue1613_process(
+            "issue1613_terminal_base_snapshot_includes_held_values",
+            || {
+                const VALUE: &str = "H1613_HELD_VALUE_CANARY_4f8a";
+                super::hold_for_test(BTreeMap::from([(
+                    "FAKE_HELD_KEY_NAME".to_string(),
+                    VALUE.to_string(),
+                )]));
+                match super::terminal_base_snapshot("--api-key-env", ["commandagent"]) {
+                    crate::sensitive_data::TerminalBaseSnapshot::Ready(values) => {
+                        assert!(
+                            values.iter().any(|value| value == VALUE),
+                            "held value missing from BASE"
+                        );
+                    }
+                    crate::sensitive_data::TerminalBaseSnapshot::Failed { .. } => {
+                        panic!("BASE unexpectedly failed")
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn issue1613_terminal_extra_values_are_installed_for_redaction() {
+        in_issue1613_process(
+            "issue1613_terminal_extra_values_are_installed_for_redaction",
+            || {
+                const NAME: &str = "H1613_EXTRA_KEY_ENV";
+                const VALUE: &str = "H1613_EXTRA_VALUE_CANARY_6b2e";
+                super::hold_for_test(BTreeMap::from([(NAME.to_string(), VALUE.to_string())]));
+                super::record_terminal_redaction_key_env(Some(NAME));
+                match crate::sensitive_data::redact_terminal_text(
+                    VALUE,
+                    crate::sensitive_data::RedactionMode::FinalError,
+                ) {
+                    crate::sensitive_data::TerminalRedaction::Redacted(text) => {
+                        assert!(!text.contains(VALUE), "{text}");
+                        assert!(text.contains("<redacted>"), "{text}");
+                    }
+                    crate::sensitive_data::TerminalRedaction::Unavailable(sentence) => {
+                        panic!("unexpected unavailable: {sentence}")
+                    }
+                }
+            },
+        );
+    }
+
     #[test]
     fn terminal_argument_key_env_names_trims_surrounding_whitespace() {
         let names = super::argument_key_env_names(

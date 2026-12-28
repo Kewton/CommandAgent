@@ -67,6 +67,22 @@ fn assert_redacted(output: &Output, label: &str) {
 }
 
 #[test]
+fn entry_fails_closed_before_base_is_built() {
+    const CANARY: &str = "H1613_UNBUILT_BASE_CANARY_2d7f";
+    for mode in [
+        commandagent::sensitive_data::RedactionMode::FinalError,
+        commandagent::sensitive_data::RedactionMode::InPanic,
+    ] {
+        assert_eq!(
+            commandagent::sensitive_data::redact_terminal_text(CANARY, mode),
+            commandagent::sensitive_data::TerminalRedaction::Unavailable(
+                FIXED_UNAVAILABLE.to_string()
+            )
+        );
+    }
+}
+
+#[test]
 fn cli_argument_error_redacts_registered_env_value() {
     let mut unknown = commandagent();
     unknown
@@ -364,6 +380,33 @@ fn refused_store_home(label: &str, file_mode: u32, contents_size: usize) -> Path
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(file_mode))
         .expect("store file perms");
     home
+}
+
+#[cfg(unix)]
+#[test]
+fn valid_credentials_store_values_are_redacted_in_argument_error() {
+    use std::os::unix::fs::PermissionsExt;
+    const VALUE: &str = "H1613_STORE_CREDENTIAL_VALUE_7e4a";
+    let home = scratch_root("valid-store").join("home");
+    let store_dir = home.join(".commandagent");
+    std::fs::create_dir_all(&store_dir).expect("store dir");
+    let store = store_dir.join("credentials.env");
+    std::fs::write(&store, format!("MY_ARBITRARY_KEY_NAME={VALUE}\n")).expect("store file");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600))
+        .expect("store file perms");
+    let head = &VALUE[..8];
+    let mut command = commandagent();
+    command.args(["--provider", VALUE]).env("HOME", &home);
+    let output = run_clean(command);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(VALUE), "store value leaked:\n{stderr}");
+    assert!(!stderr.contains(head), "store value head leaked:\n{stderr}");
+    assert!(
+        stderr.contains("<redacted>") || stderr.contains(FIXED_UNAVAILABLE),
+        "no redaction marker:\n{stderr}"
+    );
+    assert!(stderr.contains("invalid value '<redacted>'"), "{stderr}");
 }
 
 #[cfg(unix)]

@@ -327,40 +327,30 @@ fn write_stderr_fd2(mut bytes: &[u8]) {
     }
 }
 
-fn print_process_panic(info: &PanicHookInfo<'_>) {
-    let raw_name = match std::thread::current().name() {
-        Some(name) => name.to_string(),
-        None => "<unnamed>".to_string(),
-    };
-    let name = terminal_redacted(&raw_name, RedactionMode::InPanic);
-    let location = match info.location() {
-        Some(location) => format!(
-            "{}:{}:{}",
-            location.file(),
-            location.line(),
-            location.column()
-        ),
-        None => "unknown".to_string(),
-    };
-    let raw_message = panic_payload_message(info.payload());
+fn panic_terminal_block(
+    raw_name: &str,
+    location: &str,
+    raw_message: &str,
+    raw_backtrace: Option<&str>,
+    include_backtrace_note: bool,
+) -> String {
+    let name = terminal_redacted(raw_name, RedactionMode::InPanic);
     let (message, redaction_available) =
-        match crate::sensitive_data::redact_terminal_text(&raw_message, RedactionMode::InPanic) {
+        match crate::sensitive_data::redact_terminal_text(raw_message, RedactionMode::InPanic) {
             TerminalRedaction::Redacted(text) => (text, true),
             TerminalRedaction::Unavailable(sentence) => (sentence, false),
         };
     let extra = if redaction_available {
-        let backtrace = std::backtrace::Backtrace::capture();
-        match backtrace.status() {
-            std::backtrace::BacktraceStatus::Captured => {
-                let rendered = format!("{backtrace}");
-                match crate::sensitive_data::redact_terminal_text(&rendered, RedactionMode::InPanic)
-                {
-                    TerminalRedaction::Redacted(text) => Some(text),
-                    TerminalRedaction::Unavailable(_) => None,
-                }
+        if let Some(raw_backtrace) = raw_backtrace {
+            match crate::sensitive_data::redact_terminal_text(raw_backtrace, RedactionMode::InPanic)
+            {
+                TerminalRedaction::Redacted(text) => Some(text),
+                TerminalRedaction::Unavailable(_) => None,
             }
-            std::backtrace::BacktraceStatus::Disabled => Some(BACKTRACE_NOTE.to_string()),
-            _ => None,
+        } else if include_backtrace_note {
+            Some(BACKTRACE_NOTE.to_string())
+        } else {
+            None
         }
     } else {
         None
@@ -372,6 +362,38 @@ fn print_process_panic(info: &PanicHookInfo<'_>) {
             block.push('\n');
         }
     }
+    block
+}
+
+fn print_process_panic(info: &PanicHookInfo<'_>) {
+    let raw_name = match std::thread::current().name() {
+        Some(name) => name.to_string(),
+        None => "<unnamed>".to_string(),
+    };
+    let location = match info.location() {
+        Some(location) => format!(
+            "{}:{}:{}",
+            location.file(),
+            location.line(),
+            location.column()
+        ),
+        None => "unknown".to_string(),
+    };
+    let raw_message = panic_payload_message(info.payload());
+    let backtrace = std::backtrace::Backtrace::capture();
+    let status = backtrace.status();
+    let raw_backtrace = match status {
+        std::backtrace::BacktraceStatus::Captured => Some(format!("{backtrace}")),
+        _ => None,
+    };
+    let include_backtrace_note = matches!(status, std::backtrace::BacktraceStatus::Disabled);
+    let block = panic_terminal_block(
+        &raw_name,
+        &location,
+        &raw_message,
+        raw_backtrace.as_deref(),
+        include_backtrace_note,
+    );
     write_stderr_fd2(block.as_bytes());
 }
 
@@ -1914,11 +1936,15 @@ mod tests {
     ) -> std::process::Output {
         let exe = std::env::current_exe().unwrap();
         let name = format!("cli_panic_boundary::tests::{test}");
+        let home = issue1613_scratch_dir("child-env");
         let mut command = std::process::Command::new(exe);
         command
             .args(["--ignored", "--exact", &name, "--nocapture"])
+            .env_clear()
             .env(marker, "1")
-            .env_remove("RUST_BACKTRACE");
+            .env("HOME", &home)
+            .env("TMPDIR", &home)
+            .stdin(std::process::Stdio::null());
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -2297,5 +2323,151 @@ mod tests {
             PANIC_TLS.try_with(|_| ()).ok();
         })
         .join();
+    }
+
+    #[test]
+    fn issue1613_panic_block_redacts_backtrace_text() {
+        const CANARY: &str = "H1613_BACKTRACE_CANARY_3f7c";
+        let _guard = crate::sensitive_data::terminal::install_test_sources(
+            crate::sensitive_data::terminal::SourceSnapshot {
+                current: Ok(Vec::new()),
+                staging: Ok(Vec::new()),
+                registry: Ok(Vec::new()),
+                base: crate::sensitive_data::terminal::BaseOutcome::Values(vec![
+                    CANARY.to_string(),
+                ]),
+                extra: Ok(Vec::new()),
+            },
+        );
+        let raw_backtrace = format!("   0: backtrace {CANARY}");
+        let block = panic_terminal_block(
+            &format!("thread-{CANARY}"),
+            "src/file.rs:7:9",
+            &format!("panic {CANARY}"),
+            Some(&raw_backtrace),
+            false,
+        );
+        assert!(!block.contains(CANARY), "{block}");
+        assert!(block.contains("<redacted>"), "{block}");
+        assert!(block.contains("src/file.rs:7:9"), "{block}");
+        let note = panic_terminal_block(
+            "plain-thread",
+            "src/file.rs:7:9",
+            "plain message",
+            None,
+            true,
+        );
+        assert!(note.contains("RUST_BACKTRACE=1"), "{note}");
+    }
+
+    #[test]
+    fn issue1613_process_hook_rust_backtrace_output_is_redacted() {
+        let output = run_issue1613_child(
+            "issue1613_child_process_hook_with_backtrace",
+            "COMMANDAGENT_ISSUE1613_UNIT_CHILD",
+            &[("RUST_BACKTRACE", "1")],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed:\n{stderr}");
+        assert!(
+            !stderr.contains("H1613_HOOK_BACKTRACE_CANARY_2c5d"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("<redacted>"), "{stderr}");
+        assert!(
+            stderr.contains("panicked at src/cli_panic_boundary.rs"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("backtrace"),
+            "no backtrace frames:\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn issue1613_child_process_hook_with_backtrace() {
+        if std::env::var_os("COMMANDAGENT_ISSUE1613_UNIT_CHILD").is_none() {
+            return;
+        }
+        const CANARY: &str = "H1613_HOOK_BACKTRACE_CANARY_2c5d";
+        let dir = issue1613_scratch_dir("hook-backtrace");
+        let events = dir.join("events.jsonl");
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register(CANARY);
+        crate::sensitive_data::install_scope(catalog, Some(&dir), Some(&events));
+        install_process_panic_hook();
+        let _ = std::panic::catch_unwind(|| panic!("backtrace hook {CANARY}"));
+        crate::sensitive_data::set_current(None);
+    }
+
+    #[test]
+    fn issue1613_interrupted_panic_exit_code_is_130_and_redacted() {
+        let output = run_issue1613_child(
+            "issue1613_child_interrupted_panic",
+            "COMMANDAGENT_ISSUE1613_UNIT_CHILD",
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed:\n{stderr}");
+        assert!(
+            !stderr.contains("H1613_INTERRUPTED_CANARY_5b2d"),
+            "{stderr}"
+        );
+        assert_eq!(stderr.matches("exit-code=130").count(), 2, "{stderr}");
+        assert!(
+            stderr.contains("message withheld (terminal redaction unavailable)"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn issue1613_child_interrupted_panic() {
+        if std::env::var_os("COMMANDAGENT_ISSUE1613_UNIT_CHILD").is_none() {
+            return;
+        }
+        const CANARY: &str = "H1613_INTERRUPTED_CANARY_5b2d";
+        let dir = issue1613_scratch_dir("interrupted-redacted");
+        let events = dir.join("events.jsonl");
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register(CANARY);
+        crate::sensitive_data::set_current(Some(
+            crate::sensitive_data::RedactionContext::from_catalog(catalog),
+        ));
+        let ctx = context(&dir, &events);
+        let error = catch_with_context(ctx, || panic!("interrupted by user {CANARY}"))
+            .expect_err("panic boundary must return an error");
+        let code = crate::cli_error_exit_code(&error);
+        eprintln!("exit-code={code}");
+        eprintln!("error: {error:#}");
+        assert_eq!(code, 130);
+        assert!(!error.to_string().contains(CANARY));
+        crate::sensitive_data::set_current(None);
+
+        let dir = issue1613_scratch_dir("interrupted-unavailable");
+        let events = dir.join("events.jsonl");
+        let _guard = crate::sensitive_data::terminal::install_test_sources(
+            crate::sensitive_data::terminal::SourceSnapshot {
+                current: Err(()),
+                staging: Ok(Vec::new()),
+                registry: Ok(Vec::new()),
+                base: crate::sensitive_data::terminal::BaseOutcome::Values(Vec::new()),
+                extra: Ok(Vec::new()),
+            },
+        );
+        let ctx = context(&dir, &events);
+        let error = catch_with_context(ctx, || panic!("interrupted by user {CANARY}"))
+            .expect_err("panic boundary must return an error");
+        let code = crate::cli_error_exit_code(&error);
+        eprintln!("exit-code={code}");
+        eprintln!("error: {error:#}");
+        assert_eq!(code, 130);
+        let text = error.to_string();
+        assert!(
+            text.contains("message withheld (terminal redaction unavailable)"),
+            "{text}"
+        );
+        assert!(!text.contains(CANARY));
     }
 }

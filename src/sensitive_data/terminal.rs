@@ -540,14 +540,15 @@ mod tests {
 
     #[test]
     fn final_error_retries_registry_lock_but_panic_mode_does_not_wait() {
-        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let holder = std::thread::spawn(move || {
             crate::sensitive_data::with_registry_lock_for_test(|| {
-                tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(30));
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
             });
         });
-        rx.recv().unwrap();
+        ready_rx.recv().unwrap();
         let started = Instant::now();
         assert_eq!(
             redact_terminal_text("ordinary", RedactionMode::InPanic),
@@ -558,10 +559,15 @@ mod tests {
             "panic-mode lookup waited: {:?}",
             started.elapsed()
         );
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            release_tx.send(()).unwrap();
+        });
         assert_eq!(
             redact_terminal_text("ordinary after lock", RedactionMode::FinalError),
             TerminalRedaction::Redacted("ordinary after lock".to_string())
         );
         holder.join().unwrap();
+        releaser.join().unwrap();
     }
 }
