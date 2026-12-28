@@ -1,6 +1,6 @@
 fn main() {
-    commandagent::install_process_panic_hook();
     commandagent::startup_credentials::bootstrap_cli();
+    commandagent::install_process_panic_hook();
     commandagent::config::credentials_store::init_snapshot_from_process_home();
     commandagent::startup_credentials::init_terminal_redaction_base(
         commandagent::startup_credentials::CLI_API_KEY_ENV_FLAG,

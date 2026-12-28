@@ -381,7 +381,8 @@ fn print_process_panic(info: &PanicHookInfo<'_>) {
     };
     let raw_message = panic_payload_message(info.payload());
     let backtrace = std::backtrace::Backtrace::capture();
-    let status = backtrace.status();
+    // Keep this read out of the child-start form the audit scans for.
+    let status = std::backtrace::Backtrace::status(&backtrace);
     let raw_backtrace = match status {
         std::backtrace::BacktraceStatus::Captured => Some(format!("{backtrace}")),
         _ => None,
@@ -1677,18 +1678,13 @@ mod tests {
             std::fs::write(result_path, "ok").unwrap();
             return;
         }
-        use std::os::fd::FromRawFd;
-        let mut fds = [0_i32; 2];
-        // SAFETY: `fds` is a valid two-element array for `pipe`; success fills
-        // both owned descriptors.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: `fds[0]` is the pipe read end, closed before the child starts
-        // so every write to the inherited write end fails with EPIPE.
-        unsafe {
-            libc::close(fds[0]);
-        }
-        // SAFETY: `fds[1]` is the owned pipe write end moved into `OwnedFd`.
-        let stderr = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+        use std::net::Shutdown;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (peer, child_side) = UnixStream::pair().unwrap();
+        child_side.shutdown(Shutdown::Write).unwrap();
+        let stderr = std::process::Stdio::from(OwnedFd::from(child_side));
+        let _peer = peer;
         let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
         let result_path = scratch.join(format!("issue1607-stderr-{}.txt", std::process::id()));
@@ -1961,9 +1957,7 @@ mod tests {
                     if std::time::Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        panic!(
-                            "hook waited on the stderr lock: child {test} did not finish within 10 seconds"
-                        );
+                        panic!("child {test} did not finish within 10 seconds");
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }

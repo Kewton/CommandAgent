@@ -114,6 +114,16 @@ pub fn exit_with_redacted_clap_error(error: clap::Error, command: &clap::Command
     replacement.exit();
 }
 
+pub fn exit_with_gui_server_error(error: &anyhow::Error) -> ! {
+    let raw = format!("Error: {error:?}");
+    let line = match sensitive_data::redact_terminal_text(&raw, RedactionMode::FinalError) {
+        TerminalRedaction::Redacted(text) => text,
+        TerminalRedaction::Unavailable(sentence) => format!("Error: {sentence}"),
+    };
+    write_terminal_stderr_line(&line);
+    std::process::exit(1);
+}
+
 fn write_terminal_stderr_line(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
@@ -130,15 +140,6 @@ pub fn write_final_cli_error_line(error: &anyhow::Error) {
             TerminalRedaction::Redacted(text) => text,
             TerminalRedaction::Unavailable(sentence) => format!("error: {sentence}"),
         }
-    };
-    write_terminal_stderr_line(&line);
-}
-
-pub fn write_gui_final_error_line(error: &anyhow::Error) {
-    let raw = format!("Error: {error:?}");
-    let line = match sensitive_data::redact_terminal_text(&raw, RedactionMode::FinalError) {
-        TerminalRedaction::Redacted(text) => text,
-        TerminalRedaction::Unavailable(sentence) => format!("Error: {sentence}"),
     };
     write_terminal_stderr_line(&line);
 }

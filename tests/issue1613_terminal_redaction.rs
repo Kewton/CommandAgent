@@ -66,6 +66,38 @@ fn assert_redacted(output: &Output, label: &str) {
     );
 }
 
+#[cfg(unix)]
+fn non_text_bytes(prefix: &str) -> Vec<u8> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    bytes.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+    bytes
+}
+
+#[cfg(unix)]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+#[cfg(unix)]
+fn assert_no_non_text_value(output: &Output, value: &[u8], label: &str) {
+    assert!(value.len() >= 8, "made-up value must cover 8 bytes");
+    let mut terminal = output.stdout.clone();
+    terminal.extend_from_slice(&output.stderr);
+    assert!(
+        !contains_bytes(&terminal, value),
+        "{label}: full non-text value reached terminal"
+    );
+    for part in value.windows(8) {
+        assert!(
+            !contains_bytes(&terminal, part),
+            "{label}: 8-byte part {part:?} reached terminal"
+        );
+    }
+}
+
 #[test]
 fn entry_fails_closed_before_base_is_built() {
     const CANARY: &str = "H1613_UNBUILT_BASE_CANARY_2d7f";
@@ -191,51 +223,162 @@ fn cli_final_error_line_redacts_registered_env_value_before_scope() {
 }
 
 #[test]
-fn main_first_statement_installs_process_hook() {
-    for relative in ["src/main.rs", "src/bin/gui_server.rs"] {
+fn main_first_statements_start_credentials_then_install_hook() {
+    for (relative, bootstrap) in [
+        (
+            "src/main.rs",
+            "commandagent::startup_credentials::bootstrap_cli()",
+        ),
+        (
+            "src/bin/gui_server.rs",
+            "commandagent::startup_credentials::bootstrap_gui()",
+        ),
+    ] {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
         let text = std::fs::read_to_string(&path).expect("read main source");
-        let first = first_main_statement(&text);
+        let statements = first_main_statements(&text);
         assert!(
-            first.contains("install_process_panic_hook"),
-            "{relative}: first main statement is not the hook install: {first:?}"
+            statements.len() >= 2,
+            "{relative}: missing first two main statements: {statements:?}"
+        );
+        assert_eq!(statements[0], bootstrap, "{relative}: first statement");
+        assert_eq!(
+            statements[1], "commandagent::install_process_panic_hook()",
+            "{relative}: second statement"
         );
     }
 }
 
-fn first_main_statement(text: &str) -> String {
-    let mut lines = text.lines();
+fn main_body(text: &str) -> String {
     let mut in_main = false;
-    let mut collected = String::new();
-    for line in &mut lines {
-        let trimmed = line.trim();
+    let mut depth = 0usize;
+    let mut body = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
         if !in_main {
             if trimmed.starts_with("fn main(") {
+                let Some((_, after)) = trimmed.split_once('{') else {
+                    continue;
+                };
                 in_main = true;
-                collected.push_str(trimmed);
-                if trimmed.contains('{') {
-                    let after = trimmed.split_once('{').map(|(_, rest)| rest).unwrap_or("");
-                    if !after.trim().is_empty() {
-                        collected = after.trim().to_string();
-                        if collected.contains(';') {
-                            return collected;
-                        }
-                    } else {
-                        collected.clear();
+                depth = 1;
+                body.push_str(after);
+                body.push('\n');
+                for character in after.chars() {
+                    match character {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
                     }
+                }
+                if depth == 0 {
+                    break;
                 }
             }
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
+        for character in line.chars() {
+            match character {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
         }
-        collected.push_str(trimmed);
-        if trimmed.contains(';') {
-            return collected;
+        body.push_str(line);
+        body.push('\n');
+        if depth == 0 {
+            break;
         }
     }
-    collected
+    body
+}
+
+fn first_main_statements(text: &str) -> Vec<String> {
+    main_body(text)
+        .split(';')
+        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|part| !part.is_empty())
+        .take(2)
+        .collect()
+}
+
+const CREDENTIAL_START_FILES: &[&str] = &[
+    "src/startup_credentials.rs",
+    "src/provider_cli.rs",
+    "src/cli.rs",
+    "src/config.rs",
+    "src/config/default_preset.rs",
+    "src/config/resolution.rs",
+    "src/config/env_deferral.rs",
+    "src/config/preset_keys.rs",
+    "src/config/openrouter_routing.rs",
+    "src/config/ollama_host.rs",
+    "src/config/stream_timeouts.rs",
+    "src/config/compatible_reasoning_replay.rs",
+    "src/config/compatible_classifier_thinking.rs",
+    "src/config/cold_start.rs",
+    "src/config/toml_comment.rs",
+    "src/config/validation.rs",
+    "src/config/num_predict.rs",
+    "src/config/declared_verify.rs",
+    "src/config/lang.rs",
+    "src/config/top_level_keys.rs",
+    "src/minimal_loop/request_pattern/mod.rs",
+    "src/structured_budget/entry.rs",
+    "src/env_compat.rs",
+];
+
+#[test]
+fn credential_start_does_not_use_panicking_text_env_readers() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let startup =
+        std::fs::read_to_string(root.join("src/startup_credentials.rs")).expect("startup source");
+    for marker in [
+        "mod boot",
+        "fn gui_api_key_env",
+        "fn cli_api_key_env",
+        "mod frame",
+    ] {
+        assert!(
+            startup.contains(marker),
+            "missing credential-start marker {marker}"
+        );
+    }
+    for relative in CREDENTIAL_START_FILES {
+        let text = std::fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("read {relative}: {error}"));
+        for forbidden in [
+            "std::env::vars(",
+            "std::env::args(",
+            "env::vars(",
+            "env::args(",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{relative} uses panicking text-env reader {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gui_main_never_returns_an_err_and_uses_the_library_exit() {
+    let relative = "src/bin/gui_server.rs";
+    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative))
+        .expect("read gui source");
+    assert!(
+        !text.contains("std::process"),
+        "gui_server.rs must not exit or spawn directly"
+    );
+    let body = main_body(&text);
+    assert!(body.contains("match serve()"), "{body}");
+    assert!(body.contains("Ok(()) => Ok(())"), "{body}");
+    assert!(
+        body.contains("Err(error) => commandagent::exit_with_gui_server_error(&error)"),
+        "{body}"
+    );
+    assert!(!body.contains("return Err"), "{body}");
+    assert!(!body.contains('?'), "{body}");
 }
 
 #[test]
@@ -298,6 +441,35 @@ fn cli_help_matches_clap_render_and_version_keeps_shape() {
     let completions = run_clean(completions);
     assert_eq!(completions.status.code(), Some(0), "{completions:?}");
     assert!(!completions.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_credential_start_does_not_print_non_text_values_or_arguments() {
+    use std::os::unix::ffi::OsStringExt;
+    let value = non_text_bytes("H1613VALKEYCLI_");
+    let argument = non_text_bytes("--ZZ9ARGCLINONUTF8_");
+    let mut command = commandagent();
+    command.arg(std::ffi::OsString::from_vec(argument)).env(
+        "OPENAI_API_KEY",
+        std::ffi::OsString::from_vec(value.clone()),
+    );
+    let output = run_clean(command);
+    assert_no_non_text_value(&output, &value, "cli built-in non-text env");
+
+    let custom_value = non_text_bytes("H1613VALCUSTOMCLI_");
+    let root = scratch_root("nontext-cli-custom");
+    let missing = root.join("missing-cwd");
+    let mut command = commandagent();
+    command
+        .args(["--api-key-env", "MY_NON_TEXT_KEY", "--cwd"])
+        .arg(&missing)
+        .env(
+            "MY_NON_TEXT_KEY",
+            std::ffi::OsString::from_vec(custom_value.clone()),
+        );
+    let output = run_clean(command);
+    assert_no_non_text_value(&output, &custom_value, "cli custom non-text env");
 }
 
 #[test]
@@ -451,6 +623,41 @@ fn too_large_store_shows_fixed_sentence_and_reason() {
     assert!(!stderr.contains("invalid value"), "{stderr}");
 }
 
+#[cfg(all(unix, feature = "gui"))]
+#[test]
+fn gui_credential_start_does_not_print_non_text_values_or_arguments() {
+    use std::os::unix::ffi::OsStringExt;
+    let value = non_text_bytes("H1613VALKEYGUI_");
+    let argument = non_text_bytes("--ZZ9ARGGUINONUTF8_");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gui_server"));
+    command
+        .arg(std::ffi::OsString::from_vec(argument))
+        .env(
+            "OPENAI_API_KEY",
+            std::ffi::OsString::from_vec(value.clone()),
+        )
+        .env("HOME", scratch_root("gui-nontext-home"));
+    let output = run_clean(command);
+    assert_no_non_text_value(&output, &value, "gui built-in non-text env");
+
+    let custom_value = non_text_bytes("H1613VALCUSTOMGUI_");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gui_server"));
+    command
+        .args([
+            "--openai-compatible-api-key-env",
+            "GUI_NON_TEXT_KEY",
+            "--port",
+            "not-a-port",
+        ])
+        .env(
+            "GUI_NON_TEXT_KEY",
+            std::ffi::OsString::from_vec(custom_value.clone()),
+        )
+        .env("HOME", scratch_root("gui-nontext-custom-home"));
+    let output = run_clean(command);
+    assert_no_non_text_value(&output, &custom_value, "gui custom non-text env");
+}
+
 #[cfg(feature = "gui")]
 #[test]
 fn gui_argument_error_redacts_registered_env_value() {
@@ -518,6 +725,7 @@ fn gui_final_error_line_redacts_registered_env_value() {
         .args(["--repository-root", missing.to_str().expect("root")])
         .env("OPENAI_API_KEY", CANARY);
     let output = run_clean(command);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
         !output.status.success(),
         "missing repository root must fail: {output:?}"

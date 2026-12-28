@@ -53,6 +53,10 @@ Known limits, kept as behaviour limits rather than weakened gates:
   instant can still reach the standard hook and print raw text. The gap
   already exists today and cannot be removed through the stable panic hook
   API; normal runs swap only a few times.
+- **Credential start before the hook is installed.** `bootstrap_cli()` and
+  `bootstrap_gui()` run before the process-wide hook is installed. A panic
+  inside that credential start still prints through the standard hook; it is
+  not routed through the terminal-redaction entry.
 - **Configuration staging and other threads.** While configuration is being
   resolved, the main thread holds staged values in its own thread-local
   `STAGING`; another thread cannot see that staging. Base values (held values,
@@ -80,7 +84,9 @@ Known limits, kept as behaviour limits rather than weakened gates:
   record redaction. A value whose spelling changes (URL percent-encoding,
   JSON escapes) or is split across formatted lines/causes is not decoded or
   reconstructed. Values shorter than 8 characters are not registered and are
-  not redacted.
+  not redacted. On an argument error clap shows only the part before the first
+  `=`. That part is also redacted when it is 8 characters or longer; a shorter
+  part can still appear.
 - **Backtrace.** `Backtrace::capture()` output is passed through the same
   entry; when the entry is unavailable no backtrace (or backtrace note) is
   printed.

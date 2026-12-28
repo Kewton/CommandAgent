@@ -161,19 +161,16 @@ impl TrialTokenAuthArg {
     }
 }
 
-fn main() {
-    commandagent::install_process_panic_hook();
+fn main() -> anyhow::Result<()> {
     commandagent::startup_credentials::bootstrap_gui();
+    commandagent::install_process_panic_hook();
     commandagent::config::credentials_store::init_snapshot_from_process_home();
     commandagent::startup_credentials::init_terminal_redaction_base(
         commandagent::startup_credentials::GUI_API_KEY_ENV_FLAG,
     );
     match serve() {
-        Ok(()) => {}
-        Err(error) => {
-            commandagent::write_gui_final_error_line(&error);
-            std::process::exit(1);
-        }
+        Ok(()) => Ok(()),
+        Err(error) => commandagent::exit_with_gui_server_error(&error),
     }
 }
 
