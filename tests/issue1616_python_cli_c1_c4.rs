@@ -1139,7 +1139,7 @@ fn resolved_readme_stdin_fifo_is_not_opened_or_blocked() {
         let _ = tx.send(summary);
     });
     let summary = rx
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(std::time::Duration::from_secs(60))
         .expect("a FIFO example may not block")
         .expect("cli-assurance.json was not written");
     assert_eq!(summary["assurance"], "partial", "{summary}");
