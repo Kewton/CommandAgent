@@ -449,13 +449,14 @@ fn run_config(
         )
     })();
     crate::minimal_loop::declared_verify::finalize_run(&config, &mut result);
-    result = result.map_err(|error| {
-        tools::host_write::attach_scope_refusal_context(
+    let refusal_prefix = match &result {
+        Err(error) => tools::host_write::scope_refusal_prefix(
             &config.workspace_root,
             config.eval_events_path.as_deref(),
-            error,
-        )
-    });
+            &error.to_string(),
+        ),
+        Ok(()) => None,
+    };
     if let Some(guard) = direct_command_guard.as_ref() {
         guard.finalize(&result);
     }
@@ -463,14 +464,20 @@ fn run_config(
         if crate::tui::repl::run_exit::has_protected_paths() {
             let end = match &result {
                 Ok(()) => crate::tui::repl::run_exit::normal_end_or_exit(),
-                Err(error) => crate::tui::repl::run_exit::EndKind::Error(error.to_string()),
+                Err(error) => {
+                    let raw = error.to_string();
+                    crate::tui::repl::run_exit::EndKind::Error(match refusal_prefix.as_deref() {
+                        Some(prefix) => format!("{prefix}: {raw}"),
+                        None => raw,
+                    })
+                }
             };
             crate::tui::repl::run_exit::finish_process(end);
         } else {
             emit_run_stop(&config, &result);
         }
     }
-    result
+    result.map_err(|error| tools::host_write::attach_scope_refusal_prefix(error, refusal_prefix))
 }
 
 fn action_uses_workspace_lock(action: &Action) -> bool {
@@ -847,14 +854,13 @@ fn direct_stop_reason_for_result(
     match result {
         Ok(()) => "completed".to_string(),
         Err(err) => {
-            let raw = tools::host_write::contextual_error_reason(err).unwrap_or_else(|| {
-                tools::host_write::prefix_scope_refusal(
-                    &config.workspace_root,
-                    config.eval_events_path.as_deref(),
-                    &err.to_string(),
-                )
-            });
-            let reason = eval_events::render_stop_reason_text(&raw);
+            let raw = err.to_string();
+            let prefixed = tools::host_write::prefix_scope_refusal(
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+                &raw,
+            );
+            let reason = eval_events::render_stop_reason_text(&prefixed);
             if terminal_status == DirectCommandStatus::Interrupted && reason.trim().is_empty() {
                 "interrupted by user".to_string()
             } else {
@@ -1076,17 +1082,14 @@ fn write_run_stop_record_body(config: &Config, result: &anyhow::Result<()>) {
             } else {
                 "process_failure"
             };
-            let reason_text =
-                tools::host_write::contextual_error_reason(err).unwrap_or_else(|| {
-                    tools::host_write::prefix_scope_refusal(
-                        &config.workspace_root,
-                        config.eval_events_path.as_deref(),
-                        &text,
-                    )
-                });
+            let prefixed = tools::host_write::prefix_scope_refusal(
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+                &text,
+            );
             (
                 false,
-                eval_events::render_stop_reason_text(&reason_text),
+                eval_events::render_stop_reason_text(&prefixed),
                 failure_kind,
             )
         }
@@ -2752,6 +2755,125 @@ mod tests {
     }
 
     #[test]
+    fn protected_path_end_kind_record_keeps_prefix_and_original_reason() {
+        let _state = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events-a.jsonl");
+        let protected = root.join("events-b.jsonl");
+        std::fs::write(
+            &protected,
+            format!(
+                "{}\n",
+                json!({"event": "route_confirmed", "profile": "ingest"})
+            ),
+        )
+        .unwrap();
+        let _allow = crate::tools::allow_policy::install(
+            false,
+            &[crate::tools::allow_policy::AllowTarget::Read],
+        );
+        let _events = crate::tools::host_write::TestEventsGuard::enter(&events);
+        crate::tools::host_write::reset_for_tests();
+        assert!(
+            !crate::tools::host_write::write_file(
+                &root,
+                &root.join("missing-plan.yaml"),
+                b"x",
+                "scaffold"
+            )
+            .unwrap()
+        );
+        let mut cfg = config(root.clone());
+        cfg.eval_events_path = Some(events.clone());
+        cfg.state_dir = root.join("state");
+        cfg.action = Action::RunPlan(PathBuf::from("missing-plan.yaml"));
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&cfg);
+        let mut protected_cfg = cfg.clone();
+        protected_cfg.eval_events_path = Some(protected.clone());
+        crate::tui::repl::run_exit::test_protect_failure_and_command(
+            &protected,
+            &protected_cfg,
+            "/run-plan missing-plan.yaml",
+            None,
+        );
+        let error = run_config(cfg, None, None).expect_err("missing plan must fail");
+        let event_text = std::fs::read_to_string(&protected).unwrap();
+        let stop: Value = event_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .rfind(|event| event["event"] == "tui_command_stop")
+            .unwrap_or_else(|| panic!("no protected tui_command_stop: {event_text}"));
+        let reason = stop["stop_reason"].as_str().unwrap_or_default();
+        let prefix = "host write refused by --allow read: ";
+        assert!(reason.starts_with(prefix), "{reason}");
+        let unprefixed = &reason[prefix.len()..];
+        assert!(!unprefixed.starts_with("host write refused"), "{reason}");
+        assert!(unprefixed.contains("missing-plan.yaml"), "{reason}");
+        assert_eq!(
+            reason.matches("host write refused by --allow read").count(),
+            1,
+            "{reason}"
+        );
+        let screen = format!("{error:#}");
+        assert!(screen.starts_with(prefix), "{screen}");
+        assert!(screen.contains(unprefixed), "{screen}");
+    }
+
+    #[test]
+    fn community_profile_violation_keeps_failure_kind_with_prefix() {
+        let _state = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let _allow = crate::tools::allow_policy::install(
+            false,
+            &[crate::tools::allow_policy::AllowTarget::Read],
+        );
+        let _events = crate::tools::host_write::TestEventsGuard::enter(&events);
+        crate::tools::host_write::reset_for_tests();
+        assert!(
+            !crate::tools::host_write::write_file(
+                &root,
+                &root.join("community_schema_missing"),
+                b"x",
+                "scaffold"
+            )
+            .unwrap()
+        );
+        let mut cfg = config(root.clone());
+        cfg.eval_events_path = Some(events.clone());
+        cfg.state_dir = root.join("state");
+        cfg.offline = true;
+        cfg.profile = "community-mini-app".to_string();
+        cfg.action = Action::Prompt("build the example counter app".to_string());
+        let error = run_config(cfg, None, None).expect_err("community verification must fail");
+        let event_text = std::fs::read_to_string(&events).unwrap();
+        let stop: Value = event_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .rfind(|event| event["event"] == "run_stop")
+            .unwrap_or_else(|| panic!("no run_stop: {event_text}"));
+        assert_eq!(
+            stop["failure_kind"].as_str(),
+            Some("community_profile_violation"),
+            "{stop}"
+        );
+        assert_eq!(
+            stop["stop_reason"].as_str(),
+            Some(
+                "host write refused by --allow read: community_profile_violation:community_schema_missing"
+            ),
+            "{stop}"
+        );
+        let screen = format!("{error:#}");
+        assert!(
+            screen.starts_with("host write refused by --allow read: community_profile_violation:"),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn refusal_context_keeps_original_exit_code_classification() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2787,29 +2909,30 @@ mod tests {
             ),
         ];
         for (label, error, expected_code) in cases {
-            let original = format!("{error:#}");
+            let first_message = error.to_string();
+            let chain = format!("{error:#}");
             let before = cli_error_exit_code(&error);
             assert_eq!(before, expected_code, "{label}: before prefix: {error:#}");
+            let prefix =
+                tools::host_write::scope_refusal_prefix(&root, Some(&events), &first_message)
+                    .unwrap_or_else(|| panic!("{label}: no refusal decision: {first_message}"));
             let attached =
-                tools::host_write::attach_scope_refusal_context(&root, Some(&events), error);
+                tools::host_write::attach_scope_refusal_prefix(error, Some(prefix.clone()));
             assert_eq!(
                 cli_error_exit_code(&attached),
                 before,
                 "{label}: exit code changed after prefix: {attached:#}"
             );
-            let prefixed = tools::host_write::contextual_error_reason(&attached)
-                .unwrap_or_else(|| panic!("{label}: no refusal context: {attached:#}"));
-            assert!(
-                prefixed.starts_with("host write refused by --allow read: "),
-                "{label}: {prefixed}"
-            );
-            assert!(prefixed.ends_with(&original), "{label}: {prefixed}");
+            let displayed = format!("{attached:#}");
             assert_eq!(
-                prefixed
-                    .matches("host write refused by --allow read")
-                    .count(),
+                displayed,
+                format!("{prefix}: {chain}"),
+                "{label}: screen line"
+            );
+            assert_eq!(
+                displayed.matches(&prefix).count(),
                 1,
-                "{label}: {prefixed}"
+                "{label}: {displayed}"
             );
         }
     }

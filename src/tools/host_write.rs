@@ -1032,7 +1032,7 @@ fn scope_refusal_decision(
 /// Prefix a failure reason once, and only when a refused host write for this
 /// workspace is linked to what is still missing or failed. Dependency blocked
 /// reasons already carry the refusal text, so they are left unchanged.
-fn scope_refusal_prefix(
+pub(crate) fn scope_refusal_prefix(
     workspace_root: &Path,
     events_path: Option<&Path>,
     rendered_reason: &str,
@@ -1066,22 +1066,14 @@ pub(crate) fn prefix_scope_refusal(
     }
 }
 
-pub(crate) fn attach_scope_refusal_context(
-    workspace_root: &Path,
-    events_path: Option<&Path>,
+pub(crate) fn attach_scope_refusal_prefix(
     error: anyhow::Error,
+    prefix: Option<String>,
 ) -> anyhow::Error {
-    let rendered_reason = error.to_string();
-    match scope_refusal_prefix(workspace_root, events_path, &rendered_reason) {
+    match prefix {
         Some(prefix) => error.context(ScopeRefusalContext { prefix }),
         None => error,
     }
-}
-
-pub(crate) fn contextual_error_reason(error: &anyhow::Error) -> Option<String> {
-    error
-        .downcast_ref::<ScopeRefusalContext>()
-        .map(|_| format!("{error:#}"))
 }
 
 fn read_event_values(path: Option<&Path>) -> Vec<serde_json::Value> {
