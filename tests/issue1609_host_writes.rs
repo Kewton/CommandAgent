@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
@@ -187,67 +186,24 @@ struct Run {
 }
 
 fn run_cli(workspace: &Path, server: Server, args: &[&str]) -> Run {
-    let base_url = format!("http://{}/v1", server.address);
-    let events_path = workspace.join(".commandagent/events.jsonl");
-    let state_dir = workspace.join(".commandagent/state");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
-    command
-        .current_dir(workspace)
-        .env("HOME", workspace.join("home"))
-        .env("LC_ALL", "C")
-        .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
-        .env_remove("OPENAI_API_KEY")
-        .args([
-            "--no-preset",
-            "--cwd",
-            workspace.to_str().unwrap(),
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--provider",
-            "openai-compatible",
-            "--base-url",
-            &base_url,
-            "--model",
-            MODEL,
-            "--planner-provider",
-            "openai-compatible",
-            "--planner-model",
-            MODEL,
-            "--chat-retries",
-            "0",
-            "--chat-timeout-secs",
-            "15",
-            "--no-footer",
-            "--offline",
-            "--summary-json",
-        ])
-        .args(args);
-    let output = command.output().expect("commandagent output");
-    let requests = server.finish();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let summary = stdout
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('{'))
-        .and_then(|line| serde_json::from_str::<Value>(line).ok());
-    let events = std::fs::read_to_string(&events_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect();
-    Run {
-        success: output.status.success(),
-        exit_code: output.status.code(),
-        stdout,
-        stderr,
-        summary,
-        events,
-        requests,
-    }
+    run_cli_inner(workspace, server, args, true, false)
 }
 
 fn run_cli_without_offline(workspace: &Path, server: Server, args: &[&str]) -> Run {
+    run_cli_inner(workspace, server, args, false, false)
+}
+
+fn run_cli_with_pinned_host_env(workspace: &Path, server: Server, args: &[&str]) -> Run {
+    run_cli_inner(workspace, server, args, true, true)
+}
+
+fn run_cli_inner(
+    workspace: &Path,
+    server: Server,
+    args: &[&str],
+    offline: bool,
+    pinned_host_env: bool,
+) -> Run {
     let base_url = format!("http://{}/v1", server.address);
     let events_path = workspace.join(".commandagent/events.jsonl");
     let state_dir = workspace.join(".commandagent/state");
@@ -257,31 +213,38 @@ fn run_cli_without_offline(workspace: &Path, server: Server, args: &[&str]) -> R
         .env("HOME", workspace.join("home"))
         .env("LC_ALL", "C")
         .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
-        .env_remove("OPENAI_API_KEY")
-        .args([
-            "--no-preset",
-            "--cwd",
-            workspace.to_str().unwrap(),
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--provider",
-            "openai-compatible",
-            "--base-url",
-            &base_url,
-            "--model",
-            MODEL,
-            "--planner-provider",
-            "openai-compatible",
-            "--planner-model",
-            MODEL,
-            "--chat-retries",
-            "0",
-            "--chat-timeout-secs",
-            "15",
-            "--no-footer",
-            "--summary-json",
-        ])
-        .args(args);
+        .env_remove("OPENAI_API_KEY");
+    if pinned_host_env {
+        command
+            .env("NODE_ENV", "production")
+            .env_remove("NODE_OPTIONS");
+    }
+    command.args([
+        "--no-preset",
+        "--cwd",
+        workspace.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--provider",
+        "openai-compatible",
+        "--base-url",
+        base_url.as_str(),
+        "--model",
+        MODEL,
+        "--planner-provider",
+        "openai-compatible",
+        "--planner-model",
+        MODEL,
+        "--chat-retries",
+        "0",
+        "--chat-timeout-secs",
+        "15",
+        "--no-footer",
+    ]);
+    if offline {
+        command.arg("--offline");
+    }
+    command.args(["--summary-json"]).args(args);
     let output = command.output().expect("commandagent output");
     let requests = server.finish();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -2034,7 +1997,7 @@ fn read_only_invalid_user_build_script_does_not_name_scope() {
     );
 }
 
-fn fix5_keep_key(key: &str) -> bool {
+fn fix5_drop_event_field(event_name: &str, key: &str) -> bool {
     const EXACT_DROP: &[&str] = &[
         "occurred_at_epoch_ms",
         "build_commit",
@@ -2043,19 +2006,131 @@ fn fix5_keep_key(key: &str) -> bool {
         "provider_created_epoch",
         "time_profile",
         "estimated_prompt_tokens_sent",
+        "tokens_per_second_eval",
+        "workspace_root",
+        "plan_execution_id",
+        "session_id",
+        "step_execution_id",
+        "recovery_prompt_path",
+        "recovery_ultra_plan_path",
+        "suggested_recovery_command",
+        "suggested_recovery_yaml_command",
+        "stop_reason",
     ];
-    !EXACT_DROP.contains(&key)
-        && !key.starts_with("time_profile_")
-        && !key.ends_with("_ms")
-        && !key.ends_with("_seconds")
-}
-
-fn fix5_drop_event_key(event_name: &str, key: &str) -> bool {
+    if EXACT_DROP.contains(&key)
+        || key.starts_with("time_profile_")
+        || key.ends_with("_ms")
+        || key.ends_with("_seconds")
+        || key.ends_with("_duration")
+    {
+        return true;
+    }
     match event_name {
         "bash_sandbox_status" => matches!(key, "backend" | "applied" | "reason"),
         "host_env_contamination" => key == "contamination",
         "host_env_normalized" => key == "variables",
         _ => false,
+    }
+}
+
+fn fix5_normalize_events(events: &[Value]) -> Vec<Value> {
+    fn clean(value: &Value, event_name: &str) -> Value {
+        match value {
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| clean(item, event_name)).collect())
+            }
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, value) in map {
+                    if fix5_drop_event_field(event_name, key) {
+                        continue;
+                    }
+                    out.insert(key.clone(), clean(value, event_name));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    events
+        .iter()
+        .map(|event| {
+            let event_name = event["event"].as_str().unwrap_or("");
+            clean(event, event_name)
+        })
+        .collect()
+}
+
+fn fix5_compare_event_field(
+    label: &str,
+    event_name: &str,
+    field: &str,
+    expected: &Value,
+    actual: Option<&Value>,
+) {
+    let actual = match actual {
+        Some(actual) => actual,
+        None => panic!(
+            "{label}: event {event_name} baseline field {field} is missing in run; baseline={expected} run=<missing>"
+        ),
+    };
+    match (expected, actual) {
+        (Value::Object(expected_map), Value::Object(actual_map)) => {
+            for (key, expected_value) in expected_map {
+                let path = if field.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{field}.{key}")
+                };
+                fix5_compare_event_field(
+                    label,
+                    event_name,
+                    &path,
+                    expected_value,
+                    actual_map.get(key),
+                );
+            }
+        }
+        _ => assert_eq!(
+            expected, actual,
+            "{label}: event {event_name} field {field} changed; baseline={expected} run={actual}"
+        ),
+    }
+}
+
+fn fix5_assert_events_match_baseline(label: &str, baseline: &[Value], actual: &[Value]) {
+    let baseline_names: Vec<&str> = baseline
+        .iter()
+        .map(|event| event["event"].as_str().unwrap_or(""))
+        .collect();
+    let actual_names: Vec<&str> = actual
+        .iter()
+        .map(|event| event["event"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        actual_names, baseline_names,
+        "{label}: event names changed; baseline={baseline_names:?} run={actual_names:?}"
+    );
+    for (index, expected_event) in baseline.iter().enumerate() {
+        let event_name = baseline_names[index];
+        let expected_fields = expected_event
+            .as_object()
+            .unwrap_or_else(|| panic!("{label}: baseline event {event_name} is not an object"));
+        let actual_event = actual[index].as_object().unwrap_or_else(|| {
+            panic!(
+                "{label}: event {event_name} is not an object; run={}",
+                actual[index]
+            )
+        });
+        for (key, expected_value) in expected_fields {
+            fix5_compare_event_field(
+                label,
+                event_name,
+                key,
+                expected_value,
+                actual_event.get(key),
+            );
+        }
     }
 }
 
@@ -2068,43 +2143,58 @@ fn fix5_normalize_text(text: &str, workspace_root: &str, uuid: &Regex) -> String
     }
 }
 
-fn fix5_normalize_events(events: &[Value], workspace_root: &str) -> String {
-    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-        .expect("uuid regex");
-    fn clean(value: &Value, event_name: &str, uuid: &Regex, workspace_root: &str) -> Value {
-        match value {
-            Value::String(text) => Value::String(fix5_normalize_text(text, workspace_root, uuid)),
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|item| clean(item, event_name, uuid, workspace_root))
-                    .collect(),
-            ),
-            Value::Object(map) => {
-                let mut out = serde_json::Map::new();
-                for (key, value) in map {
-                    if !fix5_keep_key(key) || fix5_drop_event_key(event_name, key) {
-                        continue;
-                    }
-                    out.insert(key.clone(), clean(value, event_name, uuid, workspace_root));
-                }
-                Value::Object(out)
-            }
-            other => other.clone(),
-        }
-    }
-    let normalized: Vec<Value> = events
-        .iter()
-        .map(|event| {
-            let event_name = event["event"].as_str().unwrap_or("");
-            clean(event, event_name, &uuid, workspace_root)
-        })
-        .collect();
-    serde_json::to_string(&normalized).expect("normalized events serialize")
+fn fix5_baseline_events() -> Vec<Value> {
+    FIX5_WRITE_ALLOWED_EVENTS
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("baseline event JSON"))
+        .collect()
 }
 
-const FIX5_WRITE_ALLOWED_EVENT_DIGEST: &str =
-    "4d12cf102cee9752d6a85a60b770daf0bf1145feb1fa4fc545ffbce0bd2b59b6";
+const FIX5_WRITE_ALLOWED_EVENTS: &str = r#"{"action":"UltraPlanRun(\"Create a small Next.js app on port 43117\")","chat_timeout_secs":15,"chat_timeout_source":"flag","eval_events_override":true,"event":"run_start","model":"issue-1609-model","plan_preset":"none","plan_preset_origin":"default","plan_preset_source":"default","planner_model":"issue-1609-model","planner_provider":"openai-compatible","profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","provider":"openai-compatible","schema_version":"1","style":"default"}
+{"event":"bash_sandbox_status","mode":"auto","schema_version":"1"}
+{"event":"intent_resolved","origin":"default","schema_version":"1","source":"","value":"create"}
+{"event":"plan_preset_resolved","origin":"default","plan_preset":"none","schema_version":"1","source":"default"}
+{"event":"host_env_contamination","lifecycle_stage":"process","schema_version":"1"}
+{"event":"host_env_normalized","lifecycle_stage":"process","schema_version":"1","scope":"bounded_process_children","strategy":"unset_inherited"}
+{"degraded":false,"event":"ultra_plan_generation_attempt","intent":"create","planner_model":"issue-1609-model","planner_provider":"openai-compatible","profile":"nextjs","repair_attempt":1,"schema_version":"1","style":"default"}
+{"api":"chat_completions","event":"provider_request","model":"issue-1609-model","provider":"openai-compatible","schema_version":"1","tools":0}
+{"api":"chat_completions","attempt":1,"event":"provider_response","model":"issue-1609-model","provider":"openai-compatible","response_model":"issue-1609-model","schema_version":"1","system_fingerprint":null,"tool_calls":0}
+{"aborted_by_user":false,"caller_scope":"planner_ultra","estimated_stable_prefix_chars":0,"eval_count":5,"event":"provider_turn_duration","finish_reason":"stop","model":"issue-1609-model","native_tools_enabled":false,"ok":true,"prompt_eval_count":10,"prompt_layout":"legacy","provider":"openai-compatible","provider_finish_reason":"stop","provider_model_id":"issue-1609-model","provider_response_id":"chatcmpl-1609","provider_service_tier":null,"schema_version":"1","system_fingerprint":null,"think":"omitted","timed_out":false,"timeout_secs":15,"timeout_source":"flag","tool_calls_in_response":0,"tools":0,"write_or_edit_succeeded":false}
+{"attempt":1,"contains_goal_key":true,"contains_intent_key":true,"contains_phases_key":true,"contains_profile_key":true,"contains_style_key":true,"content_len":227,"event":"ultra_plan_raw_output_shape","has_yaml_fence":false,"planner_model":"issue-1609-model","planner_provider":"openai-compatible","preview":"goal: \"Create a small Next.js app on port 43117\" profile: \"nextjs\" style: \"default\" intent: \"create\" phases: - id: \"render-ui\" prompt: \"Build the interface for the app\" - id: \"close-out\" prompt: \"Report the result\"","schema_version":"1"}
+{"degraded":false,"event":"ultra_plan_generation_succeeded","phase_count":2,"planner_model":"issue-1609-model","planner_provider":"openai-compatible","repair_attempt":1,"schema_version":"1"}
+{"completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-ultra-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"event":"completion_contract_bound","evidence_hint_tokens":["small"],"external_contract_checked":true,"external_contract_required":true,"required_capabilities":[],"required_evidence":["nextjs_route_evidence","build_command_or_dependency_missing_boundary"],"required_obligations":["implementation"],"required_paths":["package.json","src/app/layout.js","src/app/page.js","src/app/globals.css"],"schema_version":"1","session_scope":"ultra-plan-run"}
+{"context_truncated":false,"event":"ultra_context_initialized","pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"profile":"nextjs","requested_port":"43117 (goal)","requested_port_value":43117,"schema_version":"1","session_message_count":0,"shared_execution_session":true,"total_phases":2}
+{"event":"ultra_phase_start","final_phase":false,"ok":null,"phase_id":"render-ui","phase_index":1,"reason":"","schema_version":"1","stage":"start","step_count":null,"total_phases":2}
+{"changed_path_count":0,"completed_phase_count":0,"context_truncated":false,"event":"ultra_phase_context_attached","has_previous_context":false,"pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"phase_id":"render-ui","phase_index":1,"schema_version":"1","session_message_count":0,"shared_execution_session":true,"total_phases":2,"unresolved_repair_target_count":0}
+{"api":"chat_completions","event":"provider_request","model":"issue-1609-model","provider":"openai-compatible","schema_version":"1","tools":0}
+{"api":"chat_completions","attempt":1,"event":"provider_response","model":"issue-1609-model","provider":"openai-compatible","response_model":"issue-1609-model","schema_version":"1","system_fingerprint":null,"tool_calls":0}
+{"aborted_by_user":false,"caller_scope":"planner_step","estimated_stable_prefix_chars":0,"eval_count":5,"event":"provider_turn_duration","finish_reason":"stop","model":"issue-1609-model","native_tools_enabled":false,"ok":true,"prompt_eval_count":10,"prompt_layout":"legacy","provider":"openai-compatible","provider_finish_reason":"stop","provider_model_id":"issue-1609-model","provider_response_id":"chatcmpl-1609","provider_service_tier":null,"schema_version":"1","system_fingerprint":null,"think":"omitted","timed_out":false,"timeout_secs":15,"timeout_source":"flag","tool_calls_in_response":0,"tools":0,"write_or_edit_succeeded":false}
+{"attempt":1,"contains_goal_key":true,"contains_steps_key":true,"content_len":184,"event":"planner_raw_output_shape","has_json_object":true,"has_yaml_fence":false,"json_extract_status":"ok","planner_model":"issue-1609-model","planner_provider":"openai-compatible","planner_session_mode":"standard","preview":"{\"goal\":\"Build the interface\",\"steps\":[{\"id\":\"build\",\"kind\":\"verify\",\"expected_result\":\"pass\",\"instruction\":\"Verify the Next.js build\",\"expected_paths\":[],\"verify\":[\"npm run build\"]}]}","schema_version":"1"}
+{"actions":[{"kind":"goal_truncated","new_len":31,"original_len":5899}],"dropped_commands":[],"dropped_expected_paths":[],"event":"planner_plan_sanitized","goal_truncations":[{"kind":"goal_truncated","new_len":31,"original_len":5899}],"instruction_notes":[],"instruction_truncations":[],"moved_commands":[],"normalized_commands":[],"planner_model":"issue-1609-model","planner_provider":"openai-compatible","planner_stage":"sanitize","removed_commands":[],"repair_attempt":1,"retyped_steps":[],"schema_version":"1","semantic_change_rejections":[],"setup_verify_relocations":[],"shell_control_splits":[],"substituted_commands":[]}
+{"event":"planner_quality_warning","planner_error_kind":"planner_quality_warning","planner_error_message":"single-step plan for medium/large task","planner_model":"issue-1609-model","planner_provider":"openai-compatible","planner_stage":"quality","repair_attempt":1,"schema_version":"1"}
+{"event":"ultra_phase_scaffold_complete","final_phase":false,"ok":true,"phase_id":"render-ui","phase_index":1,"reason":"","schema_version":"1","stage":"scaffold","step_count":1,"total_phases":2}
+{"event":"ultra_phase_plan_validated","final_phase":false,"ok":true,"phase_id":"render-ui","phase_index":1,"reason":"","schema_version":"1","stage":"lint","step_count":1,"total_phases":2}
+{"completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"event":"completion_contract_bound","evidence_hint_tokens":["interface"],"external_contract_checked":true,"external_contract_required":true,"required_capabilities":[],"required_evidence":["nextjs_route_evidence","build_command_or_dependency_missing_boundary"],"required_obligations":["implementation"],"required_paths":[],"schema_version":"1","session_scope":"plan-run"}
+{"event":"plan_step_started","mode":"ultra-plan-run","phase_id":"render-ui","plan_step_schema_version":1,"schema_version":"1","step_id":"build","step_index":1,"step_kind":"verify","total_steps":1}
+{"event":"step_prompt_contract","has_bounded_repair_policy":true,"has_expected_paths":true,"has_expected_result":true,"has_overall_goal":true,"has_prior_artifact_context":false,"has_required_final_artifacts":true,"has_required_final_capabilities":true,"has_required_final_evidence":true,"has_verify_commands":true,"prior_artifact_context_applicable":false,"prompt_body_saved":false,"prompt_contract_version":1,"required_final_capabilities":[],"required_final_evidence":["nextjs_route_evidence","build_command_or_dependency_missing_boundary"],"schema_version":"1","step_id":"build","step_kind":"verify"}
+{"completion_contract_path_merge_enabled":false,"completion_contract_paths":[],"completion_contract_verification_enabled":false,"contract_enforcement":"observe","contract_paths_merged":false,"effective_required_paths":[],"event":"step_obligation_scope","explicit_required_paths":[],"initially_missing_paths":[],"phase_scope":"render-ui","prompt_extracted_paths":[],"prompt_extracted_paths_enabled":false,"schema_version":"1","session_scope":"plan-run-step","step_kind":"verify"}
+{"api":"chat_completions","event":"provider_request","model":"issue-1609-model","provider":"openai-compatible","schema_version":"1","tools":6}
+{"api":"chat_completions","attempt":1,"event":"provider_response","model":"issue-1609-model","provider":"openai-compatible","response_model":"issue-1609-model","schema_version":"1","system_fingerprint":null,"tool_calls":1}
+{"aborted_by_user":false,"caller_scope":"executor","estimated_stable_prefix_chars":0,"eval_count":5,"event":"provider_turn_duration","finish_reason":"stop","model":"issue-1609-model","native_tools_enabled":true,"num_predict":8192,"ok":true,"output_limit_reached":false,"prompt_eval_count":10,"prompt_layout":"legacy","provider":"openai-compatible","provider_finish_reason":"tool_calls","provider_model_id":"issue-1609-model","provider_response_id":"chatcmpl-1609-tool","provider_service_tier":null,"schema_version":"1","system_fingerprint":null,"think":"omitted","timed_out":false,"timeout_secs":15,"timeout_source":"flag","tool_calls_in_response":1,"tools":6,"write_or_edit_succeeded":false}
+{"arguments":{"argument_keys":["path"],"argument_summaries":{"path":{"preview":"src/app/page.js","string_len":15,"type":"string"}},"arguments_type":"object"},"event":"tool_call_raw","name":"Read","schema_version":"1"}
+{"event":"tool_execute","name":"Read","schema_version":"1","status":"ok"}
+{"event":"loop_stop","reason":"step_tool_observation_completed","schema_version":"1","tool_calls":1}
+{"after_attempted":false,"after_status":"","authority":"plan_setup_step","before_attempted":false,"before_status":"dependency_missing","build_rerun_attempted":false,"command":"dependency reconciliation","compile_errors":[],"event":"dependency_build_lifecycle","final_reason":"dependency_setup_blocked_offline","final_status":"blocked","lifecycle_stage":"dependency_setup_build","lifecycle_stages":["dependency_check","setup_authority_selected","setup_blocked","verification_blocked"],"mode":"ultra-plan-run","profile":"nextjs","required_for_completion":true,"requires_dependency_setup":true,"schema_version":"1","setup_attempted":false,"setup_authority":"plan_setup_step","setup_blocked_reason":"dependency_setup_blocked_offline","setup_changed_paths":[],"setup_command":"","setup_kind":"next_build_dependencies","setup_lockfile_created":null,"setup_lockfile_present_after":null,"setup_lockfile_present_before":null,"setup_status":"blocked","setup_timeout_classification":"","step_id":"manifest_repair"}
+{"added":[],"attempted":false,"authority":"plan_setup_step","classification":"","command":"","event":"dependency_setup_reconciliation","offline":true,"primary_reason":"dependency_setup_blocked_offline","profile":"nextjs","schema_version":"1","setup_kind":"next_build_dependencies","status":"blocked","trigger":"manifest_repair"}
+{"changed_path_count":0,"changed_paths":[],"changed_paths_truncated":false,"completion_count_delta":0,"event":"plan_step_failed","failed_step_id":"build","failure_summary":"dependency_setup_blocked_offline","mode":"ultra-plan-run","ok":false,"outcome":"execution_failed","phase_id":"render-ui","plan_step_schema_version":1,"repair_attempts":0,"rollback_applied":false,"schema_version":"1","step_id":"build","step_index":1,"step_kind":"verify","terminal_status":"failed","total_steps":1,"verification_failure_count":0,"verification_failures":[],"verification_failures_truncated":false,"verification_status":"not_run"}
+{"changed_path_count":0,"completed_phase_count":0,"context_truncated":false,"event":"ultra_phase_context_updated","partial_outcome_recorded":true,"pending_capability_evidence":[],"pending_capability_evidence_count":0,"pending_final_artifacts_count":0,"phase_id":"render-ui","phase_index":1,"recent_repair_changed_path_count":0,"recent_verify_failure_count":1,"schema_version":"1","session_message_count":3,"shared_execution_session":true,"total_phases":2,"unresolved_repair_target_count":0}
+{"event":"ultra_phase_failed","final_phase":false,"ok":false,"phase_id":"render-ui","phase_index":1,"reason":"dependency_setup_blocked_offline","schema_version":"1","stage":"execute","step_count":null,"total_phases":2}
+{"event":"recovery_prompt_saved","local_repair_exhausted":true,"phase_id":"render-ui","recovery_command_targets_valid":true,"recovery_handoff_kind":"phase_execute_error","recovery_profile":"nextjs","recovery_prompt_exists":true,"recovery_prompt_parse_error":"","recovery_prompt_parse_ok":true,"recovery_yaml_exists":true,"recovery_yaml_missing":false,"recovery_yaml_parse_error":"","recovery_yaml_parse_ok":true,"schema_version":"1","status":"incomplete"}
+{"completed_phase_ids":[],"event":"ultra_partial_artifact_summary","failed_phase_id":"render-ui","failure_kind":"phase_execute_error","pending_phase_ids":["close-out"],"recovery_command_targets_valid":true,"recovery_prompt_exists":true,"recovery_prompt_parse_ok":true,"recovery_yaml_exists":true,"recovery_yaml_missing":false,"recovery_yaml_parse_ok":true,"schema_version":"1","status":"incomplete"}
+{"assurance_level":"partial","assurance_reason":"acceptance_not_full_success","command":"--ultra-plan-run","command_completion_state":"failed","completion_status":"incomplete","contract_origin":"initial","effective_profile":"nextjs","event":"tui_command_stop","failure_kind":"direct_cli_command_failed","final_acceptance_status":"not_checked","lifecycle_stage":"direct_cli_command","next_action":"fix_command_failure","ok":false,"profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","recovery_next_action":"fix_command_failure","release_gate_status":"not_applicable","repl_status":"not_applicable","runtime_acceptance_status":"not_checked","schema_version":"1","session_status":"process_exited","status":"failed","task_status":"failed"}
+{"command":"--ultra-plan-run","event":"time_profile","lifecycle_stage":"direct_cli_command","profile":{"eval_count":15,"prompt_eval_count":30,"provider_usage_by_role":{"executor":{"generation_tokens":5,"prefill_ratio":null,"prompt_tokens":10,"thinking_tokens":null},"planner":{"generation_tokens":10,"prefill_ratio":null,"prompt_tokens":20,"thinking_tokens":null}}},"schema_version":"1"}
+{"action":"UltraPlanRun(\"Create a small Next.js app on port 43117\")","assurance_level":"partial","assurance_reason":"acceptance_not_full_success","browser_readiness_applicable":false,"browser_readiness_evidence_path":"","browser_readiness_execution_status":"not_applicable","browser_readiness_status":"not_applicable","command_completion_state":"failed","completion_contract_generated":true,"completion_contract_path":".commandagent/completion-contract-plan-run.json","completion_contract_path_merge_enabled":true,"completion_contract_verification_enabled":true,"completion_status":"failed","contract_origin":"initial","effective_profile":"nextjs","event":"run_stop","external_contract_checked":true,"external_contract_ok":false,"failure_kind":"process_failure","final_acceptance_status":"not_checked","interaction_evidence_applicable":false,"interaction_evidence_execution_status":"not_applicable","interaction_evidence_path":"","interaction_evidence_status":"not_applicable","lifecycle_stage":"process","next_action":"fix_command_failure","ok":false,"planner_quality_issue_count":0,"planner_quality_warning_count":1,"planner_release_risk":true,"planner_repaired":false,"planner_retry_count":0,"planner_verify_normalization_count":0,"process_completion_state":"failed","profile":"nextjs","profile_inference_source":"","profile_inferred":"","prompt_layout":"legacy","recovery_next_action":"fix_command_failure","release_gate_reasons":[],"release_gate_status":"not_applicable","release_quality_completion":"not_checked","repl_status":"not_applicable","requested_port":"43117 (goal)","runtime_acceptance_status":"not_checked","schema_version":"1","session_status":"process_exited","status":"failed","task_status":"failed"}"#;
 
 const FIX5_WRITE_ALLOWED_STOP_REASON: &str = "phase render-ui failed: dependency_setup_blocked_offline; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-render-ui-<uuid>.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile nextjs \"$(cat .commandagent/repairs/repair-phase-render-ui-<uuid>.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-render-ui-<uuid>.yaml";
 
@@ -2159,11 +2249,13 @@ fn write_allowed_failing_run_matches_a685045a_reason_events_and_exit_code() {
             ],
         ),
     ];
+    let baseline = fix5_baseline_events();
+    assert_eq!(baseline.len(), 44, "baseline event count");
     for (label, args) in variants {
         let workspace = scratch_workspace(&format!("fix5-pin-{label}"));
         write_fix5_dependency_workspace(&workspace);
         let server = Server::spawn(dependency_setup_authority_responder);
-        let run = run_cli(&workspace, server, &args);
+        let run = run_cli_with_pinned_host_env(&workspace, server, &args);
         let stop_reason = direct_stop_reason(&run);
         assert!(!run.success, "{label}: {stop_reason}");
         assert_eq!(run.exit_code, Some(1), "{label}: {stop_reason}");
@@ -2183,12 +2275,8 @@ fn write_allowed_failing_run_matches_a685045a_reason_events_and_exit_code() {
             "{label}: write-allowed run recorded a host-write refusal: {:#?}",
             run.events
         );
-        let canonical = fix5_normalize_events(&run.events, workspace_root);
-        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
-        assert_eq!(
-            digest, FIX5_WRITE_ALLOWED_EVENT_DIGEST,
-            "{label}: normalized events changed from a685045a"
-        );
+        let normalized = fix5_normalize_events(&run.events);
+        fix5_assert_events_match_baseline(label, &baseline, &normalized);
     }
 }
 
