@@ -2461,7 +2461,7 @@ fn headless_error_line_names_dependency_refusal_once_without_summary_json() {
     let port = free_port();
     let goal = nextjs_goal(port);
     write_fix5_dependency_workspace(&workspace, port);
-    let fixed_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+    let fixed_path = "/usr/bin:/bin";
     let server = Server::spawn(dependency_setup_authority_responder_for(port));
     let run = run_cli_inner(
         &workspace,
