@@ -5,10 +5,10 @@ use super::freeze::{
 };
 use super::*;
 
-/// Upper bound for one README example input read from a regular file
-/// (`< file` or `cat file`). README examples are small human-written samples;
-/// this bound keeps a large file from entering probe evidence.
-pub(super) const MAX_EXAMPLE_STDIN_FILE_BYTES: u64 = 1024 * 1024;
+/// Upper bound for the total input of one README example read from regular
+/// files (`< file` or `cat file ...`). README examples are small human-written
+/// samples; this bound keeps large input from entering probe evidence.
+pub(super) const MAX_EXAMPLE_STDIN_INPUT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExampleResult {
@@ -504,6 +504,7 @@ fn read_example_input(
     file: &str,
     kind: &str,
     outside: &str,
+    remaining: &mut u64,
 ) -> Result<String, String> {
     let path = Path::new(file);
     if path.is_absolute() || file.split('/').any(|part| part == "..") {
@@ -516,16 +517,29 @@ fn read_example_input(
     if !metadata.file_type().is_file() {
         return Err(format!("{kind} file is not a regular file: {file}"));
     }
-    if metadata.len() > MAX_EXAMPLE_STDIN_FILE_BYTES {
+    let limit = *remaining;
+    if metadata.len() > limit {
         return Err(format!(
-            "{kind} file exceeds {MAX_EXAMPLE_STDIN_FILE_BYTES} bytes: {file}"
+            "{kind} input exceeds {MAX_EXAMPLE_STDIN_INPUT_BYTES} bytes: {file}"
         ));
     }
-    let bytes = crate::planner::artifact_contract_checks::read_regular_bounded(
-        &resolved,
-        MAX_EXAMPLE_STDIN_FILE_BYTES,
-    )
-    .map_err(|error| format!("{kind} file unreadable: {file}: {error}"))?;
+    let bytes = crate::planner::artifact_contract_checks::read_regular_bounded(&resolved, limit)
+        .map_err(|error| {
+            if matches!(
+                error,
+                crate::planner::artifact_contract_checks::SafeReadError::TooLarge(_)
+            ) {
+                format!("{kind} input exceeds {MAX_EXAMPLE_STDIN_INPUT_BYTES} bytes: {file}")
+            } else {
+                format!("{kind} file unreadable: {file}: {error}")
+            }
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{kind} input exceeds {MAX_EXAMPLE_STDIN_INPUT_BYTES} bytes: {file}"
+        ));
+    }
+    *remaining = limit - bytes.len() as u64;
     String::from_utf8(bytes).map_err(|_| format!("{kind} file is not valid UTF-8: {file}"))
 }
 
@@ -538,6 +552,7 @@ fn resolved_pipe_stdin(root: &Path, words: &[String]) -> Result<String, String> 
         if files.is_empty() {
             return Err("cat without file".to_string());
         }
+        let mut remaining = MAX_EXAMPLE_STDIN_INPUT_BYTES;
         let mut out = String::new();
         for file in files {
             out.push_str(&read_example_input(
@@ -545,6 +560,7 @@ fn resolved_pipe_stdin(root: &Path, words: &[String]) -> Result<String, String> 
                 file,
                 "pipe",
                 "pipe file outside workspace",
+                &mut remaining,
             )?);
         }
         return Ok(out);
@@ -749,11 +765,13 @@ fn parse_resolved_command(
         }
         let file = command_tokens[index + 1].text.clone();
         command_tokens.drain(index..index + 2);
+        let mut remaining = MAX_EXAMPLE_STDIN_INPUT_BYTES;
         stdin_text = Some(read_example_input(
             root,
             &file,
             "redirection",
             "redirection outside workspace",
+            &mut remaining,
         )?);
     }
     if let Some(index) = pipe_at {

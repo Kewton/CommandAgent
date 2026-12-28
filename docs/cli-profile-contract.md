@@ -155,14 +155,16 @@ code block, `<pre>`, tables, and inline code in a sentence. An example written
 only in one of those forms is ignored: a wrong example there does not prevent
 `full` and is not shown on the screen.
 
-For src layouts a README example stdin file read by `< file` or `cat file` must
-be a regular file. The reader checks the file type before opening, so a FIFO,
-directory, device, or other non-regular file is rejected without blocking, and
-the file size is limited to 1,048,576 bytes (1 MiB). A non-regular file or an
-over-limit file makes that example unreadable with its real reason: the example
-is partial (`required_check_not_run:C3`), and the file content is not written
-into the evidence. The limit is 1 MiB because README examples are small
-human-written samples; it bounds evidence while allowing ordinary sample inputs.
+For src layouts a README example stdin file read by `< file` or `cat file ...`
+must be a regular file. The reader checks the file type before opening, so a
+FIFO, directory, device, or other non-regular file is rejected without blocking,
+and the total input of one example (`< file` or all `cat` files together) is
+limited to 1,048,576 bytes (1 MiB). A non-regular file or input over the total
+limit makes that example unreadable with its real reason: the example is partial
+(`required_check_not_run:C3`), and the file content is not written into the
+evidence. The limit is 1 MiB in total because README examples are small
+human-written samples; it bounds evidence while allowing ordinary sample inputs
+and several small `cat` files.
 
 For src layouts, when every expected line missing from standard output is,
 character for character, a line of standard error from the same execution, the

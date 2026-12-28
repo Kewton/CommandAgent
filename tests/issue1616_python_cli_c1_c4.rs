@@ -1001,6 +1001,65 @@ fn run_src_probe(
     (dir, plan_final, summary)
 }
 
+const STDIN_LENGTH_SCRIPT: &str = r#"#!/usr/bin/env python3
+import argparse
+import sys
+
+parser = argparse.ArgumentParser(prog="app")
+parser.add_argument("--name", default="app")
+parser.add_argument("items", nargs="*")
+args = parser.parse_args()
+data = " ".join(args.items).strip() or sys.stdin.read().strip()
+print(f"{args.name}:{len(data)}")
+"#;
+
+#[test]
+fn resolved_readme_cat_input_limit_is_total_for_one_example() {
+    let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\napp:5\n```\n\n```console\n$ cat data/a.bin data/b.bin data/c.bin | python3 src/app/main.py\napp:3145728\n```\n";
+    let marker = "UNIQUE_TOTAL_STDIN_CONTENT_1616";
+    let (dir, _plan_final, summary) = run_src_probe(STDIN_LENGTH_SCRIPT, readme, |root| {
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let limit = 1024 * 1024;
+        let mut first = marker.to_string();
+        first.push_str(&"x".repeat(limit - marker.len()));
+        std::fs::write(root.join("data/a.bin"), first).unwrap();
+        std::fs::write(root.join("data/b.bin"), "x".repeat(limit)).unwrap();
+        std::fs::write(root.join("data/c.bin"), "x".repeat(limit)).unwrap();
+    });
+    assert_eq!(summary["assurance"], "partial", "{summary}");
+    let reasons = summary["reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|reason| reason
+            .as_str()
+            .is_some_and(|reason| reason.contains("required_check_not_run:C3"))),
+        "{summary}"
+    );
+    assert!(
+        reasons.iter().any(|reason| reason
+            .as_str()
+            .is_some_and(|reason| reason.contains("input exceeds 1048576 bytes"))),
+        "{summary}"
+    );
+    for name in ["cli-assurance.json", "cli-probe.json"] {
+        let evidence =
+            std::fs::read_to_string(dir.path().join(".commandagent/evidence").join(name)).unwrap();
+        assert!(!evidence.contains(marker), "{name}");
+    }
+}
+
+#[test]
+fn resolved_readme_cat_several_small_files_under_total_still_verifies_full() {
+    let readme = "# app\n\n```console\n$ python3 src/app/main.py hello\napp:5\n```\n\n```console\n$ cat data/a.txt data/b.txt data/c.txt | python3 src/app/main.py\napp:6\n```\n";
+    let (_dir, plan_final, summary) = run_src_probe(STDIN_LENGTH_SCRIPT, readme, |root| {
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "ab").unwrap();
+        std::fs::write(root.join("data/b.txt"), "cd").unwrap();
+        std::fs::write(root.join("data/c.txt"), "ef").unwrap();
+    });
+    assert_eq!(summary["assurance"], "full", "{summary}");
+    assert_eq!(plan_final["assurance_level"], "full", "{plan_final}");
+}
+
 #[test]
 fn resolved_readme_stdin_rejects_directory_and_oversized_file() {
     let dir_readme =
