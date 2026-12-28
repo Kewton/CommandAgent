@@ -220,7 +220,7 @@ pub fn run_with_provider_options(
     let result =
         run_resolved_config_with_summary(config, summary_source.clone(), repl_pack_context);
     if let Some(source) = summary_source {
-        let source = headless_summary::lock_source(&source);
+        let source = headless_summary::lock_source(&source).clone();
         if source.has_persisted_events() || source.has_selected_pack() {
             println!("{}", headless_summary::render(&source));
         }
