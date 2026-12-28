@@ -388,6 +388,27 @@ pub fn is_exit_command(name: &str) -> bool {
     slash_command_spec(name).is_some_and(|spec| spec.kind == SlashCommandKind::Exit)
 }
 
+/// Whether this slash command line calls a provider role that needs a resolved
+/// model (Issue #1631). Commands answered without a model keep working while
+/// the CommandInfer server is down.
+pub fn command_uses_model(line: &str) -> bool {
+    let words = parse_words(line);
+    let Some(spec) = words.first().and_then(|name| slash_command_spec(name)) else {
+        return false;
+    };
+    matches!(
+        spec.kind,
+        SlashCommandKind::PlanSteps
+            | SlashCommandKind::PlanRun
+            | SlashCommandKind::RunPlan
+            | SlashCommandKind::UltraPlan
+            | SlashCommandKind::UltraPlanRun
+            | SlashCommandKind::RunUltraPlan
+            | SlashCommandKind::Resume
+            | SlashCommandKind::ModelProbe
+    )
+}
+
 pub fn parse_slash(line: &str, config: &Config) -> anyhow::Result<ParsedSlash> {
     let args = parse_words(line);
     let Some(command) = args.first() else {

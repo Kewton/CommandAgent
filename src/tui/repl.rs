@@ -36,6 +36,14 @@ pub(crate) fn run_with_pack_context(
     config: Config,
     pack_context: pack_selection::ReplPackContext,
 ) -> anyhow::Result<()> {
+    run_with_pack_context_and_summary(config, pack_context, None)
+}
+
+pub(crate) fn run_with_pack_context_and_summary(
+    config: Config,
+    pack_context: pack_selection::ReplPackContext,
+    summary_source: Option<crate::headless_summary::SourceHandle>,
+) -> anyhow::Result<()> {
     crate::planner::structured_stages::session_policy::resolve_from_env()?;
     let stdin_is_terminal = io::stdin().is_terminal();
     let interactive_tty = stdin_is_terminal && io::stdout().is_terminal();
@@ -96,6 +104,7 @@ pub(crate) fn run_with_pack_context(
         let _ = editor.load_history(history_path);
     }
     let mut last_result = None;
+    let mut resolution_state = crate::providers::startup_model::PendingModelResolution::default();
 
     loop {
         let (line, from_queue) = if let Some(line) = ui.take_queued_input() {
@@ -203,6 +212,7 @@ pub(crate) fn run_with_pack_context(
                 )
                 .map(|outcome| match outcome {
                     model_switch::Outcome::Applied(message) => {
+                        resolution_state.reset();
                         ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
                         message
                     }
@@ -693,6 +703,24 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
+            if let Err(error) = ensure_request_models_resolved(
+                &mut config,
+                &mut planner,
+                &mut execution,
+                &ui,
+                pack_context.locale(),
+                &mut resolution_state,
+                summary_source.as_ref(),
+            ) {
+                render_resolution_failure(
+                    &renderer,
+                    &mut last_result,
+                    pack_context.locale(),
+                    &error,
+                )?;
+                ui.reset_interrupt();
+                continue;
+            }
             let card_note =
                 match next_request.begin(run_refs!(), next_request::BeginKind::PlainRequest) {
                     Ok(note) => note,
@@ -797,6 +825,21 @@ pub(crate) fn run_with_pack_context(
             // Keep the exact directory this card froze, so its confirmation
             // revalidates that directory rather than re-searching the selector.
             active_pack_directory = pack.directory;
+            ui.reset_interrupt();
+            continue;
+        }
+        if crate::tui::slash::command_uses_model(line)
+            && let Err(error) = ensure_request_models_resolved(
+                &mut config,
+                &mut planner,
+                &mut execution,
+                &ui,
+                pack_context.locale(),
+                &mut resolution_state,
+                summary_source.as_ref(),
+            )
+        {
+            render_resolution_failure(&renderer, &mut last_result, pack_context.locale(), &error)?;
             ui.reset_interrupt();
             continue;
         }
@@ -2427,6 +2470,82 @@ fn render_and_remember(
     renderer.render_assistant(&output)?;
     *last_result = Some(output);
     Ok(())
+}
+
+fn pending_model_wait_notice(locale: crate::tui::boundary_shell::locale::GateOneLocale) -> String {
+    use crate::tui::boundary_shell::locale::GateOneLocale;
+    match locale {
+        GateOneLocale::En => {
+            "Waiting for the CommandInfer server's model list... Ctrl-C stops the wait.".to_string()
+        }
+        GateOneLocale::Ja => {
+            "CommandInfer サーバーのモデル一覧を待機しています… Ctrl-C で待機を停止します。"
+                .to_string()
+        }
+    }
+}
+
+fn pending_model_used_up_notice(
+    locale: crate::tui::boundary_shell::locale::GateOneLocale,
+) -> String {
+    use crate::tui::boundary_shell::locale::GateOneLocale;
+    match locale {
+        GateOneLocale::En => {
+            "Cold-start wait is used up. Start the server, or choose a model with /model."
+                .to_string()
+        }
+        GateOneLocale::Ja => {
+            "cold-start 待機が上限に達しました。サーバーを起動するか、/model でモデルを選択してください。"
+                .to_string()
+        }
+    }
+}
+
+fn ensure_request_models_resolved(
+    config: &mut Config,
+    planner: &mut Box<dyn crate::providers::ChatClient>,
+    execution: &mut Box<dyn crate::providers::ChatClient>,
+    ui: &TerminalUi,
+    locale: crate::tui::boundary_shell::locale::GateOneLocale,
+    state: &mut crate::providers::startup_model::PendingModelResolution,
+    summary_source: Option<&crate::headless_summary::SourceHandle>,
+) -> anyhow::Result<()> {
+    if !crate::providers::startup_model::will_resolve_pending_default_models(config, state) {
+        return Ok(());
+    }
+    ui.render_command_receipt(&pending_model_wait_notice(locale))?;
+    let mut resolved = config.clone();
+    let changed = crate::providers::startup_model::resolve_pending_default_models(
+        &mut resolved,
+        &|| ui.interrupted(),
+        state,
+    )?;
+    if changed {
+        let execution_client = crate::providers::client_from_config(&resolved, false)?;
+        let planner_client = crate::providers::client_from_config(&resolved, true)?;
+        *config = resolved;
+        *execution = execution_client;
+        *planner = planner_client;
+        ui.publish_status(crate::tui::status::UiStatus::from_config(config));
+        if let Some(source) = summary_source {
+            crate::headless_summary::lock_source(source).refresh_model_metadata(config);
+        }
+    }
+    Ok(())
+}
+
+fn render_resolution_failure(
+    renderer: &dyn OutputRenderer,
+    last_result: &mut Option<String>,
+    locale: crate::tui::boundary_shell::locale::GateOneLocale,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    let mut message = format!("{error:#}");
+    if crate::config::cold_start::is_exhausted(error) {
+        message.push_str("\n\n");
+        message.push_str(&pending_model_used_up_notice(locale));
+    }
+    render_and_remember(renderer, last_result, message)
 }
 
 #[cfg(test)]

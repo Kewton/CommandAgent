@@ -5,7 +5,7 @@ use crate::tui::repl::pack_selection::ReplPackContext;
 /// top-level `extension_root`.
 pub fn run_repl(config: Config) -> anyhow::Result<()> {
     let context = ReplPackContext::from_config(&config);
-    crate::tui::repl::run_with_pack_context(config, context)
+    run_repl_with_pack_context(config, Some(context))
 }
 
 /// The entry a CLI start uses: the pack roots and startup pack its `--pack`
@@ -17,6 +17,17 @@ pub(crate) fn run_repl_with_pack_context(
 ) -> anyhow::Result<()> {
     let context = context.unwrap_or_else(|| ReplPackContext::from_config(&config));
     crate::tui::repl::run_with_pack_context(config, context)
+}
+
+/// The CLI start entry with the run's shared `--summary-json` source, so a
+/// model resolved at the start of a REPL request refreshes its metadata.
+pub(crate) fn run_repl_with_pack_context_and_summary(
+    config: Config,
+    context: Option<ReplPackContext>,
+    summary_source: Option<crate::headless_summary::SourceHandle>,
+) -> anyhow::Result<()> {
+    let context = context.unwrap_or_else(|| ReplPackContext::from_config(&config));
+    crate::tui::repl::run_with_pack_context_and_summary(config, context, summary_source)
 }
 
 pub use crate::tui::slash::expand_goal_references;

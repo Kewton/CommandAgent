@@ -5,11 +5,12 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use commandagent::cli::Cli;
@@ -35,7 +36,9 @@ const CHOSEN_BUDGET: usize = 57_344;
 enum ServerMode {
     Normal,
     ProbeNotFoundThenOk,
+    ProbeNotFoundThenOkPlan,
     ColdStartBusyThenReady,
+    Always503,
 }
 
 struct FakeProvider {
@@ -67,11 +70,16 @@ impl FakeProvider {
                             .lock()
                             .expect("requests lock")
                             .push(request.clone());
-                        let (status, body) = reply_for(mode, &model_list_reads, &request);
-                        let response = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        let (status, headers, body) = reply_for(mode, &model_list_reads, &request);
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
                             body.len()
                         );
+                        for (name, value) in headers {
+                            response.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                        response.push_str("Connection: close\r\n\r\n");
+                        response.push_str(&body);
                         stream
                             .write_all(response.as_bytes())
                             .expect("write fake response");
@@ -108,6 +116,36 @@ impl FakeProvider {
             .skip(from)
             .filter_map(|request| post_model(request))
             .collect()
+    }
+
+    fn get_count(&self) -> usize {
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .iter()
+            .filter(|request| request.starts_with("GET /v1/models "))
+            .count()
+    }
+
+    fn post_count(&self) -> usize {
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .iter()
+            .filter(|request| request.starts_with("POST /v1/chat/completions "))
+            .count()
+    }
+
+    fn wait_for_get_count(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.get_count() < count {
+            assert!(
+                Instant::now() < deadline,
+                "fake provider never saw {count} model-list reads (saw {})",
+                self.get_count()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -187,41 +225,66 @@ fn models_body() -> String {
     .to_string()
 }
 
+fn chat_reply(content: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-1",
+        "model": "served",
+        "choices": [{ "message": { "content": content } }],
+        "usage": { "prompt_tokens": 2, "completion_tokens": 1 }
+    })
+    .to_string()
+}
+
+fn step_plan_json() -> &'static str {
+    r#"{"goal":"test","steps":[{"id":"s1","kind":"report","instruction":"say done","expected_paths":[],"verify":[],"expected_result":"pass"}]}"#
+}
+
 fn reply_for(
     mode: ServerMode,
     model_list_reads: &Arc<AtomicUsize>,
     request: &str,
-) -> (&'static str, String) {
+) -> (&'static str, Vec<(&'static str, String)>, String) {
     if request.starts_with("GET /v1/models ") {
         let read = model_list_reads.fetch_add(1, Ordering::SeqCst) + 1;
         return match mode {
-            ServerMode::Normal => ("200 OK", models_body()),
-            ServerMode::ProbeNotFoundThenOk => {
+            ServerMode::Normal => ("200 OK", Vec::new(), models_body()),
+            ServerMode::ProbeNotFoundThenOk | ServerMode::ProbeNotFoundThenOkPlan => {
                 if read == 1 {
-                    ("404 Not Found", r#"{"error":"not ready"}"#.to_string())
+                    (
+                        "404 Not Found",
+                        Vec::new(),
+                        r#"{"error":"not ready"}"#.to_string(),
+                    )
                 } else {
-                    ("200 OK", models_body())
+                    ("200 OK", Vec::new(), models_body())
                 }
             }
             ServerMode::ColdStartBusyThenReady => {
                 if read <= 2 {
                     (
                         "503 Service Unavailable",
+                        Vec::new(),
                         r#"{"error":"warming"}"#.to_string(),
                     )
                 } else {
-                    ("200 OK", models_body())
+                    ("200 OK", Vec::new(), models_body())
                 }
             }
+            ServerMode::Always503 => (
+                "503 Service Unavailable",
+                vec![("Retry-After", "10".to_string())],
+                r#"{"error":"warming"}"#.to_string(),
+            ),
         };
     }
     if request.starts_with("POST /v1/chat/completions ") {
-        return (
-            "200 OK",
-            r#"{"id":"chatcmpl-1","model":"served","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#.to_string(),
-        );
+        let content = match mode {
+            ServerMode::ProbeNotFoundThenOkPlan => step_plan_json(),
+            _ => "ok",
+        };
+        return ("200 OK", Vec::new(), chat_reply(content));
     }
-    ("404 Not Found", "{}".to_string())
+    ("404 Not Found", Vec::new(), "{}".to_string())
 }
 
 struct Row {
@@ -588,4 +651,484 @@ fn role_choice_child() {
             row.name
         );
     }
+}
+
+struct CaseDirs {
+    root: PathBuf,
+    _root_dir: tempfile::TempDir,
+    workspace: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    events: PathBuf,
+}
+
+fn case_dirs(prefix: &str) -> CaseDirs {
+    let root_dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("case root");
+    let root = root_dir.path().to_path_buf();
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    let state = root.join("state");
+    for dir in [&workspace, &home, &state] {
+        std::fs::create_dir_all(dir).expect("case dir");
+    }
+    let events = root.join("events.jsonl");
+    CaseDirs {
+        root,
+        _root_dir: root_dir,
+        workspace,
+        home,
+        state,
+        events,
+    }
+}
+
+fn commandagent(case: &CaseDirs, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+    command
+        .env_clear()
+        .env("HOME", &case.home)
+        .env("TMPDIR", &case.root)
+        .env("COMMANDAGENT_EVAL_EVENTS", &case.events)
+        .arg("--cwd")
+        .arg(&case.workspace)
+        .arg("--state-dir")
+        .arg(&case.state)
+        .arg("--yes")
+        .arg("--no-footer");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command.args(args);
+    command
+}
+
+fn read_events(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect()
+}
+
+fn last_json_line(stdout: &str) -> serde_json::Value {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .expect("summary line");
+    serde_json::from_str(line).unwrap_or_else(|error| {
+        panic!("last stdout line is not JSON ({error}): {line}");
+    })
+}
+
+fn refused_loopback_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve refused port");
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+#[test]
+fn headless_unconfigured_plan_reads_once_before_dispatch_and_shows_first_served() {
+    let case = case_dirs("issue1631-headless-unconfigured-");
+    let provider = FakeProvider::start(ServerMode::ProbeNotFoundThenOkPlan);
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 2\n"),
+    );
+    let output = commandagent(&case, &["--summary-json", "--plan-steps", "test"])
+        .output()
+        .expect("run plan-steps");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        provider.get_count(),
+        2,
+        "startup probe plus one /v1/models read before dispatch"
+    );
+    assert_eq!(
+        provider.post_models_since(0),
+        vec![FIRST_SERVED.to_string()]
+    );
+    assert!(
+        stdout.contains(FIRST_SERVED),
+        "progress/result did not show the sent model:\n{stdout}"
+    );
+    let summary = last_json_line(&stdout);
+    assert_eq!(
+        summary["model_metadata"]["executor_model"], FIRST_SERVED,
+        "{summary}"
+    );
+    assert_eq!(
+        summary["model_metadata"]["planner_model"], FIRST_SERVED,
+        "{summary}"
+    );
+}
+
+#[test]
+fn headless_chosen_plan_does_not_read_the_model_list() {
+    let case = case_dirs("issue1631-headless-chosen-");
+    let provider = FakeProvider::start(ServerMode::ProbeNotFoundThenOkPlan);
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), "model = \"chosen-executor\"\n"),
+    );
+    let output = commandagent(&case, &["--summary-json", "--plan-steps", "test"])
+        .output()
+        .expect("run plan-steps");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        provider.get_count(),
+        1,
+        "only the startup probe; a chosen model triggers no resolution read"
+    );
+    assert_eq!(
+        provider.post_models_since(0),
+        vec![CHOSEN_EXECUTOR.to_string()]
+    );
+    let summary = last_json_line(&stdout);
+    assert_eq!(
+        summary["model_metadata"]["planner_model"], CHOSEN_EXECUTOR,
+        "{summary}"
+    );
+}
+
+#[test]
+fn headless_wait_exhaustion_keeps_run_stop_summary_and_no_dispatch() {
+    let case = case_dirs("issue1631-headless-exhausted-");
+    let provider = FakeProvider::start(ServerMode::Always503);
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 1\n"),
+    );
+    let output = commandagent(&case, &["--summary-json", "--prompt", "hello"])
+        .output()
+        .expect("run prompt");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+
+    let events = read_events(&case.events);
+    let names: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["event"].as_str())
+        .collect();
+    assert!(names.contains(&"run_start"), "{names:?}");
+    assert!(
+        names.contains(&"provider_cold_start_exhausted"),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"provider_request"),
+        "dispatch must not start a provider call: {names:?}"
+    );
+    assert!(
+        !names.contains(&"loop_stop"),
+        "dispatch must not enter the minimal loop: {names:?}"
+    );
+    let stop = events
+        .iter()
+        .find(|event| event["event"] == "tui_command_stop")
+        .expect("run_stop event");
+    assert_eq!(stop["ok"], false, "{stop}");
+    assert_eq!(stop["status"], "failed", "{stop}");
+    assert_eq!(stop["failure_kind"], "direct_cli_command_failed", "{stop}");
+    assert_eq!(provider.post_count(), 0);
+
+    let summary = last_json_line(&stdout);
+    assert_eq!(summary["status"], "failed", "{summary}");
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_sigint_during_model_wait_exits_130_with_interrupted_summary() {
+    let case = case_dirs("issue1631-headless-sigint-");
+    let provider = FakeProvider::start(ServerMode::Always503);
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 30\n"),
+    );
+    let mut child = commandagent(&case, &["--summary-json", "--prompt", "hello"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn prompt child");
+    provider.wait_for_get_count(2, Duration::from_secs(10));
+    assert!(child.try_wait().expect("child status").is_none());
+    // SAFETY: the pid is this test's own child, still unreaped.
+    let signal = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(signal, 0, "send SIGINT");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("child status") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "commandagent did not exit after SIGINT"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = child.wait_with_output().expect("wait with output");
+    assert_eq!(status.code(), Some(130));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let summary = last_json_line(&stdout);
+    assert_eq!(summary["status"], "interrupted", "{summary}");
+    assert_eq!(summary["exit_code"], 130, "{summary}");
+    assert_eq!(
+        summary["stop_class"], "direct_cli_command_interrupted",
+        "{summary}"
+    );
+    assert_eq!(provider.post_count(), 0);
+}
+
+#[cfg(unix)]
+mod repl_pty {
+    use super::*;
+    use std::fs::File;
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    pub(super) const EN_WAIT_LINE: &str =
+        "Waiting for the CommandInfer server's model list... Ctrl-C stops the wait.";
+    pub(super) const EN_USED_UP_LINE: &str =
+        "Cold-start wait is used up. Start the server, or choose a model with /model.";
+    pub(super) const JA_WAIT_LINE: &str =
+        "CommandInfer サーバーのモデル一覧を待機しています… Ctrl-C で待機を停止します。";
+    pub(super) const JA_USED_UP_LINE: &str = "cold-start 待機が上限に達しました。サーバーを起動するか、/model でモデルを選択してください。";
+
+    fn open_pty() -> (File, File) {
+        // SAFETY: each call is checked, and each descriptor is owned by one File.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "posix_openpt failed");
+            assert_eq!(libc::grantpt(master), 0);
+            assert_eq!(libc::unlockpt(master), 0);
+            let name = libc::ptsname(master);
+            assert!(!name.is_null());
+            let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0, "the new pseudo-terminal did not open");
+            let size = libc::winsize {
+                ws_row: 50,
+                ws_col: 400,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            assert_eq!(libc::ioctl(master, libc::TIOCSWINSZ as _, &size), 0);
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        }
+    }
+
+    pub(super) struct ReplPty {
+        child: Child,
+        writer: File,
+        output: Arc<Mutex<Vec<u8>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReplPty {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl ReplPty {
+        pub(super) fn spawn(case: &CaseDirs, locale: &str) -> Self {
+            let (master, slave) = open_pty();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+            command
+                .env_clear()
+                .env("HOME", &case.home)
+                .env("TMPDIR", &case.root)
+                .env("COMMANDAGENT_EVAL_EVENTS", &case.events)
+                .env("TERM", "xterm")
+                .arg("--cwd")
+                .arg(&case.workspace)
+                .arg("--state-dir")
+                .arg(&case.state)
+                .arg("--yes")
+                .arg("--no-footer")
+                .arg("--lang")
+                .arg(locale)
+                .stdin(Stdio::from(slave.try_clone().expect("pty slave stdin")))
+                .stdout(Stdio::from(slave.try_clone().expect("pty slave stdout")))
+                .stderr(Stdio::from(slave.try_clone().expect("pty slave stderr")));
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+            // SAFETY: only async-signal-safe calls, between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn().expect("spawn repl pty child");
+            drop(slave);
+            let writer = master.try_clone().expect("pty master writer");
+            let mut answers = writer.try_clone().expect("pty master answers");
+            let mut reader = master;
+            let output: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_output = Arc::clone(&output);
+            let thread_stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut chunk = [0_u8; 4096];
+                let mut answered = 0;
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let Ok(read) = reader.read(&mut chunk) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    let mut output = thread_output.lock().expect("pty output lock");
+                    output.extend_from_slice(&chunk[..read]);
+                    let asked = output.windows(4).filter(|w| *w == b"\x1b[6n").count();
+                    for _ in answered..asked {
+                        let _ = answers.write_all(b"\x1b[1;1R");
+                    }
+                    answered = asked;
+                }
+            });
+            let session = Self {
+                child,
+                writer,
+                output,
+                stop,
+            };
+            session.wait_for_text("commandagent> \r", 0, Duration::from_secs(20));
+            session
+        }
+
+        pub(super) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.output.lock().expect("pty output lock")).into_owned()
+        }
+
+        pub(super) fn wait_for_text(&self, needle: &str, from: usize, timeout: Duration) -> usize {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let text = self.text();
+                if let Some(found) = text.get(from..).and_then(|tail| tail.find(needle)) {
+                    return from + found + needle.len();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no `{needle}` after byte {from} within {timeout:?}:\n{text}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        pub(super) fn send(&mut self, bytes: &[u8]) {
+            self.writer.write_all(bytes).expect("write pty input");
+            self.writer.flush().expect("flush pty input");
+        }
+
+        pub(super) fn run_line(&mut self, line: &str, timeout: Duration) -> String {
+            let from = self.text().len();
+            self.send(line.as_bytes());
+            self.send(b"\r");
+            let end = self.wait_for_text("commandagent> \r", from, timeout);
+            self.text()[from..end].to_string()
+        }
+    }
+
+    #[test]
+    fn repl_prompt_and_non_model_commands_stay_instant_without_a_server() {
+        let case = case_dirs("issue1631-repl-refused-");
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(&refused_loopback_url(), "cold_start_timeout_secs = 30\n"),
+        );
+        let mut repl = ReplPty::spawn(&case, "en");
+        let help = repl.run_line("/help", Duration::from_secs(2));
+        assert!(!help.trim().is_empty(), "{help}");
+        let model = repl.run_line("/model", Duration::from_secs(2));
+        assert!(
+            model.contains("Model settings:"),
+            "model segment={model:?}\nfull={:?}",
+            repl.text()
+        );
+        let provider = repl.run_line("/provider", Duration::from_secs(2));
+        assert!(provider.contains("Provider settings:"), "{provider}");
+    }
+
+    #[test]
+    fn repl_wait_and_used_up_lines_are_localized() {
+        for (locale, wait_line, used_up_line) in [
+            ("en", EN_WAIT_LINE, EN_USED_UP_LINE),
+            ("ja", JA_WAIT_LINE, JA_USED_UP_LINE),
+        ] {
+            let case = case_dirs(&format!("issue1631-repl-locale-{locale}-"));
+            let provider = FakeProvider::start(ServerMode::Always503);
+            write_preset(
+                &case.workspace,
+                &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 1\n"),
+            );
+            let mut repl = ReplPty::spawn(&case, locale);
+            let segment = repl.run_line("hello", Duration::from_secs(10));
+            assert!(
+                segment.contains(wait_line),
+                "{locale} waiting line missing:\n{segment}"
+            );
+            assert!(
+                segment.contains(used_up_line),
+                "{locale} used-up next-step line missing:\n{segment}"
+            );
+            assert!(
+                !segment.contains("# Gate 1"),
+                "{locale} exhaustion must not build a Gate 1 card:\n{segment}"
+            );
+            assert_eq!(provider.post_count(), 0);
+        }
+    }
+
+    #[test]
+    fn repl_interrupted_wait_returns_to_the_prompt() {
+        let case = case_dirs("issue1631-repl-interrupt-");
+        let provider = FakeProvider::start(ServerMode::Always503);
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 30\n"),
+        );
+        let mut repl = ReplPty::spawn(&case, "en");
+        let mark = repl.text().len();
+        repl.send(b"hello\r");
+        repl.wait_for_text(EN_WAIT_LINE, mark, Duration::from_secs(3));
+        let interrupt_at = Instant::now();
+        repl.send(b"\x03");
+        repl.wait_for_text("commandagent> \r", mark, Duration::from_secs(5));
+        assert!(
+            interrupt_at.elapsed() < Duration::from_secs(5),
+            "interrupt took {:?}",
+            interrupt_at.elapsed()
+        );
+        let text = repl.text();
+        assert!(
+            !text[mark..].contains("# Gate 1"),
+            "interrupted wait must not build a Gate 1 card:\n{text}"
+        );
+        assert_eq!(provider.post_count(), 0);
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn repl_pty_tests_require_unix() {
+    panic!("the REPL PTY screen tests require a POSIX pseudo-terminal");
 }

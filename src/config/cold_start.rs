@@ -413,6 +413,8 @@ pub fn renegotiate_default_model(config: &Config, role: ProviderRole) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::Path;
 
     use super::*;
@@ -505,5 +507,105 @@ mod tests {
             &undeclared,
             ProviderRole::Executor
         ));
+    }
+
+    fn serve_models_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake provider");
+        let address = listener.local_addr().expect("fake address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = [0_u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn resolved_default_models_do_not_change_context_budget_or_status() {
+        use crate::config::commandinfer::{HostKind, Outcome};
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "first-served", "max_model_len": 32_768 },
+                { "id": "chosen", "max_model_len": 65_536 }
+            ]
+        })
+        .to_string();
+        let (url, server) = serve_models_once(body);
+        let mut config = commandinfer_config();
+        config.openai_compatible.as_mut().unwrap().base_url = url;
+        config.openai_compatible.as_mut().unwrap().commandinfer = Status {
+            declared: true,
+            host_kind: Some(HostKind::Loopback),
+            outcome: Outcome::NotNegotiated {
+                reason: "connection failed".to_string(),
+            },
+            ..Status::default()
+        };
+        set_inherited_models(&mut config, DEFAULT_MODEL);
+        config.context_budget = 12_345;
+        config.field_sources.context_budget = "flag".to_string();
+
+        let mut state = crate::providers::startup_model::PendingModelResolution::default();
+        let changed = crate::providers::startup_model::resolve_pending_default_models(
+            &mut config,
+            &|| false,
+            &mut state,
+        )
+        .expect("resolve pending models");
+        server.join().expect("fake provider");
+
+        assert!(changed);
+        assert_eq!(config.model, "first-served");
+        assert_eq!(config.planner_model, "first-served");
+        assert_eq!(config.classifier_model, "first-served");
+        assert_eq!(config.field_sources.model, "commandinfer:negotiated");
+        assert_eq!(
+            config.field_sources.planner_model,
+            "commandinfer:negotiated"
+        );
+        assert_eq!(
+            config.field_sources.classifier_model,
+            "commandinfer:negotiated"
+        );
+        assert_eq!(
+            config.context_budget, 12_345,
+            "the re-read must not change context_budget"
+        );
+        assert_eq!(config.field_sources.context_budget, "flag");
+        let status = &config.openai_compatible.as_ref().unwrap().commandinfer;
+        assert_eq!(status.max_model_len, None);
+        assert_eq!(status.max_model_len_model, None);
+        assert!(matches!(status.outcome, Outcome::NotNegotiated { .. }));
+    }
+
+    #[test]
+    fn a_chosen_inherited_model_is_not_resolved_by_the_startup_hook() {
+        let mut config = commandinfer_config();
+        set_inherited_models(&mut config, "chosen");
+        config.field_sources.model = "preset:ci".to_string();
+        let started = Instant::now();
+        let mut state = crate::providers::startup_model::PendingModelResolution::default();
+        let changed = crate::providers::startup_model::resolve_pending_default_models(
+            &mut config,
+            &|| false,
+            &mut state,
+        )
+        .expect("no pending roles");
+        assert!(!changed);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(config.model, "chosen");
+        assert_eq!(config.planner_model, "chosen");
+        assert_eq!(config.classifier_model, "chosen");
+        assert_eq!(config.field_sources.model, "preset:ci");
+        assert_eq!(config.field_sources.planner_model, "default");
+        assert_eq!(config.field_sources.classifier_model, "default:planner");
     }
 }

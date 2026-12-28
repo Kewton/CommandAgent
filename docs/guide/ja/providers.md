@@ -480,11 +480,17 @@ cold_start_timeout_secs = 120
   `provider_cold_start_wait`、`provider_cold_start_exhausted`、
   `provider_cold_start_permanent_failure` で確認できます。これらの event が持つのは
   `status`、`waited_secs`、`attempt`、`ceiling_secs` だけで、URL や認証情報は含みません。
-- 起動時の `/v1/models` probe が server の warming 中に失敗し model が組み込み既定のまま
-  だった場合、最初の chat call は送信前に同じ cold-start 上限の中で `/v1/models` を 1 回
-  再読込みし、最初に書き込み可能な報告済み model を使います。preset や CLI で明示した
-  model は変更しません。この再読込みは model ID だけを補正し、その `max_model_len` は
-  この Issue では `context_budget` の変更に使いません。
+- 起動時の `/v1/models` probe が server の warming 中に失敗し、role の継承チェーンが
+  組み込み既定の model のままだった場合、最初の model を使う request は何かを表示する前に
+  同じ cold-start 上限の中で `/v1/models` を再読込みし、最初に書き込み可能な報告済み model を
+  解決します。headless では run guard と preflight の後、dispatch の前に、REPL では model を
+  使う各 request の開始時に（ルーティングと Gate 1 card の前に）行います。card、progress
+  表示、結果、`--summary-json` は実際に送る model を表示します。preset、flag、`/model` で
+  選んだ model とそれを継承する role はこの再読込みを行いません。待機中、REPL は
+  CommandInfer サーバーの model 一覧を待っていることと Ctrl-C で待機を止めることを表示し、
+  待機が上限に達したときは prompt に戻って次の手順（サーバーを起動するか `/model` で model を
+  選ぶ）を表示します。この再読込みは model ID だけを補正し、その `max_model_len` は
+  `context_budget` の変更に使いません。
 
 ## Ollama のホストとモデル
 
