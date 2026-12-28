@@ -96,7 +96,7 @@ pub(crate) fn proposal_record_notice(
             "Warning: could not write the {en} to the boundary transcript ({error}); continuing without that record."
         ),
         GateOneLocale::Ja => format!(
-            "警告: {ja} を boundary transcript に書き込めませんでした（{error}）。その記録なしで続けます。"
+            "警告: {ja}を boundary transcript に書き込めませんでした（{error}）。その記録なしで続けます。"
         ),
     }
 }
@@ -318,10 +318,10 @@ pub(crate) fn sheet_unsaved_notice(locale: GateOneLocale, error: &str) -> String
 pub(crate) fn terminal_record_notice(locale: GateOneLocale, error: &str) -> String {
     match locale {
         GateOneLocale::En => format!(
-            "Warning: the terminal result could not be recorded in the boundary transcript ({error}); the result is shown above but that transcript entry is missing."
+            "Warning: the terminal result could not be recorded in the boundary transcript ({error}); that transcript entry is missing."
         ),
         GateOneLocale::Ja => format!(
-            "警告: 最終結果を boundary transcript に記録できませんでした（{error}）。結果は上に表示されていますが、その記録が欠けています。"
+            "警告: 最終結果を boundary transcript に記録できませんでした（{error}）。その記録が欠けています。"
         ),
     }
 }
@@ -408,7 +408,7 @@ fn present_fallback_failure(
             GateOneLocale::Ja => "結果を表示できませんでした".to_string(),
         }
     } else {
-        error.to_string()
+        format!("{error:#}")
     };
     let events = events_display(locale, config);
     let notice = post_dispatch_present_notice(locale, result.is_ok(), &events, &reason);
@@ -432,7 +432,7 @@ fn present_fallback_failure(
             Err(record_error) => {
                 format!(
                     "{notice}\n\n{}",
-                    terminal_record_notice(locale, &record_error.to_string())
+                    terminal_record_notice(locale, &format!("{record_error:#}"))
                 )
             }
         },
@@ -441,7 +441,7 @@ fn present_fallback_failure(
             result.is_ok(),
             &events,
             &reason,
-            &fallback_error.to_string(),
+            &format!("{fallback_error:#}"),
         ),
     }
 }
@@ -476,7 +476,7 @@ fn present_with_sheet(
                 SheetRecord::Saved(path),
             ) {
                 Ok(display) => display,
-                Err(error) => terminal_record_notice(locale, &error.to_string()),
+                Err(error) => terminal_record_notice(locale, &format!("{error:#}")),
             },
             Err(error) => present_fallback_failure(
                 boundary_shell,
@@ -484,7 +484,7 @@ fn present_with_sheet(
                 identity,
                 pack_context,
                 result,
-                &error.to_string(),
+                &format!("{error:#}"),
             ),
         },
         Err(sheet_error) => {
@@ -508,7 +508,7 @@ fn present_with_sheet(
                     Err(error) => {
                         format!(
                             "{notice}\n\n{}",
-                            terminal_record_notice(locale, &error.to_string())
+                            terminal_record_notice(locale, &format!("{error:#}"))
                         )
                     }
                 },
@@ -519,7 +519,7 @@ fn present_with_sheet(
                         identity,
                         pack_context,
                         result,
-                        &error.to_string(),
+                        &format!("{error:#}"),
                     );
                     format!("{notice}\n\n{fallback}")
                 }
@@ -566,8 +566,16 @@ pub(crate) fn result_error_text(result: &anyhow::Result<String>) -> String {
     result
         .as_ref()
         .err()
-        .map(ToString::to_string)
+        .map(|error| format!("{error:#}"))
         .unwrap_or_else(|| "the run did not start".to_string())
+}
+
+/// Protect the current event stream so a process exit after a failed
+/// confirmation closes it with the recorded failure instead of a completed run.
+pub(crate) fn protect_current_stream(config: &Config) {
+    if let Some(path) = config.eval_events_path.clone() {
+        super::run_exit::protect_rotation(None, config, &path, config);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1133,6 +1141,10 @@ mod tests {
                         "{terminal}"
                     );
                     assert!(
+                        terminal.contains("that transcript entry is missing"),
+                        "{terminal}"
+                    );
+                    assert!(
                         proposal.contains("continuing without that record"),
                         "{proposal}"
                     );
@@ -1169,6 +1181,13 @@ mod tests {
                         terminal.contains("最終結果を boundary transcript に記録できませんでした"),
                         "{terminal}"
                     );
+                    assert!(terminal.contains("その記録が欠けています"), "{terminal}");
+                    assert!(!terminal.contains("上に表示"), "{terminal}");
+                    assert!(
+                        proposal.contains("Gate 1 の提案を boundary transcript"),
+                        "{proposal}"
+                    );
+                    assert!(!proposal.contains("提案 を"), "{proposal}");
                     assert!(proposal.contains("その記録なしで続けます"), "{proposal}");
                     assert!(continuation.contains("refusal text"), "{continuation}");
                     assert!(
@@ -1196,10 +1215,10 @@ mod tests {
             config.eval_events_path.clone(),
         )
         .with_workspace_root(config.workspace_root.clone());
-        let secret = "SYNTHETIC_REQUEST_SECRET_1617";
+        let request_marker = "SYNTHETIC_REQUEST_MARKER_1617";
         let mut catalog = crate::sensitive_data::SecretCatalog::new();
         catalog
-            .register_credential("SYNTHETIC_KEY", secret)
+            .register_credential("SYNTHETIC_KEY", request_marker)
             .unwrap();
         let _scope = crate::sensitive_data::install_scope(
             catalog,
@@ -1209,7 +1228,7 @@ mod tests {
         shell
             .begin_gate_one(
                 proposal(),
-                format!("create the {secret} report"),
+                format!("create the {request_marker} report"),
                 &config.workspace_root,
                 pins(),
                 PackSelection::None,
@@ -1229,7 +1248,10 @@ mod tests {
             &outcome,
             &state,
         );
-        assert!(!en.contains(secret), "the request text leaked: {en}");
+        assert!(
+            !en.contains(request_marker),
+            "the request text leaked: {en}"
+        );
         assert!(en.contains("previous Gate 1 card still waits"), "{en}");
         let ja = card_failure_notice(
             &config,
@@ -1240,7 +1262,10 @@ mod tests {
             &outcome,
             &state,
         );
-        assert!(!ja.contains(secret), "the request text leaked: {ja}");
+        assert!(
+            !ja.contains(request_marker),
+            "the request text leaked: {ja}"
+        );
         assert!(ja.contains("前の Gate 1 カードはまだ待機中です"), "{ja}");
         crate::sensitive_data::reset_scopes_for_tests();
     }
@@ -1541,9 +1566,8 @@ mod tests {
             }
         }
         let statement = &code[start..pos];
-        let collapsed = statement.split_whitespace().collect::<Vec<_>>().join(" ");
         // Keep only the call head; the head tells us which function is queried.
-        collapsed
+        statement.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     fn allowed_question_statement(statement: &str) -> bool {
@@ -1587,7 +1611,7 @@ mod tests {
             );
         }
         for (offset, _) in startup.match_indices("bail!(") {
-            let snippet = line_at(&startup, offset);
+            let snippet = line_at(startup, offset);
             assert!(
                 snippet.trim_start().starts_with("bail!("),
                 "unexpected startup bail: {snippet}"
@@ -1616,7 +1640,6 @@ mod tests {
                     "fallback failed",
                 );
                 for text in [notice, double] {
-                    assert!(!text.contains("cancelled"), "{text}");
                     assert!(!text.contains("cancelled"), "{text}");
                     assert!(!text.contains("rolled back"), "{text}");
                     assert!(!text.contains("canceled"), "{text}");
@@ -1923,7 +1946,14 @@ mod tests {
         };
         let context = localized_context(&config, GateOneLocale::En);
         let sheet_path = config.state_dir.join("sheet.md");
-        std::fs::create_dir_all(config.state_dir.join("boundary-transcript.md")).unwrap();
+        let transcript_path = config.state_dir.join("boundary-transcript.md");
+        std::fs::create_dir_all(&transcript_path).unwrap();
+        let os_reason = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap_err()
+            .to_string();
+        assert!(!os_reason.is_empty());
         let display = super::super::present_and_record_terminal_for_test(
             &config,
             &identity,
@@ -1936,11 +1966,117 @@ mod tests {
             display.contains("terminal result could not be recorded"),
             "{display}"
         );
-        assert!(display.contains("the result is shown above"), "{display}");
+        assert!(
+            display.contains("that transcript entry is missing"),
+            "{display}"
+        );
+        assert!(
+            display.contains(&transcript_path.display().to_string()),
+            "{display}"
+        );
+        assert!(display.contains(&os_reason), "{display} / {os_reason}");
         assert!(matches!(
             shell.state(),
             crate::tui::boundary_shell::BoundaryState::FailureReady(_)
         ));
+    }
+
+    #[test]
+    fn directory_transcript_notice_carries_path_and_os_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let transcript_path = config.state_dir.join("boundary-transcript.md");
+        std::fs::create_dir_all(&transcript_path).unwrap();
+        let os_reason = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap_err()
+            .to_string();
+        let error = crate::tui::boundary_shell::transcript::append(
+            &config.state_dir,
+            "Gate 1 confirmation",
+            "body",
+        )
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        let restored = RestoreOutcome {
+            restored: true,
+            error: None,
+        };
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let notice = confirmation_transcript_notice(
+                locale,
+                ConfirmationKind::GateOne,
+                &reason,
+                &restored,
+            );
+            assert!(
+                notice.contains(&transcript_path.display().to_string()),
+                "{notice}"
+            );
+            assert!(notice.contains(&os_reason), "{notice} / {os_reason}");
+        }
+    }
+
+    #[test]
+    fn result_error_text_keeps_the_full_error_chain() {
+        let result: anyhow::Result<String> =
+            Err(anyhow::anyhow!("inner cause").context("outer context"));
+        let text = result_error_text(&result);
+        assert!(text.contains("outer context"), "{text}");
+        assert!(text.contains("inner cause"), "{text}");
+        assert_eq!(text, "outer context: inner cause");
+    }
+
+    #[test]
+    fn protect_current_stream_closes_first_request_as_failed_on_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let events = config.eval_events_path.clone().unwrap();
+        std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+        std::fs::write(
+            &events,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"event": "run_start"}),
+                serde_json::json!({"event": "route_confirmed", "profile": "python-cli"}),
+            ),
+        )
+        .unwrap();
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&config);
+        crate::tui::repl::run_exit::record_dispatch_start(
+            Some(&events),
+            &config,
+            "/ultra-plan-run --profile python-cli first request",
+        );
+        let failure: anyhow::Result<String> = Err(anyhow::anyhow!(
+            "the Gate 1 confirmation could not be recorded"
+        ));
+        crate::tui::repl::run_exit::record_dispatch_result(Some(&events), &failure);
+        protect_current_stream(&config);
+        assert!(crate::tui::repl::run_exit::is_protected_path(Some(&events)));
+        crate::tui::repl::run_exit::finish_process(crate::tui::repl::run_exit::EndKind::Exit);
+        let events_text = std::fs::read_to_string(&events).unwrap();
+        let latest = events_text
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                (value.get("event").and_then(serde_json::Value::as_str) == Some("tui_command_stop"))
+                    .then_some(value)
+            })
+            .expect("tui_command_stop is recorded on exit");
+        assert_eq!(latest["status"], "failed", "{latest}");
+        assert!(
+            latest["stop_reason"].as_str().is_some_and(
+                |reason| reason.contains("the Gate 1 confirmation could not be recorded")
+            ),
+            "{latest}"
+        );
+        assert!(
+            !events_text.contains("\"event\":\"run_stop\""),
+            "{events_text}"
+        );
     }
 
     #[test]
@@ -2025,6 +2161,122 @@ mod tests {
                 "{label}: the transcript error reaches record_dispatch_result: {branch}"
             );
         }
+    }
+
+    #[test]
+    fn repl_loop_keeps_run_started_transcript_failure_and_settle_guards() {
+        let source = source_of_repl();
+        let function = extract_function_body(&source, "pub(crate) fn run_with_pack_context(")
+            .expect("run_with_pack_context body must be extractable");
+
+        let sheet_positions: Vec<_> = function
+            .match_indices("sheet_for_result(")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(sheet_positions.len(), 2, "two post-dispatch sheet builds");
+        let run_started_positions: Vec<_> = function
+            .match_indices("if !run_started {")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(run_started_positions.len(), 2, "two run_started guards");
+        for (index, pos) in run_started_positions.iter().enumerate() {
+            assert!(
+                *pos < sheet_positions[index],
+                "if !run_started must come before sheet_for_result"
+            );
+            let block = &function[*pos..sheet_positions[index]];
+            for needle in [
+                "next_request.settle(",
+                "dispatch_not_started_notice(",
+                "continue;",
+            ] {
+                assert!(
+                    block.contains(needle),
+                    "if !run_started block lacks {needle}: {block}"
+                );
+            }
+        }
+
+        let transcript_block_positions: Vec<_> = function
+            .match_indices("if let Err(error) = crate::tui::boundary_shell::transcript::append(")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            transcript_block_positions.len(),
+            2,
+            "two confirmation transcript writes"
+        );
+        let confirmation_render_positions: Vec<_> = function
+            .match_indices("render_and_remember(&renderer, &mut last_result, confirmed_text)?;")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            confirmation_render_positions.len(),
+            2,
+            "two confirmed-text renders"
+        );
+        let mut dispatch_positions: Vec<_> = [
+            "boundary_shell.dispatch(",
+            "boundary_shell.dispatch_directive(",
+        ]
+        .iter()
+        .flat_map(|needle| function.match_indices(needle).map(|(index, _)| index))
+        .collect();
+        dispatch_positions.sort_unstable();
+        assert_eq!(dispatch_positions.len(), 2, "two dispatch calls");
+        for (index, pos) in transcript_block_positions.iter().enumerate() {
+            let render = confirmation_render_positions[index];
+            assert!(
+                *pos < render,
+                "the confirmation transcript precedes the text"
+            );
+            let block = &function[*pos..render];
+            for needle in [
+                "record_dispatch_result(",
+                "next_request.settle(",
+                "confirmation_transcript_notice(",
+                "continue;",
+            ] {
+                assert!(
+                    block.contains(needle),
+                    "confirmation transcript failure block lacks {needle}: {block}"
+                );
+            }
+            assert!(
+                render < dispatch_positions[index],
+                "confirmation transcript failure must stay before dispatch"
+            );
+        }
+
+        let confirm_start = function
+            .find("if let Some(card_hash) = pending_confirm.as_deref() {")
+            .expect("the /confirm block exists");
+        let confirm_end = function[confirm_start..]
+            .find(
+                "if let Some(refused) = crate::tui::slash::declared_verify_command_refusal(line, &config) {",
+            )
+            .map(|offset| confirm_start + offset)
+            .expect("the /confirm block ends before the later slash checks");
+        let protect_positions: Vec<_> = function
+            .match_indices("keep_open::protect_current_stream(&config)")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            protect_positions.len(),
+            2,
+            "protect_current_stream is called in the two /confirm failure blocks"
+        );
+        assert!(
+            protect_positions
+                .iter()
+                .all(|pos| *pos > confirm_start && *pos < confirm_end),
+            "both protect_current_stream calls are inside the /confirm block"
+        );
+        let confirm_transcript_block =
+            &function[transcript_block_positions[1]..confirmation_render_positions[1]];
+        assert!(confirm_transcript_block.contains("keep_open::protect_current_stream(&config)"));
+        let confirm_run_started_block = &function[run_started_positions[1]..sheet_positions[1]];
+        assert!(confirm_run_started_block.contains("keep_open::protect_current_stream(&config)"));
     }
 
     #[test]

@@ -350,7 +350,7 @@ pub(crate) fn run_with_pack_context(
                         pack_context.locale(),
                         strict_confirmation,
                         interactive_tty,
-                        &error.to_string(),
+                        &format!("{error:#}"),
                         &outcome,
                         boundary_shell.state(),
                     );
@@ -368,7 +368,7 @@ pub(crate) fn run_with_pack_context(
                 Err(error) => Some(keep_open::proposal_record_notice(
                     pack_context.locale(),
                     keep_open::ProposalKind::GateOnePackChange,
-                    &error.to_string(),
+                    &format!("{error:#}"),
                 )),
             };
             let card = match render_gate_one_card(
@@ -386,7 +386,7 @@ pub(crate) fn run_with_pack_context(
                         pack_context.locale(),
                         strict_confirmation,
                         interactive_tty,
-                        &error.to_string(),
+                        &format!("{error:#}"),
                         &outcome,
                         boundary_shell.state(),
                     );
@@ -467,7 +467,7 @@ pub(crate) fn run_with_pack_context(
                 Err(error) => Some(keep_open::proposal_record_notice(
                     pack_context.locale(),
                     keep_open::ProposalKind::Directive,
-                    &error.to_string(),
+                    &format!("{error:#}"),
                 )),
             };
             let proposal = match record_notice {
@@ -565,7 +565,7 @@ pub(crate) fn run_with_pack_context(
                 transcript_label,
                 &confirmed_text,
             ) {
-                let reason = error.to_string();
+                let reason = format!("{error:#}");
                 let failed: anyhow::Result<String> = Err(anyhow::Error::msg(reason.clone()));
                 run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &failed);
                 let outcome = next_request.settle(run_refs!());
@@ -620,14 +620,14 @@ pub(crate) fn run_with_pack_context(
                             continuation.directive_round,
                             config.eval_events_path.as_deref(),
                         )
-                        .map_err(|error| error.to_string());
+                        .map_err(|error| format!("{error:#}"));
                     keep_open::SheetOutcome::Ready {
                         sheet: generated,
                         unmeasured_complete,
                         persisted,
                     }
                 }
-                Err(error) => keep_open::SheetOutcome::BuildFailed(error.to_string()),
+                Err(error) => keep_open::SheetOutcome::BuildFailed(format!("{error:#}")),
             };
             let rendered = keep_open::present_dispatched_outcome(
                 &mut boundary_shell,
@@ -699,9 +699,10 @@ pub(crate) fn run_with_pack_context(
                 "Gate 1 confirmation",
                 &confirmed_text,
             ) {
-                let reason = error.to_string();
+                let reason = format!("{error:#}");
                 let failed: anyhow::Result<String> = Err(anyhow::Error::msg(reason.clone()));
                 run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &failed);
+                keep_open::protect_current_stream(&config);
                 let outcome = next_request.settle(run_refs!());
                 let notice = keep_open::confirmation_transcript_notice(
                     pack_context.locale(),
@@ -729,6 +730,7 @@ pub(crate) fn run_with_pack_context(
             });
             run_exit::record_dispatch_result(config.eval_events_path.as_deref(), &result);
             if !run_started {
+                keep_open::protect_current_stream(&config);
                 let reason = keep_open::result_error_text(&result);
                 let outcome = next_request.settle(run_refs!());
                 let notice = keep_open::dispatch_not_started_notice(
@@ -749,14 +751,14 @@ pub(crate) fn run_with_pack_context(
                             &generated,
                             config.eval_events_path.as_deref(),
                         )
-                        .map_err(|error| error.to_string());
+                        .map_err(|error| format!("{error:#}"));
                     keep_open::SheetOutcome::Ready {
                         sheet: generated,
                         unmeasured_complete,
                         persisted,
                     }
                 }
-                Err(error) => keep_open::SheetOutcome::BuildFailed(error.to_string()),
+                Err(error) => keep_open::SheetOutcome::BuildFailed(format!("{error:#}")),
             };
             let rendered = keep_open::present_dispatched_outcome(
                 &mut boundary_shell,
@@ -913,7 +915,7 @@ pub(crate) fn run_with_pack_context(
                         message.push_str(&keep_open::proposal_record_notice(
                             pack_context.locale(),
                             keep_open::ProposalKind::RequestRefusal,
-                            &record_error.to_string(),
+                            &format!("{record_error:#}"),
                         ));
                         if outcome.restored {
                             message.push(' ');
@@ -957,7 +959,7 @@ pub(crate) fn run_with_pack_context(
                         pack_context.locale(),
                         strict_confirmation,
                         interactive_tty,
-                        &error.to_string(),
+                        &format!("{error:#}"),
                         &outcome,
                         boundary_shell.state(),
                     );
@@ -975,7 +977,7 @@ pub(crate) fn run_with_pack_context(
                 Err(error) => Some(keep_open::proposal_record_notice(
                     pack_context.locale(),
                     keep_open::ProposalKind::GateOne,
-                    &error.to_string(),
+                    &format!("{error:#}"),
                 )),
             };
             let card = match next_request::render_gate_one_card(
@@ -994,7 +996,7 @@ pub(crate) fn run_with_pack_context(
                         pack_context.locale(),
                         strict_confirmation,
                         interactive_tty,
-                        &error.to_string(),
+                        &format!("{error:#}"),
                         &outcome,
                         boundary_shell.state(),
                     );
@@ -2528,13 +2530,13 @@ fn present_and_record_terminal(
             if let Some(separator) = separator
                 && let Err(error) = append_transcript_separator(&transcript_path, &separator)
             {
-                record_error = Some(error.to_string());
+                record_error = Some(format!("{error:#}"));
             }
             if record_error.is_none()
                 && let Err(error) =
                     crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)
             {
-                record_error = Some(error.to_string());
+                record_error = Some(format!("{error:#}"));
             }
             match record_error {
                 Some(error) => Ok(format!(
