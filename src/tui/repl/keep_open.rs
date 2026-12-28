@@ -1366,7 +1366,7 @@ mod tests {
             )
             .with_workspace_root(config.workspace_root.clone());
             let body = "x".repeat(16);
-            let unregistered = format!("{}{}{}", "s", "k", format!("-runtime-{body}"));
+            let unregistered = ["s", "k", "-runtime-", body.as_str()].concat();
             assert!(unregistered.starts_with(&["s", "k", "-"].concat()));
             shell
                 .begin_gate_one(
@@ -1440,7 +1440,7 @@ mod tests {
                 config.eval_events_path.as_deref(),
             );
             let body = "x".repeat(16);
-            let unregistered = format!("{}{}{}", "s", "k", format!("-runtime-{body}"));
+            let unregistered = ["s", "k", "-runtime-", body.as_str()].concat();
             let first_cause = format!("first cause ({cause_marker}) ({unregistered})");
             let context = localized_context(&config, locale);
             let notice = card_failure_notice(
