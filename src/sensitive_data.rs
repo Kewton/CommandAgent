@@ -25,6 +25,7 @@ mod fixed_identifiers;
 mod label_inventory;
 mod redaction;
 mod report_scope;
+pub(crate) mod terminal;
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +44,10 @@ pub use redaction::{
 pub use report_scope::{
     report_context, report_context_for, report_still_holds, safe_masking_marker,
     safe_report_separator_line,
+};
+pub use terminal::{
+    RedactionMode, TERMINAL_REDACTION_UNAVAILABLE, TerminalBaseSnapshot, TerminalRedaction,
+    install_terminal_base, install_terminal_extra_values, redact_terminal_text,
 };
 
 use std::cell::RefCell;
@@ -68,7 +73,8 @@ pub const MAX_CATALOG_VALUES: usize = 1024;
 
 /// Candidate markers, tried in order; the first that contains no registered
 /// value wins. The fallback is a single character no registered value contains.
-const MARKER_CANDIDATES: [&str; 4] = ["<redacted>", "[redacted]", "[hidden]", "«hidden»"];
+pub(super) const MARKER_CANDIDATES: [&str; 4] =
+    ["<redacted>", "[redacted]", "[hidden]", "«hidden»"];
 
 /// True when `value` equals one of the reserved marker candidates. A credential
 /// value equal to one of these is refused at the source.
@@ -499,6 +505,60 @@ fn registry() -> &'static Mutex<BTreeMap<String, RegisteredScope>> {
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+pub(super) fn try_terminal_current_values() -> Result<Vec<String>, ()> {
+    CURRENT
+        .try_with(|current| {
+            let borrowed = current.try_borrow().map_err(|_| ())?;
+            Ok(borrowed
+                .as_ref()
+                .map(|context| context.catalog().values().to_vec())
+                .unwrap_or_default())
+        })
+        .map_err(|_| ())?
+}
+
+pub(super) fn try_terminal_registry_values(
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<String>, ()> {
+    loop {
+        match registry().try_lock() {
+            Ok(guard) => {
+                let mut values = Vec::new();
+                for scope in guard.values() {
+                    values.extend(scope.context.catalog().values().iter().cloned());
+                }
+                return Ok(values);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let Some(deadline) = deadline else {
+                    return Err(());
+                };
+                if std::time::Instant::now() >= deadline {
+                    return Err(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn panic_while_holding_registry_lock_for_test(message: &str) {
+    let _guard = registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    panic!("{message}");
+}
+
+#[cfg(test)]
+pub(crate) fn with_registry_lock_for_test<R>(operation: impl FnOnce() -> R) -> R {
+    let _guard = registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    operation()
+}
+
 /// One registered scope and the thread that installed it. The test-only reset
 /// is per thread, so a reset cannot remove another thread's registration
 /// (Issue #1197).
@@ -685,5 +745,17 @@ pub(crate) mod config_staging {
                 catalog.scrub_value_lenient(value);
             }
         });
+    }
+
+    pub(super) fn try_values() -> Result<Vec<String>, ()> {
+        STAGING
+            .try_with(|staging| {
+                let borrowed = staging.try_borrow().map_err(|_| ())?;
+                Ok(borrowed
+                    .as_ref()
+                    .map(|catalog| catalog.values().to_vec())
+                    .unwrap_or_default())
+            })
+            .map_err(|_| ())?
     }
 }
