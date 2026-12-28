@@ -262,6 +262,7 @@ LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設
 サーバーでは通常どおり HTTP 200 で成功し、接続先の endpoint がこの field を HTTP 400 で拒否
 した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
 CommandAgent はこの field を外して再送しません。
+分類器の応答が空で出力上限により途中で切れた場合、ルート分類器は上限を広げてあと1回だけ確認します（最大 20 秒）。この再試行は任意のプロバイダーで 1 リクエスト分のコストを追加することがあります。再確認で使える空でない応答が返る間は同じ REPL セッションで再確認を続け、再確認が空の応答を返した場合はそのセッションの残りで再確認を停止します。再確認は、セッション内で2回目のタイムアウトで停止します。思考型のルートモデルでは、ルート分類器の役割が Chat Completions の generic `openai-compatible` プロバイダを使う場合に限り、選択した preset に `classifier_disable_thinking = true` を設定してください。それ以外の場合は、ルート分類器の役割に思考しないモデルを選んでください。
 
 ### compatible の reasoning を再送する
 

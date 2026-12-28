@@ -105,12 +105,40 @@ pub fn candidate_for(result: &DeterministicRouteResult) -> Option<RouteCandidate
     if !same_pair || !UNMEASURED_PAIRS.contains(&(canonical, intent)) {
         return None;
     }
-    Some(RouteCandidate {
-        profile: first.profile.clone(),
+    Some(unmeasured_candidate(
+        first.profile.clone(),
+        intent,
+        &result.observations,
+    ))
+}
+
+/// Build the unmeasured candidate for a settled supported profile×intent pair.
+pub fn candidate_for_pair(
+    profile: &crate::planner::profile::ProfileId,
+    intent: IntentId,
+    observations: &[RouteBasis],
+) -> Option<RouteCandidate> {
+    let canonical = canonical_profile(profile.as_str())?;
+    if !UNMEASURED_PAIRS.contains(&(canonical, intent)) {
+        return None;
+    }
+    Some(unmeasured_candidate(profile.clone(), intent, observations))
+}
+
+fn unmeasured_candidate(
+    profile: crate::planner::profile::ProfileId,
+    intent: IntentId,
+    observations: &[RouteBasis],
+) -> RouteCandidate {
+    let contract_ref = super::route::contract_ref(
+        canonical_profile(profile.as_str()).unwrap_or(profile.as_str()),
+        intent,
+    );
+    RouteCandidate {
+        profile,
         intent,
         family: TaskFamilyId::Unknown,
-        bases: result
-            .observations
+        bases: observations
             .iter()
             .cloned()
             .chain(std::iter::once(RouteBasis {
@@ -118,8 +146,8 @@ pub fn candidate_for(result: &DeterministicRouteResult) -> Option<RouteCandidate
                 observation: UNMEASURED_LABEL.to_string(),
             }))
             .collect(),
-        contract_ref: super::route::contract_ref(canonical, intent),
-    })
+        contract_ref,
+    }
 }
 
 pub fn band_for(candidate: &RouteCandidate) -> Option<&'static BandValue> {

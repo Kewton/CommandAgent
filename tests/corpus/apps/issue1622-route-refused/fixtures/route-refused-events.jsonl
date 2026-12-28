@@ -1,0 +1,1 @@
+{"event":"route_refused","reason":"provider_error","words_read":[{"word":"cli","as":"profile:python-cli"}],"choices":["python-cli × create × filter"],"next_step":"retry_or_choose_profile","profile":"python-cli","intent":"create","task_family":"unknown"}

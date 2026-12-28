@@ -17,6 +17,9 @@ use commandagent::tui::boundary_shell::ambiguity::{
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, ExecutionPins, PackSelection,
 };
+use commandagent::tui::boundary_shell::gate_one_route::{
+    GateOneRouteResolution, GateOneSurface, resolve_gate_one_route,
+};
 use commandagent::tui::boundary_shell::pack_catalog;
 use commandagent::tui::boundary_shell::presentation::render_gate_one_for_gui;
 use commandagent::tui::boundary_shell::route::{
@@ -24,8 +27,8 @@ use commandagent::tui::boundary_shell::route::{
     RouteRequest, deterministic_route_excluding_top_level,
 };
 use commandagent::tui::boundary_shell::unmeasured_route::{
-    candidate_for as unmeasured_candidate_for, is_supported_unmeasured_pair,
-    is_unmeasured_identity, supported_intents_for, supported_pairs_description,
+    is_supported_unmeasured_pair, is_unmeasured_identity, supported_intents_for,
+    supported_pairs_description,
 };
 use serde::{Deserialize, Serialize};
 
@@ -130,17 +133,11 @@ pub(super) fn gate_one(
         },
         &[SESSION_WORKSPACES_DIRECTORY],
     );
-    let selected = if deterministic.resolution == DeterministicResolution::Unique {
-        deterministic
-            .candidates
-            .first()
-            .expect("unique deterministic routes have one selected candidate")
-            .clone()
-    } else if let Some(candidate) = unmeasured_candidate_for(&deterministic) {
-        candidate
-    } else {
-        return Err(rejection(spec, &deterministic, profile.as_str()));
-    };
+    let selected =
+        match resolve_gate_one_route(&deterministic, Some(&profile), None, GateOneSurface::Gui) {
+            GateOneRouteResolution::Selected { candidate, .. } => candidate,
+            _ => return Err(rejection(spec, &deterministic, profile.as_str())),
+        };
     let locator =
         PackLocator::with_extension_root(&state.repository_root, state.extension_root.clone());
     let pack = match spec.pack.as_deref() {
@@ -153,6 +150,7 @@ pub(super) fn gate_one(
         .map_err(unprocessable)?,
         None => PackSelection::None,
     };
+    let parse_reason = gui_parse_reason(&deterministic).to_string();
     let proposal = RouteProposal {
         selected: Some(selected),
         alternatives: deterministic.candidates,
@@ -163,12 +161,7 @@ pub(super) fn gate_one(
             prompt_version: "g1-gui-deterministic-v1",
             candidate_keys: Vec::new(),
             raw_response_hash: None,
-            parse_reason: if deterministic.resolution == DeterministicResolution::Unique {
-                "deterministic_unique"
-            } else {
-                "gui_unmeasured_family"
-            }
-            .to_string(),
+            parse_reason,
         },
         status: ProposalStatus::AwaitingConfirmation,
         confirmation_required: true,
@@ -215,6 +208,14 @@ pub(super) fn gate_one(
         .clone();
     let card = render_gate_one_for_gui(&identity, &locator).map_err(internal)?;
     Ok((shell, identity, card))
+}
+
+fn gui_parse_reason(deterministic: &DeterministicRouteResult) -> &'static str {
+    if deterministic.resolution == DeterministicResolution::Unique {
+        "deterministic_unique"
+    } else {
+        "gui_unmeasured_family"
+    }
 }
 
 fn rejection(
@@ -579,6 +580,28 @@ fn mean(values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_parse_reason_and_shared_entry_keep_gui_provenance() {
+        let result = commandagent::tui::boundary_shell::route::DeterministicRouteResult {
+            resolution: DeterministicResolution::Ambiguous,
+            candidates: Vec::new(),
+            observations: Vec::new(),
+            inventory_omitted: 0,
+            words_read: Vec::new(),
+        };
+        assert_eq!(gui_parse_reason(&result), "gui_unmeasured_family");
+        let unique = commandagent::tui::boundary_shell::route::DeterministicRouteResult {
+            resolution: DeterministicResolution::Unique,
+            candidates: Vec::new(),
+            observations: Vec::new(),
+            inventory_omitted: 0,
+            words_read: Vec::new(),
+        };
+        assert_eq!(gui_parse_reason(&unique), "deterministic_unique");
+        let refused = resolve_gate_one_route(&result, None, None, GateOneSurface::Gui);
+        assert!(matches!(refused, GateOneRouteResolution::Refused(_)));
+    }
 
     #[test]
     fn lm_studio_is_admitted_for_both_session_roles() {

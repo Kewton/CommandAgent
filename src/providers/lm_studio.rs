@@ -111,6 +111,7 @@ pub struct LmStudioClient {
     renegotiate_default_model: bool,
     negotiation: Arc<Mutex<NegotiationState>>,
     cold_start_progress: RefCell<ColdStartProgress>,
+    last_length_cutoff: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -477,6 +478,7 @@ impl LmStudioClient {
             renegotiate_default_model: false,
             negotiation: Arc::new(Mutex::new(NegotiationState::Pending)),
             cold_start_progress: RefCell::new(ColdStartProgress::default()),
+            last_length_cutoff: false,
         })
     }
 
@@ -591,6 +593,7 @@ impl LmStudioClient {
         };
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
+                self.last_length_cutoff = metadata.finish_reason.as_deref() == Some("length");
                 let record = if self.replay_reasoning {
                     Some(self.capture_reasoning(&body))
                 } else {
@@ -711,8 +714,10 @@ impl LmStudioClient {
         let PostOutcome::Text(body) = body else {
             unreachable!("a batch send yields a body text")
         };
+        let cutoff = openai_responses::is_length_cutoff(&body);
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
+                self.last_length_cutoff = cutoff;
                 self.responses_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1589,6 +1594,10 @@ impl ChatClient for LmStudioClient {
         self.response_metadata.take()
     }
 
+    fn take_length_cutoff(&mut self) -> bool {
+        std::mem::take(&mut self.last_length_cutoff)
+    }
+
     fn take_reasoning_carry(&mut self) -> Option<super::reasoning_replay::ReasoningCarry> {
         self.reasoning_carry.take()
     }
@@ -1640,6 +1649,7 @@ impl ChatClient for LmStudioClient {
         on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.last_length_cutoff = false;
         self.reasoning_carry = None;
         self.reset_cold_start_call();
         let resolved = self.resolve_chat_model(model)?;
@@ -1703,6 +1713,7 @@ impl ChatClient for LmStudioClient {
         );
         let (reply, metadata, replay, attempt) =
             self.post_stream(model, &body, send_body.as_deref(), on_chunk)?;
+        self.last_length_cutoff = metadata.finish_reason.as_deref() == Some("length");
         let record = self.replay_reasoning.then_some(replay);
         self.response_metadata = Some(metadata.clone());
         self.emit_response(
@@ -1724,6 +1735,7 @@ impl ChatClient for LmStudioClient {
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.last_length_cutoff = false;
         self.reset_cold_start_call();
         let resolved = self.resolve_chat_model(model)?;
         let model = resolved.as_str();
@@ -2183,6 +2195,82 @@ mod tests {
         for status in [429_u16, 500, 502, 503, 504] {
             assert!(is_retryable_status(status), "HTTP {status}");
         }
+    }
+
+    #[test]
+    fn chat_completions_length_and_responses_max_output_tokens_mark_length_cutoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0_u8; 16 * 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"id":"chatcmpl-1","model":"qwen/test","choices":[{"finish_reason":"length","message":{"content":""}}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut client = LmStudioClient::new(
+            format!("http://{address}/v1"),
+            None,
+            2,
+            128,
+            0,
+            OpenAiApi::ChatCompletions,
+            None,
+        )
+        .unwrap();
+        let reply = client
+            .chat_completions(
+                "qwen/test",
+                &[ConversationMessage::user("hello")],
+                &[],
+                false,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert!(reply.content.is_empty());
+        assert!(client.take_length_cutoff());
+        assert!(!client.take_length_cutoff());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0_u8; 16 * 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":""}]}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut client = LmStudioClient::new(
+            format!("http://{address}/v1"),
+            None,
+            2,
+            128,
+            0,
+            OpenAiApi::Responses,
+            None,
+        )
+        .unwrap();
+        let reply = client
+            .responses(
+                "qwen/test",
+                &[ConversationMessage::user("hello")],
+                &[],
+                false,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert!(reply.content.is_empty());
+        assert!(client.take_length_cutoff());
     }
 }
 

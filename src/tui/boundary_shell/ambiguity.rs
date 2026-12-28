@@ -1,3 +1,7 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -9,11 +13,69 @@ use crate::providers::ChatClient;
 use crate::state::ConversationMessage;
 
 use super::family_catalog::TaskFamilyId;
-use super::route::{DeterministicResolution, DeterministicRouteResult, RouteCandidate};
+use super::route::{
+    self, DeterministicResolution, DeterministicRouteResult, RouteBasis, RouteCandidate,
+};
 
 const CLASSIFIER_PROMPT_VERSION: &str = "d3c-route-v1";
 const CLASSIFIER_MAX_RESPONSE_BYTES: usize = 512;
 pub const PARSE_REASON_CLASSIFIER_NO_CANDIDATE: &str = "typed_unknown:classifier_no_candidate";
+pub const PARSE_REASON_CLASSIFIER_TIMEOUT: &str = "typed_unknown:classifier_timeout";
+pub const LENGTH_RETRY_PREFIX: &str = "length_retry:";
+
+fn retry_disabled_sessions() -> &'static Mutex<BTreeSet<String>> {
+    static SESSIONS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn retry_session_key(config: &Config, model: &str) -> String {
+    format!("{}:{model}", config.state_dir.display())
+}
+
+fn retry_disabled_for_session(key: &str) -> bool {
+    retry_disabled_sessions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(key)
+}
+
+fn disable_retry_for_session(key: &str) {
+    retry_disabled_sessions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key.to_string());
+}
+
+fn retry_timeout_counts() -> &'static Mutex<HashMap<String, u8>> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record one timeout during a re-ask. Returns true only at the second
+/// timeout in the session, which is when re-asking stops.
+fn record_retry_timeout(key: &str) -> bool {
+    let mut counts = retry_timeout_counts()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = counts.entry(key.to_string()).or_insert(0);
+    *count = count.saturating_add(1);
+    *count >= 2
+}
+
+pub fn strip_length_retry_flag(reason: &str) -> (&str, bool) {
+    match reason.strip_prefix(LENGTH_RETRY_PREFIX) {
+        Some(rest) => (rest, true),
+        None => (reason, false),
+    }
+}
+
+fn with_retry_flag(reason: String, retried: bool) -> String {
+    if retried {
+        format!("{LENGTH_RETRY_PREFIX}{reason}")
+    } else {
+        reason
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalStatus {
@@ -45,13 +107,27 @@ pub struct RouteProposal {
 struct ClassifierOutput {
     profile: String,
     intent: String,
-    family: String,
+    #[serde(rename = "family")]
+    _family: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClassifierNoCandidateOutput {
     none: bool,
+}
+
+fn strip_whole_json_fence(content: &str) -> Option<&str> {
+    let trimmed = content.trim();
+    let rest = trimmed.strip_prefix("```json")?;
+    let rest = rest
+        .strip_prefix("\n")
+        .or_else(|| rest.strip_prefix("\r\n"))?;
+    let inner = rest.strip_suffix("```")?;
+    if inner.contains("```") {
+        return None;
+    }
+    Some(inner.trim())
 }
 
 pub fn propose_route(
@@ -122,8 +198,7 @@ fn classify_closed_candidates(
     provenance: &mut ClassifierProvenance,
 ) -> Option<RouteCandidate> {
     let candidates = &deterministic.candidates;
-    let allow_no_candidate =
-        !super::generic_route::observations_have_route_evidence(&deterministic.observations);
+    let allow_no_candidate = !route::has_profile_evidence(&deterministic.observations);
     let keys = candidates.iter().map(candidate_key).collect::<Vec<_>>();
     let no_candidate_option = if allow_no_candidate {
         "\nIf none of the registered candidates applies, return exactly {\"none\": true}."
@@ -145,7 +220,7 @@ fn classify_closed_candidates(
         ),
         ConversationMessage::user(prompt),
     ];
-    let response = match provider_call::chat_with_cancel_and_response_limit_and_overrides(
+    let first = provider_call::chat_with_cancel_and_response_limit_and_overrides(
         classifier,
         config,
         ProviderChatRequest {
@@ -158,17 +233,102 @@ fn classify_closed_candidates(
         is_cancelled,
         CLASSIFIER_MAX_RESPONSE_BYTES,
         provider_call::ProviderCallOverrides::gate_one_classifier(config),
-    )
-    .result
-    {
+    );
+    let mut retried = false;
+    let first_timed_out =
+        first.timed_out || first.elapsed >= Duration::from_secs(config.chat_timeout_secs);
+    let mut response = match first.result {
         Ok(response) => response.content,
         Err(error) => {
-            provenance.parse_reason = format!("typed_unknown:classifier_error:{error}");
+            provenance.parse_reason = if first_timed_out {
+                PARSE_REASON_CLASSIFIER_TIMEOUT.to_string()
+            } else {
+                format!("typed_unknown:classifier_error:{error}")
+            };
             return None;
         }
     };
+    let first_empty = response.trim().is_empty();
+    if first_empty && first.length_cutoff {
+        let session_key = retry_session_key(config, model);
+        let widened = provider_call::classifier_length_retry_num_predict(config);
+        let remaining = Duration::from_secs(config.chat_timeout_secs).saturating_sub(first.elapsed);
+        let remaining_secs = remaining.as_secs();
+        let allowed = widened.is_some()
+            && !retry_disabled_for_session(&session_key)
+            && !is_cancelled()
+            && remaining_secs > 0;
+        if allowed {
+            let cap = widened.expect("allowed requires widened cap");
+            let timeout = provider_call::CLASSIFIER_LENGTH_RETRY_TIMEOUT_SECS.min(remaining_secs);
+            let mut retry_config = config.clone();
+            retry_config.chat_timeout_secs = timeout;
+            retry_config.chat_retries = 0;
+            let retry = provider_call::chat_with_cancel_and_response_limit_and_overrides(
+                classifier,
+                &retry_config,
+                ProviderChatRequest {
+                    scope: ProviderCallScope::PlannerStep,
+                    model,
+                    messages: &messages,
+                    tools: &[],
+                    native_tools_enabled: false,
+                },
+                is_cancelled,
+                CLASSIFIER_MAX_RESPONSE_BYTES,
+                provider_call::ProviderCallOverrides::gate_one_classifier_with_num_predict(
+                    &retry_config,
+                    cap,
+                ),
+            );
+            let retry_timed_out = retry.timed_out
+                || retry.elapsed >= Duration::from_secs(retry_config.chat_timeout_secs);
+            let wallet_refused = retry
+                .result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.to_string().contains("run budget refused the send"));
+            if wallet_refused {
+                provenance.parse_reason = "typed_unknown:empty_length".to_string();
+                return None;
+            }
+            retried = true;
+            match retry.result {
+                Ok(reply) if !reply.content.trim().is_empty() => {
+                    response = reply.content;
+                }
+                Ok(_) => {
+                    disable_retry_for_session(&session_key);
+                    provenance.parse_reason =
+                        with_retry_flag("typed_unknown:empty_length".to_string(), true);
+                    return None;
+                }
+                Err(_) if retry_timed_out => {
+                    if record_retry_timeout(&session_key) {
+                        disable_retry_for_session(&session_key);
+                    }
+                    provenance.parse_reason =
+                        with_retry_flag("typed_unknown:empty_length".to_string(), true);
+                    return None;
+                }
+                Err(error) => {
+                    provenance.parse_reason =
+                        with_retry_flag(format!("typed_unknown:classifier_error:{error}"), true);
+                    return None;
+                }
+            }
+        } else {
+            provenance.parse_reason =
+                with_retry_flag("typed_unknown:empty_length".to_string(), false);
+            return None;
+        }
+    } else if first_empty {
+        provenance.parse_reason =
+            with_retry_flag("typed_unknown:empty_output".to_string(), retried);
+        return None;
+    }
     provenance.raw_response_hash = Some(sha256(response.as_bytes()));
-    let trimmed = response.trim();
+    let trimmed = strip_whole_json_fence(&response).unwrap_or_else(|| response.trim());
     let output = match serde_json::from_str::<ClassifierOutput>(trimmed) {
         Ok(output) => output,
         Err(error) => {
@@ -176,27 +336,45 @@ fn classify_closed_candidates(
                 && let Ok(choice) = serde_json::from_str::<ClassifierNoCandidateOutput>(trimmed)
                 && choice.none
             {
-                provenance.parse_reason = PARSE_REASON_CLASSIFIER_NO_CANDIDATE.to_string();
+                provenance.parse_reason =
+                    with_retry_flag(PARSE_REASON_CLASSIFIER_NO_CANDIDATE.to_string(), retried);
                 return None;
             }
-            provenance.parse_reason = format!("typed_unknown:invalid_output:{error}");
+            provenance.parse_reason =
+                with_retry_flag(format!("typed_unknown:invalid_output:{error}"), retried);
             return None;
         }
     };
     let parsed_intent = parse_intent(&output.intent);
-    let parsed_family = TaskFamilyId::parse(&output.family);
     let matched = candidates.iter().find(|candidate| {
         candidate.profile == ProfileId::parse(&output.profile)
             && Some(candidate.intent) == parsed_intent
-            && candidate.family == parsed_family
     });
     match matched {
         Some(candidate) => {
-            provenance.parse_reason = "closed_candidate_match".to_string();
-            Some(candidate.clone())
+            let mut selected = candidate.clone();
+            selected.family = TaskFamilyId::Unknown;
+            if route::profile_evidence_profiles(&deterministic.observations).len() != 1 {
+                selected.bases.push(RouteBasis {
+                    rule: "model.profile",
+                    observation: route::canonical_profile_name(candidate.profile.as_str()),
+                });
+            }
+            if !route::has_intent_evidence(&deterministic.observations)
+                && let Some(intent) = parsed_intent
+            {
+                selected.bases.push(RouteBasis {
+                    rule: "model.intent",
+                    observation: intent.as_str().to_string(),
+                });
+            }
+            provenance.parse_reason =
+                with_retry_flag("closed_candidate_match".to_string(), retried);
+            Some(selected)
         }
         None => {
-            provenance.parse_reason = "typed_unknown:unregistered_candidate".to_string();
+            provenance.parse_reason =
+                with_retry_flag("typed_unknown:unregistered_candidate".to_string(), retried);
             None
         }
     }
@@ -300,6 +478,7 @@ mod tests {
             candidates,
             observations: Vec::new(),
             inventory_omitted: 0,
+            words_read: Vec::new(),
         }
     }
 
@@ -331,7 +510,7 @@ mod tests {
             num_predict: 100,
             max_iterations: 1,
             recovery_plan_auto_runs: 0,
-            chat_timeout_secs: 1,
+            chat_timeout_secs: 30,
             chat_timeout_source: "override:test".to_string(),
             field_sources: crate::config::ConfigFieldSources::default(),
             chat_retries: 0,
@@ -392,7 +571,10 @@ mod tests {
             &|| false,
         );
         assert_eq!(classifier.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(proposal.selected.unwrap().family, TaskFamilyId::Table);
+        assert_eq!(
+            proposal.selected.as_ref().unwrap().family,
+            TaskFamilyId::Unknown
+        );
         assert!(proposal.confirmation_required);
         assert_eq!(proposal.status, ProposalStatus::AwaitingConfirmation);
         assert_eq!(proposal.classifier.parse_reason, "closed_candidate_match");
@@ -405,8 +587,29 @@ mod tests {
     fn unregistered_or_unstable_output_falls_to_typed_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        for response in [
+        // A closed {profile,intent} with an invented family is accepted with family unknown.
+        let mut classifier = StubClassifier::responding(
             r#"{"profile":"ingest","intent":"create","family":"invented"}"#,
+        );
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config,
+            &|| false,
+        );
+        let selected = proposal.selected.expect("closed profile/intent accepted");
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+        assert!(proposal.confirmation_required);
+        for response in [
             r#"{"profile":"ingest","intent":"create","family":"list","confidence":1}"#,
             "I choose list",
         ] {
@@ -581,6 +784,7 @@ mod tests {
             candidates,
             observations,
             inventory_omitted: 0,
+            words_read: Vec::new(),
         }
     }
 
@@ -665,13 +869,13 @@ mod tests {
     #[test]
     fn evidence_bearing_ambiguous_prompt_is_byte_identical_to_the_closed_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        for rule in [
-            "explicit.profile",
-            "workspace.snapshots",
-            "request.profile.cli",
-            "explicit.family",
-            "request.family",
-            "material.family.list",
+        for (rule, profile_evidence) in [
+            ("explicit.profile", true),
+            ("workspace.snapshots", true),
+            ("request.profile.cli", true),
+            ("explicit.family", false),
+            ("request.family", false),
+            ("material.family.list", false),
         ] {
             let mut classifier = RecordingClassifier::responding(
                 r#"{"profile":"ingest","intent":"create","family":"table"}"#,
@@ -695,10 +899,24 @@ mod tests {
                 &config(dir.path()),
                 &|| false,
             );
-            assert_eq!(proposal.selected.unwrap().family, TaskFamilyId::Table);
+            assert_eq!(
+                proposal.selected.as_ref().unwrap().family,
+                TaskFamilyId::Unknown
+            );
             assert_eq!(proposal.classifier.parse_reason, "closed_candidate_match");
-            assert_eq!(classifier.last_prompt(), closed_prompt(), "{rule}");
-            assert!(!classifier.last_prompt().contains("none"), "{rule}");
+            if profile_evidence {
+                assert_eq!(classifier.last_prompt(), closed_prompt(), "{rule}");
+                assert!(!classifier.last_prompt().contains("none"), "{rule}");
+            } else {
+                assert_eq!(
+                    classifier.last_prompt(),
+                    format!(
+                        "{}\nIf none of the registered candidates applies, return exactly {{\"none\": true}}.",
+                        closed_prompt()
+                    ),
+                    "{rule}"
+                );
+            }
         }
     }
 
@@ -782,5 +1000,514 @@ mod tests {
                 "unexpected execution authority: {needle}"
             );
         }
+    }
+
+    #[derive(Clone)]
+    struct CutoffClassifier {
+        content: String,
+        cutoff: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ChatClient for CutoffClassifier {
+        fn label(&self) -> &str {
+            "stub"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn take_length_cutoff(&mut self) -> bool {
+            self.cutoff
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AssistantReply::text(self.content.clone()))
+        }
+    }
+
+    #[test]
+    fn whole_json_fence_is_stripped_only_when_entire_answer_is_one_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fenced =
+            "```json\n{\"profile\":\"ingest\",\"intent\":\"create\",\"family\":\"list\"}\n```";
+        let mut classifier = StubClassifier::responding(fenced);
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config(dir.path()),
+            &|| false,
+        );
+        assert_eq!(
+            proposal.selected.as_ref().unwrap().family,
+            TaskFamilyId::Unknown
+        );
+        for response in [
+            "text before ```json\n{\"profile\":\"ingest\",\"intent\":\"create\",\"family\":\"list\"}\n```",
+            "```json\n{\"profile\":\"ingest\",\"intent\":\"create\",\"family\":\"list\"}\n``` text after",
+            "```json\n{\"profile\":\"ingest\",\"intent\":\"create\",\"family\":\"list\"}\n```\n```json\n{\"profile\":\"ingest\",\"intent\":\"create\",\"family\":\"table\"}\n```",
+        ] {
+            let mut classifier = StubClassifier::responding(response);
+            let proposal = propose_route(
+                result(
+                    DeterministicResolution::Ambiguous,
+                    vec![
+                        candidate(TaskFamilyId::List),
+                        candidate(TaskFamilyId::Table),
+                    ],
+                ),
+                "request",
+                "stub",
+                "stub-model",
+                &mut classifier,
+                &config(dir.path()),
+                &|| false,
+            );
+            assert!(proposal.selected.is_none(), "{response}");
+            assert!(
+                proposal
+                    .classifier
+                    .parse_reason
+                    .starts_with("typed_unknown:invalid_output")
+            );
+        }
+    }
+
+    #[test]
+    fn empty_answer_without_length_cutoff_does_not_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut classifier = CutoffClassifier {
+            content: String::new(),
+            cutoff: false,
+            calls: calls.clone(),
+        };
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config(dir.path()),
+            &|| false,
+        );
+        assert!(proposal.selected.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(proposal.classifier.parse_reason.contains("empty_output"));
+    }
+
+    #[test]
+    fn empty_length_cutoff_retries_once_then_session_remembers_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut classifier = CutoffClassifier {
+            content: String::new(),
+            cutoff: true,
+            calls: calls.clone(),
+        };
+        let config = config(dir.path());
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config,
+            &|| false,
+        );
+        assert!(proposal.selected.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one retry only");
+        assert!(
+            proposal
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(proposal.classifier.parse_reason.contains("empty_length"));
+
+        // Same route model/session: no second retry.
+        let before = calls.load(Ordering::SeqCst);
+        let mut classifier = CutoffClassifier {
+            content: String::new(),
+            cutoff: true,
+            calls: calls.clone(),
+        };
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config,
+            &|| false,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before + 1,
+            "retry disabled for session"
+        );
+        assert!(
+            !proposal
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(proposal.classifier.parse_reason.contains("empty_length"));
+    }
+
+    #[test]
+    fn retry_timeout_stops_reasks_only_after_the_second_timeout_in_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.chat_timeout_secs = 2;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = calls.clone();
+        #[derive(Clone)]
+        struct TimeoutRetryClassifier {
+            calls: Arc<AtomicUsize>,
+            current_cutoff: bool,
+        }
+        impl ChatClient for TimeoutRetryClassifier {
+            fn label(&self) -> &str {
+                "stub"
+            }
+            fn boxed_clone(&self) -> Box<dyn ChatClient> {
+                Box::new(self.clone())
+            }
+            fn take_length_cutoff(&mut self) -> bool {
+                std::mem::take(&mut self.current_cutoff)
+            }
+            fn chat(
+                &mut self,
+                _model: &str,
+                _messages: &[ConversationMessage],
+                _tools: &[ToolSpec],
+                _native_tools_enabled: bool,
+            ) -> anyhow::Result<AssistantReply> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call % 2 == 1 {
+                    self.current_cutoff = true;
+                    Ok(AssistantReply::text(String::new()))
+                } else {
+                    std::thread::sleep(Duration::from_secs(3));
+                    Ok(AssistantReply::text(String::new()))
+                }
+            }
+        }
+        let run_request = |calls: &Arc<AtomicUsize>| {
+            let mut classifier = TimeoutRetryClassifier {
+                calls: calls.clone(),
+                current_cutoff: false,
+            };
+            propose_route(
+                result(
+                    DeterministicResolution::Ambiguous,
+                    vec![
+                        candidate(TaskFamilyId::List),
+                        candidate(TaskFamilyId::Table),
+                    ],
+                ),
+                "request",
+                "stub",
+                "stub-model",
+                &mut classifier,
+                &config,
+                &|| false,
+            )
+        };
+
+        let first = run_request(&call_count);
+        assert!(first.selected.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "first timeout keeps retry enabled"
+        );
+        assert!(
+            first
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(first.classifier.parse_reason.contains("empty_length"));
+
+        let second = run_request(&call_count);
+        assert!(second.selected.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "second timeout still retries before it disables the session"
+        );
+        assert!(
+            second
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+
+        let third = run_request(&call_count);
+        assert!(third.selected.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            5,
+            "after the second timeout no re-ask is sent for the session"
+        );
+        assert!(
+            !third
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(third.classifier.parse_reason.contains("empty_length"));
+    }
+
+    #[test]
+    fn clamped_retry_cap_does_not_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut classifier = CutoffClassifier {
+            content: String::new(),
+            cutoff: true,
+            calls: calls.clone(),
+        };
+        let mut config = config(dir.path());
+        config.num_predict = 64;
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config,
+            &|| false,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !proposal
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(proposal.classifier.parse_reason.contains("empty_length"));
+    }
+
+    #[derive(Clone)]
+    struct SequenceClassifier {
+        replies: Arc<Mutex<Vec<(String, bool)>>>,
+        current_cutoff: bool,
+    }
+
+    impl ChatClient for SequenceClassifier {
+        fn label(&self) -> &str {
+            "stub"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn take_length_cutoff(&mut self) -> bool {
+            std::mem::take(&mut self.current_cutoff)
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            let (content, cutoff) = self.replies.lock().unwrap().remove(0);
+            self.current_cutoff = cutoff;
+            Ok(AssistantReply::text(content))
+        }
+    }
+
+    fn sequence(replies: Vec<(&str, bool)>) -> SequenceClassifier {
+        SequenceClassifier {
+            replies: Arc::new(Mutex::new(
+                replies
+                    .into_iter()
+                    .map(|(content, cutoff)| (content.to_string(), cutoff))
+                    .collect(),
+            )),
+            current_cutoff: false,
+        }
+    }
+
+    #[test]
+    fn successful_retry_keeps_retry_flag_and_does_not_disable_future_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let replies = vec![
+            ("", true),
+            (
+                r#"{"profile":"ingest","intent":"create","family":"list"}"#,
+                false,
+            ),
+        ];
+        let mut classifier = sequence(replies);
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config,
+            &|| false,
+        );
+        let selected = proposal.selected.expect("retry answer selected");
+        assert_eq!(selected.family, TaskFamilyId::Unknown);
+        assert!(
+            proposal
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX),
+            "{}",
+            proposal.classifier.parse_reason
+        );
+        assert!(
+            proposal
+                .classifier
+                .parse_reason
+                .ends_with("closed_candidate_match")
+        );
+    }
+
+    #[test]
+    fn cancelled_before_retry_skips_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = calls.clone();
+        #[derive(Clone)]
+        struct CancellingClassifier {
+            calls: Arc<AtomicUsize>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+            current_cutoff: bool,
+        }
+        impl ChatClient for CancellingClassifier {
+            fn label(&self) -> &str {
+                "stub"
+            }
+            fn boxed_clone(&self) -> Box<dyn ChatClient> {
+                Box::new(self.clone())
+            }
+            fn take_length_cutoff(&mut self) -> bool {
+                std::mem::take(&mut self.current_cutoff)
+            }
+            fn chat(
+                &mut self,
+                _model: &str,
+                _messages: &[ConversationMessage],
+                _tools: &[ToolSpec],
+                _native_tools_enabled: bool,
+            ) -> anyhow::Result<AssistantReply> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.current_cutoff = true;
+                self.cancelled.store(true, Ordering::SeqCst);
+                Ok(AssistantReply::text(String::new()))
+            }
+        }
+        let mut classifier = CancellingClassifier {
+            calls: call_count,
+            cancelled: flag,
+            current_cutoff: false,
+        };
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config,
+            &|| cancelled.load(Ordering::SeqCst),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cancel skipped the retry");
+        assert!(proposal.selected.is_none());
+        assert!(
+            !proposal
+                .classifier
+                .parse_reason
+                .starts_with(LENGTH_RETRY_PREFIX)
+        );
+        assert!(proposal.classifier.parse_reason.contains("empty_length"));
+    }
+
+    #[test]
+    fn wallet_output_ceiling_clamps_the_retry_cap() {
+        let wallet = crate::structured_budget::test_support::TestWallet::open(|value| {
+            value["max_output_tokens"] = serde_json::json!(128);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.num_predict = 2048;
+        config.field_sources.run_budget = Some(wallet.handle.clone());
+        assert_eq!(
+            provider_call::classifier_length_retry_num_predict(&config),
+            Some(128)
+        );
+
+        let wallet = crate::structured_budget::test_support::TestWallet::open(|_| {});
+        config.field_sources.run_budget = Some(wallet.handle.clone());
+        assert_eq!(
+            provider_call::classifier_length_retry_num_predict(&config),
+            None
+        );
     }
 }

@@ -1,11 +1,13 @@
+use std::collections::BTreeSet;
+
 use crate::planner::adjudication::contract::IntentId;
 use crate::planner::profile::ProfileId;
-use crate::planner::profile_descriptor::GENERIC_PROFILE_ID;
+use crate::planner::profile_descriptor::{DATA_PROFILE_ID, GENERIC_PROFILE_ID, NEXTJS_PROFILE_ID};
 
 use super::ambiguity::{ClassifierProvenance, ProposalStatus, RouteProposal};
 use super::band_catalog::BandValue;
 use super::confirmation::ConfirmationIdentity;
-use super::family_catalog::TaskFamilyId;
+use super::family_catalog::{TASK_FAMILY_CATALOG, TaskFamilyId};
 use super::route::{DeterministicResolution, DeterministicRouteResult, RouteBasis, RouteCandidate};
 use super::unmeasured_route::UNMEASURED_LABEL;
 
@@ -164,6 +166,82 @@ pub fn fallback_proposal(
         status: ProposalStatus::AwaitingConfirmation,
         confirmation_required: true,
     }
+}
+
+/// Build the generic fallback candidate for a request, with the inferred/explicit intent.
+pub fn generic_fallback_candidate(
+    request: &str,
+    explicit_intent: Option<IntentId>,
+) -> RouteCandidate {
+    generic_candidate(request, explicit_intent)
+}
+
+fn profile_for_family(family: TaskFamilyId) -> Option<&'static str> {
+    let mut profiles = TASK_FAMILY_CATALOG
+        .iter()
+        .filter(|entry| entry.id == family)
+        .map(|entry| entry.profile);
+    let first = profiles.next()?;
+    profiles.all(|profile| profile == first).then_some(first)
+}
+
+/// Selectable profiles that form a supported pair with `intent`, in catalog order.
+pub fn no_word_evidence_profile_choices(
+    observations: &[RouteBasis],
+    intent: IntentId,
+) -> Option<Vec<&'static str>> {
+    if super::route::has_profile_evidence(observations)
+        || !super::route::observed_families(observations).is_empty()
+    {
+        return None;
+    }
+    let profiles = supported_profile_catalog()
+        .into_iter()
+        .filter_map(|(profile, intents)| intents.contains(&intent.as_str()).then_some(profile))
+        .collect::<Vec<_>>();
+    (!profiles.is_empty()).then_some(profiles)
+}
+
+/// Every profile named in the supported pair catalog with the intents it supports.
+pub fn supported_profile_catalog() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut catalog: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for &(profile, _) in super::unmeasured_route::UNMEASURED_PAIRS {
+        if catalog.iter().any(|(known, _)| *known == profile) {
+            continue;
+        }
+        let intents = super::unmeasured_route::supported_intents_for(profile);
+        catalog.push((profile, intents));
+    }
+    catalog
+}
+
+/// Conditional `--profile` suggestion for a generic card (Issue #1622 R3): only a single profile
+/// derived from family words (or the intent's supported pair when no family word exists), and
+/// only when that profile forms a supported pair with the current intent.
+pub fn supported_profile_suggestion(
+    observations: &[RouteBasis],
+    intent: IntentId,
+) -> Option<&'static str> {
+    if super::route::has_profile_evidence(observations) {
+        return None;
+    }
+    let families = super::route::observed_families(observations);
+    let profile = if families.is_empty() {
+        match intent {
+            IntentId::Create | IntentId::Fix => NEXTJS_PROFILE_ID,
+            IntentId::Investigate => DATA_PROFILE_ID,
+        }
+    } else {
+        let mut profiles = BTreeSet::new();
+        for family in families {
+            profiles.insert(profile_for_family(family)?);
+        }
+        if profiles.len() != 1 {
+            return None;
+        }
+        profiles.into_iter().next()?
+    };
+    super::unmeasured_route::is_supported_unmeasured_pair(profile, intent).then_some(profile)
 }
 
 pub fn is_generic_candidate(candidate: &RouteCandidate) -> bool {
@@ -713,11 +791,25 @@ mod tests {
     #[test]
     fn classifier_failures_and_unregistered_outputs_do_not_fall_back() {
         let dir = general_repo();
+        // A closed profile/intent with an invented family is accepted as unmeasured.
+        let mut classifier = CountingClassifier::responding(
+            r#"{"profile":"ingest","intent":"create","family":"invented"}"#,
+        );
+        let (_deterministic, proposal) = route_proposal_for(
+            dir.path(),
+            "Add unit tests for src/main.rs",
+            ExplicitRouteBinding::default(),
+            &mut classifier,
+        );
+        assert_eq!(classifier.calls(), 1);
+        assert_eq!(
+            proposal.selected.as_ref().map(|candidate| candidate.family),
+            Some(TaskFamilyId::Unknown)
+        );
         for response in [
             "I choose list",
             r#"{"none": false}"#,
             r#"{"none": true, "profile": "ingest", "intent": "create", "family": "list"}"#,
-            r#"{"profile":"ingest","intent":"create","family":"invented"}"#,
             r#"{"profile":"ingest","intent":"create","family":"list","confidence":1}"#,
         ] {
             let mut classifier = CountingClassifier::responding(response);
@@ -1003,6 +1095,7 @@ mod tests {
             candidates: Vec::new(),
             observations: Vec::new(),
             inventory_omitted: 0,
+            words_read: Vec::new(),
         };
         for (request, expected) in [
             ("Fix the build error", IntentId::Fix),
@@ -1484,5 +1577,67 @@ mod tests {
             !rendered.contains(GENERIC_UNMEASURED_TERMINAL_NOTICE),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn profile_suggestion_uses_supported_pairs_only_and_never_guesses_between_profiles() {
+        let basis = |family: &str| RouteBasis {
+            rule: "request.family",
+            observation: family.to_string(),
+        };
+        let create = IntentId::Create;
+        assert_eq!(
+            super::supported_profile_suggestion(&[], create),
+            Some("nextjs")
+        );
+        assert_eq!(
+            super::supported_profile_suggestion(&[basis("generic")], create),
+            Some("python-cli")
+        );
+        assert_eq!(
+            super::supported_profile_suggestion(&[basis("generic")], IntentId::Fix),
+            None,
+            "python-cli × fix is unsupported"
+        );
+        assert_eq!(
+            super::supported_profile_suggestion(&[basis("schema")], IntentId::Fix),
+            None,
+            "data × fix is unsupported"
+        );
+        assert_eq!(
+            super::supported_profile_suggestion(&[basis("list"), basis("quiz")], create),
+            None,
+            "family words pointing to two profiles suggest none"
+        );
+        assert_eq!(
+            super::supported_profile_suggestion(&[], IntentId::Investigate),
+            Some("data")
+        );
+    }
+
+    #[test]
+    fn profile_evidence_prevents_profile_suggestion() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, intent) in [
+            ("Fix the CLI", IntentId::Fix),
+            ("Fix the csv parser", IntentId::Fix),
+            ("Investigate the CLI", IntentId::Investigate),
+        ] {
+            let deterministic = deterministic_route(RouteRequest {
+                request,
+                workspace: dir.path(),
+                explicit: ExplicitRouteBinding::default(),
+            });
+            assert!(
+                super::super::route::has_profile_evidence(&deterministic.observations),
+                "{request}: {:?}",
+                deterministic.observations
+            );
+            assert_eq!(
+                super::supported_profile_suggestion(&deterministic.observations, intent),
+                None,
+                "{request}"
+            );
+        }
     }
 }

@@ -23,6 +23,7 @@ pub struct OllamaClient {
     /// The run's timeout, kept so a single-shot review can rebuild its client.
     timeout_secs: u64,
     last_response_timing: Option<ResponseTiming>,
+    last_length_cutoff: bool,
 }
 
 impl OllamaClient {
@@ -46,6 +47,7 @@ impl OllamaClient {
             retries,
             timeout_secs,
             last_response_timing: None,
+            last_length_cutoff: false,
         })
     }
 
@@ -107,6 +109,10 @@ impl ChatClient for OllamaClient {
         true
     }
 
+    fn take_length_cutoff(&mut self) -> bool {
+        std::mem::take(&mut self.last_length_cutoff)
+    }
+
     fn take_response_timing(&mut self) -> Option<ResponseTiming> {
         self.last_response_timing.take()
     }
@@ -127,6 +133,7 @@ impl ChatClient for OllamaClient {
         native_tools_enabled: bool,
         on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<AssistantReply> {
+        self.last_length_cutoff = false;
         let body =
             self.chat_request_body_with_stream(model, messages, tools, native_tools_enabled, true);
         let call = HttpCall::new(&self.cancel)?;
@@ -140,7 +147,7 @@ impl ChatClient for OllamaClient {
             })? {
                 Ok(response) if response.status().is_success() => {
                     let mut delivered = false;
-                    let result = parse_chat_stream(
+                    let result = parse_chat_stream_with_cutoff(
                         call.reader(response),
                         &tool_names(tools),
                         !native_tools_enabled,
@@ -150,8 +157,9 @@ impl ChatClient for OllamaClient {
                         },
                     );
                     match result {
-                        Ok((reply, timing)) => {
+                        Ok((reply, timing, cutoff)) => {
                             self.last_response_timing = timing;
+                            self.last_length_cutoff = cutoff;
                             return Ok(reply);
                         }
                         Err(_)
@@ -197,6 +205,7 @@ impl ChatClient for OllamaClient {
         tools: &[ToolSpec],
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        self.last_length_cutoff = false;
         let body = self.chat_request_body(model, messages, tools, native_tools_enabled);
         let call = HttpCall::new(&self.cancel)?;
         for attempt in 0..=self.retries {
@@ -209,12 +218,13 @@ impl ChatClient for OllamaClient {
             })? {
                 Ok(response) if response.status().is_success() => {
                     let body = call.run(response.text())??;
-                    let (reply, timing) = parse_chat_response_with_timing(
+                    let (reply, timing, cutoff) = parse_chat_response_with_timing_and_cutoff(
                         &body,
                         &tool_names(tools),
                         !native_tools_enabled,
                     )?;
                     self.last_response_timing = timing;
+                    self.last_length_cutoff = cutoff;
                     return Ok(reply);
                 }
                 Ok(response) if attempt == self.retries => {
@@ -334,6 +344,8 @@ struct ChatResponse {
     load_duration: Option<u64>,
     #[serde(default)]
     total_duration: Option<u64>,
+    #[serde(default)]
+    done_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -371,7 +383,17 @@ fn parse_chat_response_with_timing(
     allowed_tools: &[String],
     xml_fallback: bool,
 ) -> anyhow::Result<(AssistantReply, Option<ResponseTiming>)> {
+    parse_chat_response_with_timing_and_cutoff(body, allowed_tools, xml_fallback)
+        .map(|(reply, timing, _)| (reply, timing))
+}
+
+fn parse_chat_response_with_timing_and_cutoff(
+    body: &str,
+    allowed_tools: &[String],
+    xml_fallback: bool,
+) -> anyhow::Result<(AssistantReply, Option<ResponseTiming>, bool)> {
     let parsed: ChatResponse = serde_json::from_str(body)?;
+    let cutoff = parsed.done_reason.as_deref() == Some("length");
     let message = parsed
         .message
         .ok_or_else(|| anyhow::anyhow!("Ollama response missing message"))?;
@@ -392,6 +414,7 @@ fn parse_chat_response_with_timing(
                 completion_tokens: parsed.eval_count,
             },
             timing,
+            cutoff,
         ));
     }
     let tool_calls = message
@@ -411,6 +434,7 @@ fn parse_chat_response_with_timing(
             completion_tokens: parsed.eval_count,
         },
         timing,
+        cutoff,
     ))
 }
 
@@ -420,7 +444,18 @@ pub fn parse_chat_stream<R: std::io::Read>(
     xml_fallback: bool,
     on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<(AssistantReply, Option<ResponseTiming>)> {
+    parse_chat_stream_with_cutoff(reader, allowed_tools, xml_fallback, on_chunk)
+        .map(|(reply, timing, _)| (reply, timing))
+}
+
+fn parse_chat_stream_with_cutoff<R: std::io::Read>(
+    reader: R,
+    allowed_tools: &[String],
+    xml_fallback: bool,
+    on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<(AssistantReply, Option<ResponseTiming>, bool)> {
     let mut content = String::new();
+    let mut length_cutoff = false;
     let mut tool_calls = Vec::new();
     let mut prompt_tokens = None;
     let mut completion_tokens = None;
@@ -431,6 +466,9 @@ pub fn parse_chat_stream<R: std::io::Read>(
             .map_err(|err| anyhow::anyhow!("malformed Ollama NDJSON: {err}"))?;
         if let Some(error) = parsed.error {
             anyhow::bail!("Ollama stream failed: {error}");
+        }
+        if parsed.done_reason.as_deref() == Some("length") {
+            length_cutoff = true;
         }
         if let Some(message) = parsed.message {
             if !message.content.is_empty() {
@@ -471,6 +509,7 @@ pub fn parse_chat_stream<R: std::io::Read>(
                 completion_tokens,
             },
             has_timing.then_some(timing),
+            length_cutoff,
         ));
     }
     let tool_calls = tool_calls
@@ -489,6 +528,7 @@ pub fn parse_chat_stream<R: std::io::Read>(
             completion_tokens,
         },
         has_timing.then_some(timing),
+        length_cutoff,
     ))
 }
 
@@ -876,5 +916,29 @@ mod tests {
         .expect("provider arguments");
         crate::config::Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
             .expect("config")
+    }
+
+    #[test]
+    fn done_reason_length_marks_length_cutoff_for_batch_and_stream() {
+        let body =
+            r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"length"}"#;
+        let (reply, _, cutoff) =
+            parse_chat_response_with_timing_and_cutoff(body, &[], true).unwrap();
+        assert!(reply.content.is_empty());
+        assert!(cutoff);
+        let stop =
+            r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}"#;
+        let (_, _, cutoff) = parse_chat_response_with_timing_and_cutoff(stop, &[], true).unwrap();
+        assert!(!cutoff);
+        let stream = "{\"message\":{\"content\":\"\"},\"done\":false}\n{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"length\"}\n";
+        let (_, _, cutoff) =
+            parse_chat_stream_with_cutoff(stream.as_bytes(), &[], true, &mut |_| Ok(())).unwrap();
+        assert!(cutoff);
+        let stream_stop =
+            "{\"message\":{\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+        let (_, _, cutoff) =
+            parse_chat_stream_with_cutoff(stream_stop.as_bytes(), &[], true, &mut |_| Ok(()))
+                .unwrap();
+        assert!(!cutoff);
     }
 }
