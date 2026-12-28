@@ -1052,6 +1052,120 @@ pub(crate) mod test_hooks {
 mod tests {
     use super::*;
 
+    fn promotion_guard_fixture(
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let treatment = root.join(".commandagent/recovery-treatments/attempt-1/workspace");
+        std::fs::create_dir_all(treatment.join("src/app")).unwrap();
+        std::fs::write(treatment.join("src/app/main.py"), "print('app:hello')\n").unwrap();
+        std::fs::write(
+            treatment.join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(treatment.join("README.md"), "# app\n").unwrap();
+        let events = root.join(".commandagent/events.jsonl");
+        std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+        std::fs::write(
+            &events,
+            "{\"event\":\"run_start\"}\n{\"event\":\"ultra_final_acceptance\",\"profile_behavior_probe_status\":\"pass\"}\n",
+        )
+        .unwrap();
+        let key = crate::planner::profiles::python_cli::runtime::run_key_for_events_file(&events)
+            .unwrap();
+        let hash = crate::planner::profiles::python_cli::runtime::program_readme_sha256(&treatment)
+            .unwrap();
+        let mut summary = serde_json::json!({
+            "status": "full",
+            "assurance": "full",
+            "evidence": {
+                "probe_attempted": true,
+                "binding_intact": true,
+                "checks": {
+                    "cli_probe": "pass",
+                    "help_binding": "pass",
+                    "cli_output_claims": "pass",
+                    "cli_rerun_consistency": "pass"
+                }
+            },
+            "reasons": [],
+            "run_key": key,
+            "content_sha256": hash,
+        });
+        mutate(&mut summary);
+        let treatment_evidence = treatment.join(".commandagent/evidence");
+        std::fs::create_dir_all(&treatment_evidence).unwrap();
+        std::fs::write(
+            treatment_evidence.join("cli-assurance.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let main_evidence = root.join(".commandagent/evidence");
+        std::fs::create_dir_all(&main_evidence).unwrap();
+        for name in ["cli-assurance.json", "cli-probe.json"] {
+            std::fs::write(main_evidence.join(name), b"old evidence").unwrap();
+        }
+        (dir, treatment, events, key)
+    }
+
+    #[test]
+    fn promotion_guard_rejects_mismatched_content_hash() {
+        let (dir, treatment, events, key) = promotion_guard_fixture(|summary| {
+            summary["content_sha256"] = serde_json::json!("0".repeat(64));
+        });
+        assert!(!python_cli_evidence_promotable(
+            &treatment,
+            &key,
+            Some(&events)
+        ));
+        promote_treatment_for_profile(dir.path(), &treatment, Some(&events), "python-cli").unwrap();
+        for name in ["cli-assurance.json", "cli-probe.json"] {
+            assert!(
+                !dir.path()
+                    .join(".commandagent/evidence")
+                    .join(name)
+                    .exists(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn promotion_guard_rejects_mismatched_run_key() {
+        let (_dir, treatment, events, key) = promotion_guard_fixture(|summary| {
+            summary["run_key"] = serde_json::json!("other-run-key");
+        });
+        assert!(!python_cli_evidence_promotable(
+            &treatment,
+            &key,
+            Some(&events)
+        ));
+    }
+
+    #[test]
+    fn promotion_removes_old_evidence_when_unconfirmed() {
+        let (dir, treatment, events, key) = promotion_guard_fixture(|summary| {
+            summary["content_sha256"] = serde_json::json!("wrong-content");
+        });
+        assert!(!python_cli_evidence_promotable(
+            &treatment,
+            &key,
+            Some(&events)
+        ));
+        promote_treatment_for_profile(dir.path(), &treatment, Some(&events), "python-cli").unwrap();
+        for name in ["cli-assurance.json", "cli-probe.json"] {
+            assert!(
+                !dir.path()
+                    .join(".commandagent/evidence")
+                    .join(name)
+                    .exists(),
+                "old evidence was not removed: {name}"
+            );
+        }
+    }
+
     #[test]
     fn captures_source_and_excludes_runtime_cache_and_secrets() {
         let dir = tempfile::tempdir().unwrap();
