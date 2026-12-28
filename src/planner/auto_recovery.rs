@@ -1804,10 +1804,11 @@ fn promote_treatment(
     mut outcome: AttemptOutcome,
     reason: &str,
 ) -> AttemptOutcome {
-    match crate::planner::recovery_snapshot::promote_treatment_with_events(
+    match crate::planner::recovery_snapshot::promote_treatment_for_profile(
         &config.workspace_root,
         treatment,
         config.eval_events_path.as_deref(),
+        &config.profile,
     ) {
         Ok(report) => {
             emit_transaction_event(

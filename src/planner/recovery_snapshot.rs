@@ -277,13 +277,14 @@ pub(crate) fn promote_treatment(
     root: &Path,
     treatment: &Path,
 ) -> anyhow::Result<RecoveryRestoreReport> {
-    promote_treatment_with_events(root, treatment, None)
+    promote_treatment_for_profile(root, treatment, None, "python-cli")
 }
 
-pub(crate) fn promote_treatment_with_events(
+pub(crate) fn promote_treatment_for_profile(
     root: &Path,
     treatment: &Path,
     events_path: Option<&Path>,
+    profile: &str,
 ) -> anyhow::Result<RecoveryRestoreReport> {
     let root = root
         .canonicalize()
@@ -296,7 +297,13 @@ pub(crate) fn promote_treatment_with_events(
         bail!("Recovery treatment workspace escaped the evidence namespace");
     }
     let report = sync_source_tree(&root, &treatment)?;
-    promote_python_cli_evidence(&root, &treatment, events_path);
+    let profile_id = crate::planner::profile::ProfileId::parse(profile);
+    if matches!(
+        profile_id,
+        crate::planner::profile::ProfileId::PythonCli | crate::planner::profile::ProfileId::Cli
+    ) {
+        promote_python_cli_evidence(&root, &treatment, events_path);
+    }
     Ok(report)
 }
 
@@ -312,9 +319,7 @@ fn promote_python_cli_evidence(root: &Path, treatment: &Path, events_path: Optio
     if root.join("cli/main.py").is_file() || treatment.join("cli/main.py").is_file() {
         return;
     }
-    for name in PYTHON_CLI_EVIDENCE_RECORDS {
-        let _ = std::fs::remove_file(root.join("evidence").join(name));
-    }
+    let _ = std::fs::remove_file(root.join("evidence/cli-assurance.json"));
     let main_dir = root.join(".commandagent/evidence");
     let treatment_dir = treatment.join(".commandagent/evidence");
     let run_key = events_path
@@ -1067,6 +1072,67 @@ mod tests {
         capture(dir.path(), 1).unwrap();
         let error = capture(dir.path(), 1).unwrap_err();
         assert!(error.to_string().contains("already exists"), "{error:#}");
+    }
+
+    #[test]
+    fn python_cli_promotion_keeps_user_evidence_help_binding_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"user help-binding bytes\n";
+        std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+        std::fs::write(dir.path().join("evidence/help-binding.json"), bytes).unwrap();
+        let treatment = dir
+            .path()
+            .join(".commandagent/recovery-treatments/attempt-1/workspace");
+        std::fs::create_dir_all(treatment.join("evidence")).unwrap();
+        std::fs::write(treatment.join("evidence/help-binding.json"), bytes).unwrap();
+
+        promote_treatment_for_profile(dir.path(), &treatment, None, "python-cli").unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.path().join("evidence/help-binding.json")).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn non_python_cli_promotion_leaves_user_evidence_folder_byte_for_byte_unchanged() {
+        for profile in ["generic", "nextjs"] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = [
+                (
+                    "evidence/help-binding.json",
+                    b"user help-binding bytes\n".as_slice(),
+                ),
+                (
+                    "evidence/cli-assurance.json",
+                    b"user assurance bytes\n".as_slice(),
+                ),
+                ("evidence/notes.txt", b"user notes\n".as_slice()),
+            ];
+            for (relative, bytes) in files {
+                let path = dir.path().join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+            let treatment = dir
+                .path()
+                .join(".commandagent/recovery-treatments/attempt-1/workspace");
+            for (relative, bytes) in files {
+                let path = treatment.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+
+            promote_treatment_for_profile(dir.path(), &treatment, None, profile).unwrap();
+
+            for (relative, bytes) in files {
+                assert_eq!(
+                    std::fs::read(dir.path().join(relative)).unwrap(),
+                    bytes,
+                    "{profile}: {relative}"
+                );
+            }
+        }
     }
 
     #[test]
