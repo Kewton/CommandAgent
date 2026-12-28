@@ -2768,6 +2768,98 @@ fn shared_event_file_second_success_has_no_allow_anywhere() {
     );
 }
 
+fn run_python_cli_auto_recovery_scene() -> Run {
+    let workspace = scratch_workspace("fix6b-auto-recovery");
+    prepare_python_workspace(&workspace, "644");
+    let server = Server::spawn(fix5_python_responder(FIX5_PYTHON_COMPILE_STEP_PLAN));
+    run_cli_without_summary_json(
+        &workspace,
+        server,
+        &[
+            "--allow",
+            "read",
+            "--profile",
+            "python-cli",
+            "--recovery-plan-auto-runs",
+            "1",
+            "--ultra-plan-run",
+            "Create a small Python CLI",
+        ],
+    )
+}
+
+const FIX6B_AUTO_RECOVERY_0D_RECORD_REASON: &str = "host write refused by --allow read: automatic Recovery Plan stopped: preflight unavailable: required_capability_has_no_product_visible_read_only_observation:input_output_contract";
+
+#[test]
+fn headless_auto_recovery_record_reason_matches_0d_and_screen_has_prefix_once() {
+    let run = run_python_cli_auto_recovery_scene();
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    let tui_stops = events_of(&run, "tui_command_stop");
+    let run_stops = events_of(&run, "run_stop");
+    assert_eq!(tui_stops.len(), 1, "{:#?}", run.events);
+    assert_eq!(run_stops.len(), 1, "{:#?}", run.events);
+    assert_eq!(
+        tui_stops[0]["stop_reason"].as_str(),
+        Some(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
+        "tui_command_stop reason must equal 0d8917f7"
+    );
+    assert_eq!(
+        run_stops[0]["stop_reason"].as_str(),
+        Some(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
+        "run_stop reason must equal 0d8917f7"
+    );
+    assert_eq!(
+        direct_stop_reason(&run),
+        FIX6B_AUTO_RECOVERY_0D_RECORD_REASON
+    );
+    let screen = screen_error_reason(&run);
+    assert_eq!(
+        screen.matches("host write refused by --allow read").count(),
+        1,
+        "{screen}"
+    );
+    let prefix = "host write refused by --allow read: ";
+    let unprefixed = screen
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("screen lacks the refusal prefix: {screen}"));
+    let uuid = Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("uuid regex");
+    let expected_unprefixed = format!(
+        "automatic Recovery Plan stopped: preflight unavailable: required_capability_has_no_product_visible_read_only_observation:input_output_contract: phase core profile invariant verification failed: Python CLI entrypoint not executable: src/app/main.py; incomplete; Recovery artifact check: prompt_parse_ok=true, yaml_parse_ok=true, command_targets_valid=true\nPaths:\n- repair prompt saved: .commandagent/repairs/repair-phase-core-{uuid}.md\n- Recovery UltraPlan YAML saved: .commandagent/plans/recovery-ultra-plan-phase-core-{uuid}.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile python-cli \"$(cat .commandagent/repairs/repair-phase-core-{uuid}.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-phase-core-{uuid}.yaml",
+        uuid = "<uuid>"
+    );
+    assert_eq!(
+        uuid.replace_all(unprefixed, "<uuid>"),
+        expected_unprefixed,
+        "screen must be the prefix and then the unprefixed line"
+    );
+}
+
+#[test]
+fn headless_error_with_cause_records_first_message_and_screen_keeps_chain() {
+    let run = run_python_cli_auto_recovery_scene();
+    assert!(!run.success, "{}\n{}", run.stdout, run.stderr);
+    let inner = ": phase core profile invariant verification failed:";
+    let tui_reason = direct_stop_reason(&run);
+    let run_stop_reason = latest_event_of(&run, "run_stop")["stop_reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !tui_reason.contains(inner) && !run_stop_reason.contains(inner),
+        "records must keep only the first message: {tui_reason} / {run_stop_reason}"
+    );
+    let screen = screen_error_reason(&run);
+    assert!(
+        screen.contains(inner),
+        "screen must keep the whole chain: {screen}"
+    );
+    assert!(
+        screen.starts_with(FIX6B_AUTO_RECOVERY_0D_RECORD_REASON),
+        "{screen}"
+    );
+}
+
 fn fix5_drop_event_field(event_name: &str, key: &str) -> bool {
     const EXACT_DROP: &[&str] = &[
         "occurred_at_epoch_ms",
