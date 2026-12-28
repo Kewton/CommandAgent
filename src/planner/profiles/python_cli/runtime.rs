@@ -3419,7 +3419,7 @@ if __name__ == "__main__":
     #[test]
     fn bcode4_real_repl_headless_gui_event_order_keeps_one_key_during_run() {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
-        for kind in ["headless", "normal_repl", "gui"] {
+        for kind in ["headless", "normal_repl", "gui", "confirmed_before_start"] {
             let dir = src_workspace("app", FULL_SCRIPT, FULL_README);
             let events = dir
                 .path()
@@ -3427,12 +3427,14 @@ if __name__ == "__main__":
             std::fs::create_dir_all(events.parent().unwrap()).unwrap();
             let config = bcode4_config(dir.path(), &events);
             match kind {
-                "headless" => crate::emit_run_start(&config),
+                "headless" | "gui" => crate::emit_run_start(&config),
                 "normal_repl" => {
                     crate::emit_run_start(&config);
                     bcode4_gate_one_confirm(dir.path(), &events);
                 }
-                "gui" => {
+                "confirmed_before_start" => {
+                    // Robustness ordering only, not a real entrance: a real GUI
+                    // Gate 1 builds its shell without an events file.
                     bcode4_gate_one_confirm(dir.path(), &events);
                     crate::emit_run_start(&config);
                 }
@@ -3440,7 +3442,7 @@ if __name__ == "__main__":
             }
             let names = bcode4_event_names(&events);
             match kind {
-                "headless" => {
+                "headless" | "gui" => {
                     assert_eq!(
                         names.first().map(String::as_str),
                         Some("run_start"),
@@ -3462,7 +3464,7 @@ if __name__ == "__main__":
                         .unwrap_or_else(|| panic!("{names:?}"));
                     assert!(run < confirmed, "{names:?}");
                 }
-                "gui" => {
+                "confirmed_before_start" => {
                     let confirmed = names
                         .iter()
                         .position(|name| name == "route_confirmed")
