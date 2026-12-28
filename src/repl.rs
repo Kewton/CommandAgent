@@ -27,9 +27,11 @@ pub fn run_repl(config: Config) -> anyhow::Result<()> {
     run_repl_with_pack_context(config, Some(context))
 }
 
-/// The entry a CLI start uses: the pack roots and startup pack its `--pack`
-/// resolution used, so a REPL and the CLI cannot read different packs for one
-/// selector (Issue #1057).
+/// The entry for a REPL start with an already resolved pack context: the pack
+/// roots and startup pack its `--pack` resolution used, so a REPL and the CLI
+/// cannot read different packs for one selector (Issue #1057). A CLI start goes
+/// through `ReplStart::run`, which also carries the run's shared `--summary-json`
+/// source.
 pub(crate) fn run_repl_with_pack_context(
     config: Config,
     context: Option<ReplPackContext>,
