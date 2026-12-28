@@ -70,13 +70,79 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
+use clap::builder::StyledStr;
+use clap::error::{ContextKind, ContextValue, ErrorFormatter};
 use cli::Cli;
 use config::{Action, Config};
+use sensitive_data::{RedactionMode, TerminalRedaction};
 use serde_json::json;
 use signal_hook::consts::SIGINT;
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use tui::OutputRenderer;
 use tui::markdown::TerminalMarkdownRenderer;
+
+pub fn install_process_panic_hook() {
+    cli_panic_boundary::install_process_panic_hook();
+}
+
+struct PreformattedErrorFormatter;
+
+impl ErrorFormatter for PreformattedErrorFormatter {
+    fn format_error(error: &clap::error::Error<Self>) -> StyledStr {
+        match error.get(ContextKind::Custom) {
+            Some(ContextValue::StyledStr(text)) => text.clone(),
+            _ => StyledStr::new(),
+        }
+    }
+}
+
+pub fn exit_with_redacted_clap_error(error: clap::Error, command: &clap::Command) -> ! {
+    if !error.use_stderr() {
+        error.exit();
+    }
+    let rendered = error.render().ansi().to_string();
+    let safe = match sensitive_data::redact_argument_error_text(&rendered) {
+        TerminalRedaction::Redacted(text) => text,
+        TerminalRedaction::Unavailable(sentence) => format!("error: {sentence}"),
+    };
+    let mut replacement =
+        clap::error::Error::<PreformattedErrorFormatter>::new(error.kind()).with_cmd(command);
+    replacement.insert(
+        ContextKind::Custom,
+        ContextValue::StyledStr(StyledStr::from(safe)),
+    );
+    replacement.exit();
+}
+
+pub fn exit_with_gui_server_error(error: &anyhow::Error) -> ! {
+    let raw = format!("Error: {error:?}");
+    let line = match sensitive_data::redact_terminal_text(&raw, RedactionMode::FinalError) {
+        TerminalRedaction::Redacted(text) => text,
+        TerminalRedaction::Unavailable(sentence) => format!("Error: {sentence}"),
+    };
+    write_terminal_stderr_line(&line);
+    std::process::exit(1);
+}
+
+fn write_terminal_stderr_line(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+pub fn write_final_cli_error_line(error: &anyhow::Error) {
+    let line = if let Some(panic) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<cli_panic_boundary::InternalPanicError>())
+    {
+        format!("error: {panic}")
+    } else {
+        let raw = format!("error: {error:#}");
+        match sensitive_data::redact_terminal_text(&raw, RedactionMode::FinalError) {
+            TerminalRedaction::Redacted(text) => text,
+            TerminalRedaction::Unavailable(sentence) => format!("error: {sentence}"),
+        }
+    };
+    write_terminal_stderr_line(&line);
+}
 
 pub fn run(cli: Cli) -> anyhow::Result<()> {
     run_with_provider_options(cli, config::ProviderCliOptions::default())
@@ -818,8 +884,12 @@ fn direct_event_projection_for_status(
 }
 
 fn error_is_interrupted(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| cause.to_string().contains("interrupted by user"))
+    err.chain().any(
+        |cause| match cause.downcast_ref::<cli_panic_boundary::InternalPanicError>() {
+            Some(panic) => panic.is_interrupted(),
+            None => cause.to_string().contains("interrupted by user"),
+        },
+    )
 }
 
 fn emit_run_start(config: &Config) {

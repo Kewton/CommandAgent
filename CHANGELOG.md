@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Next.js create: the Gate 1 card and final verdict now read one profile-level required-checks decision. Browser route and interaction checks are required by default for wordless app requests, only an exact final closed static shape drops `interaction_state`, and a required check that did not run can no longer earn `full`. Static screen-only evidence is written to the separate `browser-screen.json` file, recovery uses the recorded original intent, and overlays keep the base profile checks. (#1610)
+- CLI/GUI: panic, argument and final error text on the terminal is redacted like the records, a fixed sentence is printed when redaction is not available, and other terminal output is unchanged; limits are in `docs/dev/panic-boundaries.md`. (#1613)
 
 ## [0.1.27] - 2026-12-26
 

@@ -102,7 +102,10 @@ fn parse_command() -> clap::Command {
 }
 
 pub fn parse() -> ParsedCli {
-    parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    match parse_from(std::env::args_os()) {
+        Ok(parsed) => parsed,
+        Err(error) => crate::exit_with_redacted_clap_error(error, &parse_command()),
+    }
 }
 
 pub fn parse_from<I, T>(arguments: I) -> Result<ParsedCli, clap::Error>
