@@ -1374,6 +1374,33 @@ mod repl_pty {
             );
         }
     }
+
+    #[test]
+    fn repl_goal_less_ultra_plan_refuses_without_reading_the_model_list() {
+        let case = case_dirs("issue1631-repl-goal-less-");
+        let provider = FakeProvider::start(ServerMode::Always503);
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(&provider.base_url(), "cold_start_timeout_secs = 30\n"),
+        );
+        let mut repl = ReplPty::spawn(&case, "en");
+        assert_eq!(
+            provider.get_count(),
+            2,
+            "config-resolution probe and REPL startup visibility probe before the prompt"
+        );
+        let segment = repl.run_line("/ultra-plan", Duration::from_secs(5));
+        assert!(
+            segment.contains("/ultra-plan requires a goal; usage: /ultra-plan <goal>"),
+            "missing-goal refusal text changed:\n{segment}"
+        );
+        assert_eq!(
+            provider.get_count(),
+            2,
+            "a goal-less /ultra-plan must not wait for or read the model list"
+        );
+        assert_eq!(provider.post_count(), 0);
+    }
 }
 
 #[cfg(not(unix))]

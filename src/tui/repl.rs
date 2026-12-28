@@ -833,6 +833,7 @@ pub(crate) fn run_with_pack_context_and_summary(
             continue;
         }
         if crate::tui::slash::command_uses_model(line)
+            && !crate::tui::slash::model_command_input_is_refused(line, &config)
             && let Err(error) = ensure_request_models_resolved(
                 &mut config,
                 &mut planner,

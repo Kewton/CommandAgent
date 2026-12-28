@@ -409,6 +409,20 @@ pub fn command_uses_model(line: &str) -> bool {
     )
 }
 
+/// Whether a model-using slash command is already refused before any provider
+/// call: the same slash parse and goal check `handle_command` and
+/// `command_dispatch` run (Issue #1631). The REPL skips the model-resolving
+/// wait for it so the command reports its own refusal.
+pub(crate) fn model_command_input_is_refused(line: &str, config: &Config) -> bool {
+    let Ok(parsed) = parse_slash(line, config) else {
+        return true;
+    };
+    let Some(spec) = slash_command_spec(&parsed.command) else {
+        return true;
+    };
+    spec.kind == SlashCommandKind::UltraPlan && require_slash_goal(&parsed.goal, spec.name).is_err()
+}
+
 pub fn parse_slash(line: &str, config: &Config) -> anyhow::Result<ParsedSlash> {
     let args = parse_words(line);
     let Some(command) = args.first() else {
