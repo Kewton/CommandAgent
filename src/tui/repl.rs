@@ -347,7 +347,7 @@ pub(crate) fn run_with_pack_context(
                     let outcome = next_request.take_rollback(run_refs!());
                     let notice = keep_open::card_failure_notice(
                         &config,
-                        pack_context.locale(),
+                        &pack_context,
                         strict_confirmation,
                         interactive_tty,
                         &format!("{error:#}"),
@@ -383,7 +383,7 @@ pub(crate) fn run_with_pack_context(
                     let outcome = next_request.take_rollback(run_refs!());
                     let notice = keep_open::card_failure_notice(
                         &config,
-                        pack_context.locale(),
+                        &pack_context,
                         strict_confirmation,
                         interactive_tty,
                         &format!("{error:#}"),
@@ -956,7 +956,7 @@ pub(crate) fn run_with_pack_context(
                     let outcome = next_request.take_rollback(run_refs!());
                     let notice = keep_open::card_failure_notice(
                         &config,
-                        pack_context.locale(),
+                        &pack_context,
                         strict_confirmation,
                         interactive_tty,
                         &format!("{error:#}"),
@@ -993,7 +993,7 @@ pub(crate) fn run_with_pack_context(
                     let outcome = next_request.take_rollback(run_refs!());
                     let notice = keep_open::card_failure_notice(
                         &config,
-                        pack_context.locale(),
+                        &pack_context,
                         strict_confirmation,
                         interactive_tty,
                         &format!("{error:#}"),

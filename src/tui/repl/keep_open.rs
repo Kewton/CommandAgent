@@ -223,31 +223,16 @@ fn gate_one_answer_line(
     }
 }
 
-fn mask_request_line(config: &Config, locale: GateOneLocale, workspace: &str, raw: &str) -> String {
-    crate::eval_events::final_sink_with_format(
-        raw,
-        config.eval_events_path.as_deref(),
-        Some(Path::new(workspace)),
-        locale.field_headings(),
-        locale.boundary_headings(),
-        None,
-        None,
-        |heading, value| {
-            (heading == locale.copy().request_heading)
-                .then(|| value.split_whitespace().collect::<Vec<_>>().join(" "))
-        },
-    )
-}
-
 pub(crate) fn card_failure_notice(
     config: &Config,
-    locale: GateOneLocale,
+    pack_context: &ReplPackContext,
     strict: bool,
     interactive_tty: bool,
     error: &str,
     outcome: &RestoreOutcome,
     state: &BoundaryState,
 ) -> String {
+    let locale = pack_context.locale();
     if !outcome.restored {
         let mut text = match locale {
             GateOneLocale::En => format!(
@@ -275,17 +260,36 @@ pub(crate) fn card_failure_notice(
             identity,
             card_hash,
         } => {
-            let request_line = format!("{}{}", locale.copy().request_heading, identity.request);
             let answer = gate_one_answer_line(locale, strict, interactive_tty, card_hash);
-            let raw = match locale {
+            let note = match locale {
                 GateOneLocale::En => format!(
-                    "Warning: the Gate 1 card for this request could not be rendered or validated ({error}); this request was rolled back. The previous Gate 1 card still waits (card hash {card_hash}).\n{request_line}\n{answer}\nFix the request and send it again if this was a new request."
+                    "Warning: the Gate 1 card for this request could not be rendered or validated ({error}); this request was rolled back. The previous Gate 1 card still waits (card hash {card_hash}).\n{answer}\nFix the request and send it again if this was a new request."
                 ),
                 GateOneLocale::Ja => format!(
-                    "警告: この依頼の Gate 1 カードを表示または検証できませんでした（{error}）。この依頼は元に戻しました。前の Gate 1 カードはまだ待機中です（カードハッシュ {card_hash}）。\n{request_line}\n{answer}\n新しい依頼だった場合は、依頼を直して送り直してください。"
+                    "警告: この依頼の Gate 1 カードを表示または検証できませんでした（{error}）。この依頼は元に戻しました。前の Gate 1 カードはまだ待機中です（カードハッシュ {card_hash}）。\n{answer}\n新しい依頼だった場合は、依頼を直して送り直してください。"
                 ),
             };
-            mask_request_line(config, locale, &identity.workspace, &raw)
+            match next_request::render_gate_one_card(
+                config,
+                identity,
+                pack_context,
+                interactive_tty,
+                strict,
+                Some(&note),
+            ) {
+                Ok(card) => card,
+                Err(render_error) => {
+                    let render_reason = format!("{render_error:#}");
+                    match locale {
+                        GateOneLocale::En => format!(
+                            "Warning: the Gate 1 card for this request could not be rendered or validated ({error}); this request was rolled back. The previous Gate 1 card still waits (card hash {card_hash}), but rendering it also failed ({render_reason}).\n{answer}\nFix the request and send it again if this was a new request."
+                        ),
+                        GateOneLocale::Ja => format!(
+                            "警告: この依頼の Gate 1 カードを表示または検証できませんでした（{error}）。この依頼は元に戻しました。前の Gate 1 カードはまだ待機中です（カードハッシュ {card_hash}）が、その表示も失敗しました（{render_reason}）。\n{answer}\n新しい依頼だった場合は、依頼を直して送り直してください。"
+                        ),
+                    }
+                }
+            }
         }
         BoundaryState::AwaitingDirectiveConfirmation { directive, .. } => match locale {
             GateOneLocale::En => format!(
@@ -1208,66 +1212,263 @@ mod tests {
 
     #[test]
     fn card_failure_notice_masks_the_previous_card_request_text() {
-        let temp = tempfile::tempdir().unwrap();
-        let config = test_config(temp.path());
-        let mut shell = BoundaryShell::new(
-            config.state_dir.join("boundary-confirmations"),
-            config.eval_events_path.clone(),
-        )
-        .with_workspace_root(config.workspace_root.clone());
-        let request_marker = "SYNTHETIC_REQUEST_MARKER_1617";
-        let mut catalog = crate::sensitive_data::SecretCatalog::new();
-        catalog
-            .register_credential("SYNTHETIC_KEY", request_marker)
-            .unwrap();
-        let _scope = crate::sensitive_data::install_scope(
-            catalog,
-            Some(&config.workspace_root),
-            config.eval_events_path.as_deref(),
-        );
-        shell
-            .begin_gate_one(
-                proposal(),
-                format!("create the {request_marker} report"),
-                &config.workspace_root,
-                pins(),
-                PackSelection::None,
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            crate::sensitive_data::reset_scopes_for_tests();
+            let temp = tempfile::tempdir().unwrap();
+            let config = test_config(temp.path());
+            let mut shell = BoundaryShell::new(
+                config.state_dir.join("boundary-confirmations"),
+                config.eval_events_path.clone(),
             )
-            .unwrap();
-        let state = shell.state().clone();
-        let outcome = RestoreOutcome {
-            restored: true,
-            error: None,
-        };
-        let en = card_failure_notice(
-            &config,
-            GateOneLocale::En,
-            false,
-            true,
-            "bad card",
-            &outcome,
-            &state,
-        );
-        assert!(
-            !en.contains(request_marker),
-            "the request text leaked: {en}"
-        );
-        assert!(en.contains("previous Gate 1 card still waits"), "{en}");
-        let ja = card_failure_notice(
-            &config,
-            GateOneLocale::Ja,
-            false,
-            true,
-            "bad card",
-            &outcome,
-            &state,
-        );
-        assert!(
-            !ja.contains(request_marker),
-            "the request text leaked: {ja}"
-        );
-        assert!(ja.contains("前の Gate 1 カードはまだ待機中です"), "{ja}");
-        crate::sensitive_data::reset_scopes_for_tests();
+            .with_workspace_root(config.workspace_root.clone());
+            let request_marker = "SYNTHETIC_REQUEST_MARKER_1617";
+            let cause_marker = "SYNTHETIC_CAUSE_MARKER_1617";
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog
+                .register_credential("SYNTHETIC_REQUEST_KEY", request_marker)
+                .unwrap();
+            catalog
+                .register_credential("SYNTHETIC_CAUSE_KEY", cause_marker)
+                .unwrap();
+            let scope = crate::sensitive_data::install_scope(
+                catalog,
+                Some(&config.workspace_root),
+                config.eval_events_path.as_deref(),
+            );
+            shell
+                .begin_gate_one(
+                    proposal(),
+                    format!("create the {request_marker} report"),
+                    &config.workspace_root,
+                    pins(),
+                    PackSelection::None,
+                )
+                .unwrap();
+            let state = shell.state().clone();
+            let card_hash = match &state {
+                BoundaryState::AwaitingConfirmation { card_hash, .. } => card_hash.clone(),
+                other => panic!("unexpected state: {other:?}"),
+            };
+            let outcome = RestoreOutcome {
+                restored: true,
+                error: None,
+            };
+            let cause = format!("bad card ({cause_marker})");
+            let modes = [
+                (true, false, true),   // compact terminal card
+                (true, true, false),   // full strict card
+                (false, false, false), // full non-terminal card
+            ];
+            for (interactive_tty, strict, compact) in modes {
+                let context = localized_context(&config, locale);
+                let notice = card_failure_notice(
+                    &config,
+                    &context,
+                    strict,
+                    interactive_tty,
+                    &cause,
+                    &outcome,
+                    &state,
+                );
+                assert!(
+                    !notice.contains(request_marker),
+                    "the request text leaked: {notice}"
+                );
+                assert!(
+                    !notice.contains(cause_marker),
+                    "the cause text leaked: {notice}"
+                );
+                assert!(notice.contains(&card_hash), "{notice}");
+                let answer = gate_one_answer_line(locale, strict, interactive_tty, &card_hash);
+                assert!(notice.contains(&answer), "{notice}");
+                let expected_title = if compact {
+                    locale.copy().compact_title
+                } else {
+                    locale.copy().title
+                };
+                assert_eq!(notice.lines().next(), Some(expected_title), "{notice}");
+                if compact {
+                    assert!(
+                        !notice.contains(locale.copy().confirmation_id_heading),
+                        "{notice}"
+                    );
+                } else {
+                    assert!(
+                        notice.contains(locale.copy().confirmation_id_heading),
+                        "{notice}"
+                    );
+                }
+                match locale {
+                    GateOneLocale::En => {
+                        assert!(notice.contains("this request was rolled back"), "{notice}");
+                        assert!(
+                            notice.contains("previous Gate 1 card still waits"),
+                            "{notice}"
+                        );
+                        assert!(
+                            notice.contains(
+                                "Fix the request and send it again if this was a new request"
+                            ),
+                            "{notice}"
+                        );
+                        assert!(notice.contains("bad card"), "{notice}");
+                    }
+                    GateOneLocale::Ja => {
+                        assert!(notice.contains("この依頼は元に戻しました"), "{notice}");
+                        assert!(
+                            notice.contains("前の Gate 1 カードはまだ待機中です"),
+                            "{notice}"
+                        );
+                        assert!(
+                            notice
+                                .contains("新しい依頼だった場合は、依頼を直して送り直してください"),
+                            "{notice}"
+                        );
+                        assert!(notice.contains("bad card"), "{notice}");
+                    }
+                }
+            }
+            // After the notice, `y` still confirms card A with the same hash.
+            // Drop the test's registered values first so the confirmation
+            // record's own secret guard accepts the fixture request.
+            drop(scope);
+            crate::sensitive_data::reset_scopes_for_tests();
+            let input = crate::tui::boundary_shell::interactive_confirm::handle_gate_one_input(
+                "y",
+                "y",
+                Some(&card_hash),
+                false,
+                true,
+                false,
+            );
+            let crate::tui::boundary_shell::interactive_confirm::GateOneInput::Confirm {
+                supplied_hash,
+            } = input
+            else {
+                panic!("y must confirm the awaiting card, got {input:?}");
+            };
+            let resolved =
+                super::super::resolve_confirmation_hash(shell.state(), &supplied_hash, false)
+                    .unwrap();
+            assert_eq!(resolved, card_hash);
+            let confirmed = shell.confirm(&resolved).unwrap();
+            assert_eq!(confirmed.card_hash(), card_hash);
+            crate::sensitive_data::reset_scopes_for_tests();
+        }
+    }
+
+    #[test]
+    fn card_failure_notice_masks_unregistered_secret_like_value() {
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            crate::sensitive_data::reset_scopes_for_tests();
+            let temp = tempfile::tempdir().unwrap();
+            let config = test_config(temp.path());
+            let mut shell = BoundaryShell::new(
+                config.state_dir.join("boundary-confirmations"),
+                config.eval_events_path.clone(),
+            )
+            .with_workspace_root(config.workspace_root.clone());
+            let body = "x".repeat(16);
+            let unregistered = format!("{}{}{}", "s", "k", format!("-runtime-{body}"));
+            assert!(unregistered.starts_with(&["s", "k", "-"].concat()));
+            shell
+                .begin_gate_one(
+                    proposal(),
+                    format!("create the {unregistered} report"),
+                    &config.workspace_root,
+                    pins(),
+                    PackSelection::None,
+                )
+                .unwrap();
+            let state = shell.state().clone();
+            let outcome = RestoreOutcome {
+                restored: true,
+                error: None,
+            };
+            let context = localized_context(&config, locale);
+            let notice =
+                card_failure_notice(&config, &context, false, true, "bad card", &outcome, &state);
+            assert!(
+                !notice.contains(&unregistered),
+                "the unregistered value leaked: {notice}"
+            );
+            assert!(notice.contains(crate::sensitive_data::REDACTED), "{notice}");
+        }
+    }
+
+    #[test]
+    fn card_failure_notice_without_previous_card_render_keeps_no_request_text() {
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            crate::sensitive_data::reset_scopes_for_tests();
+            let temp = tempfile::tempdir().unwrap();
+            let config = test_config(temp.path());
+            let mut shell = BoundaryShell::new(
+                config.state_dir.join("boundary-confirmations"),
+                config.eval_events_path.clone(),
+            )
+            .with_workspace_root(config.workspace_root.clone());
+            let withheld_request = "create the withheld request sentinel";
+            shell
+                .begin_gate_one(
+                    proposal(),
+                    withheld_request,
+                    &config.workspace_root,
+                    pins(),
+                    PackSelection::None,
+                )
+                .unwrap();
+            let mut broken = shell.state().clone();
+            let BoundaryState::AwaitingConfirmation {
+                identity,
+                card_hash,
+            } = &mut broken
+            else {
+                panic!("unexpected state: {broken:?}");
+            };
+            let card_hash = card_hash.clone();
+            assert_eq!(identity.request, withheld_request);
+            identity.pins.planner_model.clear();
+            let outcome = RestoreOutcome {
+                restored: true,
+                error: None,
+            };
+            let context = localized_context(&config, locale);
+            let notice = card_failure_notice(
+                &config,
+                &context,
+                false,
+                true,
+                "first cause",
+                &outcome,
+                &broken,
+            );
+            assert!(
+                !notice.contains(withheld_request),
+                "the request text leaked: {notice}"
+            );
+            assert!(!notice.contains("create the"), "{notice}");
+            assert!(notice.contains("first cause"), "{notice}");
+            assert!(notice.contains("planner_model"), "{notice}");
+            assert!(notice.contains(&card_hash), "{notice}");
+            let answer = gate_one_answer_line(locale, false, true, &card_hash);
+            assert!(notice.contains(&answer), "{notice}");
+            match locale {
+                GateOneLocale::En => {
+                    assert!(
+                        notice.contains("previous Gate 1 card still waits"),
+                        "{notice}"
+                    );
+                    assert!(notice.contains("rendering it also failed"), "{notice}");
+                }
+                GateOneLocale::Ja => {
+                    assert!(
+                        notice.contains("前の Gate 1 カードはまだ待機中です"),
+                        "{notice}"
+                    );
+                    assert!(notice.contains("その表示も失敗しました"), "{notice}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1287,9 +1488,10 @@ mod tests {
             error: Some("rebuild failed".to_string()),
         };
         let settled = BoundaryState::Collecting;
+        let en_context = localized_context(&config, GateOneLocale::En);
         let en = card_failure_notice(
             &config,
-            GateOneLocale::En,
+            &en_context,
             false,
             true,
             "bad card",
@@ -1300,7 +1502,7 @@ mod tests {
         assert!(en.contains("Fix the request and send it again"), "{en}");
         let no_claim = card_failure_notice(
             &config,
-            GateOneLocale::En,
+            &en_context,
             false,
             true,
             "bad card",
@@ -1314,7 +1516,7 @@ mod tests {
         );
         let rollback_failed = card_failure_notice(
             &config,
-            GateOneLocale::En,
+            &en_context,
             false,
             true,
             "bad card",
@@ -1325,9 +1527,10 @@ mod tests {
             rollback_failed.contains("Rolling back failed"),
             "{rollback_failed}"
         );
+        let ja_context = localized_context(&config, GateOneLocale::Ja);
         let ja = card_failure_notice(
             &config,
-            GateOneLocale::Ja,
+            &ja_context,
             false,
             true,
             "bad card",
