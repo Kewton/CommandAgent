@@ -26,6 +26,16 @@ pub(crate) struct Source {
     pack: Option<crate::cli_pack::ResolvedPack>,
 }
 
+/// A summary source shared with a run's display hook, the SIGINT finalizer and
+/// the final `--summary-json` render, so a resolved model can be shown by all.
+pub(crate) type SourceHandle = std::sync::Arc<std::sync::Mutex<Source>>;
+
+pub(crate) fn lock_source(handle: &SourceHandle) -> std::sync::MutexGuard<'_, Source> {
+    handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Source {
     pub(crate) fn from_config(
         config: &Config,
@@ -38,6 +48,16 @@ impl Source {
         )
     }
 
+    /// Rebuild `model_metadata` from the resolved configuration after an
+    /// unchosen default model was resolved before display. Only the existing
+    /// metadata values change; the schema and the source's other fields stay.
+    pub(crate) fn refresh_model_metadata(&mut self, config: &Config) {
+        self.model_metadata = Some(model_metadata(
+            config,
+            CompatibleEffortSetting::from_process_env(),
+        ));
+    }
+
     fn from_config_with_compatible_effort(
         config: &Config,
         pack: Option<&crate::cli_pack::ResolvedPack>,
@@ -48,22 +68,7 @@ impl Source {
             workspace_root: Some(config.workspace_root.clone()),
             terminal_status: None,
             exit_code: None,
-            model_metadata: Some(ModelMetadata {
-                executor_provider: config
-                    .provider_label(crate::config::ProviderRole::Executor)
-                    .to_string(),
-                executor_model: config.model.clone(),
-                planner_provider: config
-                    .provider_label(crate::config::ProviderRole::Planner)
-                    .to_string(),
-                planner_model: config.planner_model.clone(),
-                ollama_think: config.ollama_think.map(crate::config::OllamaThink::as_str),
-                ollama_think_request_field_present: config.ollama_think.is_some(),
-                compatible_reasoning_effort: crate::providers::compatible_effort::declaration(
-                    config,
-                    compatible_effort,
-                ),
-            }),
+            model_metadata: Some(model_metadata(config, compatible_effort)),
             pack: pack.cloned(),
         }
     }
@@ -118,6 +123,25 @@ struct ModelMetadata {
     /// effort. It records what was configured to be sent, not what the server
     /// applied; the `provider_request` event is the evidence of a send.
     compatible_reasoning_effort: Value,
+}
+
+fn model_metadata(config: &Config, compatible_effort: CompatibleEffortSetting) -> ModelMetadata {
+    ModelMetadata {
+        executor_provider: config
+            .provider_label(crate::config::ProviderRole::Executor)
+            .to_string(),
+        executor_model: config.model.clone(),
+        planner_provider: config
+            .provider_label(crate::config::ProviderRole::Planner)
+            .to_string(),
+        planner_model: config.planner_model.clone(),
+        ollama_think: config.ollama_think.map(crate::config::OllamaThink::as_str),
+        ollama_think_request_field_present: config.ollama_think.is_some(),
+        compatible_reasoning_effort: crate::providers::compatible_effort::declaration(
+            config,
+            compatible_effort,
+        ),
+    }
 }
 
 #[derive(Debug, Serialize)]

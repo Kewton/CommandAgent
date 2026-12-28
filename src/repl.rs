@@ -1,22 +1,43 @@
 use crate::config::Config;
 use crate::tui::repl::pack_selection::ReplPackContext;
 
+/// The REPL start values a CLI start resolved before dispatch: the pack roots
+/// and startup pack its `--pack` resolution used (so a REPL and the CLI cannot
+/// read different packs for one selector, Issue #1057), and the run's shared
+/// `--summary-json` source, so a model resolved at the start of a REPL request
+/// refreshes its metadata.
+pub(crate) struct ReplStart {
+    pub(crate) pack_context: Option<ReplPackContext>,
+    pub(crate) summary_source: Option<crate::headless_summary::SourceHandle>,
+}
+
+impl ReplStart {
+    pub(crate) fn run(self, config: Config) -> anyhow::Result<()> {
+        let context = self
+            .pack_context
+            .unwrap_or_else(|| ReplPackContext::from_config(&config));
+        crate::tui::repl::run_with_pack_context(config, context, self.summary_source)
+    }
+}
+
 /// The public REPL entry: the pack roots are the workspace and the configured
 /// top-level `extension_root`.
 pub fn run_repl(config: Config) -> anyhow::Result<()> {
     let context = ReplPackContext::from_config(&config);
-    crate::tui::repl::run_with_pack_context(config, context)
+    run_repl_with_pack_context(config, Some(context))
 }
 
-/// The entry a CLI start uses: the pack roots and startup pack its `--pack`
-/// resolution used, so a REPL and the CLI cannot read different packs for one
-/// selector (Issue #1057).
+/// The entry for a REPL start with an already resolved pack context: the pack
+/// roots and startup pack its `--pack` resolution used, so a REPL and the CLI
+/// cannot read different packs for one selector (Issue #1057). A CLI start goes
+/// through `ReplStart::run`, which also carries the run's shared `--summary-json`
+/// source.
 pub(crate) fn run_repl_with_pack_context(
     config: Config,
     context: Option<ReplPackContext>,
 ) -> anyhow::Result<()> {
     let context = context.unwrap_or_else(|| ReplPackContext::from_config(&config));
-    crate::tui::repl::run_with_pack_context(config, context)
+    crate::tui::repl::run_with_pack_context(config, context, None)
 }
 
 pub use crate::tui::slash::expand_goal_references;
