@@ -105,34 +105,42 @@ class TextSource:
         self.line_starts = [0]
         for line in self.lines:
             self.line_starts.append(self.line_starts[-1] + len(line) + 1)
-        self.views: list[tuple[str, list[int] | None]] = [(normalized, None)]
+        self.views: list[tuple[str, list[int] | None, list[int] | None]] = [
+            (normalized, None, None)
+        ]
+        nonempty = [
+            (number, line.strip())
+            for number, line in enumerate(self.lines, start=1)
+            if line.strip()
+        ]
         for separator in ("", " "):
-            joined, segments = self._join(separator)
-            if joined:
-                self.views.append((joined, segments))
-
-    def _join(self, separator: str) -> tuple[str, list[int]]:
-        parts: list[str] = []
-        segments: list[int] = []
-        offset = 0
-        for number, line in enumerate(self.lines, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if parts:
-                offset += len(separator)
-            segments.append(offset)
-            parts.append(stripped)
-            offset += len(stripped)
-        return separator.join(parts), segments
+            for index in range(len(nonempty)):
+                parts = [" "]
+                starts = []
+                numbers = []
+                offset = 1
+                for position, (line_number, line_text) in enumerate(
+                    nonempty[index : index + 3]
+                ):
+                    if position > 0:
+                        parts.append(separator)
+                        offset += len(separator)
+                    starts.append(offset)
+                    numbers.append(line_number)
+                    parts.append(line_text)
+                    offset += len(line_text)
+                self.views.append(("".join(parts), starts, numbers))
 
     def line_at(self, view_index: int, position: int) -> int:
         view = self.views[view_index]
-        segments = view[1]
-        if segments is None:
+        starts = view[1]
+        if starts is None:
             return bisect.bisect_right(self.line_starts, position)
-        index = bisect.bisect_right(segments, position) - 1
-        return index + 1 if index >= 0 else 1
+        numbers = view[2]
+        index = bisect.bisect_right(starts, position) - 1
+        if index < 0 or numbers is None:
+            return numbers[0] if numbers else 1
+        return numbers[index]
 
 
 def strip_terminal_codes(text: str) -> str:
@@ -206,7 +214,7 @@ def scan_source(
     source: TextSource, patterns: list[tuple[str, re.Pattern[str]]]
 ) -> list[Finding]:
     findings: list[Finding] = []
-    for view_index, (view_text, _) in enumerate(source.views):
+    for view_index, (view_text, _, _) in enumerate(source.views):
         for kind, compiled in patterns:
             for match in compiled.finditer(view_text):
                 line = source.line_at(view_index, match.start())
