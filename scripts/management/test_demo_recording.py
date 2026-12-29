@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import getpass
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -16,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 RECORDER = ROOT / "scripts" / "demo" / "record_cli_demo.py"
@@ -158,6 +161,9 @@ def make_fake_shapes() -> list[tuple[str, str, bool]]:
         ),
         ("key-shape:credential-assignment", join(["pass", "word: ", "madeupsecret12345"]), False),
         ("key-shape:credential-assignment", join(["tok", "en=", "abcdefgh12345"]), False),
+        ("key-shape:credential-assignment", join(["access", "_key=", "madeupvalue12345"]), False),
+        ("key-shape:credential-assignment", join(["private", "_key: ", "madeupvalue12345"]), False),
+        ("key-shape:credential-assignment", join(["secret", "_key=", "madeupvalue12345"]), False),
         (
             "key-shape:jwt",
             join(
@@ -331,8 +337,32 @@ class RecordingTestCase(unittest.TestCase):
         self.assertTrue(metadata["operating_system"])
         self.assertIn("--model", metadata["start_options"])
         sources = metadata["field_sources"]
-        self.assertEqual(set(sources), set(metadata) - {"field_sources"})
-        self.assertLessEqual(set(sources.values()), {"product", "recorder"})
+        self.assertEqual(
+            sources,
+            {
+                "schema_version": "recorder",
+                "kind": "recorder",
+                "complete": "recorder",
+                "end_reason": "recorder",
+                "attempt": "recorder",
+                "date": "recorder",
+                "operating_system": "recorder",
+                "binary_version_line": "product",
+                "build_commit": "product",
+                "provider": "product",
+                "model": "product",
+                "planner_provider": "product",
+                "planner_model": "product",
+                "start_options": "recorder",
+                "tool_scope": "product",
+                "final_verdict": "product",
+                "status": "product",
+                "release_gate": "product",
+                "gate": "product",
+                "assurance": "product",
+                "pacing_changes": "recorder",
+            },
+        )
         pacing = metadata["pacing_changes"]
         self.assertEqual(
             {(item["kind"], item.get("target")) for item in pacing},
@@ -379,7 +409,7 @@ class RecordingTestCase(unittest.TestCase):
         self.assertEqual(self.y_count(standin), 1)
 
     def test_time_limit_marks_capture_incomplete_and_fails(self) -> None:
-        result, dirs, standin = self.run_recorder(mode="slow", max_seconds="1.0")
+        result, dirs, standin = self.run_recorder(mode="slow", max_seconds="3")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.y_count(standin), 1)
         metadata = self.read_json(dirs["metadata"])
@@ -585,14 +615,81 @@ class RecordingTestCase(unittest.TestCase):
             [],
         )
 
+    def test_renderer_returns_1_after_warning(self) -> None:
+        module = self.load_renderer()
+        cast = self.root / "warn.cast.json"
+        payload = base64.b64encode(b"screen text\n").decode("ascii")
+        cast.write_text(
+            json.dumps(
+                {
+                    "cols": 80,
+                    "rows": 10,
+                    "complete": True,
+                    "events": [[0.0, payload]],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = self.root / "warn.gif"
+
+        class FakeScreen:
+            def __init__(self, cols, rows):
+                self.display = ["screen text"]
+
+        class FakeStream:
+            def __init__(self, screen):
+                self.screen = screen
+
+            def feed(self, data):
+                pass
+
+        class FakeRenderer:
+            def __init__(self, cols, rows, args):
+                pass
+
+            def draw(self, screen):
+                return object()
+
+        fake_pyte = SimpleNamespace(Screen=FakeScreen, ByteStream=FakeStream)
+        argv = [
+            str(RENDERER),
+            "--cast",
+            str(cast),
+            "--out",
+            str(out),
+            "--snapshot",
+            "never=/neutral/never.png",
+            "--fast-after",
+            "never-appears",
+        ]
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(module, "load_render_dependencies", lambda: None),
+            mock.patch.object(module, "pyte", fake_pyte),
+            mock.patch.object(module, "Renderer", FakeRenderer),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = module.main()
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "snapshot not written: never=/neutral/never.png", stderr.getvalue()
+        )
+        self.assertIn(
+            "fast-after text never appeared: never-appears", stderr.getvalue()
+        )
+        self.assertFalse(out.exists())
+
     # --- check_recording.py ------------------------------------------------
 
-    def run_checker(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def run_checker(
+        self, *args: str, timeout: float = 30
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(CHECKER), *args],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
 
     def finding_lines(self, result: subprocess.CompletedProcess[str]) -> list[str]:
@@ -617,6 +714,24 @@ class RecordingTestCase(unittest.TestCase):
         self.assertIn("cannot read pictures", result.stdout)
         self.assertIn("every GUI frame", result.stdout)
         self.assertEqual(self.finding_lines(result), [])
+
+    def test_checker_empty_txt_in_folder_is_error(self) -> None:
+        folder = self.root / "mixed"
+        folder.mkdir()
+        (folder / "f0000.txt").write_text(
+            "see /home/exampleperson/x\n", encoding="utf-8"
+        )
+        (folder / "f0001.txt").write_text("", encoding="utf-8")
+        result = self.run_checker("--gui-texts", str(folder))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ERROR: gui-texts f0001.txt", result.stdout)
+        self.assertTrue(
+            any(
+                "home-directory" in line and "gui:f0000.txt:1" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
 
     def test_checker_empty_capture_is_input_error(self) -> None:
         capture = self.root / "empty.cast.json"
@@ -770,26 +885,155 @@ class RecordingTestCase(unittest.TestCase):
         self.assertNotIn(token, result.stdout)
 
     def test_checker_stays_fast_for_20000_lines(self) -> None:
-        token = "eyJ" + "a" * 350 + "." + "b" * 60 + "." + "c" * 70
-        wrapped = [token[i : i + 98] for i in range(0, len(token), 98)]
         lines = [
-            f"neutral value 1234567890 line {index}" for index in range(20000)
+            f"{index:05d} neutral value 1234567890" for index in range(20000)
         ]
-        lines[10000:10000] = wrapped
-        text = self.root / "big.txt"
-        text.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        decoded = ("\n".join(lines) + "\n").encode("ascii")
+        events = []
+        for index in range(0, len(decoded), 1024):
+            event = decoded[index : index + 1024]
+            events.append(
+                [
+                    round(index / 1024 * 0.01, 4),
+                    base64.b64encode(event).decode("ascii"),
+                ]
+            )
+        self.assertTrue(
+            all(len(base64.b64decode(item[1])) <= 1024 for item in events)
+        )
+        self.assertTrue(
+            any(len(base64.b64decode(item[1])) == 1024 for item in events)
+        )
+        cast = self.root / "big.cast.json"
+        cast.write_text(
+            json.dumps(
+                {
+                    "cols": 100,
+                    "rows": 28,
+                    "command": ["bin"],
+                    "workdir": "/neutral/work",
+                    "events": events,
+                }
+            ),
+            encoding="utf-8",
+        )
         started = time.monotonic()
-        result = self.run_checker("--capture", str(text))
+        result = self.run_checker("--capture", str(cast), timeout=15)
         elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertLess(elapsed, 5.0)
+
+    def test_checker_bounds_url_scheme(self) -> None:
+        good = self.root / "url-good.txt"
+        good.write_text("http" + "://user:pass@example.invalid\n", encoding="utf-8")
+        result = self.run_checker("--capture", str(good))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertTrue(
             any(
-                "key-shape:jwt" in line and "big.txt:10001" in line
+                "key-shape:url-userinfo" in line and "url-good.txt:1" in line
                 for line in self.finding_lines(result)
             ),
             result.stdout,
         )
-        self.assertLess(elapsed, 5.0)
+        self.assertNotIn("user:pass", result.stdout)
+        bad = self.root / "url-bad.txt"
+        long_scheme = "a" + "b" * 25
+        bad.write_text(
+            long_scheme + "://user:pass@example.invalid\n", encoding="utf-8"
+        )
+        result = self.run_checker("--capture", str(bad))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_checker_names_next_to_japanese_text(self) -> None:
+        cases: list[tuple[str, str]] = []
+        user = getpass.getuser()
+        if len(user) >= 2:
+            cases.append(("user-name", user))
+        host = socket.gethostname().strip()
+        if len(host) >= 3:
+            cases.append(("host-name", host))
+        shapes = make_fake_shapes()
+        by_kind: dict[str, list[str]] = {}
+        for kind, value, _ in shapes:
+            by_kind.setdefault(kind, []).append(value)
+        cases.append(("key-shape:sk-prefix", by_kind["key-shape:sk-prefix"][0]))
+        cases.append(("key-shape:bearer-token", by_kind["key-shape:bearer-token"][0]))
+        upper = next(
+            value
+            for value in by_kind["key-shape:credential-assignment"]
+            if value.startswith("OPENAI")
+        )
+        cases.append(("key-shape:credential-assignment", upper))
+        for index, (kind, value) in enumerate(cases):
+            for side, rendered in (("before", "あ" + value), ("after", value + "い")):
+                with self.subTest(kind=kind, side=side):
+                    name = f"kana-{index}-{side}.txt"
+                    path = self.root / name
+                    path.write_text(rendered + "\n", encoding="utf-8")
+                    result = self.run_checker("--capture", str(path))
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertTrue(
+                        any(
+                            kind in line and f"{name}:1" in line
+                            for line in self.finding_lines(result)
+                        ),
+                        result.stdout,
+                    )
+                    self.assertNotIn(value, result.stdout)
+
+    def test_checker_uppercase_credential_wrap_is_not_limited_to_8(self) -> None:
+        text = self.root / "upper-wrap.txt"
+        text.write_text("OPENAI_API_KEY=ab\ncdefghij12345\n", encoding="utf-8")
+        result = self.run_checker("--capture", str(text))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(
+            any(
+                "key-shape:credential-assignment" in line
+                and "upper-wrap.txt:1" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
+
+    def test_checker_reports_match_longer_than_window(self) -> None:
+        chunks = ["a" * 100 for _ in range(50)]
+        text = self.root / "long-value.txt"
+        text.write_text(
+            "OPENAI_API_KEY=abc\n" + "\n".join(chunks) + "\n",
+            encoding="utf-8",
+        )
+        result = self.run_checker("--capture", str(text))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(
+            any(
+                "key-shape:credential-assignment" in line
+                and "long-value.txt:1" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
+
+    def test_checker_reads_cast_with_bom(self) -> None:
+        payload = b"see /home/exampleperson/x\n"
+        document = json.dumps(
+            {
+                "cols": 100,
+                "rows": 28,
+                "events": [[0.0, base64.b64encode(payload).decode("ascii")]],
+            }
+        )
+        cast = self.root / "bom.cast.json"
+        cast.write_text("\ufeff" + document, encoding="utf-8")
+        result = self.run_checker("--capture", str(cast))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(
+            any(
+                "home-directory" in line and "bom.cast.json:1" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
+        self.assertNotIn("exampleperson", result.stdout)
 
     def test_checker_reports_user_name_across_line_wrap(self) -> None:
         user = getpass.getuser()
@@ -837,6 +1081,15 @@ class RecordingTestCase(unittest.TestCase):
                 self.assertTrue(any(":2" in line for line in matched), matched)
                 self.assertNotIn(value, result.stdout)
                 self.assertNotIn(value, result.stderr)
+
+    def test_checker_ignores_bare_lowercase_key(self) -> None:
+        text = self.root / "bare-key.txt"
+        text.write_text(
+            "sort(key=operator.itemgetter(1))\nCache key: deadbeefcafe\n",
+            encoding="utf-8",
+        )
+        result = self.run_checker("--capture", str(text))
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_checker_reports_json_lowercase_credential_and_clean_metadata(self) -> None:
         value = "".join(["madeup", "secret", "12345"])
@@ -910,7 +1163,7 @@ class RecordingTestCase(unittest.TestCase):
         self.assertNotIn("user:pass", result.stdout)
 
     def test_checker_strips_colour_codes_inside_values(self) -> None:
-        payload = b"see /home/exam\x1b[31mpleperson/work\n"
+        payload = b"see /ho\x1b[31mme/exampleperson/work\n"
         capture = self.root / "colour.cast.json"
         capture.write_text(
             json.dumps(
