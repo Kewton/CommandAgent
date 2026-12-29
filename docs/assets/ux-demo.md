@@ -3,61 +3,117 @@
 This directory holds three kinds of demo material. Only the first kind is
 embedded in the README.
 
-## 1. Real recordings embedded in the README (`demo/`)
+## 1. Real recordings (`demo/`)
 
-| Asset | What it shows | How it was captured |
-| --- | --- | --- |
-| [`demo/cli-demo.gif`](demo/cli-demo.gif) | The product REPL: banner, `/status`, a plain request, the Gate 1 card, `/confirm <hash>`, the phased `ultra-plan` run in the fixed footer, and the terminal result. | `scripts/demo/record_cli_demo.py` drives the real binary in a 100×28 PTY and stores every byte with a timestamp in [`demo/cli-demo.cast.json`](demo/cli-demo.cast.json); `scripts/demo/render_cli_demo.py` replays that cast through a VT100 emulator and writes the GIF. |
-| [`demo/gui-demo.gif`](demo/gui-demo.gif) | The management GUI: the first-run card, the sample goal, the Gate 1 card, the running Gate 2 view, and the Gate 3/4 result. | `scripts/demo/record_gui_demo.mjs` walks the real GUI in the repository-managed Playwright browser against a running `gui_server`, captures frames at each step, and assembles the GIF. |
+The README embeds `docs/assets/demo/cli-demo.gif` and
+`docs/assets/demo/gui-demo.gif`. Their captions and metadata are not fixed by
+this page: read the metadata file written by the recorder before using any
+recording. Do not assume an existing GIF was made with the current build, model,
+or confirmation flow.
 
-Neither recording is staged. The model replies, the plan, the phase outcomes,
-and the verdict are whatever the delegated `commandagent` run produced at
-capture time; idle gaps are shortened in the GIF but no frame is edited. The
-capture metadata (binary, workspace, model, timestamp) is stored inside
-`demo/cli-demo.cast.json`, and the GUI run is visible in the GIF itself.
+Every recording has a metadata JSON written from the product's own output and
+records (and from the recorder where it is a recording fact). It records the
+binary version line, build commit, date, operating system, provider, model, the
+exact start options, tool scope, final verdict and assurance, the attempt
+number, and every change of pacing; every field carries its source (product or
+recorder). Read each metadata file before use.
 
-### Regenerate the CLI recording
+### Record the CLI session
+
+Create a neutral workspace, an isolated `HOME` directory and an isolated state
+directory. `--home` and `--state-dir` are required and must already exist and
+be empty; the recorder refuses otherwise before starting the child. Run against
+a local model with the current confirmation flow (the Gate 1 card is answered
+with `y`; there is no `--yes` option). `--profile` is passed only when given;
+the README Quickstart passes none.
+
+```bash
+mkdir -p /path/to/neutral/cli-workspace /path/to/neutral/home /path/to/neutral/state \
+  && (cd /path/to/neutral/cli-workspace && git init -q && git commit -q --allow-empty -m init)
+python3 scripts/demo/record_cli_demo.py \
+  --bin target/release/commandagent \
+  --workdir /path/to/neutral/cli-workspace \
+  --home /path/to/neutral/home \
+  --state-dir /path/to/neutral/state \
+  --model "<your-model>" --attempt 1 \
+  --ollama-host http://127.0.0.1:<port> \
+  --out docs/assets/demo/cli-demo.cast.json
+```
+
+The recorder waits for the Gate 1 card of the typed request and types `y`
+once. The recording ends at the result of the run and the next prompt, not
+after a period without output; if `--max-seconds` expires first, the capture is
+marked incomplete (`complete: false`) and the exit code is not 0. A card whose
+request line is not the typed goal is not confirmed. The child receives no
+token or key from the environment. The recorder writes
+`docs/assets/demo/cli-demo.cast.json.metadata.json` (override with
+`--metadata`).
+
+Render the GIF and add the renderer's pacing options to the same metadata file:
 
 ```bash
 python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow
-mkdir -p /tmp/commandagent-demo/cli-workspace /tmp/commandagent-demo/state
-(cd /tmp/commandagent-demo/cli-workspace && git init -q && git commit -q --allow-empty -m init)
-python3 scripts/demo/record_cli_demo.py \
-  --bin target/release/commandagent \
-  --workdir /tmp/commandagent-demo/cli-workspace \
-  --state-dir /tmp/commandagent-demo/state \
-  --model "<your-model>" --yes \
-  --out docs/assets/demo/cli-demo.cast.json
 .venv-demo/bin/python scripts/demo/render_cli_demo.py \
   --cast docs/assets/demo/cli-demo.cast.json \
   --out docs/assets/demo/cli-demo.gif \
-  --snapshot "/confirm sha256:=docs/assets/tutorial/cli-gate1.png" --snapshot-delay 0.3 \
+  --metadata docs/assets/demo/cli-demo.cast.json.metadata.json \
+  --snapshot "Gate 1 — Confirmation:=docs/assets/tutorial/cli-gate1.png" --snapshot-delay 0.3 \
   --fast-after Dispatching --speed 6 \
-  --title "commandagent — real terminal recording (<date>, <model> via Ollama)"
+  --title "commandagent — real terminal recording (<date>, <model>)"
 ```
 
-`--state-dir` must point at an empty directory so that no personal REPL
-history is suggested on screen. `--yes` is passed because the recording runs in
-a throwaway workspace; do not use it elsewhere. `ffmpeg` must be on `PATH`.
-The renderer caps idle gaps at 1.5 s and, from the `Dispatching` line on,
-plays the run at 6× so a six-minute run fits in about 75 s; `--snapshot`
-writes the Gate 1 still used by the tutorial.
+`ffmpeg` must be on `PATH`. The renderer caps idle gaps at 1.5 s and, from the
+`Dispatching` line on, plays the run at 6× so a long run fits in a watchable
+GIF; `--snapshot` writes a still at the first screen that shows its text. The
+pacing options used are appended to the metadata `pacing_changes` list.
 
-### Regenerate the GUI recording
+### Record the GUI session
 
 Start `gui_server` as described in [GUI setup](../user/gui-setup.md#serve-at-)
-with a throwaway execution root, then:
+with a throwaway execution root and the address flags set to your own model
+server, then run the GUI recorder with an already installed Playwright (the
+script does not install one):
 
 ```bash
 node scripts/demo/record_gui_demo.mjs \
   --base=http://127.0.0.1:4173 \
   --model="<your-model>" \
-  --out=/tmp/commandagent-demo/gui-demo
-cp /tmp/commandagent-demo/gui-demo/gui-demo.gif docs/assets/demo/gui-demo.gif
+  --attempt=1 \
+  --out=/path/to/neutral/gui-demo
+cp /path/to/neutral/gui-demo/gui-demo.gif docs/assets/demo/gui-demo.gif
 ```
 
-The script also writes the full-page screenshots used by the
-[tutorial](../guide/en/tutorial.md) to `<out>/shots/`.
+Every frame is saved as `<out>/frames/fNNNN.png` with its visible page text in
+`<out>/frames/fNNNN.txt`. When the run did not end within `--timeout-ms`, no GIF
+is written and the script exits non-zero. The recorder writes
+`<out>/metadata.json` (override with `--metadata`); it holds the product's
+confirmed identity and the recorder's own options as separate fields, and states
+`not shown by the product` where the product does not show a value (for example
+the delegated run arguments and the granted tool list). The script also writes
+the full-page screenshots used by the [tutorial](../guide/en/tutorial.md) to
+`<out>/shots/`.
+
+### Check a recording before use
+
+Check the raw CLI capture (decoded and with terminal codes removed, including
+values split by a line wrap), the saved GUI page texts and every metadata file:
+
+```bash
+python3 scripts/demo/check_recording.py \
+  --capture docs/assets/demo/cli-demo.cast.json \
+  --metadata docs/assets/demo/cli-demo.cast.json.metadata.json
+python3 scripts/demo/check_recording.py \
+  --gui-texts /path/to/neutral/gui-demo/frames \
+  --metadata /path/to/neutral/gui-demo/metadata.json
+```
+
+The checker uses only the Python standard library. It reports home directories,
+the user name, the host name, and the shapes of keys and tokens, printing where
+and which kind only, never the value. It exits 0 only with no finding; it exits
+non-zero when there is a finding or when there is nothing to read.
+
+The checker cannot read pictures (PNG frames or GIF). It does not replace
+looking at every GUI frame: a person must look at every GUI frame before use.
 
 ## 2. Scripted walkthrough (`--ux-demo`, `ux-demo.svg`, `ux-demo.tape`)
 
