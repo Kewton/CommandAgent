@@ -228,6 +228,88 @@ When `--sandbox` is `off` or its backend is unavailable, `--offline` is
 lexical-only: it blocks the named command families but not an arbitrary
 network-capable program.
 
+## Container Workspace Scope
+
+`--workspace-scope container` is an opt-in option for a disposable container. It
+relaxes the workspace path checks of Bash, Read, Write, and Edit: relative paths
+still start at `--cwd`, `..` is normalized, and absolute paths outside the
+workspace are allowed. It is refused with `--sandbox required`,
+`COMMANDAGENT_RUN_BUDGET`, or a state directory that is the workspace itself,
+one of its parent directories, or `/`; `--sandbox off` is allowed and keeps
+lexical checks only.
+
+- **Kept:** credential paths (home secret locations, the three `.env` name
+  rules, `/run/secrets`, `/var/run/secrets`), `/proc` environment/memory/fd/
+  cwd/root/maps/auxv paths, CommandAgent records and state (`.commandagent`, `.anvil`, state dir,
+  workspace-external events/summary/trace/browser evidence, spill root, and
+  completion contract), destructive commands, `--allow`, `--offline`, and
+  profile-tool isolation. Read resolves symlinks and checks the resolved path;
+  Write and Edit refuse a symlink as the last component; all three refuse
+  non-regular files (Read lists folders and hides `.git/`, `node_modules/`,
+  and `target/`).
+- **Sandbox split:** with `--sandbox auto`, only a relaxed Bash command drops the
+  workspace write confinement; every other Bash command, verification, and
+  dependency setup keep it. macOS Seatbelt keeps the read denials and the
+  write denial for records/state, home secrets, and workspace credentials, and
+  re-allows the exact run temp directory last. Linux Landlock handles read
+  rights and, from ABI 2, one `AccessFs::Refer` rule on `/`; on ABI 1
+  cross-folder rename and hard link fail and moving a file from an unreadable
+  location to a readable one is denied. With this option the `reason` field
+  of `bash_sandbox_status`, from the event at run start on, also says that a
+  relaxed command leaves the write confinement and names the limits of the kernel;
+  an unavailable backend in `auto` adds a startup container clause.
+
+Under `--workspace-scope container`, Bash is relaxed only for commands that can be read completely. Such a command consists of: simple commands joined by `&&`, `||`, `;`, `|`, or a newline, where a pipe leads only into programs that treat it as text or as an archive; literal words, with or without quotes; a literal `cd`; output redirection to a literal file; and `*`, `?`, `[..]` as operands of a few commands that only read. A quoted word that holds a space or a character such as `|`, `;`, `&`, `$`, or `(` is read only where it is printed, searched for, or compared as text. Relaxed: `make install`, `cp app /usr/local/bin/app`, `cd /tmp && mkdir b`. Not relaxed: `cp "$f" /tmp/`, `bash -c 'make install'`. `su`, `ssh`, `watch`, `parallel`, and similar programs are not read at all. A command that is not read completely keeps the ordinary checks and the OS confinement of Bash, and this option adds checks for it: reads of `/run/secrets` and `/var/run/secrets` are denied; `xargs` that deletes, moves, starts a shell, or starts a program named by a variable is refused; deleting, moving, or changing the rights of the workspace root itself is refused; and a word that names a protected place can be refused. The result can carry a one-line note. Text given to `python3 -c`, `node -e`, or `perl -e` and a `git commit -m` message are compared with the protected places too. In quoted text with a space that is only shown (`echo`, `printf`, a `git commit -m` message), a name without `/`, such as `.env`, is not compared. The full list is in the CLI reference.
+
+Every word written in a relaxed command, every redirect target, and every `cd` folder is compared with the protected places: credential files, `/run/secrets`, `/var/run/secrets`, `/proc` process entries, and CommandAgent records and state. A path that a program builds is not seen. A parent folder of a protected place outside the workspace may be listed by name, be the destination of a new file, or be entered with `cd`; reading it recursively, unpacking into it (except `/tmp`), deleting it, moving it, or changing its rights is refused. A name inside a protected place can appear in the output of a search by name such as `find / -name pmars`. A pattern that can match a protected place, such as `ls /tmp/*` or `ls /*`, is refused.
+
+A deletion or move with `xargs`, a shell that `xargs` starts, and a program that `xargs` takes from a variable are refused under this option, also after `find`, also when the rest of the command cannot be read, and also inside quoted shell text, because the targets cannot be decided from the text.
+
+The text check reduces accidents; the boundary is the disposable container together with the OS sandbox. Only the places listed above are protected: deleting a system folder such as `/usr` or `/etc` is not refused.
+
+The text check does not see:
+
+- a file that a program opens itself, or a path that a program builds or selects with a pattern (`python3 -c "open('/opt/' + 'data')"`);
+- the text of a program that is in a file (`awk -f x.awk`), also when an earlier command wrote it (`echo '..' > run.sh && ./run.sh`);
+- a program other than the common search and archive tools that walks the current folder;
+- what a copy takes along: `cp -r . /opt/app` also copies `.env` and the records.
+
+For a relaxed command on Linux, the OS sandbox does not protect:
+
+- records and state: a program started from Bash can rewrite record and state files;
+- records and `.env` inside the workspace;
+- the credentials in the home folder against writing or deleting;
+- the names inside a protected folder: a program can list them, but it cannot read the contents.
+
+With `--sandbox off` or an unavailable backend only the text check applies.
+
+When a command that was not relaxed is refused by the path check or fails under the OS confinement, one short line may appear in the result: it says that the command, or its segments, was handled without the relaxation. It names no cause; simple commands with literal words are more likely to be relaxed.
+
+Documented limits of `--workspace-scope container`:
+
+- The destructive-command checks stay in force under this option: `rm -rf`
+  followed by an absolute path is refused; write the two flags separately.
+- The summary line does not appear when the run ends with an internal error
+  (panic). In that case, `run_start` in `events.jsonl` shows it.
+- When you use this option, treat every environment variable of the
+  CommandAgent process, including provider keys, as readable by commands
+  started from Bash. The text checks refuse visible `/proc/<pid>/environ`
+  paths, but they cannot stop a program that opens such a path itself or a
+  pathless command such as `ps eww` or `ps auxe`. Use keys that you can revoke,
+  and only in a disposable container.
+- On Linux a file created in the same command directly under a directory the
+  read-allow expansion had to recurse into (for example `$HOME`) is unreadable in
+  that command and readable in the next; files under `/tmp` and directly in the
+  workspace/caches remain readable in the same command.
+- Hard links with an innocent name to a credential or record inode, and replacing
+  a verification command (`/usr/local/bin/...`) or a shared library to fake a
+  verification, cannot be fully prevented in a writable container.
+- `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` are allowed in Bash
+  only, as redirect target or operand; `/dev/std*` and `/dev/fd` are refused by
+  Read, Write, and Edit.
+- Proxy and package-index variables (`http_proxy`, `https_proxy`, `no_proxy`,
+  `PIP_*`, `UV_*`) are not passed to child commands yet.
+
 ## OS Write, Read, and Network Sandbox
 
 `--sandbox auto|required|off` (default `auto`) adds an OS-level write sandbox, a
