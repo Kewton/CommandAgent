@@ -1091,6 +1091,62 @@ class RecordingTestCase(unittest.TestCase):
         result = self.run_checker("--capture", str(text))
         self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_checker_credential_names_case_forms(self) -> None:
+        value = "".join(["madeup", "value", "1234567"])
+        self.assertEqual(len(value), 18)
+        found_forms = [
+            "Password: ",
+            "Token: ",
+            "Secret: ",
+            "Passwd: ",
+            "TOKEN=",
+            "PASSWORD=",
+            "SECRET=",
+            '"apiKey": "',
+            "ApiKey=",
+            "Api_Key=",
+            "accessToken: ",
+            "clientSecret=",
+            "X-Auth-Token: ",
+            "password: ",
+            "api_key=",
+            "DB_PASSWORD=",
+            "GITHUB_TOKEN=",
+            "X-Api-Key: ",
+        ]
+        for index, form in enumerate(found_forms):
+            with self.subTest(form=form):
+                closing = '"' if form == '"apiKey": "' else ""
+                text = self.root / f"cred-{index}.txt"
+                text.write_text(
+                    form + value + closing + "\n", encoding="utf-8"
+                )
+                result = self.run_checker("--capture", str(text))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertTrue(
+                    any(
+                        "key-shape:credential-assignment" in line
+                        and f"cred-{index}.txt:1" in line
+                        for line in self.finding_lines(result)
+                    ),
+                    result.stdout,
+                )
+                self.assertNotIn(value, result.stdout)
+                self.assertNotIn(value, result.stderr)
+        clean = self.root / "cred-clean.txt"
+        clean.write_text(
+            "sort(key=operator.itemgetter(1))\nCache key: deadbeefcafe\n",
+            encoding="utf-8",
+        )
+        result = self.run_checker("--capture", str(clean))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_checker_lowercase_wrap_requires_8_chars_on_start_line(self) -> None:
+        text = self.root / "lower-wrap.txt"
+        text.write_text("password: ab\ncdefghij\n", encoding="utf-8")
+        result = self.run_checker("--capture", str(text))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_checker_reports_json_lowercase_credential_and_clean_metadata(self) -> None:
         value = "".join(["madeup", "secret", "12345"])
         escaped = self.root / "escaped.json"
