@@ -554,8 +554,17 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
             let same_command = latest_completion_index.is_some_and(|completion| {
                 latest_boundary_index.is_none_or(|boundary| completion > boundary)
             });
+            let previous_profile = snapshot_effective_profile(&snapshot);
+            let preserve_profile = if previous_profile.trim().is_empty() {
+                snapshot_effective_profile(&next)
+            } else {
+                previous_profile
+            };
+            let preserve_profile =
+                crate::planner::profile::canonical_profile_name(&preserve_profile);
             if same_command
                 && snapshot.assurance_level == "full"
+                && matches!(preserve_profile.as_str(), "python-cli" | "cli")
                 && matches!(
                     event.get("event").and_then(Value::as_str),
                     Some("tui_command_stop" | "run_stop")
@@ -643,6 +652,9 @@ fn preserve_missing_contract_fields(
     }
     if event.get("external_contract_ok").is_none() {
         next.external_contract_ok = previous.external_contract_ok;
+    }
+    if !next.external_contract_checked {
+        next.external_contract_ok = false;
     }
 }
 
@@ -4430,6 +4442,143 @@ mod tests {
             assert_eq!(
                 projection.next_action, next_action,
                 "ok={ok} gate={gate:?} acceptance={acceptance:?}"
+            );
+        }
+    }
+
+    fn emit_full_completion_pair(
+        path: &std::path::Path,
+        profile: &str,
+        assurance: &str,
+        contract: bool,
+    ) {
+        let assurance_reason = if assurance == "full" {
+            ""
+        } else {
+            "profile_not_admitted"
+        };
+        let acceptance = json!({
+            "event": "ultra_final_acceptance",
+            "profile": profile,
+            "effective_profile": profile,
+            "assurance_level": assurance,
+            "assurance_reason": assurance_reason,
+            "runtime_acceptance_status": "pass",
+            "final_acceptance_status": "full_success",
+            "release_gate_status": "pass",
+            "completion_contract_verification_enabled": contract,
+            "completion_contract_path_merge_enabled": contract,
+            "completion_contract_path": if contract { "completion-contract.json" } else { "" },
+            "completion_contract_generated": false,
+            "external_contract_checked": contract,
+            "external_contract_ok": true,
+        });
+        emit(Some(path), acceptance);
+        emit(
+            Some(path),
+            json!({
+                "event": "tui_command_stop",
+                "profile": profile,
+                "effective_profile": profile,
+                "assurance_level": assurance,
+                "assurance_reason": assurance_reason,
+                "runtime_acceptance_status": "pass",
+                "final_acceptance_status": "full_success",
+                "release_gate_status": "pass",
+            }),
+        );
+    }
+
+    #[test]
+    fn data_full_run_contract_fields_match_before_preservation() {
+        for contract in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            emit_full_completion_pair(&path, "data", "full", contract);
+
+            let snapshot = latest_completion_snapshot(Some(&path));
+            let projection = project_completion(true, &snapshot);
+
+            assert!(
+                !snapshot.completion_contract_verification_enabled,
+                "data contract={contract} snapshot={snapshot:?}"
+            );
+            assert!(
+                !snapshot.completion_contract_path_merge_enabled,
+                "data contract={contract} snapshot={snapshot:?}"
+            );
+            assert_eq!(snapshot.completion_contract_path, "");
+            assert!(!snapshot.completion_contract_generated);
+            assert!(!snapshot.external_contract_checked);
+            assert!(
+                !snapshot.external_contract_ok,
+                "data contract={contract} must not report ok without checked"
+            );
+            assert!(!projection.completion_contract_verification_enabled);
+            assert!(!projection.completion_contract_path_merge_enabled);
+            assert_eq!(projection.completion_contract_path, "");
+            assert!(!projection.completion_contract_generated);
+            assert!(!projection.external_contract_checked);
+            assert!(!projection.external_contract_ok);
+        }
+    }
+
+    #[test]
+    fn overlay_python_cli_does_not_preserve_contract_fields() {
+        for assurance in ["static", "full"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            emit_full_completion_pair(&path, "cap-python-cli", assurance, true);
+
+            let snapshot = latest_completion_snapshot(Some(&path));
+
+            assert!(
+                !snapshot.completion_contract_verification_enabled,
+                "overlay assurance={assurance} snapshot={snapshot:?}"
+            );
+            assert!(!snapshot.completion_contract_path_merge_enabled);
+            assert_eq!(snapshot.completion_contract_path, "");
+            assert!(!snapshot.external_contract_checked);
+            assert!(!snapshot.external_contract_ok);
+        }
+    }
+
+    #[test]
+    fn python_cli_and_cli_full_runs_preserve_verified_contract_fields() {
+        for profile in ["python-cli", "cli"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            emit_full_completion_pair(&path, profile, "full", true);
+
+            let snapshot = latest_completion_snapshot(Some(&path));
+
+            assert!(
+                snapshot.completion_contract_verification_enabled,
+                "{profile}: {snapshot:?}"
+            );
+            assert!(snapshot.completion_contract_path_merge_enabled);
+            assert_eq!(
+                snapshot.completion_contract_path,
+                "completion-contract.json"
+            );
+            assert!(snapshot.external_contract_checked);
+            assert!(snapshot.external_contract_ok);
+        }
+    }
+
+    #[test]
+    fn preserved_contract_fields_never_report_ok_when_unchecked() {
+        for profile in ["python-cli", "cli"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            emit_full_completion_pair(&path, profile, "full", false);
+
+            let snapshot = latest_completion_snapshot(Some(&path));
+
+            assert!(!snapshot.external_contract_checked, "{profile}");
+            assert!(
+                !snapshot.external_contract_ok,
+                "{profile}: ok true while checked false: {snapshot:?}"
             );
         }
     }
