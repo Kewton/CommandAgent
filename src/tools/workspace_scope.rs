@@ -190,7 +190,10 @@ fn build_snapshot(
                 if let Some(parent) = events.parent() {
                     push_path_variants(&mut protected_event_paths, &parent.join("summary.md"));
                     push_path_variants(&mut protected_event_paths, &parent.join("trace"));
-                    for name in crate::minimal_loop::evidence::browser_evidence_names() {
+                    let names = crate::minimal_loop::evidence::browser_evidence_names().iter();
+                    let interaction =
+                        crate::minimal_loop::evidence::browser_interaction_evidence_names();
+                    for name in names.chain(interaction).chain(&["browser-screen.json"]) {
                         push_path_variants(&mut protected_event_paths, &parent.join(name));
                     }
                 }

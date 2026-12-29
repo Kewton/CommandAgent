@@ -758,6 +758,43 @@ fn stage_one_entrances_do_not_enable_container_scope() {
 }
 
 #[test]
+fn container_tools_refuse_browser_evidence_beside_events_outside_the_workspace() {
+    let fixture = fixture();
+    let folder = fixture.root.parent().unwrap().join("evidence");
+    std::fs::create_dir_all(&folder).unwrap();
+    let _guard = workspace_scope::install_for_test(
+        true,
+        &fixture.root,
+        &fixture.home,
+        &fixture.state,
+        Some(&folder.join("events.jsonl")),
+        &fixture.spill,
+    );
+    let context = context(&fixture.root);
+    let registry = ToolRegistry::default();
+    for (name, refused) in [
+        ("browser-readiness.json", true),
+        ("browser.json", true),
+        ("browser-readiness-evidence.json", true),
+        ("browser-interaction.json", true),
+        ("interaction-evidence.json", true),
+        ("interaction.json", true),
+        ("browser-screen.json", true),
+        ("other.json", false),
+    ] {
+        let path = folder.join(name);
+        std::fs::write(&path, "{}").unwrap();
+        for (tool, arguments) in [
+            ("Read", json!({"path": path})),
+            ("Write", json!({"path": path, "content": "x"})),
+        ] {
+            let answer = registry.execute(tool, &arguments, &context);
+            assert_eq!(answer.is_err(), refused, "{tool} {name}");
+        }
+    }
+}
+
+#[test]
 fn stage_one_docs_cover_required_limits_and_drop_proxy_variable_support() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
