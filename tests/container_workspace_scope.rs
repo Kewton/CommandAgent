@@ -795,7 +795,7 @@ fn container_tools_refuse_browser_evidence_beside_events_outside_the_workspace()
 }
 
 #[test]
-fn stage_one_docs_cover_required_limits_and_drop_proxy_variable_support() {
+fn docs_cover_the_required_limits_and_the_passed_variables() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let security = squash(&std::fs::read_to_string(root.join("SECURITY.md")).unwrap());
@@ -804,7 +804,18 @@ fn stage_one_docs_cover_required_limits_and_drop_proxy_variable_support() {
     for (label, text) in [("SECURITY.md", &security), ("en", &en), ("ja", &ja)] {
         assert!(text.contains("--workspace-scope container"), "{label}");
         assert!(text.contains("/proc"), "{label}");
-        assert!(text.contains("proxy"), "{label}");
+        for name in [
+            "`http_proxy`",
+            "`https_proxy`",
+            "`no_proxy`",
+            "`PIP_`",
+            "`UV_`",
+        ] {
+            assert!(text.contains(name), "{label}: {name}");
+        }
+        for word in ["`ALL_PROXY`", "`%xx`", "`localhost,127.0.0.1`", "`apt`"] {
+            assert!(text.contains(word), "{label}: {word}");
+        }
     }
     assert!(security.contains("`ps eww`"));
     assert!(security.contains("`ps auxe`"));

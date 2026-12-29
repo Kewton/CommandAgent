@@ -307,8 +307,24 @@ Documented limits of `--workspace-scope container`:
 - `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` are allowed in Bash
   only, as redirect target or operand; `/dev/std*` and `/dev/fd` are refused by
   Read, Write, and Edit.
-- Proxy and package-index variables (`http_proxy`, `https_proxy`, `no_proxy`,
-  `PIP_*`, `UV_*`) are not passed to child commands yet.
+- Proxy and package-index variables: child commands (Bash, verification,
+  dependency setup, and browser checks) get `http_proxy`, `https_proxy`,
+  `no_proxy`, the same names in upper case, and every name that starts with
+  `PIP_` or `UV_`, with the values of the CommandAgent process. `ALL_PROXY`,
+  provider keys, the variable named by `--api-key-env`, and all other names are
+  not passed. Profile tools and artifact-contract adapters get none of them.
+  With `--offline`, the six proxy names and every `PIP_` or `UV_` name that
+  contains `PROXY` are not passed.
+- Passwords and tokens in these variables are hidden in the output and in the
+  records: as written in the URL, with `%xx` decoded, and as the base64 form of
+  `user:password`. Two things are not hidden: a password or token shorter than 8
+  characters (the run starts with a warning), and what a command itself writes
+  into a file.
+- When the run warns that a variable is not passed, write the special characters
+  of the user name and the password in the URL as `%xx`, and use a password of
+  at least 8 characters that is not an ordinary word.
+- Put `localhost,127.0.0.1` into `no_proxy`: checks of a local server see the
+  proxy variables too. `apt` reads only the lower-case names.
 
 ## OS Write, Read, and Network Sandbox
 

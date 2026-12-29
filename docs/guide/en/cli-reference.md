@@ -146,7 +146,7 @@ as `not_checked`, is kept), and keeps `next_action: "fix_command_failure"`. See
 | `--resume` | `<RESUME>` | none | Load the named saved minimal-loop session for a direct `--prompt` run. | [Session options](#conflicts-and-combinations) |
 | `--offline` | none | off | Refuse runtime dependency setup and Bash commands containing npm/pnpm/yarn/cargo install, curl, or wget (lexical check, always). When --sandbox applies an OS backend, the OS also refuses outbound network connections from sandboxed commands: macOS allows only loopback (TCP and UDP) and unix sockets; Linux needs Landlock ABI4 (kernel 6.7) or later and then allows TCP only to the dev-server port(s) without restricting UDP, while below ABI4 the network is not confined and only the lexical check applies. Without a backend only the lexical check applies. Provider/API requests are unaffected. | [OS write, read, and network sandbox](#os-write-read-and-network-sandbox) |
 | `--sandbox` | `<auto\|required\|off>` | `auto` | Select the OS write sandbox for Bash and verifier commands. `auto` applies it when the backend is available and otherwise continues with lexical checks only; `required` fails those commands when the backend is unavailable; `off` keeps the previous behavior. | [OS write, read, and network sandbox](#os-write-read-and-network-sandbox) |
-| `--workspace-scope` | `<container>` | workspace checks | Relax the workspace path checks of Bash, Read, Write, and Edit for a disposable container: relative paths still start at --cwd (.. and absolute paths outside are allowed). Credential files (including /run/secrets and /var/run/secrets), /proc/.../environ and other /proc environment paths, records and state, destructive commands, --allow, --offline, and profile-tool isolation stay in force; verification commands keep write confinement when the OS sandbox is applied. Refused with --sandbox required, COMMANDAGENT_RUN_BUDGET, or a state dir equal to or above the workspace. Proxy and package-index variables (http_proxy, https_proxy, no_proxy, PIP_*, UV_*) are not passed to child commands yet. On Linux a program started from Bash such as Python can rewrite record and state files outside the workspace (see the CLI reference). Use only in a disposable container. | [Container workspace scope](#container-workspace-scope) |
+| `--workspace-scope` | `<container>` | workspace checks | Relax the workspace path checks of Bash, Read, Write, and Edit for a disposable container: relative paths still start at --cwd (.. and absolute paths outside are allowed). Credential files (including /run/secrets and /var/run/secrets), /proc/.../environ and other /proc environment paths, records and state, destructive commands, --allow, --offline, and profile-tool isolation stay in force; verification commands keep write confinement when the OS sandbox is applied. Refused with --sandbox required, COMMANDAGENT_RUN_BUDGET, or a state dir equal to or above the workspace. Proxy and package-index variables (http_proxy, https_proxy, no_proxy, their upper-case forms, PIP_*, UV_*) are passed to child commands; with --offline the proxy variables are not. On Linux a program started from Bash such as Python can rewrite record and state files outside the workspace (see the CLI reference). Use only in a disposable container. | [Container workspace scope](#container-workspace-scope) |
 | `--trace` | none | off | Opt in to scrubbed provider request and response traces under the active run directory. | [Troubleshooting](troubleshooting.md) |
 | `--state-dir` | `<STATE_DIR>` path | `$XDG_STATE_HOME/commandagent`, otherwise `~/.local/state/commandagent` | Override saved session and REPL history storage; the default loader retains the legacy `anvilminimal` fallback. | [Paths](configuration.md#configuration-search-paths) |
 | `--cwd` | `<CWD>` path | current directory | Set and canonicalize the active workspace before config discovery and execution. | [Paths](configuration.md#configuration-search-paths) |
@@ -349,8 +349,24 @@ Documented limits of `--workspace-scope container`:
 - `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` are allowed in Bash
   only, as redirect target or operand; Read, Write, and Edit
   refuse `/dev/std*` and `/dev/fd`.
-- Proxy and package-index variables (`http_proxy`, `https_proxy`, `no_proxy`,
-  `PIP_*`, `UV_*`) are not passed to child commands yet.
+- Proxy and package-index variables: child commands (Bash, verification,
+  dependency setup, and browser checks) get `http_proxy`, `https_proxy`,
+  `no_proxy`, the same names in upper case, and every name that starts with
+  `PIP_` or `UV_`, with the values of the CommandAgent process. `ALL_PROXY`,
+  provider keys, the variable named by `--api-key-env`, and all other names are
+  not passed. Profile tools and artifact-contract adapters get none of them.
+  With `--offline`, the six proxy names and every `PIP_` or `UV_` name that
+  contains `PROXY` are not passed.
+- Passwords and tokens in these variables are hidden in the output and in the
+  records: as written in the URL, with `%xx` decoded, and as the base64 form of
+  `user:password`. Two things are not hidden: a password or token shorter than 8
+  characters (the run starts with a warning), and what a command itself writes
+  into a file.
+- When the run warns that a variable is not passed, write the special characters
+  of the user name and the password in the URL as `%xx`, and use a password of
+  at least 8 characters that is not an ordinary word.
+- Put `localhost,127.0.0.1` into `no_proxy`: checks of a local server see the
+  proxy variables too. `apt` reads only the lower-case names.
 
 ## Interactive REPL controls
 

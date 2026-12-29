@@ -32,7 +32,7 @@ fn container_help_is_reachable_and_states_stage_one_limits() {
         )
     );
     assert!(help.contains(
-        "Proxy and package-index variables (http_proxy, https_proxy, no_proxy, PIP_*, UV_*) are not passed to child commands yet."
+        "Proxy and package-index variables (http_proxy, https_proxy, no_proxy, their upper-case forms, PIP_*, UV_*) are passed to child commands; with --offline the proxy variables are not."
     ));
     assert!(help.contains(
         "On Linux a program started from Bash such as Python can rewrite record and state files outside the workspace"
