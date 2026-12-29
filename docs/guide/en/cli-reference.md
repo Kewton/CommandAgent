@@ -24,7 +24,7 @@ before parsing finishes or in the resolved configuration after parsing; see
 [Conflicts and combinations](#conflicts-and-combinations).
 
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
-73 application flags below. The hidden `--completion-contract-json <PATH>` is an
+74 application flags below. The hidden `--completion-contract-json <PATH>` is an
 internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
@@ -146,6 +146,7 @@ as `not_checked`, is kept), and keeps `next_action: "fix_command_failure"`. See
 | `--resume` | `<RESUME>` | none | Load the named saved minimal-loop session for a direct `--prompt` run. | [Session options](#conflicts-and-combinations) |
 | `--offline` | none | off | Refuse runtime dependency setup and Bash commands containing npm/pnpm/yarn/cargo install, curl, or wget (lexical check, always). When --sandbox applies an OS backend, the OS also refuses outbound network connections from sandboxed commands: macOS allows only loopback (TCP and UDP) and unix sockets; Linux needs Landlock ABI4 (kernel 6.7) or later and then allows TCP only to the dev-server port(s) without restricting UDP, while below ABI4 the network is not confined and only the lexical check applies. Without a backend only the lexical check applies. Provider/API requests are unaffected. | [OS write, read, and network sandbox](#os-write-read-and-network-sandbox) |
 | `--sandbox` | `<auto\|required\|off>` | `auto` | Select the OS write sandbox for Bash and verifier commands. `auto` applies it when the backend is available and otherwise continues with lexical checks only; `required` fails those commands when the backend is unavailable; `off` keeps the previous behavior. | [OS write, read, and network sandbox](#os-write-read-and-network-sandbox) |
+| `--workspace-scope` | `<container>` | workspace checks | Relax the workspace path checks of Bash, Read, Write, and Edit for a disposable container: relative paths still start at --cwd (.. and absolute paths outside are allowed). Credential files (including /run/secrets and /var/run/secrets), /proc/.../environ and other /proc environment paths, records and state, destructive commands, --allow, --offline, and profile-tool isolation stay in force; verification commands keep write confinement when the OS sandbox is applied. Refused with --sandbox required, COMMANDAGENT_RUN_BUDGET, or a state dir equal to or above the workspace. Proxy and package-index variables (http_proxy, https_proxy, no_proxy, PIP_*, UV_*) are not passed to child commands yet. On Linux a program started from Bash such as Python can rewrite record and state files outside the workspace (see the CLI reference). Use only in a disposable container. | [Container workspace scope](#container-workspace-scope) |
 | `--trace` | none | off | Opt in to scrubbed provider request and response traces under the active run directory. | [Troubleshooting](troubleshooting.md) |
 | `--state-dir` | `<STATE_DIR>` path | `$XDG_STATE_HOME/commandagent`, otherwise `~/.local/state/commandagent` | Override saved session and REPL history storage; the default loader retains the legacy `anvilminimal` fallback. | [Paths](configuration.md#configuration-search-paths) |
 | `--cwd` | `<CWD>` path | current directory | Set and canonicalize the active workspace before config discovery and execution. | [Paths](configuration.md#configuration-search-paths) |
@@ -239,6 +240,117 @@ macOS `mktemp` ignores `TMPDIR`; use `mktemp -p "$TMPDIR"` or a template under
 `tests/corpus/apps/issue502-indirect-write/fixtures/macos-probe-results.md`; the
 applied read-probe record is under
 `tests/corpus/apps/issue502-indirect-read/fixtures/macos-probe-results.md`.
+
+## Container workspace scope
+
+`--workspace-scope container` is an opt-in switch for a disposable container. It
+relaxes the workspace path checks of Bash, Read, Write, and Edit: relative paths
+still start at `--cwd`, `..` is normalized, and absolute paths outside the
+workspace are allowed. Credential files (home secret locations, the three
+`.env` rules, `/run/secrets`, and `/var/run/secrets`), `/proc/.../environ` and
+the other `/proc` environment/memory/fd/cwd/root/maps/auxv paths, CommandAgent records and state
+(`.commandagent`, `.anvil`, the state directory, event/summary/trace/browser
+evidence outside the workspace, the spill root, and the completion contract),
+destructive commands, `--allow`, `--offline`, and profile-tool isolation stay
+in force. Read resolves symlinks and checks the resolved path; Write and Edit refuse a symlink as the last component; all three refuse non-regular files (Read lists folders and hides `.git/`, `node_modules/`, and `target/`).
+
+The run records extra `run_start` fields (`workspace_scope`,
+`workspace_scope_container_detected`), a screen/summary line, and outside
+changed paths in `changed_paths`. Refused combinations: `--sandbox required`,
+`COMMANDAGENT_RUN_BUDGET`, and a state directory that is the workspace itself,
+one of its parent directories, or `/`. `--sandbox off` is allowed (lexical checks only).
+With `--sandbox auto`, only a relaxed Bash command drops the workspace write
+confinement; every other Bash command, verification, and dependency setup keep
+it. macOS Seatbelt keeps the read denies, keeps write denial for
+records/state, home secrets, and workspace credential files, and re-allows the exact run temp directory last;
+Linux Landlock handles read rights and, from ABI 2, a single `AccessFs::Refer`
+rule on `/` (no other write rights). On ABI 1 cross-folder rename and hard link
+fail and moving a file from an unreadable location to a readable one is denied.
+With this option the `reason` field of `bash_sandbox_status` also says that a
+relaxed command leaves the write confinement and names the limits of the kernel.
+
+Under `--workspace-scope container`, Bash is relaxed only for commands that can be read completely. Such a command consists of: simple commands joined by `&&`, `||`, `;`, `|`, or a newline, where a pipe leads only into programs that treat it as text or as an archive; literal words, with or without quotes; a literal `cd`; output redirection to a literal file; and `*`, `?`, `[..]` as operands of a few commands that only read. A quoted word that holds a space or a character such as `|`, `;`, `&`, `$`, or `(` is read only where it is printed, searched for, or compared as text. Relaxed: `make install`, `cp app /usr/local/bin/app`, `cd /tmp && mkdir b`. Not relaxed: `cp "$f" /tmp/`, `bash -c 'make install'`. `su`, `ssh`, `watch`, `parallel`, and similar programs are not read at all. A command that is not read completely keeps the ordinary checks and the OS confinement of Bash, and this option adds checks for it: reads of `/run/secrets` and `/var/run/secrets` are denied; `xargs` that deletes, moves, starts a shell, or starts a program named by a variable is refused; deleting, moving, or changing the rights of the workspace root itself is refused; and a word that names a protected place can be refused. The result can carry a one-line note. Text given to `python3 -c`, `node -e`, or `perl -e` and a `git commit -m` message are compared with the protected places too. In quoted text with a space that is only shown (`echo`, `printf`, a `git commit -m` message), a name without `/`, such as `.env`, is not compared.
+
+| Form | Read? |
+|---|---|
+| `'ab'`, `"ab"` | yes |
+| `'a b'`, `"a b"` for `echo`, `printf`, `git commit -m`, `python3 -c`, `node -e`, `perl -e`, as the search text of `grep`, or as the program of `sed`, `awk`, `jq` | yes; elsewhere no |
+| `sed` text: one `s/a/b/` with addresses and the flags `g`, `p`, `i`, `I` or digits, or a list of `p`, `d`, `q`, `=` with addresses (`1,20p;30p`) | yes; other text no |
+| `awk` text with `system`, `getline`, `ARGV`, `@`, a single `\|`, or a `print >` to a name that does not start with written text (`print > $1`) | no |
+| text for `python3 -c`, `node -e`, `perl -e` with a path that holds `*`, `?`, `[` or `{a,b}` | no |
+| a name of a protected place as a word of its own (`echo .env`) | refused |
+| a line that ends with `\` and goes on in the next line | yes |
+| `$?`, `"$?"` for `echo` or `printf` | yes; elsewhere no |
+| another `$`, a backtick, `$'..'`, `$((..))` | no |
+| `$(..)` without quotes whose inside can be read, shown with `echo` or `printf` | yes; elsewhere no |
+| `*`, `?`, `[..]` for `ls cat head tail wc file stat du grep` | yes; elsewhere no |
+| `> f`, `>> f`, `2> f`, `2>> f`, `2>/dev/null`, `2>&1`, `>&2` | yes |
+| `&> f`, `< f`, heredoc, `( )`, `{ }`, `&`, loops, functions, `A=b cmd` | no |
+| `\| program` when the program reads text or an archive (`grep`, `sort`, `tee`, `tar`, ..) | yes |
+| another program after a pipe | no |
+| an option of `cp mv install tar unzip sed awk jq grep find make ninja git ls du sort wc xz gpg`: a common one in its full spelling (`-r`, `-xzf`, `-j4`, `--exclude=x`) | yes; every other option or shortened spelling no |
+| an option of another program as `--name=value` or `-F:`; as `-I/path` | yes; no |
+| `-j4`, `-la`: letters or a value joined to a short option; when a part of it names a protected place (`-fenviron` in `/proc/1`) | yes; no |
+| `-C` with a folder that holds `..` or goes through a link, or together with a value joined to a short option (`-C sub -fx`) | no |
+| `env A=b cmd`; `env` with an option | yes; no |
+| an option of another program that runs a program, or takes file names or options from elsewhere (`rg --pre`, `rsync -e`, `curl --config`) | no |
+| `python3`, `node`, `perl`, `ruby`, `php` with a script or a program text; without one, or with `-` | yes; no |
+| `python3 -m` with `pip venv pytest unittest build json.tool http.server ensurepip compileall py_compile` | yes; another module no |
+| `sudo`, `doas`, `gosu`, `su-exec`, `strace`, `ltrace`, with or without an option | no |
+| a shell anywhere, `chdir`, `eval`, `source`, `export`, `time`, `ln`, `xargs` | no |
+| `command -v name`; `command name` | yes; no |
+| `su`, `ssh`, `watch`, `parallel` and similar; quoted text for `docker exec` or `flock -c` | no |
+| `find` by name, also with `-o` between names or with `-not -path` | yes |
+| `find` with `-exec`, `-delete`, `-fprint`, `-fls` | no |
+
+Every word written in a relaxed command, every redirect target, and every `cd` folder is compared with the protected places: credential files, `/run/secrets`, `/var/run/secrets`, `/proc` process entries, and CommandAgent records and state. A path that a program builds is not seen. A parent folder of a protected place outside the workspace may be listed by name, be the destination of a new file, or be entered with `cd`; reading it recursively, unpacking into it (except `/tmp`), deleting it, moving it, or changing its rights is refused. A name inside a protected place can appear in the output of a search by name such as `find / -name pmars`. A pattern that can match a protected place, such as `ls /tmp/*` or `ls /*`, is refused.
+
+A deletion or move with `xargs`, a shell that `xargs` starts, and a program that `xargs` takes from a variable are refused under this option, also after `find`, also when the rest of the command cannot be read, and also inside quoted shell text, because the targets cannot be decided from the text.
+
+The text check reduces accidents; the boundary is the disposable container together with the OS sandbox. Only the places listed above are protected: deleting a system folder such as `/usr` or `/etc` is not refused.
+
+The text check does not see:
+
+- a file that a program opens itself, or a path that a program builds or selects with a pattern (`python3 -c "open('/opt/' + 'data')"`);
+- the text of a program that is in a file (`awk -f x.awk`), also when an earlier command wrote it (`echo '..' > run.sh && ./run.sh`);
+- a program other than the common search and archive tools that walks the current folder;
+- what a copy takes along: `cp -r . /opt/app` also copies `.env` and the records.
+
+For a relaxed command on Linux, the OS sandbox does not protect:
+
+- records and state: a program started from Bash can rewrite record and state files;
+- records and `.env` inside the workspace;
+- the credentials in the home folder against writing or deleting;
+- the names inside a protected folder: a program can list them, but it cannot read the contents.
+
+With `--sandbox off` or an unavailable backend only the text check applies.
+
+When a command that was not relaxed is refused by the path check or fails under the OS confinement, one short line may appear in the result: it says that the command, or its segments, was handled without the relaxation. It names no cause; simple commands with literal words are more likely to be relaxed.
+
+Documented limits of `--workspace-scope container`:
+
+- The destructive-command checks stay in force under this option: `rm -rf`
+  followed by an absolute path is refused; write the two flags separately.
+- The summary line does not appear when the run ends with an internal error
+  (panic). In that case, `run_start` in `events.jsonl` shows it.
+- When you use this option, treat every environment variable of the
+  CommandAgent process, including provider keys, as readable by commands
+  started from Bash. The text checks refuse visible `/proc/<pid>/environ`
+  paths, but they cannot stop a program that opens such a path itself or a
+  pathless command such as `ps eww` or `ps auxe`. Use keys that you can revoke,
+  and only in a disposable container.
+- On Linux a file created in the same command directly under a directory the read-allow
+  expansion had to recurse into (for example `$HOME`) is unreadable in that
+  command and readable in the next; files under `/tmp` and directly in the
+  workspace/caches are readable in the same command.
+- Hard links with an innocent name to a credential or record inode, and replacing
+  a verification command (`/usr/local/bin/...`) or a shared library to fake a
+  verification, cannot be fully prevented in a writable container.
+- `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` are allowed in Bash
+  only, as redirect target or operand; Read, Write, and Edit
+  refuse `/dev/std*` and `/dev/fd`.
+- Proxy and package-index variables (`http_proxy`, `https_proxy`, `no_proxy`,
+  `PIP_*`, `UV_*`) are not passed to child commands yet.
 
 ## Interactive REPL controls
 

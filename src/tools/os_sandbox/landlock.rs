@@ -314,6 +314,117 @@ fn create_ruleset(
         .ok_or_else(|| "landlock ruleset is not enforceable on this kernel".to_string())
 }
 
+/// A container-scope ABI 1 limitation note: `AccessFs::Refer` needs ABI 2, so
+/// cross-folder rename and hard link fail; moving from an unreadable location
+/// to a readable one is denied by the kernel because rights would increase.
+pub fn container_limitation_note() -> Option<String> {
+    match detect() {
+        Detected::Available { abi } => container_limitation_for(*abi),
+        Detected::Unavailable(_) => None,
+    }
+}
+
+fn container_limitation_for(abi: u32) -> Option<String> {
+    if abi < 2 {
+        Some(
+            "cross-folder rename and hard link fail on landlock ABI 1 (AccessFs::Refer needs ABI 2); moving a file from an unreadable location to a readable one is denied because its rights would increase"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Create the container ruleset: read rights, optional `Refer` on `/` from ABI
+/// 2, read+execute grants for the former writable locations, and optional
+/// offline network rules from ABI 4. No other write right is handled.
+fn create_container_ruleset(
+    abi: u32,
+    read_grants: impl IntoIterator<Item = PathBuf>,
+    read_only: impl IntoIterator<Item = PathBuf>,
+    list_only: impl IntoIterator<Item = PathBuf>,
+    offline: bool,
+    dev_server_ports: &[u16],
+) -> Result<OwnedFd, String> {
+    let abi_value = abi;
+    let abi = ABI::from(abi as i32);
+    let read_access = AccessFs::from_read(abi);
+    let restrict_network = offline && abi_value >= 4;
+    let has_refer = abi_value >= 2;
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(read_access)
+        .map_err(|err| format!("landlock container ruleset setup failed: {err}"))?;
+    if has_refer {
+        ruleset = ruleset
+            .handle_access(AccessFs::Refer)
+            .map_err(|err| format!("landlock refer ruleset setup failed: {err}"))?;
+    }
+    if restrict_network {
+        ruleset = ruleset
+            .handle_access(AccessNet::ConnectTcp)
+            .map_err(|err| format!("landlock network ruleset setup failed: {err}"))?;
+    }
+    let created = ruleset
+        .set_compatibility(CompatLevel::BestEffort)
+        .create()
+        .map_err(|err| format!("landlock container ruleset creation failed: {err}"))?;
+    let created = created
+        .add_rules(path_beneath_rules(read_grants, read_access))
+        .map_err(|err| format!("landlock container read rule failed: {err}"))?;
+    let created = created
+        .add_rules(path_beneath_rules(read_only, read_access))
+        .map_err(|err| format!("landlock container read rule failed: {err}"))?;
+    let created = created
+        .add_rules(path_beneath_rules(list_only, AccessFs::ReadDir))
+        .map_err(|err| format!("landlock container list-only rule failed: {err}"))?;
+    let created = if has_refer {
+        created
+            .add_rules(path_beneath_rules([PathBuf::from("/")], AccessFs::Refer))
+            .map_err(|err| format!("landlock container refer rule failed: {err}"))?
+    } else {
+        created
+    };
+    let created = if restrict_network {
+        add_network_ports(created, dev_server_ports)?
+    } else {
+        created
+    };
+    Option::<OwnedFd>::from(created)
+        .ok_or_else(|| "landlock ruleset is not enforceable on this kernel".to_string())
+}
+
+/// Container-scope wrap: read and Refer-only rules plus optional offline
+/// network confinement; write rights other than `Refer` are not handled.
+pub fn wrap_container(command: &mut Command, policy: &SandboxPolicy) -> Result<(), String> {
+    #[cfg(test)]
+    if test_hooks::wrap_should_fail() {
+        return Err("landlock ruleset could not be built (test hook)".to_string());
+    }
+    let mut grants = allowed_paths(policy);
+    grants.extend(read_allow_paths(policy));
+    let fd = create_container_ruleset(
+        detected_abi(),
+        grants,
+        Vec::new(),
+        container_list_only_paths(&denied_reads(policy)),
+        policy.offline,
+        &policy.dev_server_ports,
+    )?;
+    command.env("TMPDIR", &policy.run_tmp_dir);
+    let raw = fd.as_raw_fd();
+    // SAFETY: `pre_exec` runs after fork. The closure keeps the ruleset
+    // descriptor open across the fork and calls only the two syscalls in
+    // `apply_restriction`; it does not allocate, lock, or log.
+    unsafe {
+        command.pre_exec(move || {
+            let _ruleset_descriptor = &fd;
+            apply_restriction(raw)
+        });
+    }
+    Ok(())
+}
+
 /// Re-allow a TCP connect to each dev-server port on an `--offline` ruleset that
 /// otherwise handles (and so denies) every `ConnectTcp`. Landlock matches the
 /// port only, so a `NetPort` rule cannot distinguish the local dev server from
@@ -518,15 +629,35 @@ pub(crate) enum ReadAllowPlan {
 
 /// The read-allow plan for a policy under `limit` rules.
 pub(crate) fn read_allow_plan(policy: &SandboxPolicy, limit: usize) -> ReadAllowPlan {
+    plan_read_allow(denied_reads(policy), &policy.home, limit)
+}
+
+/// Every location whose reads this policy denies.
+fn denied_reads(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let mut denied = super::secret_locations::home_secret_locations(&policy.home);
     denied.extend(terminal_read_deny_paths());
+    if policy.container_scope {
+        denied.extend(existing_run_secrets(|path| path.exists()));
+    }
+    denied
+}
+
+/// The runtime secret folders that exist, resolved. The list is made for every
+/// command, so a folder that appears later is denied from the next command on.
+fn existing_run_secrets(exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    super::secret_locations::run_secret_locations()
+        .into_iter()
+        .filter(|path| exists(path))
+        .map(|path| super::secret_locations::resolve_nearest_existing(&path))
+        .collect()
+}
+
+fn plan_read_allow(mut denied: Vec<PathBuf>, home: &Path, limit: usize) -> ReadAllowPlan {
     if let Some(paths) = expand_read_allow_limited(Path::new("/"), &denied, limit) {
         return ReadAllowPlan::Full(paths);
     }
-    if !policy.home.as_os_str().is_empty() {
-        denied.push(super::secret_locations::resolve_nearest_existing(
-            &policy.home,
-        ));
+    if !home.as_os_str().is_empty() {
+        denied.push(super::secret_locations::resolve_nearest_existing(home));
     }
     let paths = expand_read_allow_limited(Path::new("/"), &denied, usize::MAX)
         .expect("an unlimited expansion always completes");
@@ -582,6 +713,20 @@ fn terminal_read_deny_paths() -> Vec<PathBuf> {
 fn list_only_paths() -> Vec<PathBuf> {
     let dev = PathBuf::from("/dev");
     if dev.is_dir() { vec![dev] } else { Vec::new() }
+}
+
+/// The directories a relaxed command may list: those of [`list_only_paths`] and
+/// every folder above a denied location. `/` is one of them and a rule covers
+/// everything below its folder, so names can be listed everywhere; no protected
+/// content becomes readable.
+fn container_list_only_paths(denied: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = list_only_paths();
+    for location in denied {
+        paths.extend(location.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// The home secret locations whose read denial a writable location defeats, so
@@ -1068,6 +1213,60 @@ mod tests {
         assert_eq!(list_only_paths(), vec![PathBuf::from("/dev")]);
     }
 
+    /// Even past the limit no read rule covers a protected location, and only a
+    /// relaxed command gets the folders above them, to list names.
+    #[test]
+    fn container_plan_covers_no_protected_location_at_limit_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join("notes")).unwrap();
+        let policy = SandboxPolicy::with_home(&home.join("ws"), &home.join("tmp"), home.clone())
+            .with_container_scope(true);
+        let mut denied = denied_reads(&policy);
+        denied.extend(existing_run_secrets(|_| true));
+
+        let ReadAllowPlan::HomeClosedOverLimit(allowed) =
+            plan_read_allow(denied.clone(), &policy.home, 0)
+        else {
+            panic!("limit 0 must be exceeded");
+        };
+        for protected in [
+            home.join(".ssh"),
+            PathBuf::from("/run/secrets"),
+            PathBuf::from("/dev/tty"),
+        ] {
+            assert!(denied.contains(&protected), "{}", protected.display());
+        }
+        for location in &denied {
+            let rule = allowed.iter().find(|path| location.starts_with(path));
+            assert_eq!(rule, None, "{}", location.display());
+        }
+
+        let listed = container_list_only_paths(&denied);
+        for folder in ["/", "/run", "/dev"] {
+            assert!(listed.contains(&PathBuf::from(folder)), "{folder}");
+        }
+        assert!(listed.contains(&home));
+        assert!(!listed.contains(&home.join(".ssh")));
+        assert_eq!(list_only_paths(), vec![PathBuf::from("/dev")]);
+    }
+
+    #[test]
+    fn runtime_secret_folders_are_planned_only_when_they_exist_in_container_scope() {
+        assert!(existing_run_secrets(|_| false).is_empty());
+        assert!(existing_run_secrets(|_| true).contains(&PathBuf::from("/run/secrets")));
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let policy = SandboxPolicy::with_home(&home.join("ws"), &home.join("tmp"), home.clone());
+        let secrets = existing_run_secrets(|_| true);
+        assert!(
+            !denied_reads(&policy)
+                .iter()
+                .any(|path| secrets.contains(path))
+        );
+    }
+
     /// Issue #657: the read layer needs no ABI beyond ABI1, so removing the
     /// terminal devices from the read allow list adds no new minimum. `Execute`,
     /// `ReadFile`, and `ReadDir` are all part of `from_read` from ABI1, and
@@ -1109,5 +1308,16 @@ mod tests {
         let note = network_limitation_for(true, Some(3), "6.1.0")
             .expect("ABI 3 cannot confine the network");
         assert!(note.contains("ABI4") && note.contains("6.1.0"), "{note}");
+    }
+
+    #[test]
+    fn container_limitation_names_refer_only_on_abi1() {
+        let abi1 = container_limitation_for(1).expect("ABI 1 cannot allow Refer");
+        assert!(
+            abi1.contains("cross-folder") && abi1.contains("ABI 1") && abi1.contains("ABI 2"),
+            "{abi1}"
+        );
+        assert!(container_limitation_for(2).is_none());
+        assert!(container_limitation_for(9).is_none());
     }
 }

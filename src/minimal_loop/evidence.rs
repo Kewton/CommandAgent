@@ -413,6 +413,23 @@ impl BrowserEvidenceStatus {
     }
 }
 
+pub(crate) const BROWSER_EVIDENCE_NAMES: [&str; 6] = [
+    "browser-readiness.json",
+    "browser.json",
+    "browser-readiness-evidence.json",
+    "browser-interaction.json",
+    "interaction-evidence.json",
+    "interaction.json",
+];
+
+pub(crate) fn browser_evidence_names() -> &'static [&'static str] {
+    &BROWSER_EVIDENCE_NAMES[..3]
+}
+
+pub(crate) fn browser_interaction_evidence_names() -> &'static [&'static str] {
+    &BROWSER_EVIDENCE_NAMES[3..]
+}
+
 pub fn browser_interaction_evidence_for_dirs(
     root: &Path,
     extra_dirs: &[PathBuf],
@@ -420,22 +437,14 @@ pub fn browser_interaction_evidence_for_dirs(
     let browser = read_browser_evidence(
         root,
         extra_dirs,
-        &[
-            "browser-readiness.json",
-            "browser.json",
-            "browser-readiness-evidence.json",
-        ],
+        browser_evidence_names(),
         BrowserEvidenceKind::BrowserReadiness,
         "browser_readiness_evidence_missing",
     );
     let mut interaction = read_browser_evidence(
         root,
         extra_dirs,
-        &[
-            "browser-interaction.json",
-            "interaction-evidence.json",
-            "interaction.json",
-        ],
+        browser_interaction_evidence_names(),
         BrowserEvidenceKind::Interaction,
         "interaction_evidence_missing",
     );
@@ -455,15 +464,9 @@ pub fn browser_interaction_evidence_for_dirs(
 fn browser_interaction_state_dimension_scan_text(root: &Path, extra_dirs: &[PathBuf]) -> String {
     let mut seen = BTreeSet::new();
     let mut dimensions = Vec::new();
-    for path in browser_evidence_candidate_paths(
-        root,
-        extra_dirs,
-        &[
-            "browser-interaction.json",
-            "interaction-evidence.json",
-            "interaction.json",
-        ],
-    ) {
+    for path in
+        browser_evidence_candidate_paths(root, extra_dirs, browser_interaction_evidence_names())
+    {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };

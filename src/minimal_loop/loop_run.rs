@@ -26,6 +26,7 @@ use crate::tools::registry::{
     ToolContext, missing_arg_name, recoverable_tool_error, tool_error_kind,
 };
 use crate::tools::spill_history;
+use crate::tools::workspace_scope::bash_decision::notice_for;
 use crate::tui::status::UiStatus;
 use crate::tui::{InteractionUi, NOOP_UI};
 
@@ -258,6 +259,8 @@ struct RuntimeBashPolicyDecision {
     /// policy. It is carried here because the verifier normalizes the command
     /// before judging it, so a rejection it makes need not match the raw text.
     structural_dangerous: bool,
+    /// The container answer made for the text that will run.
+    bash_access: Option<crate::tools::workspace_scope::bash_decision::BashDecision>,
 }
 
 impl RuntimeBashPolicyDecision {
@@ -279,6 +282,7 @@ impl RuntimeBashPolicyDecision {
                 normalization_kind: "",
                 normalization_reason: String::new(),
                 structural_dangerous: false,
+                bash_access: None,
             };
         }
         let normalized_plan = match normalize_runtime_bash_command_for_boundary(command, root) {
@@ -307,6 +311,7 @@ impl RuntimeBashPolicyDecision {
                     normalization_kind: "",
                     normalization_reason: String::new(),
                     structural_dangerous,
+                    bash_access: None,
                 };
             }
         };
@@ -333,6 +338,7 @@ impl RuntimeBashPolicyDecision {
             normalization_kind: normalized_plan.normalization_kind,
             normalization_reason: normalized_plan.normalization_reason,
             structural_dangerous: false,
+            bash_access: None,
         }
     }
 }
@@ -350,11 +356,13 @@ fn runtime_bash_policy_decision(
     let recovered = recover_tool_arguments(tool_name, arguments.clone());
     let command = recovered.arguments.get("command").and_then(Value::as_str)?;
     let step_kind = options.step_kind.unwrap_or(RunSessionStepKind::Unknown);
+    let mut decision = RuntimeBashPolicyDecision::for_step(step_kind, command, root);
+    let dirs = spill.allowed_read_dirs();
+    if crate::tools::workspace_scope::is_container() {
+        runtime_bash_workspace_policy::attach_bash_access(&mut decision, command, root, &dirs);
+    }
     Some(runtime_bash_workspace_policy::apply_with_allowed_read_dirs(
-        RuntimeBashPolicyDecision::for_step(step_kind, command, root),
-        command,
-        root,
-        &spill.allowed_read_dirs(),
+        decision, command, root, &dirs,
     ))
 }
 
@@ -1482,6 +1490,7 @@ fn run_session_planned(
         );
         for (call_index, mut call) in tool_calls.into_iter().enumerate() {
             let mut split_bash_segments = Vec::new();
+            let mut bash_access = None;
             let mut bash_policy_substituted = false;
             if ui.interrupted() {
                 bail!("interrupted by user");
@@ -1728,7 +1737,7 @@ fn run_session_planned(
                                 decision.policy_error_kind
                             );
                         }
-                        let feedback =
+                        let mut feedback =
                             super::verify_refusal_hint::recoverable_tool_feedback_for_repeat(
                                 &call.name,
                                 &policy_error,
@@ -1737,6 +1746,10 @@ fn run_session_planned(
                                 repeats,
                                 config.eval_events_path.as_deref(),
                             );
+                        let access = decision.bash_access.as_ref();
+                        if let Some(notice) = notice_for(&policy_error.to_string(), access, false) {
+                            feedback.push_str(&format!("\n{notice}"));
+                        }
                         session.messages.push(ConversationMessage::tool_result(
                             call.name,
                             Some(call.id),
@@ -1755,6 +1768,7 @@ fn run_session_planned(
                     set_bash_command(&mut call.arguments, normalized_command);
                 }
                 split_bash_segments = decision.split_segments.clone();
+                bash_access = decision.bash_access;
             }
             let events = config.eval_events_path.as_deref();
             let blocked = guard.before(guard_on, &call, bash_policy_substituted, iteration);
@@ -1816,7 +1830,9 @@ fn run_session_planned(
                         )
                     })
                 } else {
-                    let registry = registry.for_call(config, chat_outcome.response, call_index);
+                    let registry = registry
+                        .for_call(config, chat_outcome.response, call_index)
+                        .with_bash_access(bash_access.as_ref());
                     registry.execute_with_cancel(
                         &call.name,
                         &call.arguments,
@@ -1840,7 +1856,7 @@ fn run_session_planned(
             let result = match result {
                 Ok(result) => {
                     recoverable_tool_error_state.reset();
-                    recoverable_tool_error_state.note_success(
+                    recoverable_tool_error_state.note_container_success(
                         &config.workspace_root,
                         &call.name,
                         &call.arguments,
@@ -2166,6 +2182,8 @@ fn run_session_planned(
                     pressure_state.read_only_streak(),
                 );
             }
+            let split = split_bash_segments.len() > 1;
+            let notice = notice_for(&result, bash_access.as_ref(), split);
             let result = if typed_refusal.is_none() {
                 let result = guard.after(guard_on, &call, result);
                 kev_gate.after_tool_result(
@@ -2180,12 +2198,15 @@ fn run_session_planned(
             } else {
                 result
             };
-            let message = match typed_refusal {
+            let mut message = match typed_refusal {
                 Some(refusal) => {
                     ConversationMessage::tool_refusal(call.name, Some(call.id), result, refusal)
                 }
                 None => spill_history::tool_message(&spill, &call.name, Some(call.id), result),
             };
+            if let Some(notice) = notice {
+                message.content.push_str(&format!("\n{notice}"));
+            }
             session.messages.push(message);
             if let Some(feedback) = write_required_off_target_warning {
                 pending_feedback = Some(feedback);
@@ -4444,6 +4465,9 @@ fn looks_like_progress_without_tool(content: &str) -> bool {
         || lower.contains("進めます")
 }
 fn changed_path_from_call(root: &Path, arguments: &serde_json::Value) -> Option<String> {
+    if crate::tools::workspace_scope::is_container() {
+        return crate::tools::workspace_scope::paths::container_changed_path(root, arguments);
+    }
     let normalized = normalized_tool_path_arg(root, arguments)?;
     let path = resolve_existing(root, &normalized).ok()?;
     let root = root.canonicalize().ok()?;

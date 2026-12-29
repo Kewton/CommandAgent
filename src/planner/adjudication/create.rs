@@ -1288,11 +1288,7 @@ pub(super) fn runtime_acceptance_unverified_release_reasons(
 pub(super) fn interaction_probe_performed_for_run(config: &Config) -> bool {
     release_evidence_candidate_paths(
         config,
-        &[
-            "browser-interaction.json",
-            "interaction-evidence.json",
-            "interaction.json",
-        ],
+        crate::minimal_loop::evidence::browser_interaction_evidence_names(),
     )
     .into_iter()
     .filter_map(|path| std::fs::read_to_string(path).ok())

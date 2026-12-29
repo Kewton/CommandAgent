@@ -28,6 +28,13 @@ pub(super) struct RecoverableToolErrorState {
 
 impl RecoverableToolErrorState {
     pub(super) fn record(&mut self, tool_name: &str, err: &anyhow::Error) -> usize {
+        if let Some(missing) =
+            crate::tools::workspace_scope::paths::container_missing_read_from_error(err)
+        {
+            let count = self.missing_reads.entry(missing.path.clone()).or_default();
+            *count += 1;
+            return *count;
+        }
         if let Some(missing) = crate::tools::read_missing::from_error(err) {
             let count = self.missing_reads.entry(missing.path.clone()).or_default();
             *count += 1;
@@ -113,6 +120,23 @@ impl RecoverableToolErrorState {
         if let Ok(path) = crate::tools::path_guard::resolve_existing(root, path) {
             self.missing_reads.remove(&path);
         }
+    }
+
+    pub(super) fn note_container_success(&mut self, root: &Path, tool: &str, arguments: &Value) {
+        if crate::tools::workspace_scope::snapshot().is_none() {
+            self.note_success(root, tool, arguments);
+            return;
+        }
+        if tool == "Read" && !self.missing_reads.is_empty() {
+            if let Some(raw) = arguments.get("path").and_then(Value::as_str)
+                && let Some(path) =
+                    crate::tools::workspace_scope::paths::container_read_key(root, raw)
+            {
+                self.missing_reads.remove(&path);
+            }
+            return;
+        }
+        self.note_success(root, tool, arguments);
     }
 }
 

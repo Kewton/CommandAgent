@@ -63,14 +63,27 @@ fn system_prompt(
     guidance: PromptGuidance<'_>,
     mode: ToolPromptMode,
 ) -> String {
-    let mut prompt = format!(
-        "You are commandagent, a local coding agent. Work only inside workspace `{}`.\n\
+    let mut prompt = if crate::tools::workspace_scope::is_container() {
+        format!(
+            "You are commandagent, a local coding agent. Work in the disposable container workspace scope rooted at `{}`.\n\
+Use tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\n\
+Do not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\n\
+Relative paths still start at the workspace; under --workspace-scope container, absolute paths outside the workspace are allowed for Bash, Read, Write, and Edit.\n\
+In Bash, outside paths need simple literal commands: no variables, heredocs, loops, or nested shells.\n\
+Credential files, /proc environment paths, destructive commands, and CommandAgent records/state remain protected.\n\
+Do not claim completion until requested files and evidence are present.",
+            root.display(),
+        )
+    } else {
+        format!(
+            "You are commandagent, a local coding agent. Work only inside workspace `{}`.\n\
 Use tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\n\
 Do not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\n\
 Use workspace-relative paths only, and do not read or write outside the workspace.\n\
 Do not claim completion until requested files and evidence are present.",
-        root.display(),
-    );
+            root.display(),
+        )
+    };
     // A native turn sends each description in the function schema, so only a
     // turn without schemas lists the tools here (Issue #936).
     if mode == ToolPromptMode::XmlFallback {

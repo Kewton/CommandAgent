@@ -28,6 +28,27 @@ pub fn write_checked(root: &Path, path: &Path, content: &str) -> anyhow::Result<
     Ok(())
 }
 
+pub(crate) fn run_container(
+    root: &Path,
+    prepared: &crate::tools::workspace_scope::paths::PreparedWrite,
+    content: &str,
+) -> anyhow::Result<String> {
+    let _ = root;
+    if let Ok(metadata) = std::fs::symlink_metadata(&prepared.resolved)
+        && !metadata.is_file()
+    {
+        bail!("not a regular file: {}", prepared.resolved.display());
+    }
+    let parent = super::dir_fd::open_parent_absolute(
+        &prepared.real_parent,
+        &prepared.leaf,
+        &prepared.resolved,
+        true,
+    )?;
+    parent.write_leaf(content)?;
+    Ok(format!("wrote {}", prepared.lexical.display()))
+}
+
 pub fn ensure_mutation_allowed(root: &Path, path: &Path) -> anyhow::Result<()> {
     super::sensitive_path::ensure_not_sensitive_path(root, path)?;
     reject_target_symlink(path)?;

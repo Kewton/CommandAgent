@@ -21,7 +21,7 @@
 //! child's own session (a `setsid()` in `bounded_process`) has no controlling
 //! terminal, so `TIOCSTI` is refused.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -160,10 +160,11 @@ fn classify_probe_exit(success: bool, status: Option<String>) -> SandboxAvailabi
 /// so callers set it on the returned command.
 pub fn wrap(command: Command, policy: &SandboxPolicy) -> Command {
     let home_secrets = secret_locations::home_secret_locations(&policy.home);
+    let run_secrets = denied_run_secrets(policy);
     let mut wrapped = Command::new(SANDBOX_EXEC);
     wrapped
         .arg("-p")
-        .arg(profile(home_secrets.len(), policy.offline));
+        .arg(profile(home_secrets.len(), policy.offline) + &run_secret_rules(run_secrets.len()));
     define(&mut wrapped, "WS", Some(&policy.workspace_root));
     define(&mut wrapped, "TMP", Some(&policy.run_tmp_dir));
     define(
@@ -196,6 +197,13 @@ pub fn wrap(command: Command, policy: &SandboxPolicy) -> Command {
             &location.to_string_lossy(),
         );
     }
+    for (index, location) in run_secrets.iter().enumerate() {
+        define_text(
+            &mut wrapped,
+            &format!("RDENY_RUN_{index}"),
+            &location.to_string_lossy(),
+        );
+    }
     define_text(
         &mut wrapped,
         "RDENY_WS",
@@ -212,6 +220,131 @@ pub fn wrap(command: Command, policy: &SandboxPolicy) -> Command {
         &secret_locations::workspace_template_under_secret_regex(&policy.workspace_root),
     );
 
+    wrapped.arg(command.get_program());
+    for arg in command.get_args() {
+        wrapped.arg(arg);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => {
+                wrapped.env(key, value);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    wrapped.env("TMPDIR", &policy.run_tmp_dir);
+    wrapped
+}
+
+/// The runtime secret folders this policy denies: none outside container scope.
+fn denied_run_secrets(policy: &SandboxPolicy) -> Vec<PathBuf> {
+    if policy.container_scope {
+        secret_locations::run_secret_locations()
+    } else {
+        Vec::new()
+    }
+}
+
+fn run_secret_rules(count: usize) -> String {
+    (0..count)
+        .map(|index| format!("(deny file-read* (subpath (param \"RDENY_RUN_{index}\")))\n"))
+        .collect()
+}
+
+/// The container-scope profile: `(allow default)` with no workspace write
+/// confinement, the same read denies as the full profile, and a write denial
+/// for records/state, home secret locations, workspace credentials, and the
+/// terminal. The exact run temp directory is re-allowed last.
+fn container_profile(home_deny_count: usize, record_count: usize, offline: bool) -> String {
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    for index in 0..record_count {
+        profile.push_str(&format!(
+            "(deny file-write* (subpath (param \"RDENY_RECORD_{index}\")))\n"
+        ));
+    }
+    for index in 0..home_deny_count {
+        profile.push_str(&format!(
+            "(deny file-write* (subpath (param \"RDENY_HOME_{index}\")))\n"
+        ));
+    }
+    profile.push_str("(deny file-write* (regex (param \"RDENY_WS\")))\n");
+    profile.push_str("(deny file-write* (regex #\"^/dev/tty\"))\n");
+    profile.push_str("(deny file-read* (regex #\"^/dev/tty\"))\n");
+    for index in 0..home_deny_count {
+        profile.push_str(&format!(
+            "(deny file-read* (subpath (param \"RDENY_HOME_{index}\")))\n"
+        ));
+    }
+    profile.push_str("(deny file-read* (regex (param \"RDENY_WS\")))\n");
+    profile.push_str("(allow file-read* (regex (param \"RALLOW_WS_TEMPLATE\")))\n");
+    profile.push_str("(deny file-read* (regex (param \"RDENY_WS_TEMPLATE\")))\n");
+    if offline {
+        profile.push_str(NETWORK_PROFILE);
+    }
+    profile.push_str("(allow file-write* (subpath (param \"RDENY_RUN_TMP_ALLOW\")))\n");
+    profile
+}
+
+/// Container-scope wrap: no workspace write confinement, protected write
+/// denials kept, read denies and optional offline network rules unchanged.
+pub fn wrap_container(
+    command: Command,
+    policy: &SandboxPolicy,
+    protected_records: &[std::path::PathBuf],
+) -> Command {
+    let home_secrets = secret_locations::home_secret_locations(&policy.home);
+    let run_secrets = denied_run_secrets(policy);
+    let mut wrapped = Command::new(SANDBOX_EXEC);
+    wrapped.arg("-p").arg(
+        container_profile(home_secrets.len(), protected_records.len(), policy.offline)
+            + &run_secret_rules(run_secrets.len()),
+    );
+    define(
+        &mut wrapped,
+        "RDENY_RUN_TMP_ALLOW",
+        Some(&policy.run_tmp_dir),
+    );
+    for (index, location) in protected_records.iter().enumerate() {
+        define(
+            &mut wrapped,
+            &format!("RDENY_RECORD_{index}"),
+            Some(location),
+        );
+    }
+    for (index, location) in home_secrets.iter().enumerate() {
+        define_text(
+            &mut wrapped,
+            &format!("RDENY_HOME_{index}"),
+            &location.to_string_lossy(),
+        );
+    }
+    for (index, location) in run_secrets.iter().enumerate() {
+        define_text(
+            &mut wrapped,
+            &format!("RDENY_RUN_{index}"),
+            &location.to_string_lossy(),
+        );
+    }
+    define_text(
+        &mut wrapped,
+        "RDENY_WS",
+        &secret_locations::workspace_credential_regex(&policy.workspace_root),
+    );
+    define_text(
+        &mut wrapped,
+        "RALLOW_WS_TEMPLATE",
+        &secret_locations::workspace_template_regex(&policy.workspace_root),
+    );
+    define_text(
+        &mut wrapped,
+        "RDENY_WS_TEMPLATE",
+        &secret_locations::workspace_template_under_secret_regex(&policy.workspace_root),
+    );
     wrapped.arg(command.get_program());
     for arg in command.get_args() {
         wrapped.arg(arg);
@@ -308,6 +441,7 @@ mod tests {
             home: home.clone(),
             offline: false,
             dev_server_ports: Vec::new(),
+            container_scope: false,
         };
         let wrapped = wrap(Command::new("true"), &policy);
         let args: Vec<String> = wrapped
@@ -454,5 +588,56 @@ mod tests {
             classify_probe_exit(false, None),
             SandboxAvailability::Unavailable(_)
         ));
+    }
+
+    /// Both wrappers deny the runtime secret folders in container scope, whether
+    /// or not they exist, and add no other rule.
+    #[test]
+    fn runtime_secret_folders_are_denied_only_in_container_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let policy = SandboxPolicy::with_home(&base.join("ws"), &base.join("tmp"), base.join("h"));
+        let scoped = policy.clone().with_container_scope(true);
+        let args = |command: Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let pairs = [
+            (
+                args(wrap(Command::new("true"), &policy)),
+                args(wrap(Command::new("true"), &scoped)),
+            ),
+            (
+                args(wrap_container(Command::new("true"), &policy, &[])),
+                args(wrap_container(Command::new("true"), &scoped, &[])),
+            ),
+        ];
+        let locations = secret_locations::run_secret_locations();
+        assert!(locations.contains(&PathBuf::from("/run/secrets")));
+        assert!(locations.contains(&PathBuf::from("/var/run/secrets")));
+        let resolved = secret_locations::resolve_nearest_existing(Path::new("/var/run/secrets"));
+        assert!(locations.contains(&resolved));
+        for (without, with) in pairs {
+            assert!(!without.iter().any(|arg| arg.contains("RDENY_RUN_0")));
+            let rules = run_secret_rules(locations.len());
+            assert_eq!(rules.lines().count(), locations.len());
+            assert_eq!(with[1], format!("{}{rules}", without[1]));
+            for (index, location) in locations.iter().enumerate() {
+                let value = format!("RDENY_RUN_{index}={}", location.display());
+                assert!(with.contains(&value), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_profile_bytes_stay_unchanged() {
+        let expected = format!(
+            "{WRITE_PROFILE}(deny file-read* (regex (param \"RDENY_WS\")))\n(allow file-read* (regex (param \"RALLOW_WS_TEMPLATE\")))\n(deny file-read* (regex (param \"RDENY_WS_TEMPLATE\")))\n"
+        );
+        let built = profile(0, false);
+        assert_eq!(built, expected);
+        assert!(!built.contains("RDENY_RECORD"));
     }
 }

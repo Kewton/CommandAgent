@@ -208,10 +208,13 @@ pub fn run_with_provider_options(
         println!("created profile manifest at {}", path.display());
         return Ok(());
     }
+    let workspace_scope_arg = cli.workspace_scope;
     if cli.doctor {
+        let _doctor_scope = tools::workspace_scope::install_scope_only(workspace_scope_arg);
         return doctor::run_cli_with_provider_options(cli, provider_options);
     }
     if cli.operator_check {
+        let _operator_scope = tools::workspace_scope::install_scope_only(workspace_scope_arg);
         return operator_check::run_cli(cli, provider_options);
     }
     if onboarding::run_bare_prompt(&cli, &provider_options)? {
@@ -220,11 +223,33 @@ pub fn run_with_provider_options(
     let pack_cli = cli.clone();
     let summary_json = cli.summary_json;
     let sandbox_mode = cli.sandbox;
+    let cli_lang = cli.lang;
     structured_budget::entry::refuse_sandbox_off(sandbox_mode)
         .map_err(|refusal| cli_argument_error(refusal.into()))?;
+    tools::workspace_scope::refuse_start_combination(
+        workspace_scope_arg,
+        sandbox_mode,
+        structured_budget::entry::selected(),
+    )
+    .map_err(cli_argument_error)?;
     let request_pattern = cli.request_pattern;
     let mut config = Config::from_cli_with_provider_options(cli, provider_options)
         .map_err(cli_argument_error)?;
+    tools::workspace_scope::refuse_state_dir_conflict(
+        workspace_scope_arg,
+        &config.workspace_root,
+        &config.state_dir,
+    )
+    .map_err(cli_argument_error)?;
+    let run_locale =
+        crate::config::lang::resolve(&config.workspace_root, cli_lang).unwrap_or_default();
+    let _workspace_scope_guard = tools::workspace_scope::install_for_run(
+        workspace_scope_arg,
+        &config,
+        run_locale,
+        &tools::output_spill::spill_root_from_env(),
+    );
+    let container_scope = tools::workspace_scope::is_container();
     structured_budget::entry::refuse_a_control_named_as_key(&config)
         .and_then(|()| structured_budget::entry::refuse_a_control_the_start_takes())
         .map_err(|refusal| cli_argument_error(refusal.into()))?;
@@ -250,6 +275,9 @@ pub fn run_with_provider_options(
                 crate::config::action_goal(&config.action),
             ),
         );
+        if container_scope && let Some(run_tmp) = tools::os_sandbox::installed_run_tmp_dir() {
+            tools::workspace_scope::set_run_tmp_dir(run_tmp);
+        }
         if let Some(warning) = tools::os_sandbox::startup_warning() {
             eprintln!("{warning}");
         }
@@ -572,7 +600,10 @@ impl DirectCommandCompletionGuard {
                 let signal_config = config.clone();
                 let signal_command = command.clone();
                 let signal_finalized = finalized.clone();
+                let signal_workspace_scope = tools::workspace_scope::capture_summary_scope();
                 signal_thread = Some(std::thread::spawn(move || {
+                    let _summary_scope =
+                        tools::workspace_scope::install_summary_scope(signal_workspace_scope);
                     // This product thread may project a headless summary or emit
                     // a stop event. Resolve the run's scope by events path so a
                     // non-installed thread still scrubs registered secrets.
@@ -917,38 +948,45 @@ fn emit_run_start(config: &Config) {
     let inherited_node_env_normalized = host_env_contamination
         .iter()
         .any(|entry| entry.starts_with("NODE_ENV="));
-    eval_events::emit(
-        config.eval_events_path.as_deref(),
-        json!({
-            "event": "run_start",
-            "workspace_root": eval_events::body_snippet(&config.workspace_root.display().to_string()),
-            "provider": config.provider_label(config::ProviderRole::Executor),
-            "model": eval_events::body_snippet(&config.model),
-            "planner_provider": config.provider_label(config::ProviderRole::Planner),
-            "planner_model": eval_events::body_snippet(&config.planner_model),
-            "chat_timeout_secs": config.chat_timeout_secs,
-            "chat_timeout_source": config.chat_timeout_source,
-            "prompt_layout": config.prompt_layout.as_str(),
-            "plan_preset": config.plan_preset.as_str(),
-            "plan_preset_origin": config.plan_preset_origin(),
-            "plan_preset_source": config.field_sources.plan_preset,
-            "profile": config.profile,
-            "profile_inferred": config
-                .profile_inference
-                .map(|inference| inference.profile)
-                .unwrap_or(""),
-            "profile_inference_source": config
-                .profile_inference
-                .map(|inference| inference.source.as_str())
-                .unwrap_or(""),
-            "style": config.style,
-            "action": format!("{:?}", config.action),
-            "eval_events_override": eval_events::is_eval_events_override(),
-            "build_commit": build_info::COMMIT,
-            "build_dirty": build_info::dirty(),
-            "build_timestamp": build_info::TIMESTAMP,
-        }),
-    );
+    let mut run_start = json!({
+        "event": "run_start",
+        "workspace_root": eval_events::body_snippet(&config.workspace_root.display().to_string()),
+        "provider": config.provider_label(config::ProviderRole::Executor),
+        "model": eval_events::body_snippet(&config.model),
+        "planner_provider": config.provider_label(config::ProviderRole::Planner),
+        "planner_model": eval_events::body_snippet(&config.planner_model),
+        "chat_timeout_secs": config.chat_timeout_secs,
+        "chat_timeout_source": config.chat_timeout_source,
+        "prompt_layout": config.prompt_layout.as_str(),
+        "plan_preset": config.plan_preset.as_str(),
+        "plan_preset_origin": config.plan_preset_origin(),
+        "plan_preset_source": config.field_sources.plan_preset,
+        "profile": config.profile,
+        "profile_inferred": config
+            .profile_inference
+            .map(|inference| inference.profile)
+            .unwrap_or(""),
+        "profile_inference_source": config
+            .profile_inference
+            .map(|inference| inference.source.as_str())
+            .unwrap_or(""),
+        "style": config.style,
+        "action": format!("{:?}", config.action),
+        "eval_events_override": eval_events::is_eval_events_override(),
+        "build_commit": build_info::COMMIT,
+        "build_dirty": build_info::dirty(),
+        "build_timestamp": build_info::TIMESTAMP,
+    });
+    let container_scope = tools::workspace_scope::is_container();
+    if container_scope
+        && let Some(fields) = tools::workspace_scope::run_start_fields()
+        && let Some(map) = run_start.as_object_mut()
+    {
+        for (key, value) in fields {
+            map.insert(key, value);
+        }
+    }
+    eval_events::emit(config.eval_events_path.as_deref(), run_start);
     if let Some(sandbox) = tools::os_sandbox::status() {
         eval_events::emit(
             config.eval_events_path.as_deref(),
@@ -1025,17 +1063,21 @@ fn emit_run_start(config: &Config) {
             host_env_contamination.join(", ")
         )
     };
+    let workspace_scope_line = tools::workspace_scope::summary_line()
+        .map(|line| format!("\n{line}"))
+        .unwrap_or_default();
     eval_events::write_run_summary(
         config.eval_events_path.as_deref(),
         &format!(
-            "Status: running\nAction: {:?}\nEvents: {}{}{}",
+            "Status: running\nAction: {:?}\nEvents: {}{}{}{}",
             config.action,
             events_path,
             config
                 .profile_inference
                 .map(|inference| format!("\n{}", inference.summary_line()))
                 .unwrap_or_default(),
-            host_env_line
+            host_env_line,
+            workspace_scope_line
         ),
     );
 }

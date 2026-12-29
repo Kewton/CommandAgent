@@ -290,6 +290,7 @@ fn push_probe_notices(lines: &mut Vec<String>, projection: &CompletionProjection
             host_env_contamination.join(", ")
         ));
     }
+    lines.extend(crate::tools::workspace_scope::summary_line());
 }
 
 fn push_plan_and_recovery(lines: &mut Vec<String>, projection: &CompletionProjection) {
