@@ -1231,4 +1231,54 @@ mod tests {
         assert!(stop.get("time_profile_total_ms").is_some());
         assert!(stop.get("schema_version").is_some());
     }
+
+    #[test]
+    fn workflow_child_session_scope_isolates_records_and_restores_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp
+            .path()
+            .join("workspace/.commandagent/runs/parent/events.jsonl");
+        let child = temp
+            .path()
+            .join("workspace/.commandagent/runs/child/events.jsonl");
+        let parent_config = config(temp.path(), &parent);
+        let child_config = config(temp.path(), &child);
+        write_events(&parent, &[serde_json::json!({"event": "run_start"})]);
+        write_events(&child, &[serde_json::json!({"event": "run_start"})]);
+        let child_before = std::fs::read(&child).unwrap();
+
+        let _parent_scope = SessionScope::enter(&parent_config);
+        test_protect_failure_and_command(&parent, &parent_config, "/parent", None);
+        assert_eq!(current_events_path(), Some(parent.clone()));
+        {
+            let _child_scope = SessionScope::enter(&child_config);
+            assert_eq!(current_events_path(), Some(child.clone()));
+            assert!(!is_protected_path(Some(&child)));
+            test_protect_failure_and_command(&child, &child_config, "/child", None);
+            assert!(is_protected_path(Some(&child)));
+            assert!(!is_protected_path(Some(&parent)));
+        }
+        assert_eq!(current_events_path(), Some(parent.clone()));
+        assert!(is_protected_path(Some(&parent)));
+        assert!(!is_protected_path(Some(&child)));
+
+        finish_process(EndKind::Panic {
+            location: "src/child.rs:7:1".to_string(),
+        });
+        let parent_events = read_events(&parent);
+        assert_eq!(
+            parent_events
+                .iter()
+                .filter(|event| event["event"] == "run_stop")
+                .count(),
+            1,
+            "{parent_events:?}"
+        );
+        assert!(
+            !parent_events
+                .iter()
+                .any(|event| { event.get("command").and_then(Value::as_str) == Some("/child") })
+        );
+        assert_eq!(std::fs::read(&child).unwrap(), child_before);
+    }
 }

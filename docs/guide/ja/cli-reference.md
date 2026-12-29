@@ -291,6 +291,15 @@ preset の `model` を案内します。詳細は
   指定した場合、省略したツールクラスは拒否されます。`--yes` は後方互換の全ツール許可です。
   確認した REPL の Gate 1 カードは `read,write,bash:verify` をその実行に限り付与し、
   明示 `--allow` とは交差します（広げません）。
+- CommandAgent 自身の workspace 変更も同じ `--allow` の範囲に従います。`write` が無いと、
+  scaffold、manifest/config の修復、entrypoint の chmod、依存関係セットアップと
+  manifest 書き込み、hook の復元、compile rollback、Recovery の source 同期を拒否し、
+  パスと trigger ごとに 1 回 `host_write_suppressed` イベントを記録します。必要なファイルは
+  欠けたままか無効のままなので、実行は正直に non-full で終わります。必要なファイルと
+  依存関係が既に揃っている workspace は `full` に到達できます。
+  `.commandagent/`・`.anvil/`・state ディレクトリは書き込み可能なままで、検証コマンドや
+  probe が残すファイルは対象外です。`--allow` も `--yes` も無いヘッドレス実行は従来どおり
+  host 書き込みを許可します（既知の制限）。
 - `--yes` と `--allow` は、workspace の資格情報ファイル（`.env`、`.envrc`、`.npmrc`、
   `.pypirc`、`.netrc`、`.git-credentials`、`.ssh` 配下、`.aws/credentials`、
   `.docker/config.json`、`.config/gcloud/application_default_credentials.json`、

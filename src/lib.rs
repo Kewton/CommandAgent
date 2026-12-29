@@ -70,13 +70,79 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
+use clap::builder::StyledStr;
+use clap::error::{ContextKind, ContextValue, ErrorFormatter};
 use cli::Cli;
 use config::{Action, Config};
+use sensitive_data::{RedactionMode, TerminalRedaction};
 use serde_json::json;
 use signal_hook::consts::SIGINT;
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use tui::OutputRenderer;
 use tui::markdown::TerminalMarkdownRenderer;
+
+pub fn install_process_panic_hook() {
+    cli_panic_boundary::install_process_panic_hook();
+}
+
+struct PreformattedErrorFormatter;
+
+impl ErrorFormatter for PreformattedErrorFormatter {
+    fn format_error(error: &clap::error::Error<Self>) -> StyledStr {
+        match error.get(ContextKind::Custom) {
+            Some(ContextValue::StyledStr(text)) => text.clone(),
+            _ => StyledStr::new(),
+        }
+    }
+}
+
+pub fn exit_with_redacted_clap_error(error: clap::Error, command: &clap::Command) -> ! {
+    if !error.use_stderr() {
+        error.exit();
+    }
+    let rendered = error.render().ansi().to_string();
+    let safe = match sensitive_data::redact_argument_error_text(&rendered) {
+        TerminalRedaction::Redacted(text) => text,
+        TerminalRedaction::Unavailable(sentence) => format!("error: {sentence}"),
+    };
+    let mut replacement =
+        clap::error::Error::<PreformattedErrorFormatter>::new(error.kind()).with_cmd(command);
+    replacement.insert(
+        ContextKind::Custom,
+        ContextValue::StyledStr(StyledStr::from(safe)),
+    );
+    replacement.exit();
+}
+
+pub fn exit_with_gui_server_error(error: &anyhow::Error) -> ! {
+    let raw = format!("Error: {error:?}");
+    let line = match sensitive_data::redact_terminal_text(&raw, RedactionMode::FinalError) {
+        TerminalRedaction::Redacted(text) => text,
+        TerminalRedaction::Unavailable(sentence) => format!("Error: {sentence}"),
+    };
+    write_terminal_stderr_line(&line);
+    std::process::exit(1);
+}
+
+fn write_terminal_stderr_line(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+pub fn write_final_cli_error_line(error: &anyhow::Error) {
+    let line = if let Some(panic) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<cli_panic_boundary::InternalPanicError>())
+    {
+        format!("error: {panic}")
+    } else {
+        let raw = format!("error: {error:#}");
+        match sensitive_data::redact_terminal_text(&raw, RedactionMode::FinalError) {
+            TerminalRedaction::Redacted(text) => text,
+            TerminalRedaction::Unavailable(sentence) => format!("error: {sentence}"),
+        }
+    };
+    write_terminal_stderr_line(&line);
+}
 
 pub fn run(cli: Cli) -> anyhow::Result<()> {
     run_with_provider_options(cli, config::ProviderCliOptions::default())
@@ -290,6 +356,11 @@ fn run_resolved_config_with_summary(
 }
 
 pub(crate) fn run_resolved_config_for_workflow(config: Config) -> anyhow::Result<()> {
+    // A child node gets its own session scope: its protected streams and run
+    // records belong to the child, and the parent's records come back when the
+    // child ends. SESSION is also the panic record target in
+    // `cli_panic_boundary`.
+    let _session_scope = crate::tui::repl::run_exit::SessionScope::enter(&config);
     // This runs *inside* the outer CLI panic boundary:
     // run_resolved_config_with_summary already wrapped the workflow invocation in
     // catch_cli_run, which holds the process-wide, non-reentrant PANIC_HOOK_LOCK for
@@ -378,6 +449,14 @@ fn run_config(
         )
     })();
     crate::minimal_loop::declared_verify::finalize_run(&config, &mut result);
+    let refusal_prefix = match &result {
+        Err(error) => tools::host_write::scope_refusal_prefix(
+            &config.workspace_root,
+            config.eval_events_path.as_deref(),
+            &error.to_string(),
+        ),
+        Ok(()) => None,
+    };
     if let Some(guard) = direct_command_guard.as_ref() {
         guard.finalize(&result);
     }
@@ -392,7 +471,7 @@ fn run_config(
             emit_run_stop(&config, &result);
         }
     }
-    result
+    result.map_err(|error| tools::host_write::attach_scope_refusal_prefix(error, refusal_prefix))
 }
 
 fn action_uses_workspace_lock(action: &Action) -> bool {
@@ -683,7 +762,7 @@ fn emit_direct_command_stop_with_status(
     let terminal_status = effective_direct_status(requested_status, &completion);
     let ok = terminal_status.ok();
     let failure_kind = terminal_status.failure_kind();
-    let stop_reason = direct_stop_reason_for_result(result, terminal_status);
+    let stop_reason = direct_stop_reason_for_result(config, result, terminal_status);
     let event_projection = direct_event_projection_for_status(&completion, terminal_status);
     // Issue #1015: the wallet and the stages as they stand now, before the stop and the summary
     // that read them. Both the normal end and the SIGINT finalizer come through here.
@@ -762,13 +841,20 @@ fn emit_direct_command_stop_with_status(
 }
 
 fn direct_stop_reason_for_result(
+    config: &Config,
     result: &anyhow::Result<()>,
     terminal_status: DirectCommandStatus,
 ) -> String {
     match result {
         Ok(()) => "completed".to_string(),
         Err(err) => {
-            let reason = eval_events::render_stop_reason_text(&err.to_string());
+            let raw = err.to_string();
+            let prefixed = tools::host_write::prefix_scope_refusal(
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+                &raw,
+            );
+            let reason = eval_events::render_stop_reason_text(&prefixed);
             if terminal_status == DirectCommandStatus::Interrupted && reason.trim().is_empty() {
                 "interrupted by user".to_string()
             } else {
@@ -818,8 +904,12 @@ fn direct_event_projection_for_status(
 }
 
 fn error_is_interrupted(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| cause.to_string().contains("interrupted by user"))
+    err.chain().any(
+        |cause| match cause.downcast_ref::<cli_panic_boundary::InternalPanicError>() {
+            Some(panic) => panic.is_interrupted(),
+            None => cause.to_string().contains("interrupted by user"),
+        },
+    )
 }
 
 fn emit_run_start(config: &Config) {
@@ -986,9 +1076,14 @@ fn write_run_stop_record_body(config: &Config, result: &anyhow::Result<()>) {
             } else {
                 "process_failure"
             };
+            let prefixed = tools::host_write::prefix_scope_refusal(
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+                &text,
+            );
             (
                 false,
-                eval_events::render_stop_reason_text(&text),
+                eval_events::render_stop_reason_text(&prefixed),
                 failure_kind,
             )
         }
@@ -2649,6 +2744,203 @@ mod tests {
             assert_eq!(
                 sequences[0], sequences[1],
                 "{status:?}: the event sequence changed with the measured total"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_path_end_kind_record_keeps_raw_reason_without_prefix() {
+        let _state = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events-a.jsonl");
+        let protected = root.join("events-b.jsonl");
+        let protected_other = root.join("events-c.jsonl");
+        for path in [&protected, &protected_other] {
+            std::fs::write(
+                path,
+                format!(
+                    "{}\n",
+                    json!({"event": "route_confirmed", "profile": "ingest"})
+                ),
+            )
+            .unwrap();
+        }
+        let _allow = crate::tools::allow_policy::install(
+            false,
+            &[crate::tools::allow_policy::AllowTarget::Read],
+        );
+        let _events = crate::tools::host_write::TestEventsGuard::enter(&events);
+        crate::tools::host_write::reset_for_tests();
+        assert!(
+            !crate::tools::host_write::write_file(
+                &root,
+                &root.join("missing-plan.yaml"),
+                b"x",
+                "scaffold"
+            )
+            .unwrap()
+        );
+        let mut cfg = config(root.clone());
+        cfg.eval_events_path = Some(events.clone());
+        cfg.state_dir = root.join("state");
+        cfg.action = Action::RunPlan(PathBuf::from("missing-plan.yaml"));
+        let _scope = crate::tui::repl::run_exit::SessionScope::enter(&cfg);
+        let mut protected_cfg = cfg.clone();
+        protected_cfg.eval_events_path = Some(protected.clone());
+        crate::tui::repl::run_exit::test_protect_failure_and_command(
+            &protected,
+            &protected_cfg,
+            "/run-plan missing-plan.yaml",
+            None,
+        );
+        let mut protected_other_cfg = cfg.clone();
+        protected_other_cfg.eval_events_path = Some(protected_other.clone());
+        crate::tui::repl::run_exit::test_protect_failure_and_command(
+            &protected_other,
+            &protected_other_cfg,
+            "/other protected command",
+            None,
+        );
+        let error = run_config(cfg, None, None).expect_err("missing plan must fail");
+        let raw_reason = error
+            .chain()
+            .nth(1)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| panic!("no original reason: {error:#}"));
+        let prefix = "host write refused by --allow read";
+        let screen = format!("{error:#}");
+        assert!(screen.starts_with(&format!("{prefix}: ")), "{screen}");
+        assert_eq!(screen.matches(prefix).count(), 1, "{screen}");
+        assert!(screen.contains(&raw_reason), "{screen}");
+        assert!(raw_reason.contains("missing-plan.yaml"), "{raw_reason}");
+        for (path, label) in [(&protected, "first"), (&protected_other, "second")] {
+            let event_text = std::fs::read_to_string(path).unwrap();
+            let stop: Value = event_text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .rfind(|event| event["event"] == "tui_command_stop")
+                .unwrap_or_else(|| panic!("no {label} protected tui_command_stop: {event_text}"));
+            let reason = stop["stop_reason"].as_str().unwrap_or_default();
+            assert_eq!(reason, raw_reason, "{label}: {reason}");
+            assert!(!reason.contains("host write refused"), "{label}: {reason}");
+            assert!(reason.contains("missing-plan.yaml"), "{label}: {reason}");
+        }
+    }
+
+    #[test]
+    fn community_profile_violation_keeps_failure_kind_with_prefix() {
+        let _state = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let _allow = crate::tools::allow_policy::install(
+            false,
+            &[crate::tools::allow_policy::AllowTarget::Read],
+        );
+        let _events = crate::tools::host_write::TestEventsGuard::enter(&events);
+        crate::tools::host_write::reset_for_tests();
+        assert!(
+            !crate::tools::host_write::write_file(
+                &root,
+                &root.join("community_schema_missing"),
+                b"x",
+                "scaffold"
+            )
+            .unwrap()
+        );
+        let mut cfg = config(root.clone());
+        cfg.eval_events_path = Some(events.clone());
+        cfg.state_dir = root.join("state");
+        cfg.offline = true;
+        cfg.profile = "community-mini-app".to_string();
+        cfg.action = Action::Prompt("build the example counter app".to_string());
+        let error = run_config(cfg, None, None).expect_err("community verification must fail");
+        let event_text = std::fs::read_to_string(&events).unwrap();
+        let stop: Value = event_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .rfind(|event| event["event"] == "run_stop")
+            .unwrap_or_else(|| panic!("no run_stop: {event_text}"));
+        assert_eq!(
+            stop["failure_kind"].as_str(),
+            Some("community_profile_violation"),
+            "{stop}"
+        );
+        assert_eq!(
+            stop["stop_reason"].as_str(),
+            Some(
+                "host write refused by --allow read: community_profile_violation:community_schema_missing"
+            ),
+            "{stop}"
+        );
+        let screen = format!("{error:#}");
+        assert!(
+            screen.starts_with("host write refused by --allow read: community_profile_violation:"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn refusal_context_keeps_original_exit_code_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join("events.jsonl");
+        let events_text = format!(
+            "{}\n{}\n{}\n",
+            json!({"event": "run_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/interrupted.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({
+                "event": "loop_stop",
+                "missing_paths": ["src/interrupted.tsx"],
+                "reason": "scaffold_artifact_follow_through_exhausted",
+            }),
+        );
+        std::fs::write(&events, events_text).unwrap();
+        let cases = [
+            (
+                "argument",
+                cli_argument_error(anyhow::anyhow!("invalid argument")),
+                2,
+            ),
+            ("interrupted", anyhow::anyhow!("interrupted by user"), 130),
+            (
+                "refused path with interrupted word",
+                anyhow::anyhow!("missing scaffold paths: src/interrupted.tsx"),
+                1,
+            ),
+        ];
+        for (label, error, expected_code) in cases {
+            let first_message = error.to_string();
+            let chain = format!("{error:#}");
+            let before = cli_error_exit_code(&error);
+            assert_eq!(before, expected_code, "{label}: before prefix: {error:#}");
+            let prefix =
+                tools::host_write::scope_refusal_prefix(&root, Some(&events), &first_message)
+                    .unwrap_or_else(|| panic!("{label}: no refusal decision: {first_message}"));
+            let attached =
+                tools::host_write::attach_scope_refusal_prefix(error, Some(prefix.clone()));
+            assert_eq!(
+                cli_error_exit_code(&attached),
+                before,
+                "{label}: exit code changed after prefix: {attached:#}"
+            );
+            let displayed = format!("{attached:#}");
+            assert_eq!(
+                displayed,
+                format!("{prefix}: {chain}"),
+                "{label}: screen line"
+            );
+            assert_eq!(
+                displayed.matches(&prefix).count(),
+                1,
+                "{label}: {displayed}"
             );
         }
     }

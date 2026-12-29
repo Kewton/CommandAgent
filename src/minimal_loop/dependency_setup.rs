@@ -771,6 +771,19 @@ fn run_node_dependency_setup_with_program_timeout_and_offline(
             );
         }
     };
+    if let Err(reason) = crate::tools::host_write::permit_install(
+        root,
+        "node_modules",
+        crate::tools::host_write::Operation::Install,
+        "dependency_setup",
+    ) {
+        return NodeDependencySetupObservation::blocked(
+            requirement.setup_kind,
+            requirement.package_manager,
+            requirement.setup_authority,
+            reason,
+        );
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -979,6 +992,19 @@ fn run_python_cli_dependency_setup(
             );
         }
     };
+    if let Err(reason) = crate::tools::host_write::permit_install(
+        root,
+        ".venv",
+        crate::tools::host_write::Operation::Install,
+        "dependency_setup",
+    ) {
+        return NodeDependencySetupObservation::blocked(
+            requirement.setup_kind,
+            requirement.package_manager,
+            requirement.setup_authority,
+            reason,
+        );
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1075,6 +1101,19 @@ fn run_node_test_runner_manifest_setup(
             "node test runner manifest cannot be completed safely",
         );
     };
+    if let Err(reason) = crate::tools::host_write::permit_install(
+        root,
+        "package.json",
+        crate::tools::host_write::Operation::Write,
+        "dependency_setup",
+    ) {
+        return NodeDependencySetupObservation::blocked(
+            requirement.setup_kind,
+            requirement.package_manager,
+            requirement.setup_authority,
+            reason,
+        );
+    }
     match std::fs::write(root.join("package.json"), completion.contents.as_bytes()) {
         Ok(()) => NodeDependencySetupObservation {
             status: NodeDependencySetupStatus::Passed,
@@ -1288,6 +1327,15 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    fn suppression_events(path: &Path) -> Vec<serde_json::Value> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["event"] == crate::tools::host_write::HOST_WRITE_SUPPRESSED)
+            .collect()
+    }
 
     fn write_package(root: &Path, raw: &str) {
         fs::write(root.join("package.json"), raw).unwrap();
@@ -1740,5 +1788,281 @@ dependencies = ["requests"]
         assert!(package.contains("\"name\": \"keep\""));
         assert!(package.contains("\"build\": \"node build.js\""));
         assert!(package.contains("\"test\": \"node --test\""));
+    }
+
+    #[test]
+    fn read_only_blocks_dependency_setup_manifest_and_install_before_any_write() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = TempDir::new().unwrap();
+        let events = dir.path().join(".commandagent/runs/issue1609/events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+
+        write_package(
+            dir.path(),
+            r#"{"name":"web","dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+        );
+        let npm_requirement = requirement_for_next_build(
+            dir.path(),
+            Some("nextjs"),
+            "dependency probe",
+            NodeDependencySetupAuthority::CompletionContract,
+        );
+        assert!(npm_requirement.allowed);
+        let npm = run_node_dependency_setup_with_program(
+            dir.path(),
+            &npm_requirement,
+            Path::new("missing-npm"),
+        );
+        assert_eq!(npm.status, NodeDependencySetupStatus::Blocked);
+        assert!(!npm.attempted);
+        assert!(
+            npm.primary_reason
+                .contains("host write refused by --allow read"),
+            "{}",
+            npm.primary_reason
+        );
+        assert!(!dir.path().join("node_modules").exists());
+
+        let py_dir = TempDir::new().unwrap();
+        let py_events = py_dir
+            .path()
+            .join(".commandagent/runs/issue1609/events.jsonl");
+        let _py_events = TestEventsGuard::enter(&py_events);
+        fs::write(
+            py_dir.path().join("pyproject.toml"),
+            "[project]\nname = \"textkit\"\nversion = \"0.1.0\"\ndependencies = [\"click\"]\n",
+        )
+        .unwrap();
+        let py_requirement = requirement_for_python_cli_dependencies(
+            py_dir.path(),
+            Some("python-cli"),
+            "dependency probe",
+            NodeDependencySetupAuthority::PlanSetupStep,
+        );
+        let py = run_node_dependency_setup_with_program(
+            py_dir.path(),
+            &py_requirement,
+            Path::new("missing-python"),
+        );
+        assert_eq!(py.status, NodeDependencySetupStatus::Blocked);
+        assert!(
+            py.primary_reason
+                .contains("host write refused by --allow read")
+        );
+        assert!(!py_dir.path().join(".venv").exists());
+        let py_events = suppression_events(&py_events);
+        assert_eq!(py_events.len(), 1, "{py_events:?}");
+        assert_eq!(py_events[0]["operation"], "install");
+        assert_eq!(py_events[0]["path"], ".venv");
+
+        let manifest_dir = TempDir::new().unwrap();
+        let manifest_events = manifest_dir
+            .path()
+            .join(".commandagent/runs/issue1609/events.jsonl");
+        let _manifest_events = TestEventsGuard::enter(&manifest_events);
+        fs::create_dir_all(manifest_dir.path().join("tests")).unwrap();
+        fs::write(
+            manifest_dir.path().join("tests").join("main.test.js"),
+            "import 'node:test';\n",
+        )
+        .unwrap();
+        let existing = manifest_dir.path().join("package.json");
+        let original = br#"{"name":"notes-cli","dependencies":{"left-pad":"^1.3.0"}}"#;
+        fs::write(&existing, original).unwrap();
+        let manifest_requirement = requirement_for_node_test_runner(
+            manifest_dir.path(),
+            Some("js"),
+            "node test verifier",
+            NodeDependencySetupAuthority::CompletionContract,
+        );
+        assert!(manifest_requirement.allowed);
+        let manifest = run_node_dependency_setup_with_program(
+            manifest_dir.path(),
+            &manifest_requirement,
+            Path::new("missing-npm"),
+        );
+        assert_eq!(manifest.status, NodeDependencySetupStatus::Blocked);
+        assert!(
+            manifest
+                .primary_reason
+                .contains("host write refused by --allow read")
+        );
+        assert_eq!(fs::read(&existing).unwrap(), original);
+        let manifest_events = suppression_events(&manifest_events);
+        assert_eq!(manifest_events.len(), 1, "{manifest_events:?}");
+        assert_eq!(manifest_events[0]["operation"], "write");
+        assert_eq!(manifest_events[0]["path"], "package.json");
+        assert_eq!(manifest_events[0]["trigger"], "dependency_setup");
+    }
+
+    #[test]
+    fn already_present_dependency_setup_keeps_existing_reason_without_event() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = TempDir::new().unwrap();
+        let events = dir.path().join(".commandagent/runs/issue1609/events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        write_package(
+            dir.path(),
+            r#"{"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+        );
+        fs::create_dir_all(dir.path().join("node_modules/next")).unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/.bin")).unwrap();
+        fs::write(dir.path().join("node_modules/.bin/next"), "").unwrap();
+        let requirement = requirement_for_next_build(
+            dir.path(),
+            Some("nextjs"),
+            "dependency probe",
+            NodeDependencySetupAuthority::PlanSetupStep,
+        );
+        assert!(!requirement.allowed);
+        assert_eq!(
+            requirement.blocked_reason.as_deref(),
+            Some("Next.js build dependencies already present")
+        );
+        let observation = run_node_dependency_setup_with_program(
+            dir.path(),
+            &requirement,
+            Path::new("missing-npm"),
+        );
+        assert_eq!(observation.status, NodeDependencySetupStatus::Blocked);
+        assert_eq!(
+            observation.primary_reason,
+            "Next.js build dependencies already present"
+        );
+        assert!(suppression_events(&events).is_empty());
+    }
+
+    #[test]
+    fn explicit_write_allowance_keeps_manifest_setup_working() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = TempDir::new().unwrap();
+        let events = dir.path().join(".commandagent/runs/issue1609/events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read, AllowTarget::Write]);
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        fs::write(
+            dir.path().join("tests").join("main.test.js"),
+            "import 'node:test';\n",
+        )
+        .unwrap();
+        let requirement = requirement_for_node_test_runner(
+            dir.path(),
+            Some("js"),
+            "node test verifier",
+            NodeDependencySetupAuthority::CompletionContract,
+        );
+        let observation =
+            run_node_dependency_setup_with_program(dir.path(), &requirement, Path::new("missing"));
+        assert_eq!(observation.status, NodeDependencySetupStatus::Passed);
+        assert!(dir.path().join("package.json").is_file());
+        assert!(suppression_events(&events).is_empty());
+    }
+
+    #[test]
+    fn read_only_blocks_every_dependency_setup_kind_before_spawn_and_non_npm_stays_deferred() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = TempDir::new().unwrap();
+        let events = dir.path().join(".commandagent/runs/issue1609/events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        write_package(
+            dir.path(),
+            r#"{"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
+        );
+        let marker = dir.path().join("fake-npm-ran");
+        let fake_npm = dir.path().join("fake-npm");
+        let script = format!("#!/bin/sh\nprintf ran > '{}'\nexit 0\n", marker.display());
+        crate::exec_fixture::stage(&fake_npm, Some(script.as_str()), "755");
+
+        let next_build = requirement_for_next_build(
+            dir.path(),
+            Some("nextjs"),
+            "next build",
+            NodeDependencySetupAuthority::CompletionContract,
+        );
+        let observation =
+            run_node_dependency_setup_with_program(dir.path(), &next_build, &fake_npm);
+        assert_eq!(observation.status, NodeDependencySetupStatus::Blocked);
+        assert!(!observation.attempted);
+        assert!(observation.primary_reason.contains("--allow read"));
+        assert!(!marker.exists());
+
+        let declared = requirement_for_node_declared_dependencies(
+            dir.path(),
+            Some("nextjs"),
+            "declared deps",
+            NodeDependencySetupAuthority::CompletionContract,
+        );
+        let observation = run_node_dependency_setup_with_program(dir.path(), &declared, &fake_npm);
+        assert_eq!(observation.status, NodeDependencySetupStatus::Blocked);
+        assert!(!observation.attempted);
+        assert!(!marker.exists());
+        assert!(!dir.path().join("node_modules").exists());
+
+        let manifest_dir = TempDir::new().unwrap();
+        let manifest_events = manifest_dir
+            .path()
+            .join(".commandagent/runs/issue1609/events.jsonl");
+        let _manifest_events = TestEventsGuard::enter(&manifest_events);
+        fs::create_dir_all(manifest_dir.path().join("tests")).unwrap();
+        fs::write(
+            manifest_dir.path().join("tests").join("main.test.js"),
+            "import 'node:test';\n",
+        )
+        .unwrap();
+        let manifest_requirement = requirement_for_node_test_runner(
+            manifest_dir.path(),
+            Some("js"),
+            "node test verifier",
+            NodeDependencySetupAuthority::CompletionContract,
+        );
+        let manifest = run_node_dependency_setup_with_program(
+            manifest_dir.path(),
+            &manifest_requirement,
+            &fake_npm,
+        );
+        assert_eq!(manifest.status, NodeDependencySetupStatus::Blocked);
+        assert!(!manifest.attempted);
+        assert!(!marker.exists());
+        assert!(!manifest_dir.path().join("package.json").exists());
+
+        let offline_pnpm = NodeDependencySetupRequirement {
+            profile: Some("nextjs".to_string()),
+            setup_kind: NodeDependencySetupKind::NextBuildDependencies,
+            package_manager: PackageManagerKind::Pnpm,
+            project_root: ".".to_string(),
+            reason: "test".to_string(),
+            required_binary: "node_modules/.bin/next".to_string(),
+            setup_authority: NodeDependencySetupAuthority::CompletionContract,
+            allowed: true,
+            blocked_reason: None,
+        };
+        let observation =
+            run_node_dependency_setup_with_program(dir.path(), &offline_pnpm, &fake_npm);
+        assert_eq!(observation.status, NodeDependencySetupStatus::Blocked);
+        assert_eq!(
+            observation.primary_reason,
+            "non-npm package manager setup is deferred"
+        );
+        assert!(!marker.exists());
+        assert_eq!(suppression_events(&events).len(), 1);
+        let manifest_events = suppression_events(&manifest_events);
+        assert_eq!(manifest_events.len(), 1, "{manifest_events:?}");
+        assert_eq!(manifest_events[0]["path"], "package.json");
+        assert_eq!(manifest_events[0]["operation"], "write");
     }
 }

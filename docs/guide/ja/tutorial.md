@@ -138,6 +138,15 @@ CLI のカードは既定で英語です。日本語のロケール（`LANG=ja_J
 backend が使えないとき字句検査だけで続けます。検証コマンドはこの workspace 内の
 コードを実行します。
 
+`--allow` はモデルのツールだけでなく CommandAgent 自身の workspace 変更にも及びます。
+`write` が無ければ scaffold、manifest/config の修復、entrypoint の chmod、依存関係
+セットアップ、hook の復元、compile rollback、Recovery の source 同期を拒否します。
+`.commandagent/`・`.anvil/` の実行記録は書き込み可能で、検証コマンドや probe が残す
+ファイルは対象外です。必要な書き込みが拒否されると実行は non-full で終わり、有効な
+`--allow` の範囲を理由に示します。必要なファイルが既に揃っている workspace は `full`
+に到達できます。`--allow` も `--yes` も無いヘッドレス実行は従来どおり host 書き込みを
+許可します（既知の制限）。
+
 ### 確認して実行を見守る
 
 カードの最後の行に、入力すべきコマンドがそのまま書かれています。対話カードでは

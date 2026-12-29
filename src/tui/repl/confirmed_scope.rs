@@ -15,7 +15,10 @@ thread_local! {
 }
 
 /// Record the event-stream offset just before a confirmed dispatch starts.
+/// A continuation reusing the same event stream starts a fresh dispatch, so
+/// per-dispatch suppression dedupe and attribution state are cleared here.
 pub(super) fn mark_dispatch_start(events_path: Option<&Path>) {
+    crate::tools::host_write::clear_dispatch_state();
     let marker = events_path.map(|path| {
         let offset = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         (path.to_path_buf(), offset)
@@ -24,7 +27,7 @@ pub(super) fn mark_dispatch_start(events_path: Option<&Path>) {
 }
 
 /// Whether the current confirmed dispatch failed because a tool was refused for
-/// missing approval or for being outside the confirmed grant.
+/// missing approval or because a refused host write is linked to the failure.
 pub(super) fn approval_refusal_after_dispatch(events_path: Option<&Path>) -> bool {
     let Some(path) = events_path else {
         return false;
@@ -42,7 +45,29 @@ pub(super) fn approval_refusal_after_dispatch(events_path: Option<&Path>) -> boo
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect::<Vec<_>>();
-    approval_refusal_in_events(&events)
+    if approval_refusal_in_events(&events) {
+        return true;
+    }
+    let root = crate::tools::host_write::workspace_root_for_events(Some(path))
+        .or_else(|| workspace_root_from_events(&events));
+    root.is_some_and(|root| {
+        crate::tools::host_write::failure_names_host_write_refusal(&root, &events)
+    })
+}
+
+fn workspace_root_from_events(events: &[Value]) -> Option<PathBuf> {
+    events.iter().rev().find_map(|event| {
+        (event_name(event) == Some("run_start"))
+            .then(|| event.get("workspace_root").and_then(Value::as_str))
+            .flatten()
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn host_write_refusal_in_events(events: &[Value], workspace_root: &Path) -> bool {
+    crate::tools::host_write::failure_names_host_write_refusal(workspace_root, events)
 }
 
 fn event_name(event: &Value) -> Option<&str> {
@@ -219,6 +244,33 @@ mod tests {
                 provider: "ollama".to_string(),
                 model: "planner".to_string(),
                 prompt_version: "issue1601",
+                candidate_keys: Vec::new(),
+                raw_response_hash: None,
+                parse_reason: "deterministic_unique".to_string(),
+            },
+            status: ProposalStatus::AwaitingConfirmation,
+            confirmation_required: true,
+        }
+    }
+
+    fn python_cli_directive_proposal() -> RouteProposal {
+        RouteProposal {
+            selected: Some(RouteCandidate {
+                profile: ProfileId::PythonCli,
+                intent: IntentId::Create,
+                family: TaskFamilyId::Filter,
+                bases: vec![RouteBasis {
+                    rule: "fixture",
+                    observation: "python CLI filter".to_string(),
+                }],
+                contract_ref: "docs/python-cli-profile-contract.md",
+            }),
+            alternatives: Vec::new(),
+            classifier: ClassifierProvenance {
+                used: false,
+                provider: "ollama".to_string(),
+                model: "planner".to_string(),
+                prompt_version: "issue1609",
                 candidate_keys: Vec::new(),
                 raw_response_hash: None,
                 parse_reason: "deterministic_unique".to_string(),
@@ -843,6 +895,82 @@ mod tests {
     }
 
     #[test]
+    fn issue1609_same_stream_second_round_hides_first_round_host_write_refusal() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let events_path = root.join("events.jsonl");
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let start = format!(
+            "{}\n",
+            json!({"event": "run_start", "workspace_root": root.display().to_string()}),
+        );
+        std::fs::write(&events_path, start).unwrap();
+
+        // Round 1: the scaffold write is refused and the round fails on the
+        // missing file, so its next action is approval_required.
+        super::mark_dispatch_start(Some(&events_path));
+        let _read_only = install(false, &[AllowTarget::Read]);
+        assert!(
+            !crate::tools::host_write::write_file(
+                &root,
+                &root.join("pyproject.toml"),
+                b"[project]\n",
+                "scaffold",
+            )
+            .unwrap()
+        );
+        for event in [
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "loop_stop",
+                "reason": "scaffold_artifact_follow_through_exhausted",
+                "missing_paths": ["pyproject.toml"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "scaffold_artifact_follow_through_exhausted: missing scaffold paths: pyproject.toml",
+            }),
+        ] {
+            crate::eval_events::emit(Some(&events_path), event);
+        }
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "round 1 must show approval_required and the scope reason"
+        );
+        drop(_read_only);
+
+        // Round 2 on the same stream starts here and fails for another reason,
+        // naming the same missing path. It must not inherit round 1's refusal.
+        super::mark_dispatch_start(Some(&events_path));
+        for event in [
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "loop_stop",
+                "reason": "step_failed",
+                "missing_paths": ["pyproject.toml"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "step failed: missing expected paths: pyproject.toml",
+            }),
+        ] {
+            crate::eval_events::emit(Some(&events_path), event);
+        }
+        assert!(
+            !super::approval_refusal_after_dispatch(Some(&events_path)),
+            "round 2 must not show round 1's approval_required or scope reason"
+        );
+    }
+
+    #[test]
     fn issue1601_real_repeated_allow_refusal_is_detected() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -1013,5 +1141,426 @@ mod tests {
             super::super::render_terminal(&identity, &terminal, &context, false).unwrap();
         assert!(!ordinary.contains("approval_required"), "{ordinary}");
         assert!(ordinary.contains("elevated_model: available"), "{ordinary}");
+    }
+
+    #[test]
+    fn issue1609_host_write_refusal_with_read_success_names_scope_when_path_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let events = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/app/page.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({
+                "event": "loop_stop",
+                "reason": "scaffold_artifact_follow_through_exhausted",
+                "missing_paths": ["src/app/page.tsx"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "scaffold_artifact_follow_through_exhausted: missing scaffold paths: src/app/page.tsx",
+            }),
+        ];
+        assert!(super::host_write_refusal_in_events(&events, &root));
+        assert!(
+            crate::tools::host_write::failure_names_host_write_refusal(&root, &events),
+            "Read success must not discard a linked host-write refusal"
+        );
+    }
+
+    #[test]
+    fn issue1609_host_write_refusal_does_not_blame_another_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let other_cause = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "src/app/page.tsx",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({
+                "event": "loop_stop",
+                "missing_paths": ["src/app/other.tsx"],
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "compile error in src/app/other.tsx",
+            }),
+        ];
+        assert!(!super::host_write_refusal_in_events(&other_cause, &root));
+
+        let suffix_only = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "main.py",
+                "trigger": "scaffold",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({"event": "loop_stop", "missing_paths": ["src/x/main.py"]}),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "missing expected paths: src/x/main.py",
+            }),
+        ];
+        assert!(!super::host_write_refusal_in_events(&suffix_only, &root));
+
+        let existing = root.join("package.json");
+        std::fs::write(&existing, b"{}\n").unwrap();
+        let repair_existing = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "write",
+                "path": "package.json",
+                "trigger": "manifest_repair",
+                "allow_scope": "read",
+            }),
+            json!({"event": "tool_execute", "status": "ok"}),
+            json!({"event": "loop_stop", "missing_paths": ["package.json"]}),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "final acceptance failed: package.json invalid",
+            }),
+        ];
+        assert!(!super::host_write_refusal_in_events(
+            &repair_existing,
+            &root
+        ));
+    }
+
+    #[test]
+    fn issue1609_host_write_refusal_without_later_success_still_links_install_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let events = vec![
+            json!({"event": "tui_command_start"}),
+            json!({
+                "event": "host_write_suppressed",
+                "operation": "install",
+                "path": "node_modules",
+                "trigger": "dependency_setup",
+                "allow_scope": "read",
+            }),
+            json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "ok": false,
+                "stop_reason": "dependency_setup_blocked: host write refused by --allow read: write is not granted",
+            }),
+        ];
+        assert!(super::host_write_refusal_in_events(&events, &root));
+    }
+
+    #[derive(Clone)]
+    struct Issue1609PlanRunPlanner;
+
+    impl ChatClient for Issue1609PlanRunPlanner {
+        fn label(&self) -> &str {
+            "issue1609-plan-run-planner"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            let plan = json!({
+                "goal": "Scaffold a Python CLI",
+                "steps": [{
+                    "id": "scaffold",
+                    "kind": "setup",
+                    "expected_result": "pass",
+                    "instruction": "Create pyproject.toml and src/app/main.py for a Python CLI",
+                    "expected_paths": ["pyproject.toml", "src/app/main.py"],
+                    "verify": [],
+                }],
+            });
+            Ok(AssistantReply::text(plan.to_string()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct Issue1609NoWriteExecutor;
+
+    impl ChatClient for Issue1609NoWriteExecutor {
+        fn label(&self) -> &str {
+            "issue1609-no-write-executor"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            Ok(AssistantReply::text(
+                "I cannot create files while writes are refused.",
+            ))
+        }
+    }
+
+    #[test]
+    fn issue1609_directive_continuation_reemits_refusal_and_recommends_scope() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config = test_config(&root);
+        config.profile = "python-cli".to_string();
+        config.profile_explicit = true;
+        config.max_iterations = 1;
+        config.offline = true;
+        let events_path = config.eval_events_path.clone().unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let plans = root.join(".commandagent/plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("recovery.yaml"),
+            "goal: \"repair the Python CLI\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"recover\"\nphases:\n  - id: \"repair\"\n    prompt: \"repair the failing run\"\n  - id: \"verify\"\n    prompt: \"verify the repair\"\n",
+        )
+        .unwrap();
+        let context = super::super::pack_selection::ReplPackContext::from_config(&config);
+        let _startup = install(false, &[AllowTarget::Read]);
+        let mut shell = BoundaryShell::new(
+            config.state_dir.join("boundary-confirmations"),
+            Some(events_path.clone()),
+        )
+        .with_workspace_root(root.clone());
+        let identity = shell
+            .begin_gate_one(
+                python_cli_directive_proposal(),
+                "Create a small Python CLI",
+                &root,
+                pins_for(&config),
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let mut dispatch_config = config.clone();
+        super::super::apply_confirmed_identity(&mut dispatch_config, &identity);
+        let mut planner = Issue1609PlanRunPlanner;
+        let mut execution = Issue1609NoWriteExecutor;
+        let command = "/plan-run Create a small Python CLI";
+
+        let refused = |planner: &mut Issue1609PlanRunPlanner,
+                       execution: &mut Issue1609NoWriteExecutor| {
+            super::super::with_confirmed_pack_in(&context, &dispatch_config, &identity, || {
+                crate::tui::slash::handle_command(
+                    command,
+                    &dispatch_config,
+                    planner,
+                    execution,
+                    &crate::tui::NOOP_UI,
+                )
+            })
+        };
+        let pyproject_suppression_count = || {
+            std::fs::read_to_string(&events_path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| {
+                    line.contains(r#""event":"host_write_suppressed""#)
+                        && line.contains(r#""path":"pyproject.toml""#)
+                })
+                .count()
+        };
+
+        assert!(refused(&mut planner, &mut execution).is_err());
+        assert_eq!(pyproject_suppression_count(), 1);
+        assert!(!root.join("pyproject.toml").exists());
+        assert!(!root.join("src/app/main.py").exists());
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "round 1 missing-path refusal must recommend approval_required"
+        );
+
+        let card = identity.card_hash().unwrap();
+        shell.confirm(&card).unwrap();
+        shell.dispatch(|_| Ok("failed".to_string())).unwrap();
+        crate::eval_events::emit(
+            Some(&events_path),
+            json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "profile": "python-cli",
+                "effective_profile": "python-cli",
+                "stop_reason": "failed",
+                "recovery_ultra_plan_path": ".commandagent/plans/recovery.yaml",
+            }),
+        );
+        shell
+            .present_terminal(
+                "# sheet\n\n## 5. Stop reason\nfailed".to_string(),
+                false,
+                Some("failed".to_string()),
+            )
+            .unwrap();
+        let target_run_id = super::super::boundary_run_id(Some(&events_path)).unwrap();
+        let directive = shell
+            .begin_directive("Repair the Python CLI", &target_run_id, 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(&root, &events_path, &identity, &directive)
+            .unwrap();
+        let result =
+            shell.dispatch_directive(&continuation, || refused(&mut planner, &mut execution));
+        assert!(result.is_err(), "continuation must fail: {result:?}");
+        assert_eq!(
+            pyproject_suppression_count(),
+            2,
+            "directive continuation on the same stream must emit its own suppression event"
+        );
+        assert!(!root.join("pyproject.toml").exists());
+        assert!(!root.join("src/app/main.py").exists());
+        assert!(
+            super::approval_refusal_after_dispatch(Some(&events_path)),
+            "continuation missing-path refusal must recommend approval_required"
+        );
+
+        let terminal = crate::tui::boundary_shell::acceptance::TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\nfailed"
+                .to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+        let rendered = super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+        let action_line = rendered
+            .lines()
+            .find(|line| line.starts_with("- approval_required:"))
+            .unwrap_or_else(|| panic!("missing approval_required line:\n{rendered}"));
+        assert!(action_line.contains("read"), "{action_line}");
+        assert!(action_line.contains("--allow"), "{action_line}");
+    }
+
+    #[test]
+    fn issue1609_confirmed_read_only_dispatch_leaves_no_writes_and_recommends_scope() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config = test_config(&root);
+        config.profile = "python-cli".to_string();
+        config.profile_explicit = true;
+        config.max_iterations = 1;
+        config.offline = true;
+        let events_path = config.eval_events_path.clone().unwrap();
+        let _events = TestEventsGuard::enter(&events_path);
+        reset_for_tests();
+        let context = super::super::pack_selection::ReplPackContext::from_config(&config);
+        let (_shell, identity) = generic_shell(&config);
+        let _startup = install(false, &[AllowTarget::Read]);
+        let mut planner = Issue1609PlanRunPlanner;
+        let mut execution = Issue1609NoWriteExecutor;
+        let terminal = crate::tui::boundary_shell::acceptance::TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\nfailed"
+                .to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+
+        // A continuation reuses the same event stream as a new dispatch; its
+        // refusal event must be emitted again and still link to approval_required.
+        for round in 1..=2 {
+            let result = super::super::with_confirmed_pack_in(&context, &config, &identity, || {
+                crate::tui::slash::handle_command(
+                    "/plan-run Create a small Python CLI",
+                    &config,
+                    &mut planner,
+                    &mut execution,
+                    &crate::tui::NOOP_UI,
+                )
+            });
+            assert!(result.is_err(), "read-only dispatch must fail: {result:?}");
+            assert!(
+                !root.join("pyproject.toml").exists(),
+                "confirmed read-only dispatch scaffolded pyproject.toml"
+            );
+            assert!(!root.join("src/app/main.py").exists());
+            let events_text = std::fs::read_to_string(&events_path).unwrap_or_default();
+            let pyproject_suppression_count = events_text
+                .lines()
+                .filter(|line| {
+                    line.contains(r#""event":"host_write_suppressed""#)
+                        && line.contains(r#""path":"pyproject.toml""#)
+                })
+                .count();
+            assert_eq!(
+                pyproject_suppression_count, round,
+                "round {round} must emit its own host_write_suppressed event:\n{events_text}"
+            );
+            assert!(
+                events_text.contains(r#""path":"pyproject.toml""#),
+                "{events_text}"
+            );
+            assert!(
+                super::approval_refusal_after_dispatch(Some(&events_path)),
+                "round {round} missing-path refusal must recommend approval_required:\n{events_text}"
+            );
+
+            let rendered =
+                super::super::render_terminal(&identity, &terminal, &context, true).unwrap();
+            let action_line = rendered
+                .lines()
+                .find(|line| line.starts_with("- approval_required:"))
+                .unwrap_or_else(|| panic!("missing approval_required line:\n{rendered}"));
+            assert!(action_line.contains("read"), "{action_line}");
+            assert!(action_line.contains("--allow"), "{action_line}");
+            assert!(
+                rendered.contains("approval_required: available"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("elevated_model"), "{rendered}");
+        }
+        assert!(super::approval_required_reason().contains("--allow"));
     }
 }

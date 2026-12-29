@@ -4,7 +4,7 @@ pub(crate) fn make_entrypoint_executable(root: &Path, relative: &str) -> anyhow:
     let Some(path) = eligible_entrypoint(root, relative) else {
         return Ok(false);
     };
-    set_executable(&path)
+    set_executable(root, &path)
 }
 
 /// Only a regular, readable file reached through ordinary components under
@@ -49,7 +49,7 @@ fn readable(_metadata: &std::fs::Metadata, path: &Path) -> bool {
     std::fs::File::open(path).is_ok()
 }
 
-fn set_executable(path: &Path) -> anyhow::Result<bool> {
+fn set_executable(root: &Path, path: &Path) -> anyhow::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -63,12 +63,11 @@ fn set_executable(path: &Path) -> anyhow::Result<bool> {
             return Ok(false);
         }
         permissions.set_mode(mode | 0o755);
-        std::fs::set_permissions(path, permissions)?;
-        Ok(true)
+        crate::tools::host_write::set_permissions(root, path, permissions, "entrypoint_chmod")
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (root, path);
         Ok(false)
     }
 }
