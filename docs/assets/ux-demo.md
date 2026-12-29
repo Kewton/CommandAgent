@@ -30,7 +30,7 @@ the README Quickstart passes none. Write the cast and its files to a neutral fol
 first, check them there, and copy only the checked files.
 
 ```bash
-mkdir -p /path/to/neutral/cli-workspace /path/to/neutral/home /path/to/neutral/state /path/to/neutral/cli-demo \
+mkdir -p /path/to/neutral/cli-workspace /path/to/neutral/home /path/to/neutral/state /path/to/neutral/cli-demo-1 \
   && (cd /path/to/neutral/cli-workspace && git init -q && git commit -q --allow-empty -m init)
 python3 scripts/demo/record_cli_demo.py \
   --bin target/release/commandagent \
@@ -39,7 +39,7 @@ python3 scripts/demo/record_cli_demo.py \
   --state-dir /path/to/neutral/state \
   --model "<your-model>" --attempt 1 \
   --ollama-host http://127.0.0.1:<port> \
-  --out /path/to/neutral/cli-demo/cli-demo.cast.json
+  --out /path/to/neutral/cli-demo-1/cli-demo.cast.json
 ```
 
 The recorder waits for the Gate 1 card of the typed request and types `y` once. The
@@ -47,19 +47,28 @@ recording ends at the result of the run and the next prompt, not after a period
 without output; if `--max-seconds` expires first, the capture is marked incomplete
 (`complete: false`) and the exit code is not 0. A card whose request line is not the
 typed goal is not confirmed. The child receives no token or key from the environment.
-The recorder writes `/path/to/neutral/cli-demo/cli-demo.cast.json.metadata.json` (override with `--metadata`).
+The recorder writes `/path/to/neutral/cli-demo-1/cli-demo.cast.json.metadata.json` (override with `--metadata`).
 
-Render the GIF and add the renderer's pacing options to the same metadata file:
+Render, check and copy in one `&&` chain (one CLI folder per attempt; the
+`--snapshot` picture goes to the neutral folder and is copied last):
 
 ```bash
-python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow
-.venv-demo/bin/python scripts/demo/render_cli_demo.py \
-  --cast /path/to/neutral/cli-demo/cli-demo.cast.json \
-  --out /path/to/neutral/cli-demo/cli-demo.gif \
-  --metadata /path/to/neutral/cli-demo/cli-demo.cast.json.metadata.json \
-  --snapshot "Gate 1 — Confirmation before execution=docs/assets/tutorial/cli-gate1.png" --snapshot-delay 0.3 \
+python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow \
+  && .venv-demo/bin/python scripts/demo/render_cli_demo.py \
+  --cast /path/to/neutral/cli-demo-1/cli-demo.cast.json \
+  --out /path/to/neutral/cli-demo-1/cli-demo.gif \
+  --metadata /path/to/neutral/cli-demo-1/cli-demo.cast.json.metadata.json \
+  --snapshot "Gate 1 — Confirmation before execution=/path/to/neutral/cli-demo-1/cli-gate1.png" --snapshot-delay 0.3 \
   --fast-after Dispatching --speed 6 \
-  --title "commandagent — real terminal recording (<date>, <model>)"
+  --title "commandagent — real terminal recording (<date>, <model>)" \
+  && python3 scripts/demo/check_recording.py \
+    --capture /path/to/neutral/cli-demo-1/cli-demo.cast.json \
+    --metadata /path/to/neutral/cli-demo-1/cli-demo.cast.json.metadata.json \
+  && cp /path/to/neutral/cli-demo-1/cli-demo.gif docs/assets/demo/cli-demo.gif \
+  && cp /path/to/neutral/cli-demo-1/cli-demo.cast.json docs/assets/demo/cli-demo.cast.json \
+  && cp /path/to/neutral/cli-demo-1/cli-demo.cast.json.metadata.json \
+    docs/assets/demo/cli-demo.cast.json.metadata.json \
+  && cp /path/to/neutral/cli-demo-1/cli-gate1.png docs/assets/tutorial/cli-gate1.png
 ```
 
 `ffmpeg` must be on `PATH`. The renderer caps idle gaps at 1.5 s and, from the
@@ -83,7 +92,13 @@ node scripts/demo/record_gui_demo.mjs \
   --base=http://127.0.0.1:4173 \
   --model="<your-model>" \
   --attempt=1 \
-  --out=/path/to/neutral/gui-demo-1
+  --out=/path/to/neutral/gui-demo-1 \
+  && python3 scripts/demo/check_recording.py \
+    --gui-texts /path/to/neutral/gui-demo-1/frames \
+    --metadata /path/to/neutral/gui-demo-1/metadata.json \
+  && cp /path/to/neutral/gui-demo-1/gui-demo.gif docs/assets/demo/gui-demo.gif \
+  && cp /path/to/neutral/gui-demo-1/metadata.json \
+    docs/assets/demo/gui-demo.metadata.json
 ```
 
 Every frame is saved as `<out>/frames/fNNNN.png` with its visible page text in
@@ -99,25 +114,10 @@ also writes the full-page screenshots used by the
 
 ### Check a recording before use
 
-Check the raw CLI capture (decoded and with terminal codes removed, including
-values split by a line wrap and decoded JSON fields), the saved GUI page texts
-and every metadata file while they are still in the neutral folder:
-
-```bash
-python3 scripts/demo/check_recording.py \
-  --capture /path/to/neutral/cli-demo/cli-demo.cast.json \
-  --metadata /path/to/neutral/cli-demo/cli-demo.cast.json.metadata.json \
-  && cp /path/to/neutral/cli-demo/cli-demo.gif docs/assets/demo/cli-demo.gif \
-  && cp /path/to/neutral/cli-demo/cli-demo.cast.json docs/assets/demo/cli-demo.cast.json \
-  && cp /path/to/neutral/cli-demo/cli-demo.cast.json.metadata.json \
-    docs/assets/demo/cli-demo.cast.json.metadata.json
-python3 scripts/demo/check_recording.py \
-  --gui-texts /path/to/neutral/gui-demo-1/frames \
-  --metadata /path/to/neutral/gui-demo-1/metadata.json \
-  && cp /path/to/neutral/gui-demo-1/gui-demo.gif docs/assets/demo/gui-demo.gif \
-  && cp /path/to/neutral/gui-demo-1/metadata.json \
-    docs/assets/demo/gui-demo.metadata.json
-```
+The commands above run `check_recording.py` on the neutral folder before
+copying, joined with `&&`. It reads the raw CLI capture (decoded and with
+terminal codes removed, including values split by a line wrap and decoded JSON
+fields), the saved GUI page texts and every metadata file.
 
 The checker uses only the Python standard library. It reports home directories,
 the user name, the host name, and the shapes of keys and tokens, printing where
