@@ -500,6 +500,7 @@ fn container_scope_reader_sites_are_the_documented_stage_one_set() {
         ("src/minimal_loop/prompt.rs".to_string(), 1),
         ("src/tools/os_sandbox.rs".to_string(), 1),
         ("src/tools/registry.rs".to_string(), 4),
+        ("src/tools/workspace_scope/env.rs".to_string(), 1),
     ]);
     assert_eq!(counts, expected);
     let headless = std::fs::read_to_string(src.join("headless_summary.rs")).unwrap();

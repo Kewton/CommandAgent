@@ -249,6 +249,9 @@ pub fn run_with_provider_options(
         run_locale,
         &tools::output_spill::spill_root_from_env(),
     );
+    for warning in tools::workspace_scope::env::warnings() {
+        eprintln!("{warning}");
+    }
     let container_scope = tools::workspace_scope::is_container();
     structured_budget::entry::refuse_a_control_named_as_key(&config)
         .and_then(|()| structured_budget::entry::refuse_a_control_the_start_takes())
