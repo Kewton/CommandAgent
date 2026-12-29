@@ -741,7 +741,7 @@ class RecordingTestCase(unittest.TestCase):
 
     def test_checker_reports_home_path_over_four_lines(self) -> None:
         text = self.root / "four.txt"
-        text.write_text("/Us\n ers/\n exam\npleperson/work\n", encoding="utf-8")
+        text.write_text("/U\nse\nrs/\nexampleperson/work\n", encoding="utf-8")
         result = self.run_checker("--capture", str(text))
         self.assertEqual(result.returncode, 1)
         lines = self.finding_lines(result)
@@ -753,7 +753,7 @@ class RecordingTestCase(unittest.TestCase):
 
     def test_checker_reports_485_char_jwt_wrapped_at_98_columns(self) -> None:
         token = (
-            "eyJ" + "a" * 60 + "." + "b" * 60 + "." + "c" * 360
+            "eyJ" + "a" * 350 + "." + "b" * 60 + "." + "c" * 70
         )
         self.assertEqual(len(token), 485)
         lines = [token[i : i + 98] for i in range(0, len(token), 98)]
@@ -770,15 +770,25 @@ class RecordingTestCase(unittest.TestCase):
         self.assertNotIn(token, result.stdout)
 
     def test_checker_stays_fast_for_20000_lines(self) -> None:
+        token = "eyJ" + "a" * 350 + "." + "b" * 60 + "." + "c" * 70
+        wrapped = [token[i : i + 98] for i in range(0, len(token), 98)]
+        lines = [
+            f"neutral value 1234567890 line {index}" for index in range(20000)
+        ]
+        lines[10000:10000] = wrapped
         text = self.root / "big.txt"
-        text.write_text(
-            "\n".join(f"neutral value 1234567890 line {index}" for index in range(20000)),
-            encoding="utf-8",
-        )
+        text.write_text("\n".join(lines) + "\n", encoding="utf-8")
         started = time.monotonic()
         result = self.run_checker("--capture", str(text))
         elapsed = time.monotonic() - started
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(
+            any(
+                "key-shape:jwt" in line and "big.txt:10001" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
         self.assertLess(elapsed, 5.0)
 
     def test_checker_reports_user_name_across_line_wrap(self) -> None:
