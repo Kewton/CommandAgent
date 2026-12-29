@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check demo recordings for personal paths, user/host names and key shapes.
 
-Reads a raw CLI cast capture (decoded and stripped of terminal codes), saved
-GUI page texts, and metadata JSON files. Prints where (file label and line) and
-which kind of finding, never the matched value. Exit codes: 0 no finding,
-1 at least one finding, 2 nothing readable or an unreadable input.
+Reads a raw CLI cast capture (decoded and stripped of terminal codes, including
+titles and link targets before their OSC codes are removed), saved GUI page
+texts, and metadata JSON files. Prints where (file label and line) and which
+kind of finding, never the matched value. Exit codes: 0 no finding, 1 at least
+one finding, 2 an unreadable/empty input, invalid JSON/events, or nothing to
+read (2 wins over 1; findings are still printed).
 
 The checker cannot read pictures (PNG frames or GIF): a person must look at
 every GUI frame.
@@ -14,15 +16,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import bisect
 import getpass
 import json
 import os
 import re
 import socket
-import sys
 from pathlib import Path
 
+OSC_SEQUENCE = re.compile(r"\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)")
 ANSI_TEXT = re.compile(
     r"\x1b\[[0-9;?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
@@ -38,38 +41,64 @@ NOTES = (
     " A person must look at every GUI frame.",
 )
 
-# (kind, regular expression). Each kind is reported without the matched text.
-KEY_SHAPES: list[tuple[str, str]] = [
-    ("key-shape:sk-prefix", r"\bsk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{16,}\b"),
-    ("key-shape:github-token", r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    ("key-shape:aws-access-key", r"\bAKIA[0-9A-Z]{16}\b"),
-    ("key-shape:google-api-key", r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    ("key-shape:slack-token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    ("key-shape:npm-token", r"\bnpm_[A-Za-z0-9]{20,}\b"),
-    ("key-shape:gitlab-token", r"\bglpat-[A-Za-z0-9_-]{16,}\b"),
-    ("key-shape:huggingface-token", r"\bhf_[A-Za-z0-9]{20,}\b"),
-    ("key-shape:stripe-key", r"\b(?:rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),
-    (
+
+class PatternSpec:
+    def __init__(
+        self, kind: str, pattern: str, boundary: str = "word", flags: int = 0
+    ) -> None:
+        self.kind = kind
+        self.regex = re.compile(pattern, flags)
+        self.boundary = boundary
+
+
+# Each kind is reported without the matched text.
+KEY_SHAPES: list[PatternSpec] = [
+    PatternSpec("key-shape:sk-prefix", r"sk-[A-Za-z0-9_:-]{12,}"),
+    PatternSpec("key-shape:sk-live-test", r"sk_(?:live|test)_[A-Za-z0-9_-]{12,}"),
+    PatternSpec("key-shape:gsk", r"gsk_[A-Za-z0-9_-]{12,}"),
+    PatternSpec("key-shape:xai", r"xai-[A-Za-z0-9_-]{12,}"),
+    PatternSpec("key-shape:nvapi", r"nvapi-[A-Za-z0-9_-]{12,}"),
+    PatternSpec("key-shape:r8", r"r8_[A-Za-z0-9]{12,}"),
+    PatternSpec(
+        "key-shape:github-token",
+        r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+    ),
+    PatternSpec("key-shape:aws-access-key", r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    PatternSpec("key-shape:google-api-key", r"AIza[0-9A-Za-z_-]{20,}"),
+    PatternSpec("key-shape:slack-token", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    PatternSpec("key-shape:npm-token", r"npm_[A-Za-z0-9]{20,}"),
+    PatternSpec("key-shape:gitlab-token", r"glpat-[A-Za-z0-9_-]{16,}"),
+    PatternSpec("key-shape:huggingface-token", r"hf_[A-Za-z0-9]{20,}"),
+    PatternSpec("key-shape:stripe-key", r"(?:rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}"),
+    PatternSpec(
         "key-shape:jwt",
-        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+        r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     ),
-    (
-        "key-shape:bearer-token",
-        r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}",
-    ),
-    (
+    PatternSpec("key-shape:bearer-token", r"Bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    PatternSpec(
         "key-shape:authorization-header",
-        r"\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+\S{8,}",
+        r"Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+\S{8,}",
     ),
-    ("key-shape:private-key-block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    (
+    PatternSpec(
+        "key-shape:x-api-key-header",
+        r"x-api-key\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{8,}",
+        flags=re.IGNORECASE,
+    ),
+    PatternSpec(
+        "key-shape:private-key-block",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        boundary="none",
+    ),
+    PatternSpec(
         "key-shape:url-userinfo",
-        r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
+        r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
+        flags=re.IGNORECASE,
     ),
-    (
+    PatternSpec(
         "key-shape:credential-assignment",
-        r"\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\s*"
-        r"[=:]\s*[\"']?[A-Za-z0-9._~+/=-]{8,}",
+        r"[A-Za-z0-9_]*(?:api[_-]?key|password|passwd|token|secret|key)"
+        r"[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{8,}",
+        flags=re.IGNORECASE,
     ),
 ]
 
@@ -81,10 +110,6 @@ HOME_PATTERNS: list[tuple[str, str]] = [
 ]
 
 
-class CheckError(Exception):
-    pass
-
-
 class Finding:
     def __init__(self, order: int, label: str, line: int, kind: str) -> None:
         self.order = order
@@ -93,10 +118,28 @@ class Finding:
         self.kind = kind
 
 
-class TextSource:
-    """One text to scan, with line mapping for original and wrapped views."""
+class View:
+    def __init__(
+        self,
+        kind: str,
+        text: str,
+        starts: list[int] | None = None,
+        ends: list[int] | None = None,
+        lines: list[int] | None = None,
+    ) -> None:
+        self.kind = kind
+        self.text = text
+        self.starts = starts
+        self.ends = ends
+        self.lines = lines
 
-    def __init__(self, order: int, label: str, text: str) -> None:
+
+class TextSource:
+    """One text to scan with line mapping for the original and wrapped views."""
+
+    MAX_WRAP_CHARS = 4096
+
+    def __init__(self, order: int, label: str, text: str, joins: bool = True) -> None:
         self.order = order
         self.label = label
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -105,42 +148,85 @@ class TextSource:
         self.line_starts = [0]
         for line in self.lines:
             self.line_starts.append(self.line_starts[-1] + len(line) + 1)
-        self.views: list[tuple[str, list[int] | None, list[int] | None]] = [
-            (normalized, None, None)
-        ]
+        self.views: list[View] = [View("original", normalized)]
+        if not joins:
+            return
         nonempty = [
             (number, line.strip())
             for number, line in enumerate(self.lines, start=1)
             if line.strip()
         ]
+        if not nonempty:
+            return
         for separator in ("", " "):
-            for index in range(len(nonempty)):
-                parts = [" "]
-                starts = []
-                numbers = []
-                offset = 1
-                for position, (line_number, line_text) in enumerate(
-                    nonempty[index : index + 3]
-                ):
-                    if position > 0:
-                        parts.append(separator)
-                        offset += len(separator)
-                    starts.append(offset)
-                    numbers.append(line_number)
-                    parts.append(line_text)
-                    offset += len(line_text)
-                self.views.append(("".join(parts), starts, numbers))
+            parts: list[str] = []
+            starts: list[int] = []
+            ends: list[int] = []
+            lines: list[int] = []
+            offset = 0
+            for number, line_text in nonempty:
+                if parts:
+                    parts.append(separator)
+                    offset += len(separator)
+                starts.append(offset)
+                parts.append(line_text)
+                offset += len(line_text)
+                ends.append(offset)
+                lines.append(number)
+            self.views.append(View("joined", "".join(parts), starts, ends, lines))
 
-    def line_at(self, view_index: int, position: int) -> int:
-        view = self.views[view_index]
-        starts = view[1]
-        if starts is None:
+    def segment_index(self, view: View, position: int) -> int:
+        starts = view.starts or []
+        return bisect.bisect_right(starts, position) - 1
+
+    def line_at(self, view: View, position: int) -> int:
+        if view.kind == "original":
             return bisect.bisect_right(self.line_starts, position)
-        numbers = view[2]
-        index = bisect.bisect_right(starts, position) - 1
-        if index < 0 or numbers is None:
-            return numbers[0] if numbers else 1
-        return numbers[index]
+        index = self.segment_index(view, position)
+        lines = view.lines or []
+        if index < 0 or index >= len(lines):
+            return lines[0] if lines else 1
+        return lines[index]
+
+    def boundary_context(self, view: View, start: int, end: int) -> tuple[str | None, str | None]:
+        if view.kind == "original":
+            before = view.text[start - 1] if start > 0 else None
+            after = view.text[end] if end < len(view.text) else None
+            return before, after
+        starts = view.starts or []
+        ends = view.ends or []
+        start_index = self.segment_index(view, start)
+        if start_index < 0 or start_index >= len(starts):
+            before = None
+        elif start == starts[start_index]:
+            before = None
+        else:
+            before = view.text[start - 1]
+        last = max(start, end - 1)
+        end_index = self.segment_index(view, last)
+        if end_index < 0 or end_index >= len(ends):
+            after = None
+        elif end >= ends[end_index]:
+            after = None
+        else:
+            after = view.text[end]
+        return before, after
+
+    def window_limit(self, view: View, start: int) -> int:
+        ends = view.ends or []
+        if not ends:
+            return len(view.text)
+        index = self.segment_index(view, start)
+        if index < 0:
+            index = 0
+        origin = (view.starts or [0])[index]
+        candidate = bisect.bisect_left(ends, origin + self.MAX_WRAP_CHARS)
+        if candidate >= len(ends):
+            candidate = len(ends) - 1
+        minimum = min(index + 2, len(ends) - 1)
+        if candidate < minimum:
+            candidate = minimum
+        return ends[candidate]
 
 
 def strip_terminal_codes(text: str) -> str:
@@ -149,45 +235,91 @@ def strip_terminal_codes(text: str) -> str:
     return cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def decode_capture(path: Path) -> str:
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
-    try:
-        document = json.loads(raw_text)
-    except ValueError:
-        return strip_terminal_codes(raw_text)
-    if not isinstance(document, dict) or not isinstance(document.get("events"), list):
-        return strip_terminal_codes(raw_text)
-    payload = bytearray()
-    for event in document["events"]:
-        if not isinstance(event, list) or len(event) < 2:
-            continue
-        encoded = event[1]
-        if not isinstance(encoded, str):
-            continue
-        try:
-            payload.extend(base64.b64decode(encoded, validate=False))
-        except (ValueError, TypeError):
-            continue
-    return strip_terminal_codes(payload.decode("utf-8", errors="replace"))
+def extract_osc_payloads(text: str) -> list[str]:
+    payloads: list[str] = []
+    for match in OSC_SEQUENCE.finditer(text):
+        payload = match.group(1).replace("\r", " ").replace("\n", " ")
+        if payload.strip():
+            payloads.append(payload)
+    return payloads
 
 
-def environment_patterns() -> list[tuple[str, str]]:
-    patterns: list[tuple[str, str]] = []
+def boundary_ok(mode: str, value: str, before: str | None, after: str | None) -> bool:
+    if mode == "none" or not value:
+        return True
+
+    def inside(char: str) -> bool:
+        return char.isalnum() or (mode == "word" and char == "_")
+
+    return not (
+        (before is not None and inside(value[0]) and inside(before))
+        or (after is not None and inside(value[-1]) and inside(after))
+    )
+
+
+def credential_wrap_prefix_ok(source: TextSource, view: View, match: re.Match[str]) -> bool:
+    if view.kind != "joined":
+        return True
+    matched = match.group(0)
+    delimiters = [index for index in (matched.find(":"), matched.find("=")) if index >= 0]
+    if not delimiters:
+        return True
+    delimiter = min(delimiters)
+    value = matched[delimiter + 1 :]
+    skipped = len(value) - len(value.lstrip(" \"'"))
+    value_start = match.start() + delimiter + 1 + skipped
+    start_index = source.segment_index(view, match.start())
+    end_index = source.segment_index(view, max(match.start(), match.end() - 1))
+    if start_index < 0 or end_index < 0 or start_index == end_index:
+        return True
+    ends = view.ends or []
+    if start_index >= len(ends):
+        return True
+    return ends[start_index] - value_start >= 8
+
+
+def scan_source(source: TextSource, patterns: list[PatternSpec]) -> list[Finding]:
+    findings: list[Finding] = []
+    for view in source.views:
+        for spec in patterns:
+            for match in spec.regex.finditer(view.text):
+                if view.kind == "joined" and match.end() > source.window_limit(
+                    view, match.start()
+                ):
+                    continue
+                if spec.kind == "key-shape:credential-assignment" and not credential_wrap_prefix_ok(
+                    source, view, match
+                ):
+                    continue
+                before, after = source.boundary_context(
+                    view, match.start(), match.end()
+                )
+                if not boundary_ok(spec.boundary, match.group(0), before, after):
+                    continue
+                line = source.line_at(view, match.start())
+                findings.append(Finding(source.order, source.label, line, spec.kind))
+    deduped: dict[tuple[str, str, int], Finding] = {}
+    for finding in findings:
+        deduped.setdefault((source.label, finding.kind, finding.line), finding)
+    return list(deduped.values())
+
+
+def environment_patterns() -> list[PatternSpec]:
+    patterns: list[PatternSpec] = []
     home = os.path.expanduser("~")
     if home and home not in ("/", "~"):
-        patterns.append(("home-directory", re.escape(home)))
-    patterns.extend(HOME_PATTERNS)
-    user = None
+        patterns.append(
+            PatternSpec("home-directory", re.escape(home), boundary="none", flags=re.IGNORECASE)
+        )
+    for kind, pattern in HOME_PATTERNS:
+        patterns.append(PatternSpec(kind, pattern, boundary="none", flags=re.IGNORECASE))
     try:
         user = getpass.getuser()
     except Exception:
         user = None
     if user and len(user) >= 2:
         patterns.append(
-            (
-                "user-name",
-                r"(?<![A-Za-z0-9])" + re.escape(user) + r"(?![A-Za-z0-9])",
-            )
+            PatternSpec("user-name", re.escape(user), boundary="alnum", flags=re.IGNORECASE)
         )
     hostnames: list[str] = []
     try:
@@ -202,83 +334,197 @@ def environment_patterns() -> list[tuple[str, str]]:
     for name in hostnames:
         if len(name) >= 3:
             patterns.append(
-                (
-                    "host-name",
-                    r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])",
-                )
+                PatternSpec("host-name", re.escape(name), boundary="alnum", flags=re.IGNORECASE)
             )
     return patterns
 
 
-def scan_source(
-    source: TextSource, patterns: list[tuple[str, re.Pattern[str]]]
-) -> list[Finding]:
-    findings: list[Finding] = []
-    for view_index, (view_text, _, _) in enumerate(source.views):
-        for kind, compiled in patterns:
-            for match in compiled.finditer(view_text):
-                line = source.line_at(view_index, match.start())
-                findings.append(Finding(source.order, source.label, line, kind))
-    deduped: dict[tuple[str, str, int], Finding] = {}
-    for finding in findings:
-        deduped.setdefault((source.label, finding.kind, finding.line), finding)
-    return list(deduped.values())
-
-
-def compiled_patterns() -> list[tuple[str, re.Pattern[str]]]:
-    compiled: list[tuple[str, re.Pattern[str]]] = []
-    for kind, pattern in environment_patterns():
-        compiled.append((kind, re.compile(pattern, re.IGNORECASE)))
-    for kind, pattern in KEY_SHAPES:
-        compiled.append((kind, re.compile(pattern)))
-    return compiled
+def compiled_patterns() -> list[PatternSpec]:
+    return environment_patterns() + KEY_SHAPES
 
 
 def safe_basename(path: Path) -> str:
     return path.name or "input"
 
 
-def collect_sources(args: argparse.Namespace) -> tuple[list[TextSource], int]:
-    sources: list[TextSource] = []
-    order = 0
-    readable_chars = 0
+def read_strict_text(path: Path) -> str | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
-    def add(label: str, text: str) -> None:
-        nonlocal order, readable_chars
-        source = TextSource(order, label, text)
+
+def json_string_tokens(
+    value: object, skip_key: str | None = None, include_pairs: bool = True
+) -> list[str]:
+    tokens: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if skip_key is not None and key == skip_key:
+                continue
+            if isinstance(key, str) and key:
+                tokens.append(key)
+            tokens.extend(json_string_tokens(item, None, include_pairs))
+            if include_pairs and isinstance(key, str) and isinstance(item, str) and item:
+                tokens.append(f"{key}: {item}")
+    elif isinstance(value, list):
+        for item in value:
+            tokens.extend(json_string_tokens(item, None, include_pairs))
+    elif isinstance(value, str):
+        if value:
+            tokens.append(value)
+    return tokens
+
+
+def token_lines(tokens: list[str]) -> str:
+    return "\n".join(
+        token.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        for token in tokens
+    )
+
+
+def collect_inputs(
+    args: argparse.Namespace,
+) -> tuple[list[TextSource], list[tuple[str, str]]]:
+    sources: list[TextSource] = []
+    errors: list[tuple[str, str]] = []
+    order = 0
+
+    def add(label: str, text: str, joins: bool = True) -> None:
+        nonlocal order
+        sources.append(TextSource(order, label, text, joins=joins))
         order += 1
-        sources.append(source)
-        readable_chars += len(text.strip())
+
+    def capture_error(label: str) -> None:
+        errors.append(("capture", label))
 
     for raw in args.capture or []:
         path = Path(raw)
+        label = safe_basename(path)
         if not path.is_file():
-            raise CheckError(f"cannot read capture input {safe_basename(path)}")
-        text = decode_capture(path)
-        add(f"capture:{safe_basename(path)}", text)
+            capture_error(label)
+            continue
+        text = read_strict_text(path)
+        if text is None or not text.strip():
+            capture_error(label)
+            continue
+        if text.lstrip().startswith("{"):
+            try:
+                document = json.loads(text)
+            except ValueError:
+                capture_error(label)
+                continue
+            if not isinstance(document, dict) or not isinstance(
+                document.get("events"), list
+            ):
+                capture_error(label)
+                continue
+            events = document["events"]
+            if not events:
+                capture_error(label)
+                continue
+            payload = bytearray()
+            bad_event = False
+            for event in events:
+                if (
+                    not isinstance(event, list)
+                    or len(event) != 2
+                    or not isinstance(event[0], (int, float))
+                    or isinstance(event[0], bool)
+                    or not isinstance(event[1], str)
+                ):
+                    bad_event = True
+                    break
+                try:
+                    payload.extend(base64.b64decode(event[1], validate=True))
+                except (ValueError, TypeError, binascii.Error):
+                    bad_event = True
+                    break
+            if bad_event:
+                capture_error(label)
+                continue
+            decoded = bytes(payload).decode("utf-8", errors="replace")
+            osc_payloads = extract_osc_payloads(decoded)
+            cleaned = strip_terminal_codes(decoded)
+            if not cleaned.strip():
+                capture_error(label)
+                continue
+            add(f"capture:{label}", cleaned)
+            if osc_payloads:
+                add(f"capture:{label}#osc", "\n".join(osc_payloads), joins=False)
+            add(f"capture:{label}#raw", text)
+            field_tokens = json_string_tokens(document, skip_key="events")
+            if field_tokens:
+                add(f"capture:{label}#fields", token_lines(field_tokens), joins=False)
+        else:
+            osc_payloads = extract_osc_payloads(text)
+            cleaned = strip_terminal_codes(text)
+            if not cleaned.strip():
+                capture_error(label)
+                continue
+            add(f"capture:{label}", cleaned)
+            if osc_payloads:
+                add(f"capture:{label}#osc", "\n".join(osc_payloads), joins=False)
 
     for raw in args.gui_texts or []:
         path = Path(raw)
         if path.is_dir():
-            for child in sorted(path.rglob("*.txt")):
-                if not child.is_file():
-                    continue
+            label = safe_basename(path)
+            txt_files = sorted(
+                child for child in path.rglob("*.txt") if child.is_file()
+            )
+            png_files = sorted(
+                child for child in path.rglob("*.png") if child.is_file()
+            )
+            if not txt_files:
+                errors.append(("gui-texts", label))
+            for png in png_files:
+                if not png.with_suffix(".txt").is_file():
+                    errors.append(("gui-texts", png.relative_to(path).as_posix()))
+            for child in txt_files:
                 relative = child.relative_to(path).as_posix()
-                add(f"gui:{relative}", child.read_text(encoding="utf-8", errors="replace"))
+                text = read_strict_text(child)
+                if text is None or not text.strip():
+                    errors.append(("gui-texts", relative))
+                    continue
+                add(f"gui:{relative}", text)
         elif path.is_file():
-            add(f"gui:{safe_basename(path)}", path.read_text(encoding="utf-8", errors="replace"))
+            label = safe_basename(path)
+            if path.suffix != ".txt":
+                errors.append(("gui-texts", label))
+                continue
+            text = read_strict_text(path)
+            if text is None or not text.strip():
+                errors.append(("gui-texts", label))
+                continue
+            add(f"gui:{label}", text)
         else:
-            raise CheckError(f"cannot read gui text input {safe_basename(path)}")
+            errors.append(("gui-texts", safe_basename(path)))
 
     for raw in args.metadata or []:
         path = Path(raw)
+        label = safe_basename(path)
         if not path.is_file():
-            raise CheckError(f"cannot read metadata input {safe_basename(path)}")
-        add(
-            f"metadata:{safe_basename(path)}",
-            path.read_text(encoding="utf-8", errors="replace"),
-        )
-    return sources, readable_chars
+            errors.append(("metadata", label))
+            continue
+        text = read_strict_text(path)
+        if text is None or not text.strip():
+            errors.append(("metadata", label))
+            continue
+        try:
+            document = json.loads(text)
+        except ValueError:
+            errors.append(("metadata", label))
+            continue
+        add(f"metadata:{label}", text)
+        tokens = json_string_tokens(document)
+        if tokens:
+            add(f"metadata:{label}#decoded", token_lines(tokens), joins=False)
+    return sources, errors
 
 
 def parse_args() -> argparse.Namespace:
@@ -289,29 +535,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def has_inputs(args: argparse.Namespace) -> bool:
+    return bool(args.capture or args.gui_texts or args.metadata)
+
+
 def run() -> int:
     args = parse_args()
-    try:
-        sources, readable_chars = collect_sources(args)
-    except CheckError as error:
-        print(f"ERROR: {error}", file=sys.stderr)
-        for line in NOTES:
-            print(line)
-        return 2
-    if readable_chars == 0:
+    if not has_inputs(args):
         print("NOTHING TO READ: no readable content in the given inputs")
         for line in NOTES:
             print(line)
         return 2
+    sources, errors = collect_inputs(args)
     patterns = compiled_patterns()
     findings: list[Finding] = []
     for source in sources:
         findings.extend(scan_source(source, patterns))
     findings.sort(key=lambda item: (item.order, item.line, item.kind))
+    for kind, label in errors:
+        print(f"ERROR: {kind} {label}")
     for finding in findings:
         print(f"FINDING {finding.kind} at {finding.label}:{finding.line}")
     for line in NOTES:
         print(line)
+    if errors:
+        print(f"RESULT: {len(findings)} finding(s), {len(errors)} input error(s)")
+        return 2
     if findings:
         print(f"RESULT: {len(findings)} finding(s)")
         return 1
@@ -325,7 +574,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as error:  # Keep values out of error messages and tracebacks.
-        print(f"ERROR: {type(error).__name__}", file=sys.stderr)
+        print(f"ERROR: {type(error).__name__}")
         for line in NOTES:
             print(line)
         return 2
