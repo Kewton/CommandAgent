@@ -47,7 +47,9 @@ All evidence is anchored in execution observations, not prose or source text.
 - C4 rerun consistency (reuse E3).
 
 Evidence lives at `evidence/` for legacy `cli/main.py` and at
-`.commandagent/evidence/` for src layouts; readers accept both locations. The
+`.commandagent/evidence/` for src layouts; readers accept both locations. A run
+of an overlay on python-cli also removes an old `evidence/cli-assurance.json`
+at the start of its check, as python-cli does. The
 required checks and their card ids come from one profile table (shared
 `required_checks(intent, request)`); the verdict reads the same table. README
 reading is shell-free and decides each line once in one place: read invocation
