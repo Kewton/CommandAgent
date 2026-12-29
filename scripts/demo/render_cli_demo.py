@@ -19,8 +19,80 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-import pyte
-from PIL import Image, ImageDraw, ImageFont
+pyte = None
+Image = None
+ImageDraw = None
+ImageFont = None
+
+
+def load_render_dependencies() -> None:
+    global pyte, Image, ImageDraw, ImageFont
+    import pyte as pyte_module
+    from PIL import Image as image_module
+    from PIL import ImageDraw as draw_module
+    from PIL import ImageFont as font_module
+
+    pyte = pyte_module
+    Image = image_module
+    ImageDraw = draw_module
+    ImageFont = font_module
+
+
+def cast_refusal(cast: dict) -> str | None:
+    if cast.get("complete") is False:
+        return "cast is incomplete (complete: false); refusing to render"
+    return None
+
+
+def update_pacing_changes(
+    metadata: dict, args: argparse.Namespace, time_lapse_at: float | None
+) -> None:
+    existing = metadata.get("pacing_changes")
+    changes = (
+        [
+            item
+            for item in existing
+            if not (isinstance(item, dict) and item.get("by") == "render_cli_demo.py")
+        ]
+        if isinstance(existing, list)
+        else []
+    )
+    changes.append(
+        {
+            "by": "render_cli_demo.py",
+            "kind": "idle_gap_cap",
+            "max_gap_seconds": args.max_gap,
+            "min_frame_seconds": args.min_frame,
+            "fps": args.fps,
+            "tail_hold_seconds": args.tail_hold,
+        }
+    )
+    if args.fast_after:
+        changes.append(
+            {
+                "by": "render_cli_demo.py",
+                "kind": "speed_change",
+                "after_text": args.fast_after,
+                "speed": args.speed,
+                "switched_at_seconds": time_lapse_at,
+            }
+        )
+    metadata["pacing_changes"] = changes
+
+
+def replay_warnings(
+    snapshots: list[tuple[str, str, float | None]],
+    fast_after: str | None,
+    fast_after_seen: bool,
+) -> list[str]:
+    warnings = [
+        f"snapshot not written: {text}={path}"
+        for text, path, seen_at in snapshots
+        if seen_at != float("inf")
+    ]
+    if fast_after and not fast_after_seen:
+        warnings.append(f"fast-after text never appeared: {fast_after}")
+    return warnings
 
 PALETTE = {
     "default": None,
@@ -182,6 +254,11 @@ class Renderer:
 def main() -> int:
     args = parse_args()
     cast = json.loads(Path(args.cast).read_text(encoding="utf-8"))
+    refusal = cast_refusal(cast)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 1
+    load_render_dependencies()
     cols, rows = cast["cols"], cast["rows"]
     screen = pyte.Screen(cols, rows)
     stream = pyte.ByteStream(screen)
@@ -197,6 +274,7 @@ def main() -> int:
     clock = 0.0
     previous_t = 0.0
     fast = False
+    fast_after_seen = False
     time_lapse_at: float | None = None
     for t, payload in cast["events"]:
         gap = min(max(t - previous_t, 0.0), args.max_gap)
@@ -211,6 +289,7 @@ def main() -> int:
             and args.fast_after in "\n".join(screen.display)
         ):
             fast = True
+            fast_after_seen = True
             time_lapse_at = clock
             print(f"time-lapse x{args.speed} from {clock:.1f}s")
         if snapshots:
@@ -227,6 +306,11 @@ def main() -> int:
                 frames.append((pending, max(clock - last_capture_time, args.min_frame)))
             pending = renderer.draw(screen)
             last_capture_time = clock
+    warnings = replay_warnings(snapshots, args.fast_after, fast_after_seen)
+    if warnings:
+        for warning in warnings:
+            print(warning, file=sys.stderr)
+        return 1
     if pending is not None:
         frames.append((pending, args.tail_hold))
 
@@ -288,28 +372,7 @@ def main() -> int:
             "kind": "cli",
             "pacing_changes": [],
         }
-    if not isinstance(metadata.get("pacing_changes"), list):
-        metadata["pacing_changes"] = []
-    metadata["pacing_changes"].append(
-        {
-            "by": "render_cli_demo.py",
-            "kind": "idle_gap_cap",
-            "max_gap_seconds": args.max_gap,
-            "min_frame_seconds": args.min_frame,
-            "fps": args.fps,
-            "tail_hold_seconds": args.tail_hold,
-        }
-    )
-    if args.fast_after:
-        metadata["pacing_changes"].append(
-            {
-                "by": "render_cli_demo.py",
-                "kind": "speed_change",
-                "after_text": args.fast_after,
-                "speed": args.speed,
-                "switched_at_seconds": time_lapse_at,
-            }
-        )
+    update_pacing_changes(metadata, args, time_lapse_at)
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
