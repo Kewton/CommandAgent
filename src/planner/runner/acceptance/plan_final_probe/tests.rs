@@ -481,3 +481,77 @@ fn m1_forged_matching_record_never_overrides_probe_result_or_unrun_create_check(
         );
     }
 }
+
+#[test]
+fn legacy_cli_main_unrun_fix_and_investigate_do_not_copy_old_evidence_assurance() {
+    use crate::planner::profile::{ProfileId, resolve_profile_runtime};
+
+    for old in ["full", "partial", "failed"] {
+        let checks = match old {
+            "full" => serde_json::json!({
+                "cli_probe": "pass",
+                "help_binding": "pass",
+                "cli_output_claims": "pass",
+                "cli_rerun_consistency": "pass"
+            }),
+            "partial" => serde_json::json!({
+                "cli_probe": "pass",
+                "help_binding": "claims_absent",
+                "cli_output_claims": "claims_absent",
+                "cli_rerun_consistency": "pass"
+            }),
+            _ => serde_json::json!({
+                "cli_probe": "failed",
+                "help_binding": "pass",
+                "cli_output_claims": "pass",
+                "cli_rerun_consistency": "pass"
+            }),
+        };
+        let record = serde_json::json!({
+            "status": old,
+            "assurance": old,
+            "evidence": {
+                "probe_attempted": true,
+                "binding_intact": true,
+                "checks": checks
+            },
+            "reasons": []
+        })
+        .to_string();
+        for intent in ["fix", "investigate"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("cli")).unwrap();
+            std::fs::write(dir.path().join("cli/main.py"), "print('legacy')\n").unwrap();
+            std::fs::create_dir_all(dir.path().join("evidence")).unwrap();
+            std::fs::write(dir.path().join("evidence/cli-assurance.json"), &record).unwrap();
+            let mut config = Config::from_cli(Cli::parse_from([
+                "commandagent",
+                "--cwd",
+                dir.path().to_str().unwrap(),
+                "--profile",
+                "python-cli",
+                "--intent",
+                intent,
+            ]))
+            .unwrap();
+            let events = dir.path().join("events.jsonl");
+            std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+            config.eval_events_path = Some(events);
+            let runtime = resolve_profile_runtime("python-cli");
+            let probe = super::PlanFinalProbe::dispatch(
+                &config,
+                runtime,
+                &ProfileId::PythonCli,
+                "Repair the legacy CLI",
+                &[],
+            );
+            assert!(probe.report.is_none(), "old={old} intent={intent}");
+            let (assurance, reason) = probe.assurance(dir.path(), ("full", ""), false);
+            assert_eq!(
+                assurance, "static",
+                "old={old} intent={intent}: reason={reason}"
+            );
+            assert_eq!(reason, "cli_probe_not_run", "old={old} intent={intent}");
+        }
+    }
+}

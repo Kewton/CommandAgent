@@ -2719,6 +2719,92 @@ mod binary_recovery_evidence {
         let summary = summary_from_stdout(&stdout);
         assert_ne!(summary["assurance"], "full", "{summary}");
     }
+
+    fn old_assurance_record(assurance: &str) -> String {
+        let checks = match assurance {
+            "full" => serde_json::json!({
+                "cli_probe": "pass",
+                "help_binding": "pass",
+                "cli_output_claims": "pass",
+                "cli_rerun_consistency": "pass"
+            }),
+            "partial" => serde_json::json!({
+                "cli_probe": "pass",
+                "help_binding": "claims_absent",
+                "cli_output_claims": "claims_absent",
+                "cli_rerun_consistency": "pass"
+            }),
+            _ => serde_json::json!({
+                "cli_probe": "failed",
+                "help_binding": "pass",
+                "cli_output_claims": "pass",
+                "cli_rerun_consistency": "pass"
+            }),
+        };
+        serde_json::json!({
+            "status": assurance,
+            "assurance": assurance,
+            "evidence": {
+                "probe_attempted": true,
+                "binding_intact": true,
+                "checks": checks
+            },
+            "reasons": []
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn legacy_cli_main_fix_intent_old_evidence_read_and_write_allow_agree_static() {
+        for old in ["full", "partial", "failed"] {
+            let record = old_assurance_record(old);
+            let read_root = tempfile::tempdir().unwrap();
+            legacy_workspace_with_old_full_evidence(read_root.path());
+            write_file(read_root.path(), "evidence/cli-assurance.json", &record);
+            let (_, read_stdout, read_stderr, read_events) =
+                run_legacy_plan_with_allow(read_root.path(), "read");
+            let read_contract = read_events
+                .iter()
+                .rev()
+                .find(|event| event["event"] == "plan_final_contract")
+                .unwrap_or_else(|| panic!("read old={old}: {read_events:?}"));
+            assert_eq!(
+                read_contract["assurance_level"], "static",
+                "read old={old}: {read_contract} stdout={read_stdout} stderr={read_stderr}"
+            );
+            assert_eq!(
+                read_contract["assurance_reason"], "cli_probe_not_run",
+                "read old={old}: {read_contract}"
+            );
+
+            let write_root = tempfile::tempdir().unwrap();
+            legacy_workspace_with_old_full_evidence(write_root.path());
+            write_file(write_root.path(), "evidence/cli-assurance.json", &record);
+            let (_, write_stdout, write_stderr, write_events) =
+                run_legacy_plan_with_allow(write_root.path(), "read,write");
+            let write_contract = write_events
+                .iter()
+                .rev()
+                .find(|event| event["event"] == "plan_final_contract")
+                .unwrap_or_else(|| panic!("write old={old}: {write_events:?}"));
+            assert_eq!(
+                write_contract["assurance_level"], "static",
+                "write old={old}: {write_contract} stdout={write_stdout} stderr={write_stderr}"
+            );
+            assert_eq!(
+                write_contract["assurance_reason"], "cli_probe_not_run",
+                "write old={old}: {write_contract}"
+            );
+            assert_eq!(
+                read_contract["assurance_level"], write_contract["assurance_level"],
+                "old={old}"
+            );
+            assert_eq!(
+                read_contract["assurance_reason"], write_contract["assurance_reason"],
+                "old={old}"
+            );
+        }
+    }
 }
 
 fn write_completion_pair(path: &Path, profile: &str, assurance: &str, contract: bool) {
