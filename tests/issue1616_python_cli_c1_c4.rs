@@ -1662,6 +1662,8 @@ mod binary_recovery_evidence {
     use std::time::Duration;
 
     const MODEL: &str = "issue1616-fake-model";
+    const WRONG_RECOVERY_README: &str =
+        "# app\n\n```console\n$ python3 src/app/main.py hello\napp:different\n```\n";
 
     struct Server {
         address: SocketAddr,
@@ -1671,6 +1673,10 @@ mod binary_recovery_evidence {
 
     impl Server {
         fn spawn() -> Self {
+            Self::spawn_with(chat_reply)
+        }
+
+        fn spawn_with(responder: impl Fn(&Value) -> String + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
             let address = listener.local_addr().expect("address");
             listener.set_nonblocking(true).expect("nonblocking");
@@ -1694,7 +1700,7 @@ mod binary_recovery_evidence {
                     let reply =
                         if first_line.starts_with("post ") && path.ends_with("/chat/completions") {
                             requests.push(body.clone());
-                            chat_reply(&body)
+                            responder(&body)
                         } else if path.ends_with("/models") {
                             json!({"object": "list", "data": [{"id": MODEL}]}).to_string()
                         } else {
@@ -1818,14 +1824,38 @@ mod binary_recovery_evidence {
     }
 
     fn chat_reply(body: &Value) -> String {
+        chat_reply_for_profile("python-cli", body)
+    }
+
+    fn chat_reply_for_profile(profile: &str, body: &Value) -> String {
+        chat_reply_for_profile_and_readmes(profile, SRC_README, SRC_README, body)
+    }
+
+    fn chat_reply_for_profile_and_readmes(
+        profile: &str,
+        initial_readme: &str,
+        recovery_readme: &str,
+        body: &Value,
+    ) -> String {
         let text = body["messages"].to_string();
+        let overlay = !matches!(profile, "python-cli" | "cli");
         if text.contains("You are CommandAgent's ultra planner") {
-            return chat_text(
-                "goal: \"Create a deterministic command line tool\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"implement\"\n    prompt: \"Implement the Python CLI\"\n  - id: \"verify\"\n    prompt: \"Implement the Python CLI verification\"\n",
-            );
+            return chat_text(&format!(
+                "goal: \"Create a deterministic command line tool\"\nprofile: \"{profile}\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"implement\"\n    prompt: \"Implement the Python CLI\"\n  - id: \"verify\"\n    prompt: \"Implement the Python CLI verification\"\n"
+            ));
         }
         if text.contains("You are a deterministic planning component") {
-            if text.contains("Implement the Python CLI") {
+            if text.contains("Implement the requested deterministic Python 3 CLI") {
+                let expected_paths = if overlay {
+                    json!([
+                        "pyproject.toml",
+                        "src/app/main.py",
+                        "README.md",
+                        "docs/usage.md"
+                    ])
+                } else {
+                    json!(["pyproject.toml", "src/app/main.py", "README.md"])
+                };
                 return chat_text(
                     &json!({
                         "goal": "Create a deterministic command line tool",
@@ -1834,7 +1864,7 @@ mod binary_recovery_evidence {
                             "kind": "implement",
                             "expected_result": "pass",
                             "instruction": "Implement the Python CLI",
-                            "expected_paths": ["pyproject.toml", "src/app/main.py", "README.md"],
+                            "expected_paths": expected_paths,
                             "verify": ["python3 -m compileall -q src"],
                         }]
                     })
@@ -1861,15 +1891,64 @@ mod binary_recovery_evidence {
             .and_then(|messages| messages.last())
             .and_then(|message| message["role"].as_str())
             .unwrap_or("");
+        let last_text = body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .map(|message| message.to_string())
+            .unwrap_or_default();
         if last_role == "tool" {
             return chat_text("done");
         }
-        if text.contains("Recovery marker step") {
-            return chat_tools(vec![
+        if last_text.contains("Run the profile-owned deterministic Python syntax verification")
+            || last_text.contains("verify-python-cli")
+        {
+            return chat_tools(vec![bash_tool_call("python3 -m compileall -q src")]);
+        }
+        if last_text.contains("Repair the final acceptance failure") {
+            return chat_tools(vec![read_tool_call("src/app/main.py")]);
+        }
+        if last_text.contains("Current step kind:\ninspect") {
+            return chat_tools(vec![read_tool_call("src/app/main.py")]);
+        }
+        if last_text.contains("Recovery marker step") {
+            let mut calls = vec![
                 write_tool_call("src/app/main.py", RECOVERY_SCRIPT),
-                write_tool_call("README.md", SRC_README),
+                write_tool_call("README.md", recovery_readme),
                 bash_tool_call("chmod +x src/app/main.py"),
-            ]);
+            ];
+            if overlay {
+                calls.push(write_tool_call("docs/usage.md", "# usage\n"));
+            }
+            return chat_tools(calls);
+        }
+        if last_text.contains("Implement the Python CLI verification") {
+            return chat_tools(vec![bash_tool_call("python3 -m compileall -q src")]);
+        }
+        if last_text.contains("Implement the Python CLI") {
+            let mut calls = vec![
+                write_tool_call(
+                    "pyproject.toml",
+                    "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+                ),
+                write_tool_call("src/app/main.py", WRONG_OUTPUT_SCRIPT),
+                write_tool_call("README.md", initial_readme),
+                bash_tool_call("chmod +x src/app/main.py"),
+            ];
+            if overlay {
+                calls.push(write_tool_call("docs/usage.md", "# usage\n"));
+            }
+            return chat_tools(calls);
+        }
+        if text.contains("Recovery marker step") {
+            let mut calls = vec![
+                write_tool_call("src/app/main.py", RECOVERY_SCRIPT),
+                write_tool_call("README.md", recovery_readme),
+                bash_tool_call("chmod +x src/app/main.py"),
+            ];
+            if overlay {
+                calls.push(write_tool_call("docs/usage.md", "# usage\n"));
+            }
+            return chat_tools(calls);
         }
         if text.contains("Repair the final acceptance failure") {
             return chat_tools(vec![read_tool_call("src/app/main.py")]);
@@ -1881,15 +1960,19 @@ mod binary_recovery_evidence {
             return chat_tools(vec![bash_tool_call("python3 -m compileall -q src")]);
         }
         if text.contains("Implement the Python CLI") {
-            return chat_tools(vec![
+            let mut calls = vec![
                 write_tool_call(
                     "pyproject.toml",
                     "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
                 ),
                 write_tool_call("src/app/main.py", WRONG_OUTPUT_SCRIPT),
-                write_tool_call("README.md", SRC_README),
+                write_tool_call("README.md", initial_readme),
                 bash_tool_call("chmod +x src/app/main.py"),
-            ]);
+            ];
+            if overlay {
+                calls.push(write_tool_call("docs/usage.md", "# usage\n"));
+            }
+            return chat_tools(calls);
         }
         chat_text("done")
     }
@@ -2028,6 +2111,286 @@ mod binary_recovery_evidence {
             "{run}\nrun_stop={}\nacceptance={}\nruns={runs}",
             last("run_stop"),
             last("ultra_final_acceptance")
+        );
+    }
+
+    #[test]
+    fn overlay_python_cli_recovery_replaces_evidence_and_reports_not_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .arg("init")
+                .arg(root.path())
+                .status()
+                .expect("git init")
+                .success()
+        );
+        std::fs::create_dir_all(root.path().join("home")).unwrap();
+        write_file(
+            root.path(),
+            "verify_cli.py",
+            "from pathlib import Path\nimport subprocess\nimport sys\nr = subprocess.run([sys.executable, 'src/app/main.py', 'hello'], capture_output=True, text=True)\nok = Path('README.md').is_file() and r.returncode == 0 and r.stdout.strip() == 'app:hello'\nraise SystemExit(0 if ok else 1)\n",
+        );
+        write_file(
+            root.path(),
+            "completion-contract.json",
+            &json!({
+                "goal": "Create a deterministic command line tool",
+                "profile": "cap-python-cli",
+                "required_paths": ["pyproject.toml", "src/app/main.py", "README.md", "docs/usage.md"],
+                "verify_commands": ["python3 verify_cli.py"],
+            })
+            .to_string(),
+        );
+        let extension_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/apps/ultra-plan-assurance-cap/extension-root");
+        let extension_root_str = extension_root.to_str().unwrap();
+        let events_path = root
+            .path()
+            .join(".commandagent/runs/issue1616-overlay/events.jsonl");
+        let server = Server::spawn_with(|body| chat_reply_for_profile("cap-python-cli", body));
+        let base_url = format!("http://{}/v1", server.address);
+        let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+            .current_dir(root.path())
+            .env("HOME", root.path().join("home"))
+            .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
+            .env_remove("OPENAI_API_KEY")
+            .args([
+                "--no-preset",
+                "--cwd",
+                root.path().to_str().unwrap(),
+                "--state-dir",
+                root.path().join(".commandagent/state").to_str().unwrap(),
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                &base_url,
+                "--model",
+                MODEL,
+                "--planner-provider",
+                "openai-compatible",
+                "--planner-model",
+                MODEL,
+                "--extension-root",
+                extension_root_str,
+                "--profile",
+                "cap-python-cli",
+                "--recovery-plan-auto-runs",
+                "1",
+                "--completion-contract-json",
+                "completion-contract.json",
+                "--chat-timeout-secs",
+                "30",
+                "--max-iterations",
+                "8",
+                "--yes",
+                "--no-footer",
+                "--summary-json",
+                "--ultra-plan-run",
+                "Create a deterministic command line tool",
+            ])
+            .output()
+            .expect("commandagent output");
+        let _requests = server.finish();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        let events: Vec<Value> = std::fs::read_to_string(&events_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let last = |name: &str| {
+            events
+                .iter()
+                .rev()
+                .find(|event| event["event"] == name)
+                .unwrap_or_else(|| panic!("missing event {name}: {events:?}"))
+        };
+        let run_stop = last("run_stop");
+        assert_eq!(run_stop["assurance_level"], "static", "{run_stop}");
+        assert_eq!(
+            run_stop["assurance_reason"], "profile_not_admitted",
+            "{run_stop}"
+        );
+        let summary: Value = stdout
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str(line).ok())
+            .expect("summary JSON");
+        assert_eq!(summary["assurance"], "static", "{summary}");
+        let summary_md =
+            std::fs::read_to_string(events_path.parent().expect("run parent").join("summary.md"))
+                .unwrap_or_default();
+        assert!(summary_md.contains("profile_not_admitted"), "{summary_md}");
+        let runs_output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+            .current_dir(root.path())
+            .env("HOME", root.path().join("home"))
+            .env_remove("COMMANDAGENT_EVAL_EVENTS")
+            .args(["--cwd", root.path().to_str().unwrap(), "--runs", "--json"])
+            .output()
+            .expect("runs output");
+        assert!(
+            runs_output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&runs_output.stdout),
+            String::from_utf8_lossy(&runs_output.stderr)
+        );
+        let runs: Value = serde_json::from_slice(&runs_output.stdout).expect("runs JSON");
+        let run = runs["runs"]
+            .as_array()
+            .and_then(|runs| runs.first())
+            .expect("one run");
+        assert_eq!(run["assurance"], "static", "{run}");
+        let evidence: Value = serde_json::from_slice(
+            &std::fs::read(
+                root.path()
+                    .join(".commandagent/evidence/cli-assurance.json"),
+            )
+            .expect("post-recovery evidence"),
+        )
+        .expect("evidence JSON");
+        assert_eq!(evidence["assurance"], "full", "{evidence}");
+        assert_eq!(evidence["reasons"], json!([]), "{evidence}");
+    }
+
+    #[test]
+    fn overlay_python_cli_recovery_wrong_example_reports_real_reason() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .arg("init")
+                .arg(root.path())
+                .status()
+                .expect("git init")
+                .success()
+        );
+        std::fs::create_dir_all(root.path().join("home")).unwrap();
+        write_file(
+            root.path(),
+            "verify_cli.py",
+            "from pathlib import Path\nimport subprocess\nimport sys\nr = subprocess.run([sys.executable, 'src/app/main.py', 'hello'], capture_output=True, text=True)\nok = Path('README.md').is_file() and r.returncode == 0 and r.stdout.strip() == 'app:hello'\nraise SystemExit(0 if ok else 1)\n",
+        );
+        write_file(
+            root.path(),
+            "completion-contract.json",
+            &json!({
+                "goal": "Create a deterministic command line tool",
+                "profile": "cap-python-cli",
+                "required_paths": ["pyproject.toml", "src/app/main.py", "README.md", "docs/usage.md"],
+                "verify_commands": ["python3 verify_cli.py"],
+            })
+            .to_string(),
+        );
+        let extension_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/apps/ultra-plan-assurance-cap/extension-root");
+        let extension_root_str = extension_root.to_str().unwrap();
+        let events_path = root
+            .path()
+            .join(".commandagent/runs/issue1616-overlay-wrong/events.jsonl");
+        let server = Server::spawn_with(|body| {
+            chat_reply_for_profile_and_readmes(
+                "cap-python-cli",
+                WRONG_RECOVERY_README,
+                WRONG_RECOVERY_README,
+                body,
+            )
+        });
+        let base_url = format!("http://{}/v1", server.address);
+        let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+            .current_dir(root.path())
+            .env("HOME", root.path().join("home"))
+            .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
+            .env_remove("OPENAI_API_KEY")
+            .args([
+                "--no-preset",
+                "--cwd",
+                root.path().to_str().unwrap(),
+                "--state-dir",
+                root.path().join(".commandagent/state").to_str().unwrap(),
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                &base_url,
+                "--model",
+                MODEL,
+                "--planner-provider",
+                "openai-compatible",
+                "--planner-model",
+                MODEL,
+                "--extension-root",
+                extension_root_str,
+                "--profile",
+                "cap-python-cli",
+                "--recovery-plan-auto-runs",
+                "1",
+                "--completion-contract-json",
+                "completion-contract.json",
+                "--chat-timeout-secs",
+                "30",
+                "--max-iterations",
+                "8",
+                "--yes",
+                "--no-footer",
+                "--summary-json",
+                "--ultra-plan-run",
+                "Create a deterministic command line tool",
+            ])
+            .output()
+            .expect("commandagent output");
+        let _requests = server.finish();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{stdout}\n{stderr}");
+        let events: Vec<Value> = std::fs::read_to_string(&events_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let last = |name: &str| {
+            events
+                .iter()
+                .rev()
+                .find(|event| event["event"] == name)
+                .unwrap_or_else(|| panic!("missing event {name}: {events:?}"))
+        };
+        let run_stop = last("run_stop");
+        assert_eq!(run_stop["assurance_level"], "failed", "{run_stop}");
+        assert_eq!(
+            run_stop["assurance_reason"], "cli_assurance_failed",
+            "{run_stop}"
+        );
+        let summary: Value = stdout
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str(line).ok())
+            .expect("summary JSON");
+        assert_eq!(summary["assurance"], "failed", "{summary}");
+        let acceptance = last("ultra_final_acceptance");
+        assert_eq!(
+            acceptance["profile_behavior_probe_status"], "failed",
+            "{acceptance}"
+        );
+        assert!(
+            acceptance["profile_behavior_probe_reasons"]
+                .to_string()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{acceptance}"
+        );
+        let evidence: Value = serde_json::from_slice(
+            &std::fs::read(
+                root.path()
+                    .join(".commandagent/evidence/cli-assurance.json"),
+            )
+            .expect("failed evidence"),
+        )
+        .expect("evidence JSON");
+        assert_eq!(evidence["assurance"], "failed", "{evidence}");
+        assert!(
+            evidence["reasons"]
+                .to_string()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{evidence}"
         );
     }
 }

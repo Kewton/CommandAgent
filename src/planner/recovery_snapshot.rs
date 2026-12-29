@@ -306,7 +306,10 @@ pub(crate) fn promote_treatment_for_profile(
         bail!("Recovery treatment workspace escaped the evidence namespace");
     }
     let report = sync_source_tree(&root, &treatment)?;
-    let profile_id = crate::planner::profile::ProfileId::parse(profile);
+    let resolved_profile = crate::planner::extension_profiles::find(profile)
+        .and_then(|found| found.base_profile)
+        .unwrap_or(profile);
+    let profile_id = crate::planner::profile::ProfileId::parse(resolved_profile);
     if matches!(
         profile_id,
         crate::planner::profile::ProfileId::PythonCli | crate::planner::profile::ProfileId::Cli
@@ -1219,7 +1222,13 @@ mod tests {
 
     #[test]
     fn non_python_cli_promotion_leaves_user_evidence_folder_byte_for_byte_unchanged() {
-        for profile in ["generic", "nextjs"] {
+        for profile in [
+            "generic",
+            "nextjs",
+            "acme-nextjs",
+            "static-site",
+            "cap-standalone",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let files = [
                 (
