@@ -271,6 +271,72 @@ mod unix_impl {
         Ok((metadata.dev(), metadata.ino()))
     }
 
+    /// Walk a resolved absolute parent path from `/` with `O_NOFOLLOW` and hold
+    /// its directory fd; missing components are created by `mkdirat` when asked.
+    pub(crate) fn open_parent_absolute(
+        real_parent: &Path,
+        leaf: &OsStr,
+        display: &Path,
+        create: bool,
+    ) -> anyhow::Result<ParentDir> {
+        if !real_parent.is_absolute() {
+            bail!("path is not absolute: {}", real_parent.display());
+        }
+        let mut names: Vec<OsString> = Vec::new();
+        for component in real_parent.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(part) => names.push(part.to_os_string()),
+                _ => bail!("path escapes root: {}", real_parent.display()),
+            }
+        }
+        let name = CString::new(leaf.as_bytes())
+            .with_context(|| format!("path is not valid UTF-8: {}", display.display()))?;
+        let mut dir = File::open("/").context("root is not accessible")?;
+        let mut current = PathBuf::from("/");
+        for part in &names {
+            current.push(part);
+            fire_seam(&current);
+            dir = open_component(dir, part, &current, create)?;
+        }
+        Ok(ParentDir {
+            dir,
+            name,
+            path: display.to_path_buf(),
+        })
+    }
+
+    /// Open the leaf at an absolute path through a no-follow walk from `/`.
+    /// The caller inspects the returned fd's metadata to decide its type.
+    pub(crate) fn open_read_absolute(path: &Path) -> anyhow::Result<File> {
+        if !path.is_absolute() {
+            bail!("path is not absolute: {}", path.display());
+        }
+        let mut names: Vec<OsString> = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(part) => names.push(part.to_os_string()),
+                _ => bail!("path escapes root: {}", path.display()),
+            }
+        }
+        let Some(leaf) = names.pop() else {
+            bail!("path is a directory root: {}", path.display());
+        };
+        let name = CString::new(leaf.as_bytes())
+            .with_context(|| format!("path is not valid UTF-8: {}", path.display()))?;
+        let mut dir = File::open("/").context("root is not accessible")?;
+        let mut current = PathBuf::from("/");
+        for part in &names {
+            current.push(part);
+            fire_seam(&current);
+            dir = open_component(dir, part, &current, false)?;
+        }
+        fire_seam(path);
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        openat_file(&dir, &name, flags, 0).map_err(|err| leaf_read_error(err, path))
+    }
+
     /// Issue #974: [`open_read_file`], and the identities read from the descriptors that
     /// walk held, rather than from a separate open beside it. A directory swapped during
     /// the walk and put back is seen here.
@@ -461,7 +527,10 @@ mod unix_impl {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_impl::{ParentDir, open_parent, open_parent_at, open_read_file_held};
+pub(crate) use unix_impl::{
+    ParentDir, open_parent, open_parent_absolute, open_parent_at, open_read_absolute,
+    open_read_file_held,
+};
 
 /// fd-relative, no-follow read entry (Issue #506). Unix uses the `openat` walk;
 /// other platforms fall back to a path-based read with a canonical-containment
@@ -882,5 +951,31 @@ mod tests {
             strict_descendant_real_path(&root, &root.join("missing")),
             None
         );
+    }
+
+    #[test]
+    fn absolute_parent_swap_after_check_refuses_outside_write() {
+        let hold = tempfile::tempdir().unwrap();
+        let base = hold.path().canonicalize().unwrap();
+        let root = base.join("W");
+        let parent = root.join("p");
+        fs::create_dir_all(&parent).unwrap();
+        let outside = base.join("outside_absolute_swap");
+        fs::create_dir_all(&outside).unwrap();
+        let swapped = parent.clone();
+        let outside_target = outside.clone();
+        let moved_aside = base.join("swapped_original");
+        let _reset = install(move |component: &Path| {
+            if component == swapped.as_path() {
+                fs::rename(&swapped, &moved_aside).unwrap();
+                std::os::unix::fs::symlink(&outside_target, &swapped).unwrap();
+            }
+        });
+        let target = parent.join("f.txt");
+        let err =
+            super::open_parent_absolute(&parent, std::ffi::OsStr::new("f.txt"), &target, true)
+                .unwrap_err();
+        assert!(!outside.join("f.txt").exists(), "{err}");
+        assert!(entries(&outside).is_empty());
     }
 }

@@ -16,6 +16,7 @@ use super::path_guard::{
 };
 use super::repeated_read::{COMPACT_HEAD_LINES, ReadDecision, RepeatedReadCache};
 use super::workspace_policy::{WorkspacePolicy, ensure_tool_path_allowed};
+use super::workspace_scope::bash_decision::{BashAnswer, BashDecision, answer_in_tool};
 
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -62,9 +63,16 @@ pub struct ToolRegistry {
 pub(crate) struct CallRegistry<'a> {
     registry: &'a ToolRegistry,
     budget: Option<crate::structured_budget::submission::CallBudget>,
+    bash_access: Option<&'a BashDecision>,
 }
 
-impl CallRegistry<'_> {
+impl<'a> CallRegistry<'a> {
+    /// Carry the container answer made before the call to the Bash tool.
+    pub(crate) fn with_bash_access(mut self, access: Option<&'a BashDecision>) -> Self {
+        self.bash_access = access;
+        self
+    }
+
     pub(crate) fn execute_with_cancel<F, G>(
         &self,
         name: &str,
@@ -81,7 +89,7 @@ impl CallRegistry<'_> {
             name,
             arguments,
             context,
-            self.budget.as_ref(),
+            self,
             is_cancelled,
             is_force_cancelled,
         )
@@ -238,14 +246,12 @@ impl ToolRegistry {
         F: Fn() -> bool,
         G: Fn() -> bool,
     {
-        self.execute_counted(
-            name,
-            arguments,
-            context,
-            None,
-            is_cancelled,
-            is_force_cancelled,
-        )
+        let call = CallRegistry {
+            registry: self,
+            budget: None,
+            bash_access: None,
+        };
+        call.execute_with_cancel(name, arguments, context, is_cancelled, is_force_cancelled)
     }
 
     /// Issue #976: this registry for the call at `call_index` of the reply `response` names, under
@@ -259,6 +265,7 @@ impl ToolRegistry {
         CallRegistry {
             registry: self,
             budget: crate::structured_budget::submission::for_call(config, response, call_index),
+            bash_access: None,
         }
     }
 
@@ -267,7 +274,7 @@ impl ToolRegistry {
         name: &str,
         arguments: &Value,
         context: &ToolContext,
-        budget: Option<&crate::structured_budget::submission::CallBudget>,
+        call: &CallRegistry<'_>,
         is_cancelled: F,
         is_force_cancelled: G,
     ) -> anyhow::Result<String>
@@ -279,7 +286,7 @@ impl ToolRegistry {
             bail!("unknown tool: {name} is not in the selected profile's tool allowlist");
         }
         if let Some(proposal) = self.proposals.get(name) {
-            return proposal.execute_under(budget, arguments, context, &|| {
+            return proposal.execute_under(call.budget.as_ref(), arguments, context, &|| {
                 is_cancelled() || is_force_cancelled()
             });
         }
@@ -289,6 +296,13 @@ impl ToolRegistry {
         enforce_mode(name, context.mode)?;
         let recovered = recover_tool_arguments(name, arguments.clone());
         let arguments = &recovered.arguments;
+        if let Some(error) = crate::tools::workspace_scope::paths::container_argument_rejection(
+            name,
+            arguments,
+            &context.root,
+        ) {
+            return Err(error);
+        }
         if let Some(rejection) =
             super::sensitive_path::argument_reference_rejection(name, arguments, &context.root)
         {
@@ -314,8 +328,14 @@ impl ToolRegistry {
         match name {
             "Bash" => {
                 let mut command = required_string(arguments, "command")?.to_string();
-                if let Some(normalization) =
-                    crate::tools::bash::strip_workspace_root_cd_prefix(&command, &context.root)
+                let answer = answer_in_tool(&command, call.bash_access, &context.root);
+                // A relaxed command runs exactly as it was judged.
+                let rewrites = !answer.is_relaxed();
+                if let Some(normalization) = rewrites
+                    .then(|| {
+                        crate::tools::bash::strip_workspace_root_cd_prefix(&command, &context.root)
+                    })
+                    .flatten()
                 {
                     eval_events::emit(
                         context.eval_events_path.as_deref(),
@@ -332,8 +352,9 @@ impl ToolRegistry {
                     &command,
                     context.workspace_policy,
                 )?;
-                if let Some(normalization) =
-                    crate::tools::bash::normalize_inspect_command(&command, &context.root)
+                if let Some(normalization) = rewrites
+                    .then(|| crate::tools::bash::normalize_inspect_command(&command, &context.root))
+                    .flatten()
                 {
                     eval_events::emit(
                         context.eval_events_path.as_deref(),
@@ -346,42 +367,34 @@ impl ToolRegistry {
                     );
                 }
                 let spill = self.spill_handle();
-                let result = match &spill {
-                    Some(spill) => {
-                        let dirs = spill.store().allowed_read_dirs();
-                        if let Some(rejection) =
-                            crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
-                                &command,
-                                &context.root,
-                                &dirs,
-                            )
-                        {
-                            emit_bash_path_confinement_rejected(context, &command, &rejection);
-                        }
-                        crate::tools::bash::run_with_cancel_and_force_with_spill(
-                            &command,
-                            &context.root,
-                            context.offline,
-                            is_cancelled,
-                            is_force_cancelled,
-                            spill.store(),
-                        )
+                let store = spill.as_ref().map(|spill| spill.store());
+                let rejection = match &answer {
+                    BashAnswer::Relaxed => None,
+                    BashAnswer::Refused(refusal) => {
+                        Some(refusal.event_rejection(&command, &context.root))
                     }
-                    None => {
-                        if let Some(rejection) =
-                            crate::tools::bash::path_confinement_rejection(&command, &context.root)
-                        {
-                            emit_bash_path_confinement_rejected(context, &command, &rejection);
-                        }
-                        crate::tools::bash::run_with_cancel_and_force(
+                    BashAnswer::NotReadable { .. } => {
+                        crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
                             &command,
                             &context.root,
-                            context.offline,
-                            is_cancelled,
-                            is_force_cancelled,
+                            &store
+                                .map(|store| store.allowed_read_dirs())
+                                .unwrap_or_default(),
                         )
                     }
                 };
+                if let Some(rejection) = rejection {
+                    emit_bash_path_confinement_rejected(context, &command, &rejection);
+                }
+                let result = crate::tools::bash::run_with_answer(
+                    &command,
+                    &context.root,
+                    context.offline,
+                    is_cancelled,
+                    is_force_cancelled,
+                    store,
+                    &answer,
+                );
                 if let (Ok(output), Some(spill)) = (&result, &spill) {
                     spill.store().note_bash_reinspect(
                         &command,
@@ -392,7 +405,22 @@ impl ToolRegistry {
                 result
             }
             "Read" => {
+                let container_scope = crate::tools::workspace_scope::is_container();
                 let raw = required_string(arguments, "path")?;
+                if container_scope {
+                    let failure = super::read_missing::ReadFailureContext::capture(context, raw);
+                    let prepared =
+                        crate::tools::workspace_scope::paths::prepare_read(&context.root, raw)
+                            .map_err(|error| failure.classify(error, None))?;
+                    let start_line = optional_usize(arguments, "start_line");
+                    let end_line = optional_usize(arguments, "end_line");
+                    return crate::tools::read::run_container(
+                        &context.root,
+                        &prepared,
+                        start_line,
+                        end_line,
+                    );
+                }
                 let failure = super::read_missing::ReadFailureContext::capture(context, raw);
                 let PolicyCheckedPath { path, checked_root } = resolve_policy_checked_path(
                     context,
@@ -440,7 +468,20 @@ impl ToolRegistry {
                 }
             }
             "Write" => {
+                let container_scope = crate::tools::workspace_scope::is_container();
                 let raw = required_string(arguments, "path")?;
+                if container_scope {
+                    let content = required_string(arguments, "content")?;
+                    let prepared = crate::tools::workspace_scope::paths::prepare_write_edit(
+                        &context.root,
+                        raw,
+                    )?;
+                    let output =
+                        crate::tools::write::run_container(&context.root, &prepared, content)?;
+                    self.repeated_reads()
+                        .note_successful_write(&prepared.resolved);
+                    return Ok(output);
+                }
                 let path =
                     resolve_policy_checked_path(context, "Write", raw, PathResolution::Create)?
                         .path;
@@ -450,7 +491,35 @@ impl ToolRegistry {
                 Ok(output)
             }
             "Edit" => {
+                let container_scope = crate::tools::workspace_scope::is_container();
                 let raw = required_string(arguments, "path")?;
+                if container_scope {
+                    let prepared = crate::tools::workspace_scope::paths::prepare_write_edit(
+                        &context.root,
+                        raw,
+                    )?;
+                    if !prepared.resolved.exists() {
+                        bail!(
+                            "edit_path_missing: path does not exist: {raw}; read an existing file first, or create it with Write, then retry the Edit"
+                        );
+                    }
+                    let old = required_string(arguments, "old_string")?;
+                    let new = required_string(arguments, "new_string")?;
+                    let replace_all = arguments
+                        .get("replace_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let output = crate::tools::edit::run_container(
+                        &context.root,
+                        &prepared,
+                        old,
+                        new,
+                        replace_all,
+                    )?;
+                    self.repeated_reads()
+                        .note_successful_write(&prepared.resolved);
+                    return Ok(output);
+                }
                 let normalized = normalize_path_arg(context, "Edit", raw, true)?;
                 super::hidden_path::ensure_reference_allowed(
                     &context.root,
@@ -1009,6 +1078,12 @@ fn optional_usize(value: &Value, key: &str) -> Option<usize> {
 }
 
 fn default_tool_specs() -> Vec<ToolSpec> {
+    let container = crate::tools::workspace_scope::is_container();
+    let absolute = if container {
+        " Absolute paths are also allowed under --workspace-scope container."
+    } else {
+        ""
+    };
     vec![
         spec(
             "Bash",
@@ -1017,17 +1092,19 @@ fn default_tool_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "Read",
-            "Read a workspace-relative file path.",
+            &format!("Read a workspace-relative file path.{absolute}"),
             json!({"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}),
         ),
         spec(
             "Write",
-            "Write a workspace-relative file path. Parent directories are created automatically.",
+            &format!(
+                "Write a workspace-relative file path. Parent directories are created automatically.{absolute}"
+            ),
             json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
         ),
         spec(
             "Edit",
-            "Replace an exact string in a workspace-relative file path.",
+            &format!("Replace an exact string in a workspace-relative file path.{absolute}"),
             json!({"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}),
         ),
         spec(
@@ -1491,6 +1568,288 @@ mod tests {
         assert!(event_text.contains(r#""tool":"Write""#));
         assert!(event_text.contains(r#""normalized":"package.json""#));
         assert!(event_text.contains(r#""method":"root_anchor_last_two_components""#));
+    }
+
+    /// Container scope over a workspace in a fresh temp dir.
+    fn container_scope_fixture() -> (
+        crate::tools::os_sandbox::SandboxTestState,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        crate::tools::workspace_scope::ScopeGuard,
+    ) {
+        let (sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let guard = crate::tools::workspace_scope::install_for_test(
+            true,
+            &root,
+            &base.join("home"),
+            &base.join("home/state"),
+            None,
+            &base.join("spill"),
+        );
+        (sandbox, dir, root, guard)
+    }
+
+    /// One Bash call with the answer the loop would pass.
+    fn bash_with_access(
+        command: &str,
+        context: &ToolContext,
+        access: Option<&BashDecision>,
+    ) -> anyhow::Result<String> {
+        CallRegistry {
+            registry: &ToolRegistry::default(),
+            budget: None,
+            bash_access: None,
+        }
+        .with_bash_access(access)
+        .execute_with_cancel(
+            "Bash",
+            &json!({"command": command}),
+            context,
+            || false,
+            || false,
+        )
+    }
+
+    fn decided(command: &str, root: &std::path::Path) -> BashDecision {
+        crate::tools::workspace_scope::bash_decision::decide_in_scope(command, root, &[], true)
+    }
+
+    #[test]
+    fn container_bash_uses_the_passed_answer_only_for_its_exact_text() {
+        let (_sandbox, dir, root, _guard) = container_scope_fixture();
+        let events = dir.path().join("events.jsonl");
+        let context = issue1305_context(&root, Some(events.clone()));
+        let outside = root.parent().unwrap().join("outside.txt");
+        let command = format!(
+            "cd {} && echo built > {}",
+            root.display(),
+            outside.display()
+        );
+        let access = decided(&command, &root);
+        assert_eq!(access.answer, BashAnswer::Relaxed);
+
+        // The text runs as it was judged: no rewrite is made or reported.
+        bash_with_access(&command, &context, Some(&access)).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "built\n");
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(!text.contains("workspace_cd_stripped"), "{text}");
+        std::fs::remove_file(&outside).unwrap();
+
+        let changed = format!("{command} ");
+        for (command, access) in [(&command, None), (&changed, Some(&access))] {
+            let error = bash_with_access(command, &context, access).unwrap_err();
+            assert_eq!(tool_error_kind(&error), "bash_path_confinement_error");
+            assert!(!outside.exists());
+        }
+        // Another thread has no scope, so the same answer relaxes nothing.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert_eq!(
+                        answer_in_tool(&command, Some(&access), &root),
+                        BashAnswer::UNDECIDED
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    /// A command that is not readable is rewritten like any other.
+    #[test]
+    fn container_bash_keeps_the_rewrites_of_a_command_that_is_not_readable() {
+        let (_sandbox, dir, root, guard) = container_scope_fixture();
+        let command = format!("cd {} && sh -c 'echo ok'", root.display());
+        let access = decided(&command, &root);
+        assert!(matches!(access.answer, BashAnswer::NotReadable { .. }));
+        let run = |name: &str, access: Option<&BashDecision>| {
+            let events = dir.path().join(name);
+            let context = issue1305_context(&root, Some(events.clone()));
+            let output = bash_with_access(&command, &context, access).unwrap();
+            assert!(output.contains("ok"), "{output}");
+            let text = std::fs::read_to_string(events).unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.contains("workspace_cd_stripped"))
+                .expect("rewrite event");
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            let fields = event.as_object_mut().unwrap();
+            fields.retain(|name, _| name.contains("command"));
+            assert!(!fields.is_empty(), "{line}");
+            event
+        };
+        let with = run("with.jsonl", Some(&access));
+        drop(guard);
+        assert_eq!(with, run("without.jsonl", None));
+    }
+
+    #[test]
+    fn container_bash_refusals_that_need_no_reading_hold_in_a_direct_call() {
+        let (_sandbox, dir, root, _guard) = container_scope_fixture();
+        let events = dir.path().join("events.jsonl");
+        let context = issue1305_context(&root, Some(events.clone()));
+        for command in [
+            "echo a | xargs rm -f",
+            "rm -r .",
+            "chmod 700 .",
+            "if true; then chmod 700 .; fi",
+        ] {
+            let error = ToolRegistry::default()
+                .execute("Bash", &json!({"command": command}), &context)
+                .unwrap_err();
+            assert_eq!(tool_error_kind(&error), "bash_path_confinement_error");
+            let BashAnswer::Refused(refusal) = decided(command, &root).answer else {
+                panic!("{command} must be refused");
+            };
+            assert_eq!(error.to_string(), refusal.message);
+        }
+        let text = std::fs::read_to_string(&events).unwrap();
+        assert_eq!(text.matches("bash_path_confinement_rejected").count(), 4);
+        // These are refused before the answer counts, with their own kinds.
+        for (command, kind) in [
+            ("chmod -R 777 .", "dangerous_command"),
+            ("cat .env", "workspace_policy_blocked"),
+            ("cat /root/.ssh/id_rsa", "workspace_policy_blocked"),
+        ] {
+            let error = ToolRegistry::default()
+                .execute("Bash", &json!({"command": command}), &context)
+                .unwrap_err();
+            assert_eq!(tool_error_kind(&error), kind, "{command}: {error:#}");
+        }
+    }
+
+    /// Broad listings keep their rewrite, its event and its output.
+    #[test]
+    fn container_bash_keeps_the_bounded_listings_of_the_workspace() {
+        let (_sandbox, dir, root, guard) = container_scope_fixture();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/x.txt"), "x marks\n").unwrap();
+        let commands = [
+            format!("cd {} && grep -rn x .", root.display()),
+            "ls -R".to_string(),
+            "find .".to_string(),
+            "du -a .".to_string(),
+        ];
+        let run = |command: &str, access: Option<&BashDecision>| {
+            let events = dir.path().join("listing.jsonl");
+            let _ = std::fs::remove_file(&events);
+            let context = issue1305_context(&root, Some(events.clone()));
+            let output = bash_with_access(command, &context, access).unwrap();
+            let output: Vec<String> = output
+                .lines()
+                .filter(|line| !line.starts_with("elapsed_ms"))
+                .map(str::to_string)
+                .collect();
+            let text = std::fs::read_to_string(events).unwrap();
+            let rewrite = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|event| event["event"] == "inspect_command_normalized")
+                .expect("rewrite event");
+            (output, rewrite["normalized"].clone())
+        };
+        let with: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                let access = decided(command, &root);
+                assert!(
+                    matches!(access.answer, BashAnswer::NotReadable { .. }),
+                    "{command}"
+                );
+                run(command, Some(&access))
+            })
+            .collect();
+        drop(guard);
+        for (command, with) in commands.iter().zip(with) {
+            assert_eq!(with, run(command, None), "{command}");
+        }
+    }
+
+    /// The saved output of the session stays readable and read-only.
+    #[test]
+    fn container_bash_reads_and_never_writes_saved_output() {
+        use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
+        let (_sandbox, dir, root, _guard) = container_scope_fixture();
+        let store = SpillStore::with_root(
+            &dir.path().canonicalize().unwrap().join("spill"),
+            "scope",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "saved text\n") else {
+            panic!("save");
+        };
+        let registry = ToolRegistry::default();
+        registry.set_spill_handle(store.handle());
+        let context = issue1305_context(&root, None);
+        let run = |command: &str| {
+            let dirs = store.allowed_read_dirs();
+            let access = crate::tools::workspace_scope::bash_decision::decide_in_scope(
+                command, &root, &dirs, true,
+            );
+            assert!(!access.answer.is_relaxed(), "{command}");
+            CallRegistry {
+                registry: &registry,
+                budget: None,
+                bash_access: Some(&access),
+            }
+            .execute_with_cancel(
+                "Bash",
+                &json!({"command": command}),
+                &context,
+                || false,
+                || false,
+            )
+        };
+        let path = saved.path.display();
+        assert!(run(&format!("cat {path}")).unwrap().contains("saved text"));
+        let error = run(&format!("echo x > {path}")).unwrap_err();
+        assert_eq!(tool_error_kind(&error), "bash_path_confinement_error");
+        assert_eq!(
+            std::fs::read_to_string(&saved.path).unwrap(),
+            "saved text\n"
+        );
+    }
+
+    #[test]
+    fn container_bash_keeps_the_other_refusals_of_a_relaxed_command() {
+        let (_sandbox, _dir, root, _guard) = container_scope_fixture();
+        let mut offline = issue1305_context(&root, None);
+        offline.offline = true;
+        let mut protected = issue1305_context(&root, None);
+        protected.protected_paths = vec!["package.json".to_string()];
+        let mut plan = issue1305_context(&root, None);
+        plan.mode = ExecutionMode::Plan;
+        let plain = issue1305_context(&root, None);
+        let mut kinds = Vec::new();
+        for (command, context) in [
+            ("curl https://example.com/a", &offline),
+            ("npm install", &offline),
+            ("touch package.json", &protected),
+            ("touch a.txt", &plan),
+        ] {
+            let access = decided(command, &root);
+            assert_eq!(access.answer, BashAnswer::Relaxed, "{command}");
+            let with = bash_with_access(command, context, Some(&access)).unwrap_err();
+            let without = bash_with_access(command, context, None).unwrap_err();
+            assert_eq!(with.to_string(), without.to_string(), "{command}");
+            assert_eq!(tool_error_kind(&with), tool_error_kind(&without));
+            kinds.push(tool_error_kind(&with));
+        }
+        let access = decided("touch a.txt", &root);
+        assert_eq!(access.answer, BashAnswer::Relaxed);
+        let _read_only = crate::tools::allow_policy::install(
+            false,
+            &[crate::tools::allow_policy::AllowTarget::Read],
+        );
+        let error = bash_with_access("touch a.txt", &plain, Some(&access)).unwrap_err();
+        assert_eq!(tool_error_kind(&error), "allow_policy_rejected");
+        assert_eq!(kinds.len(), 4);
+        assert!(!root.join("a.txt").exists());
     }
 
     fn issue1305_context(

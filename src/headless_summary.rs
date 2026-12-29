@@ -187,6 +187,9 @@ struct HeadlessSummary {
     /// Issue #1515: profile inference suppressed by a declaration, when one applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_inference_suppressed: Option<String>,
+    /// Container workspace scope recorded by `run_start`, only when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_scope: Option<String>,
 }
 
 pub(crate) fn render(source: &Source) -> String {
@@ -292,6 +295,8 @@ fn project(source: &Source) -> HeadlessSummary {
             .or_else(|| latest_nested_number(&events, "score_checkpoint", "vector", "score")),
         acceptance_sheet_path: summary_path.map(display_path),
         artifacts_dir: latest_event_text(&events, "run_start", "workspace_root"),
+        workspace_scope: latest_event_text(&events, "run_start", "workspace_scope")
+            .filter(|value| value == "container"),
         events_path: persisted_events_path.map(display_path),
         duration_secs,
         provider_cost_usd: latest_number(&events, &["provider_cost_usd", "cost_usd"]),

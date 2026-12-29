@@ -451,6 +451,20 @@ pub fn render_activity_line(event: &Value) -> Option<String> {
     let name = event.get("event").and_then(Value::as_str)?;
     match name {
         "bash_sandbox_status" => crate::tui::sandbox_status::render_line(event),
+        "run_start" => {
+            let scope = text(event, "workspace_scope")?;
+            if scope != "container" {
+                return None;
+            }
+            let detected = event
+                .get("workspace_scope_container_detected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(crate::tools::workspace_scope::screen_line_for(
+                detected,
+                crate::tools::workspace_scope::locale(),
+            ))
+        }
         "ultra_phase_start" => {
             let index = event
                 .get("phase_index")

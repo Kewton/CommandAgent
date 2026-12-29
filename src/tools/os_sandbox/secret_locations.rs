@@ -93,6 +93,18 @@ pub fn home_secret_locations_with(home: &Path, cargo_home: Option<&Path>) -> Vec
     locations
 }
 
+/// The folders where a container runtime mounts its secrets, as written and
+/// resolved. They are denied only for a run in container workspace scope.
+pub(crate) fn run_secret_locations() -> Vec<PathBuf> {
+    let mut locations = Vec::new();
+    for location in ["/run/secrets", "/var/run/secrets"] {
+        let location = PathBuf::from(location);
+        push_unique(&mut locations, resolve_nearest_existing(&location));
+        push_unique(&mut locations, location);
+    }
+    locations
+}
+
 fn push_unique(locations: &mut Vec<PathBuf>, location: PathBuf) {
     if !locations.contains(&location) {
         locations.push(location);
@@ -114,7 +126,7 @@ const MAX_DANGLING_LINKS: usize = 40;
 /// path beside this one. The result is a snapshot taken when the sandbox is
 /// installed; a relink by a process outside the sandbox afterwards is not
 /// prevented.
-pub(super) fn resolve_nearest_existing(path: &Path) -> PathBuf {
+pub(crate) fn resolve_nearest_existing(path: &Path) -> PathBuf {
     let mut budget = MAX_DANGLING_LINKS;
     resolve_with_budget(path, &mut budget)
 }

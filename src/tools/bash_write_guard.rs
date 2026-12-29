@@ -2108,4 +2108,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn default_write_targets_for_ordinary_copy_stay_unchanged() {
+        let targets = write_targets("cp src/main.rs dst/main.rs");
+        assert_eq!(
+            targets,
+            vec![WriteTarget {
+                path: "dst/main.rs".to_string(),
+                operation: "cp".to_string(),
+            }]
+        );
+    }
 }

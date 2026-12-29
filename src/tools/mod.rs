@@ -28,4 +28,5 @@ pub mod spill_history;
 pub(crate) mod symlink_walk_guard;
 pub mod tracked_paths;
 pub mod workspace_policy;
+pub mod workspace_scope;
 pub mod write;

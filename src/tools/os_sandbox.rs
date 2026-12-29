@@ -44,9 +44,6 @@ pub mod events_scope;
 pub mod landlock;
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
-/// The shared read-deny list (Issue #657). Compiled only where a read backend
-/// exists, so it is never dead code on other platforms.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod secret_locations;
 
 /// The macOS backend name used in `bash_sandbox_status`.
@@ -126,6 +123,9 @@ pub struct SandboxPolicy {
     /// while every other destination is refused. macOS allows all of loopback
     /// and ignores this list. Empty by default; `install` does not populate it.
     pub dev_server_ports: Vec<u16>,
+    /// Whether the run is in container workspace scope: the secret folders of
+    /// the container runtime are denied for reading too. Off by default.
+    pub container_scope: bool,
 }
 
 impl SandboxPolicy {
@@ -145,7 +145,14 @@ impl SandboxPolicy {
             home,
             offline: false,
             dev_server_ports: Vec::new(),
+            container_scope: false,
         }
+    }
+
+    /// Set whether the run is in container workspace scope.
+    pub fn with_container_scope(mut self, container_scope: bool) -> Self {
+        self.container_scope = container_scope;
+        self
     }
 
     /// Set whether the run is `--offline`, so the backend blocks outbound
@@ -552,6 +559,7 @@ fn run_policy(
     SandboxPolicy::new(workspace_root, run_tmp_dir)
         .with_offline(offline)
         .with_dev_server_ports(dev_server_ports)
+        .with_container_scope(container_scope_active())
 }
 
 /// What an install of `mode` stores as the backend's availability: the probe, or off.
@@ -730,6 +738,10 @@ fn store(
     status
 }
 
+fn container_scope_active() -> bool {
+    crate::tools::workspace_scope::is_container()
+}
+
 /// The status an install records for a mode, a policy, and an availability.
 fn status_of(
     mode: SandboxMode,
@@ -738,12 +750,20 @@ fn status_of(
 ) -> SandboxStatus {
     let read = read_isolation(policy);
     let offline = policy.is_some_and(|policy| policy.offline);
-    SandboxStatus::from_parts(
-        mode,
-        availability,
-        backend_note(&read, offline, policy),
-        read.effective,
-    )
+    let container_note = container_scope_active()
+        && mode.uses_backend()
+        && matches!(availability, SandboxAvailability::Available);
+    let mut note = backend_note(&read, offline, policy);
+    if container_note {
+        #[cfg(target_os = "linux")]
+        let limitation = landlock::container_limitation_note();
+        #[cfg(not(target_os = "linux"))]
+        let limitation = None;
+        let scope = "container workspace scope: write confinement is disabled for readable model-Bash commands; every other command keeps it";
+        let parts = [limitation, note, Some(scope.to_string())];
+        note = Some(parts.into_iter().flatten().collect::<Vec<_>>().join("; "));
+    }
+    SandboxStatus::from_parts(mode, availability, note, read.effective)
 }
 
 /// The events file a downgrade is reported to. The run's path is chosen by the
@@ -998,16 +1018,10 @@ pub fn status() -> Option<SandboxStatus> {
         installed,
     ));
     installed.as_ref().map(|installed| {
-        let read = read_isolation(installed.policy.as_ref());
-        let offline = installed
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.offline);
-        SandboxStatus::from_parts(
+        status_of(
             installed.mode,
+            installed.policy.as_ref(),
             &installed.availability,
-            backend_note(&read, offline, installed.policy.as_ref()),
-            read.effective,
         )
     })
 }
@@ -1052,11 +1066,97 @@ pub fn startup_warning() -> Option<String> {
     let status = status()?;
     if status.mode == SandboxMode::Auto && !status.applied {
         let reason = status.reason.as_deref().unwrap_or("unknown reason");
-        Some(format!(
-            "warning: OS sandbox is unavailable ({reason}); Bash and verifier commands continue with lexical path checks only"
-        ))
+        if container_scope_active() {
+            Some(format!(
+                "warning: OS sandbox is unavailable ({reason}); in container workspace scope no OS read or network confinement is applied and record/credential protection is lexical only"
+            ))
+        } else {
+            Some(format!(
+                "warning: OS sandbox is unavailable ({reason}); Bash and verifier commands continue with lexical path checks only"
+            ))
+        }
     } else {
         None
+    }
+}
+
+/// The run temp directory the installed policy allows, for the container
+/// scope's exact run-temp record exception.
+pub(crate) fn installed_run_tmp_dir() -> Option<PathBuf> {
+    let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed =
+        test_guard::recheck_owned_after_lock("os_sandbox::installed_run_tmp_dir", installed);
+    installed
+        .as_ref()
+        .and_then(|installed| installed.policy.as_ref())
+        .map(|policy| policy.run_tmp_dir.clone())
+}
+
+/// Wrap only the model Bash launch in the container policy: write confinement
+/// dropped, read/network protections and macOS record write denial kept.
+pub fn wrap_command_container(command: Command) -> Result<Command, SandboxRefusal> {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::wrap_command_container");
+    let (mode, availability) = {
+        let installed = INSTALLED.lock().expect("sandbox state");
+        #[cfg(test)]
+        let installed =
+            test_guard::recheck_owned_after_lock("os_sandbox::wrap_command_container", installed);
+        match installed.as_ref() {
+            Some(installed) => (installed.mode, installed.availability.clone()),
+            None => return Ok(command),
+        }
+    };
+    if !mode.uses_backend() {
+        return Ok(command);
+    }
+    match availability {
+        SandboxAvailability::Unavailable(reason) => {
+            if mode == SandboxMode::Required {
+                Err(SandboxRefusal { reason })
+            } else {
+                Ok(command)
+            }
+        }
+        SandboxAvailability::Available => {
+            let policy = {
+                let installed = INSTALLED.lock().expect("sandbox state");
+                #[cfg(test)]
+                let installed = test_guard::recheck_owned_after_lock(
+                    "os_sandbox::wrap_command_container",
+                    installed,
+                );
+                installed
+                    .as_ref()
+                    .and_then(|installed| installed.policy.clone())
+            };
+            match policy {
+                Some(policy) => apply_backend_container(command, &policy, mode),
+                None => {
+                    if mode == SandboxMode::Required {
+                        Err(SandboxRefusal {
+                            reason: MISSING_POLICY_REASON.to_string(),
+                        })
+                    } else {
+                        Ok(command)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Wrap a model Bash launch by the container answer made for its command: only
+/// a relaxed command leaves the workspace write confinement.
+pub(crate) fn wrap_command_for(
+    command: Command,
+    answer: &crate::tools::workspace_scope::bash_decision::BashAnswer,
+) -> Result<Command, SandboxRefusal> {
+    if answer.is_relaxed() {
+        wrap_command_container(command)
+    } else {
+        wrap_command(command)
     }
 }
 
@@ -1138,6 +1238,39 @@ pub fn wrap_dependency_setup(command: Command) -> Result<Command, SandboxRefusal
     }
     #[cfg(test)]
     {
+        Ok(command)
+    }
+}
+
+fn apply_backend_container(
+    command: Command,
+    policy: &SandboxPolicy,
+    mode: SandboxMode,
+) -> Result<Command, SandboxRefusal> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = command;
+        match landlock::wrap_container(&mut command, policy) {
+            Ok(()) => Ok(command),
+            Err(reason) => {
+                mark_backend_unavailable(reason.clone());
+                if mode == SandboxMode::Required {
+                    Err(SandboxRefusal { reason })
+                } else {
+                    Ok(command)
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mode;
+        let protected = crate::tools::workspace_scope::protected_record_roots();
+        Ok(seatbelt::wrap_container(command, policy, &protected))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (policy, mode);
         Ok(command)
     }
 }
@@ -1258,8 +1391,147 @@ mod tests {
             home: PathBuf::from("/tmp/os-sandbox-test-home"),
             offline: false,
             dev_server_ports: Vec::new(),
+            container_scope: false,
         }
     }
+
+    /// A run policy denies the runtime secret folders, and the status says which
+    /// commands leave the write confinement, only in container scope.
+    #[test]
+    fn container_scope_reaches_the_policy_and_the_status_text() {
+        let _state = SandboxTestState::acquire();
+        let text = "container workspace scope: write confinement is disabled for readable model-Bash commands; every other command keeps it";
+        for container in [false, true] {
+            let root = Path::new("/tmp/os-sandbox-test-work");
+            let _scope = crate::tools::workspace_scope::install_for_test(
+                container,
+                root,
+                Path::new("/tmp/os-sandbox-test-home"),
+                Path::new("/tmp/os-sandbox-test-home/state"),
+                None,
+                Path::new("/tmp/os-sandbox-test-spill"),
+            );
+            let policy = run_policy(root, Path::new("/tmp/os-sandbox-test-tmp"), false, vec![]);
+            assert_eq!(policy.container_scope, container);
+            let status = status_of(
+                SandboxMode::Auto,
+                Some(&policy),
+                &SandboxAvailability::Available,
+            );
+            let reason = status.reason.unwrap_or_default();
+            assert_eq!(reason.contains(text), container, "{reason}");
+            // The event at run start holds the text of the public function.
+            install_for_test(SandboxMode::Auto, policy, SandboxAvailability::Available);
+            let public = super::status().expect("installed").reason;
+            assert_eq!(public.unwrap_or_default(), reason);
+        }
+    }
+
+    /// The commands that the container scope does not read keep the full
+    /// wrapper; a relaxed command leaves only the write confinement.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_relaxed_container_command_leaves_the_write_confinement() {
+        use crate::tools::workspace_scope::{self, bash_decision::decide_in_scope};
+        let _state = SandboxTestState::acquire();
+        install_for_test(SandboxMode::Auto, policy(), SandboxAvailability::Available);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _scope = workspace_scope::install_for_test(
+            true,
+            root,
+            Path::new("/tmp/os-sandbox-test-home"),
+            Path::new("/tmp/os-sandbox-test-home/state"),
+            None,
+            Path::new("/tmp/os-sandbox-test-spill"),
+        );
+        let args = |command: Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let wrapped = |command: &str| {
+            let decision = decide_in_scope(command, root, &[], true);
+            args(wrap_command_for(Command::new("sh"), &decision.answer).unwrap())
+        };
+        let confined = "(deny file-write*)\n(allow file-write* (subpath (param \"WS\")))";
+        let full = args(wrap_command(Command::new("sh")).unwrap());
+        let listing = format!("cd {} && grep -rn x .", root.display());
+        for command in NOT_READABLE_COMMANDS.into_iter().chain([listing.as_str()]) {
+            let actual = wrapped(command);
+            assert!(actual[1].contains(confined), "{command}");
+            assert_eq!(actual, full, "{command}");
+        }
+        assert!(!wrapped("make install")[1].contains(confined));
+    }
+
+    /// A relaxed command cannot write the records of the run, and its profile
+    /// denies the runtime secret folders, also where they do not exist.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_relaxed_container_command_cannot_write_records_or_read_run_secrets() {
+        use crate::tools::workspace_scope;
+        let _state = SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let [root, home, state, tmp, open] =
+            ["ws", "home", "state", "tmp", "open"].map(|name| base.join(name));
+        for path in [&root.join(".commandagent"), &home, &state, &tmp, &open] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let _scope = workspace_scope::install_for_test(
+            true,
+            &root,
+            &home,
+            &state,
+            None,
+            Path::new("/tmp/os-sandbox-test-spill"),
+        );
+        let policy = SandboxPolicy::with_home(&root, &tmp, home).with_container_scope(true);
+        let applied = matches!(probe(), SandboxAvailability::Available);
+        install_for_test(SandboxMode::Auto, policy, SandboxAvailability::Available);
+        let write = |target: &Path| {
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo x > \"$1\"", "sh"]).arg(target);
+            wrap_command_container(command).unwrap()
+        };
+        let args: Vec<String> = write(&open)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let rule = args
+            .iter()
+            .find_map(|arg| arg.strip_suffix("=/run/secrets"))
+            .expect("the folder has a parameter");
+        let rule = format!("(deny file-read* (subpath (param \"{rule}\")))");
+        assert!(args[1].contains(&rule), "{}", args[1]);
+
+        eprintln!("OS sandbox applied: {applied}");
+        if applied {
+            let records = [state.join("record"), root.join(".commandagent/record")];
+            for record in &records {
+                assert!(!write(record).output().unwrap().status.success());
+                assert!(!record.exists(), "{}", record.display());
+            }
+            assert!(write(&open.join("a")).output().unwrap().status.success());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const NOT_READABLE_COMMANDS: [&str; 11] = [
+        "sh -c 'cat /etc/hosts'",
+        "bash script.sh",
+        "eval 'ls'",
+        "export FOO=bar",
+        "FOO=bar ls",
+        "cat \"$D/file\"",
+        "ln -s a b",
+        "echo $((1+2))",
+        "ls -R",
+        "find .",
+        "du -a .",
+    ];
 
     /// `SandboxPolicy::new` must take the home from the process `HOME` (through
     /// `home_dir`); otherwise the read-deny list is built from an empty home and
