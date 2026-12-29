@@ -2421,7 +2421,11 @@ mod binary_recovery_evidence {
         LEGACY_FULL_EVIDENCE.to_string()
     }
 
-    fn run_legacy_plan_with_allow(root: &Path, allow: &str) -> (bool, String, String, Vec<Value>) {
+    fn run_plan_with_allow(
+        root: &Path,
+        allow: &str,
+        intent: &str,
+    ) -> (bool, String, String, Vec<Value>) {
         std::fs::create_dir_all(root.join("home")).unwrap();
         let events_path = root.join(".commandagent/runs/legacy-allow/events.jsonl");
         let server = Server::spawn_with(|_| chat_text("done"));
@@ -2457,7 +2461,7 @@ mod binary_recovery_evidence {
                 "--allow",
                 allow,
                 "--intent",
-                "fix",
+                intent,
                 "--run-plan",
                 "steps.yaml",
                 "--chat-timeout-secs",
@@ -2478,6 +2482,189 @@ mod binary_recovery_evidence {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .collect();
         (output.status.success(), stdout, stderr, events)
+    }
+
+    fn run_legacy_plan_with_allow(root: &Path, allow: &str) -> (bool, String, String, Vec<Value>) {
+        run_plan_with_allow(root, allow, "fix")
+    }
+
+    fn write_report_plan(root: &Path) {
+        write_file(
+            root,
+            "steps.yaml",
+            "goal: \"Report current state\"\nsteps:\n  - id: \"report-state\"\n    kind: \"report\"\n    expected_result: \"pass\"\n    instruction: \"Report the current state without changing files.\"\n    expected_paths: []\n    verify: []\n",
+        );
+    }
+
+    fn legacy_workspace(root: &Path, program: &str, readme: &str, old_evidence: bool) {
+        write_file(
+            root,
+            "pyproject.toml",
+            "[project]\nname = \"legacy-app\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(root, "cli/main.py", program);
+        write_file(root, "README.md", readme);
+        write_report_plan(root);
+        if old_evidence {
+            write_file(root, "evidence/cli-assurance.json", LEGACY_FULL_EVIDENCE);
+        }
+    }
+
+    fn src_workspace(root: &Path, program: &str, readme: &str, old_evidence: bool) {
+        write_file(
+            root,
+            "pyproject.toml",
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
+        );
+        write_file(root, "src/app/main.py", program);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = root.join("src/app/main.py");
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        write_file(root, "README.md", readme);
+        write_report_plan(root);
+        if old_evidence {
+            write_file(root, "evidence/cli-assurance.json", LEGACY_FULL_EVIDENCE);
+            write_file(
+                root,
+                ".commandagent/evidence/cli-assurance.json",
+                LEGACY_FULL_EVIDENCE,
+            );
+        }
+    }
+
+    const LEGACY_CREATE_GOOD: &str = "import argparse\np = argparse.ArgumentParser(prog='legacy')\np.parse_args()\nprint('legacy: ok')\n";
+    const LEGACY_CREATE_BAD: &str = "import argparse\np = argparse.ArgumentParser(prog='legacy')\np.parse_args()\nprint('legacy: wrong')\n";
+    const LEGACY_CREATE_README: &str =
+        "# legacy\n\n```console\n$ python3 cli/main.py\nlegacy: ok\n```\n";
+    const SRC_CREATE_GOOD: &str = "#!/usr/bin/env python3\nimport argparse\nimport sys\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(prog=\"app\")\n    parser.parse_args()\n    data = sys.stdin.read().strip() or \"empty\"\n    print(f\"app: {data}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n";
+    const SRC_CREATE_BAD: &str = "#!/usr/bin/env python3\nimport argparse\nimport sys\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(prog=\"app\")\n    parser.parse_args()\n    data = sys.stdin.read().strip() or \"empty\"\n    print(f\"app: wrong-{data}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n";
+    const SRC_CREATE_README: &str =
+        "# app\n\n```console\n$ python3 src/app/main.py\napp: empty\n```\n";
+
+    #[test]
+    fn legacy_cli_main_create_reaches_full_with_write_and_failed_example_under_read_only() {
+        let good = tempfile::tempdir().unwrap();
+        legacy_workspace(good.path(), LEGACY_CREATE_GOOD, LEGACY_CREATE_README, false);
+        let (success, stdout, stderr, events) =
+            run_plan_with_allow(good.path(), "read,write", "create");
+        assert!(success, "{stdout}\n{stderr}");
+        let good_summary = summary_from_stdout(&stdout);
+        assert_eq!(good_summary["assurance"], "full", "{good_summary}");
+        assert_eq!(good_summary["verdict"], "full", "{good_summary}");
+        assert!(events.iter().any(|event| {
+            event["event"] == "profile_behavior_probe" && event["status"] == "pass"
+        }));
+
+        let bad = tempfile::tempdir().unwrap();
+        legacy_workspace(bad.path(), LEGACY_CREATE_BAD, LEGACY_CREATE_README, true);
+        let (success, stdout, stderr, events) = run_plan_with_allow(bad.path(), "read", "create");
+        assert!(
+            !success,
+            "failing example must not pass:\n{stdout}\n{stderr}"
+        );
+        let summary = summary_from_stdout(&stdout);
+        assert_ne!(summary["assurance"], "full", "{summary}");
+        assert_ne!(summary["verdict"], "full", "{summary}");
+        assert!(
+            summary["stop_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{summary}"
+        );
+        let final_contract = events
+            .iter()
+            .rev()
+            .find(|event| event["event"] == "plan_final_contract")
+            .unwrap_or_else(|| panic!("missing plan_final_contract: {events:?}"));
+        assert!(
+            final_contract["profile_behavior_probe_reasons"]
+                .to_string()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{final_contract}"
+        );
+        let recorded: Value = serde_json::from_slice(
+            &std::fs::read(bad.path().join("evidence/cli-assurance.json"))
+                .expect("current failed evidence"),
+        )
+        .expect("evidence JSON");
+        assert_eq!(recorded["assurance"], "failed", "{recorded}");
+    }
+
+    #[test]
+    fn src_layout_create_reaches_full_with_write_and_failed_example_under_read_only() {
+        let good = tempfile::tempdir().unwrap();
+        src_workspace(good.path(), SRC_CREATE_GOOD, SRC_CREATE_README, false);
+        let (success, stdout, stderr, events) =
+            run_plan_with_allow(good.path(), "read,write", "create");
+        assert!(success, "{stdout}\n{stderr}");
+        let good_summary = summary_from_stdout(&stdout);
+        assert_eq!(good_summary["assurance"], "full", "{good_summary}");
+        assert_eq!(good_summary["verdict"], "full", "{good_summary}");
+        assert!(events.iter().any(|event| {
+            event["event"] == "profile_behavior_probe" && event["status"] == "pass"
+        }));
+        let good_record: Value = serde_json::from_slice(
+            &std::fs::read(
+                good.path()
+                    .join(".commandagent/evidence/cli-assurance.json"),
+            )
+            .expect("full src evidence"),
+        )
+        .expect("evidence JSON");
+        assert_eq!(good_record["assurance"], "full", "{good_record}");
+
+        let bad = tempfile::tempdir().unwrap();
+        src_workspace(bad.path(), SRC_CREATE_BAD, SRC_CREATE_README, true);
+        let (success, stdout, stderr, events) = run_plan_with_allow(bad.path(), "read", "create");
+        assert!(
+            !success,
+            "failing example must not pass:\n{stdout}\n{stderr}"
+        );
+        let summary = summary_from_stdout(&stdout);
+        assert_ne!(summary["assurance"], "full", "{summary}");
+        assert_ne!(summary["verdict"], "full", "{summary}");
+        assert!(
+            summary["stop_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{summary}"
+        );
+        let final_contract = events
+            .iter()
+            .rev()
+            .find(|event| event["event"] == "plan_final_contract")
+            .unwrap_or_else(|| panic!("missing plan_final_contract: {events:?}"));
+        assert!(
+            final_contract["profile_behavior_probe_reasons"]
+                .to_string()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{final_contract}"
+        );
+        let old_record: Value = serde_json::from_slice(
+            &std::fs::read(bad.path().join("evidence/cli-assurance.json"))
+                .expect("old fallback record remains"),
+        )
+        .expect("old evidence JSON");
+        assert_eq!(old_record["assurance"], "full", "{old_record}");
+        let current_record: Value = serde_json::from_slice(
+            &std::fs::read(bad.path().join(".commandagent/evidence/cli-assurance.json"))
+                .expect("current failed record"),
+        )
+        .expect("current evidence JSON");
+        assert_eq!(current_record["assurance"], "failed", "{current_record}");
+        assert!(
+            current_record["reasons"]
+                .to_string()
+                .contains("cli_output_claims:observed_stdout_mismatch"),
+            "{current_record}"
+        );
     }
 
     fn summary_from_stdout(stdout: &str) -> Value {
