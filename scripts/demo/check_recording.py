@@ -97,8 +97,8 @@ KEY_SHAPES: list[PatternSpec] = [
     PatternSpec(
         "key-shape:credential-assignment",
         r"(?:[A-Z][A-Z0-9_]{0,60}(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)"
-        r"|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key"
-        r"|password|passwd|token|secret)"
+        r"|(?i:api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key"
+        r"|password|passwd|token|secret))"
         r"[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{8,}",
         boundary="none",
     ),
