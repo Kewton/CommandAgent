@@ -155,7 +155,9 @@ The src-layout README reader does not read forms outside fences and does not
 list them as unverified lines: a fenced block inside a quote block, an indented
 code block, `<pre>`, tables, and inline code in a sentence. An example written
 only in one of those forms is ignored: a wrong example there does not prevent
-`full` and is not shown on the screen.
+`full` and is not shown on the screen. Stricter than that sentence: an indented
+example that starts with `$ ` and has no blank line before it is read. A README
+whose only example uses a wrong option ends `failed`.
 
 For src layouts a README example stdin file read by `< file` or `cat file ...`
 must be a regular file. The reader checks the file type before opening, so a
