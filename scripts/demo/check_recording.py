@@ -91,14 +91,16 @@ KEY_SHAPES: list[PatternSpec] = [
     ),
     PatternSpec(
         "key-shape:url-userinfo",
-        r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
+        r"[a-z][a-z0-9+.-]{0,20}://[^/\s:@]+:[^/\s@]+@",
         flags=re.IGNORECASE,
     ),
     PatternSpec(
         "key-shape:credential-assignment",
-        r"[A-Za-z0-9_]*(?:api[_-]?key|password|passwd|token|secret|key)"
+        r"(?:[A-Z][A-Z0-9_]{0,60}(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)"
+        r"|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key"
+        r"|password|passwd|token|secret)"
         r"[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{8,}",
-        flags=re.IGNORECASE,
+        boundary="none",
     ),
 ]
 
@@ -249,7 +251,7 @@ def boundary_ok(mode: str, value: str, before: str | None, after: str | None) ->
         return True
 
     def inside(char: str) -> bool:
-        return char.isalnum() or (mode == "word" and char == "_")
+        return (char.isascii() and char.isalnum()) or (mode == "word" and char == "_")
 
     return not (
         (before is not None and inside(value[0]) and inside(before))
@@ -257,19 +259,27 @@ def boundary_ok(mode: str, value: str, before: str | None, after: str | None) ->
     )
 
 
-def credential_wrap_prefix_ok(source: TextSource, view: View, match: re.Match[str]) -> bool:
+UPPER_CREDENTIAL_NAME = re.compile(
+    r"[A-Z][A-Z0-9_]{0,60}(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)"
+)
+
+
+def credential_wrap_prefix_ok(
+    source: TextSource, view: View, matched: str, start: int, end: int
+) -> bool:
     if view.kind != "joined":
         return True
-    matched = match.group(0)
+    if UPPER_CREDENTIAL_NAME.match(matched):
+        return True
     delimiters = [index for index in (matched.find(":"), matched.find("=")) if index >= 0]
     if not delimiters:
         return True
     delimiter = min(delimiters)
     value = matched[delimiter + 1 :]
     skipped = len(value) - len(value.lstrip(" \"'"))
-    value_start = match.start() + delimiter + 1 + skipped
-    start_index = source.segment_index(view, match.start())
-    end_index = source.segment_index(view, max(match.start(), match.end() - 1))
+    value_start = start + delimiter + 1 + skipped
+    start_index = source.segment_index(view, start)
+    end_index = source.segment_index(view, max(start, end - 1))
     if start_index < 0 or end_index < 0 or start_index == end_index:
         return True
     ends = view.ends or []
@@ -283,20 +293,25 @@ def scan_source(source: TextSource, patterns: list[PatternSpec]) -> list[Finding
     for view in source.views:
         for spec in patterns:
             for match in spec.regex.finditer(view.text):
-                if view.kind == "joined" and match.end() > source.window_limit(
-                    view, match.start()
-                ):
+                start = match.start()
+                end = match.end()
+                if view.kind == "joined":
+                    limit = source.window_limit(view, start)
+                    if end > limit:
+                        end = limit
+                if end <= start:
                     continue
-                if spec.kind == "key-shape:credential-assignment" and not credential_wrap_prefix_ok(
-                    source, view, match
-                ):
-                    continue
-                before, after = source.boundary_context(
-                    view, match.start(), match.end()
+                value = (
+                    view.text[start:end] if end != match.end() else match.group(0)
                 )
-                if not boundary_ok(spec.boundary, match.group(0), before, after):
+                if spec.kind == "key-shape:credential-assignment" and not credential_wrap_prefix_ok(
+                    source, view, value, start, end
+                ):
                     continue
-                line = source.line_at(view, match.start())
+                before, after = source.boundary_context(view, start, end)
+                if not boundary_ok(spec.boundary, value, before, after):
+                    continue
+                line = source.line_at(view, start)
                 findings.append(Finding(source.order, source.label, line, spec.kind))
     deduped: dict[tuple[str, str, int], Finding] = {}
     for finding in findings:
@@ -412,9 +427,9 @@ def collect_inputs(
         if text is None or not text.strip():
             capture_error(label)
             continue
-        if text.lstrip().startswith("{"):
+        if text.lstrip("\ufeff \t\r\n").startswith("{"):
             try:
-                document = json.loads(text)
+                document = json.loads(text.lstrip("\ufeff"))
             except ValueError:
                 capture_error(label)
                 continue
@@ -456,7 +471,6 @@ def collect_inputs(
             add(f"capture:{label}", cleaned)
             if osc_payloads:
                 add(f"capture:{label}#osc", "\n".join(osc_payloads), joins=False)
-            add(f"capture:{label}#raw", text)
             field_tokens = json_string_tokens(document, skip_key="events")
             if field_tokens:
                 add(f"capture:{label}#fields", token_lines(field_tokens), joins=False)
