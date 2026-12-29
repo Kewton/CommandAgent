@@ -3889,4 +3889,71 @@ if __name__ == "__main__":
             missing_known_limits.join("\n")
         );
     }
+
+    #[test]
+    fn refused_console_shim_names_refusal_and_runs_nothing() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("cli")).unwrap();
+        std::fs::write(root.join("cli/main.py"), "print('legacy')\n").unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[project.scripts]\ndemo = \"demo.main:main\"\n",
+        )
+        .unwrap();
+        let events = root.join(".commandagent/test-events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+
+        let invocation = Invocation {
+            entry: PathBuf::from("src/demo/main.py"),
+            launch_form: LaunchForm::ConsoleScript,
+            console_script: Some("demo".to_string()),
+        };
+        let error = observe_invocation(
+            &root,
+            &invocation,
+            &[],
+            None,
+            Duration::from_secs(5),
+            "case",
+        )
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("host write refused by --allow read"),
+            "{text}"
+        );
+        assert!(text.contains("console shim"), "{text}");
+        assert!(!root.join("evidence/console-scripts/demo").exists());
+        assert!(
+            !root.join("evidence/console-scripts").exists(),
+            "refusal must not create the shim directory"
+        );
+        let events_text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            events_text.contains(r#""event":"host_write_suppressed""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""path":"evidence/console-scripts/demo""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""operation":"write""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""trigger":"console_shim""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""allow_scope":"read""#),
+            "{events_text}"
+        );
+    }
 }

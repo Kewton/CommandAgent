@@ -1519,6 +1519,58 @@ mod tests {
     }
 
     #[test]
+    fn read_only_promotion_refuses_to_remove_old_evidence_without_source_changes() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join(".commandagent/test-events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        std::fs::write(root.join("app.py"), "print('same')\n").unwrap();
+        std::fs::create_dir_all(root.join("evidence")).unwrap();
+        std::fs::write(root.join("evidence/cli-assurance.json"), b"old-evidence\n").unwrap();
+        let treatment = root.join(".commandagent/recovery-treatments/attempt-1/workspace");
+        std::fs::create_dir_all(treatment.join("evidence")).unwrap();
+        std::fs::write(treatment.join("app.py"), "print('same')\n").unwrap();
+        std::fs::write(
+            treatment.join("evidence/cli-assurance.json"),
+            b"old-evidence\n",
+        )
+        .unwrap();
+
+        let _report = promote_treatment_for_profile(&root, &treatment, None, "python-cli").unwrap();
+
+        assert_eq!(
+            std::fs::read(root.join("evidence/cli-assurance.json")).unwrap(),
+            b"old-evidence\n"
+        );
+        let events_text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            events_text.contains(r#""event":"host_write_suppressed""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""path":"evidence/cli-assurance.json""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""operation":"remove""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""trigger":"recovery_evidence""#),
+            "{events_text}"
+        );
+        assert!(
+            events_text.contains(r#""allow_scope":"read""#),
+            "{events_text}"
+        );
+    }
+
+    #[test]
     fn isolated_treatment_changes_only_after_promotion() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.py"), "print('control')\n").unwrap();
