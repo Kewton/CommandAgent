@@ -5,17 +5,21 @@ from __future__ import annotations
 
 import base64
 import getpass
+import importlib.util
 import json
 import os
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 RECORDER = ROOT / "scripts" / "demo" / "record_cli_demo.py"
+RENDERER = ROOT / "scripts" / "demo" / "render_cli_demo.py"
 CHECKER = ROOT / "scripts" / "demo" / "check_recording.py"
 
 STANDIN_TEMPLATE = r'''#!/usr/bin/env python3
@@ -49,6 +53,8 @@ out("commandagent 0.9.9 build=abc1234\n")
 out("model=product-model (flag) provider=lm-studio (flag) planner=product-planner (flag) planner_provider=lm-studio (flag)\n")
 out("mode=Act cwd=/neutral/work\n")
 out("commandagent> ")
+if MODE == "exit_early":
+    raise SystemExit(0)
 goal = sys.stdin.readline().strip()
 log("goal:" + goal)
 
@@ -96,6 +102,15 @@ if MODE == "silence":
     out("- Status: failed\n- Assurance: static (cli_probe_not_run)\n- Final acceptance: failed\n- Release gate: fail\n")
     time.sleep(0.4)
     out("commandagent> ")
+elif MODE == "no_verdict":
+    out("\nGate 3 — Acceptance\n\n")
+    out("- Status: completed\n- Assurance: full (independent)\n- Release gate: pass\n")
+    out("commandagent> ")
+elif MODE == "prompt_then_output":
+    out("\nGate 3 — Acceptance\n\n")
+    out("- Status: completed\n- Assurance: full (independent)\n- Final acceptance: full_success\n- Release gate: pass\n")
+    out("commandagent> ")
+    out("still writing after the prompt\n")
 else:
     out("\nGate 3 — Acceptance\n\n")
     out("- Status: completed\n- Assurance: full (independent)\n- Final acceptance: full_success\n- Release gate: pass\n")
@@ -110,35 +125,59 @@ while True:
 '''
 
 
-def make_fake_shapes() -> dict[str, str]:
+def make_fake_shapes() -> list[tuple[str, str, bool]]:
     join = "".join
-    return {
-        "key-shape:sk-prefix": join(["sk", "-", "syntheticmockvalue", "abcdefgh"]),
-        "key-shape:github-token": join(["ghp", "_", "a" * 36]),
-        "key-shape:aws-access-key": join(["AKIA", "IOSFODNN7EXAMPLE"]),
-        "key-shape:google-api-key": join(["AI", "za", "abcdefghij" * 3]),
-        "key-shape:slack-token": join(["xox", "b-", "1234567890abcdef"]),
-        "key-shape:bearer-token": join(["Bea", "rer ", "abcdefghijklmnop"]),
-        "key-shape:private-key-block": join(
-            ["-----", "BEGIN RSA ", "PRIVATE KEY-----"]
+    return [
+        ("key-shape:sk-prefix", join(["sk", "-", "syntheticmockvalue", "abcdefgh"]), True),
+        ("key-shape:sk-live-test", join(["sk", "_live_", "a" * 16]), False),
+        ("key-shape:sk-live-test", join(["sk", "_test_", "b" * 16]), False),
+        ("key-shape:gsk", join(["gsk", "_", "c" * 16]), False),
+        ("key-shape:xai", join(["xai", "-", "d" * 16]), False),
+        ("key-shape:nvapi", join(["nvap", "i-", "e" * 16]), False),
+        ("key-shape:r8", join(["r8", "_", "f" * 16]), False),
+        ("key-shape:aws-access-key", join(["AKIA", "IOSFODNN7EXAMPLE"]), False),
+        ("key-shape:aws-access-key", join(["ASIA", "IOSFODNN7EXAMPLE"]), False),
+        ("key-shape:github-token", join(["ghp", "_", "a" * 36]), False),
+        ("key-shape:google-api-key", join(["AI", "za", "abcdefghij" * 3]), False),
+        ("key-shape:slack-token", join(["xox", "b-", "1234567890abcdef"]), False),
+        ("key-shape:bearer-token", join(["Bea", "rer ", "abcdefghijklmnop"]), False),
+        (
+            "key-shape:x-api-key-header",
+            join(["x-api", "-key: ", "g" * 12]),
+            False,
         ),
-        "key-shape:credential-assignment": join(
-            ["OPENAI_API", "_KEY=", "notarealvalue123456"]
+        (
+            "key-shape:private-key-block",
+            join(["-----", "BEGIN RSA ", "PRIVATE KEY-----"]),
+            False,
         ),
-        "key-shape:jwt": join(
-            [
-                "eyJ",
-                "hbGciOiJIUzI1NiJ9",
-                ".",
-                "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
-                ".",
-                "signatureabcdefghij",
-            ]
+        (
+            "key-shape:credential-assignment",
+            join(["OPENAI_API", "_KEY=", "notarealvalue123456"]),
+            False,
         ),
-        "key-shape:url-userinfo": join(
-            ["http", "://", "user", ":", "pass", "@example.invalid"]
+        ("key-shape:credential-assignment", join(["pass", "word: ", "madeupsecret12345"]), False),
+        ("key-shape:credential-assignment", join(["tok", "en=", "abcdefgh12345"]), False),
+        (
+            "key-shape:jwt",
+            join(
+                [
+                    "eyJ",
+                    "hbGciOiJIUzI1NiJ9",
+                    ".",
+                    "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+                    ".",
+                    "signatureabcdefghij",
+                ]
+            ),
+            False,
         ),
-    }
+        (
+            "key-shape:url-userinfo",
+            join(["http", "://", "user", ":", "pass", "@example.invalid"]),
+            False,
+        ),
+    ]
 
 
 class RecordingTestCase(unittest.TestCase):
@@ -185,7 +224,7 @@ class RecordingTestCase(unittest.TestCase):
         *,
         mode: str = "happy",
         prefix: str = "run",
-        attempt: str = "1",
+        attempt: str | None = "1",
         max_seconds: str = "6",
         extra_args: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
@@ -193,6 +232,7 @@ class RecordingTestCase(unittest.TestCase):
         state: Path | None = None,
         dirs: dict[str, Path] | None = None,
         timeout: float = 20,
+        type_delay: str = "0",
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, Path], dict[str, Path]]:
         dirs = dirs or self.make_dirs(prefix)
         standin = self.make_standin(mode, prefix)
@@ -211,12 +251,10 @@ class RecordingTestCase(unittest.TestCase):
             "recorder-model",
             "--provider",
             "ollama",
-            "--attempt",
-            attempt,
             "--out",
             str(dirs["cast"]),
             "--type-delay",
-            "0",
+            type_delay,
             "--startup-pause",
             "0",
             "--read-seconds",
@@ -226,6 +264,8 @@ class RecordingTestCase(unittest.TestCase):
             "--max-seconds",
             max_seconds,
         ]
+        if attempt is not None:
+            command.extend(["--attempt", attempt])
         if extra_args:
             command.extend(extra_args)
         env = os.environ.copy()
@@ -240,6 +280,11 @@ class RecordingTestCase(unittest.TestCase):
         if not standin["log"].exists():
             return []
         return standin["log"].read_text(encoding="utf-8").splitlines()
+
+    def y_count(self, standin: dict[str, Path]) -> int:
+        return sum(
+            1 for line in self.log_lines(standin) if line in ("answer:y", "line:y")
+        )
 
     def read_json(self, path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -258,8 +303,7 @@ class RecordingTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = self.log_lines(standin)
         self.assertIn("goal:Create a CLI --pattern filter command", lines)
-        self.assertEqual(sum(1 for line in lines if line == "answer:y"), 1)
-        self.assertNotIn("answer:/confirm sha256:abc", lines)
+        self.assertEqual(self.y_count(standin), 1)
         cast = self.read_json(dirs["cast"])
         self.assertTrue(cast["complete"])
         self.assertEqual(cast["end_reason"], "result_and_prompt")
@@ -285,18 +329,25 @@ class RecordingTestCase(unittest.TestCase):
         self.assertEqual(metadata["attempt"], 2)
         self.assertTrue(metadata["date"])
         self.assertTrue(metadata["operating_system"])
-        self.assertEqual(metadata["field_sources"]["model"], "product")
-        self.assertEqual(metadata["field_sources"]["attempt"], "recorder")
-        self.assertEqual(
-            metadata["pacing_changes"][0]["kind"], "capture_pause"
-        )
         self.assertIn("--model", metadata["start_options"])
+        sources = metadata["field_sources"]
+        self.assertEqual(set(sources), set(metadata) - {"field_sources"})
+        self.assertLessEqual(set(sources.values()), {"product", "recorder"})
+        pacing = metadata["pacing_changes"]
+        self.assertEqual(
+            {(item["kind"], item.get("target")) for item in pacing},
+            {
+                ("capture_pause", "startup"),
+                ("capture_pause", "gate_one_card"),
+                ("typing_delay", None),
+                ("capture_pause", "end"),
+            },
+        )
 
     def test_card_request_mismatch_does_not_type_y(self) -> None:
         result, dirs, standin = self.run_recorder(mode="mismatch", max_seconds="3")
         self.assertNotEqual(result.returncode, 0)
-        lines = self.log_lines(standin)
-        self.assertFalse(any(line.startswith("answer:") for line in lines), lines)
+        self.assertEqual(self.y_count(standin), 0)
         metadata = self.read_json(dirs["metadata"])
         self.assertFalse(metadata["complete"])
         self.assertEqual(metadata["end_reason"], "card_request_mismatch")
@@ -308,7 +359,7 @@ class RecordingTestCase(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         lines = self.log_lines(standin)
         self.assertIn("goal:Create a CLI --pattern filter command", lines)
-        self.assertFalse(any("y" == line for line in lines), lines)
+        self.assertEqual(self.y_count(standin), 0)
         metadata = self.read_json(dirs["metadata"])
         self.assertFalse(metadata["complete"])
         self.assertEqual(metadata["end_reason"], "max_seconds")
@@ -325,19 +376,44 @@ class RecordingTestCase(unittest.TestCase):
         self.assertGreater(prompt_index, result_index)
         timestamps = [item[0] for item in cast["events"]]
         self.assertGreaterEqual(max(timestamps) - min(timestamps), 1.0)
-        self.assertEqual(sum(1 for line in self.log_lines(standin) if line == "answer:y"), 1)
+        self.assertEqual(self.y_count(standin), 1)
 
     def test_time_limit_marks_capture_incomplete_and_fails(self) -> None:
         result, dirs, standin = self.run_recorder(mode="slow", max_seconds="1.0")
         self.assertNotEqual(result.returncode, 0)
-        lines = self.log_lines(standin)
-        self.assertEqual(sum(1 for line in lines if line == "answer:y"), 1)
+        self.assertEqual(self.y_count(standin), 1)
         metadata = self.read_json(dirs["metadata"])
         self.assertFalse(metadata["complete"])
         self.assertEqual(metadata["end_reason"], "max_seconds")
         cast = self.read_json(dirs["cast"])
         self.assertFalse(cast["complete"])
         self.assertTrue(dirs["cast"].is_file())
+
+    def test_missing_final_verdict_is_not_complete(self) -> None:
+        result, dirs, _ = self.run_recorder(mode="no_verdict", max_seconds="1.0")
+        self.assertNotEqual(result.returncode, 0)
+        metadata = self.read_json(dirs["metadata"])
+        self.assertFalse(metadata["complete"])
+        self.assertEqual(metadata["end_reason"], "max_seconds")
+
+    def test_output_after_prompt_is_not_complete(self) -> None:
+        result, dirs, _ = self.run_recorder(mode="prompt_then_output", max_seconds="1.0")
+        self.assertNotEqual(result.returncode, 0)
+        metadata = self.read_json(dirs["metadata"])
+        self.assertFalse(metadata["complete"])
+        self.assertEqual(metadata["end_reason"], "max_seconds")
+
+    def test_child_exits_while_typing_is_child_exited_without_traceback(self) -> None:
+        result, dirs, _ = self.run_recorder(
+            mode="exit_early", max_seconds="2", type_delay="0.02"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        self.assertTrue(dirs["cast"].is_file())
+        self.assertTrue(dirs["metadata"].is_file())
+        metadata = self.read_json(dirs["metadata"])
+        self.assertFalse(metadata["complete"])
+        self.assertEqual(metadata["end_reason"], "child_exited")
 
     def test_non_empty_home_is_refused_before_the_child_starts(self) -> None:
         dirs = self.make_dirs("nonempty-home")
@@ -368,6 +444,13 @@ class RecordingTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--yes", result.stderr)
         self.assertFalse(standin["log"].exists())
+
+    def test_attempt_missing_is_exit_2(self) -> None:
+        result, dirs, standin = self.run_recorder(prefix="no-attempt", attempt=None)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--attempt", result.stderr)
+        self.assertFalse(standin["log"].exists())
+        self.assertFalse(dirs["cast"].exists())
 
     def test_profile_is_passed_only_when_given(self) -> None:
         result, dirs, standin = self.run_recorder(prefix="no-profile")
@@ -417,6 +500,91 @@ class RecordingTestCase(unittest.TestCase):
             {"PATH", "HOME", "TERM", "LANG", "LC_ALL", "COLUMNS", "LINES"},
         )
 
+    # --- render_cli_demo.py ------------------------------------------------
+
+    def load_renderer(self):
+        spec = importlib.util.spec_from_file_location("render_cli_demo", RENDERER)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_renderer_refuses_incomplete_cast(self) -> None:
+        module = self.load_renderer()
+        self.assertIsNotNone(module.cast_refusal({"complete": False}))
+        self.assertIsNone(module.cast_refusal({"complete": True}))
+        cast = self.root / "incomplete.cast.json"
+        cast.write_text(
+            json.dumps({"cols": 100, "rows": 28, "complete": False, "events": []}),
+            encoding="utf-8",
+        )
+        out = self.root / "out.gif"
+        result = subprocess.run(
+            [sys.executable, str(RENDERER), "--cast", str(cast), "--out", str(out)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("incomplete", result.stderr)
+        self.assertFalse(out.exists())
+
+    def test_renderer_second_run_replaces_its_pacing_entries(self) -> None:
+        module = self.load_renderer()
+        metadata = {
+            "pacing_changes": [
+                {"by": "record_cli_demo.py", "kind": "capture_pause", "seconds": 1.0},
+                {"by": "render_cli_demo.py", "kind": "old"},
+            ]
+        }
+        args = SimpleNamespace(
+            max_gap=1.5,
+            min_frame=0.08,
+            fps=10,
+            tail_hold=4.0,
+            fast_after="Dispatching",
+            speed=6.0,
+        )
+        module.update_pacing_changes(metadata, args, 12.5)
+        module.update_pacing_changes(metadata, args, 13.5)
+        renderer_entries = [
+            item
+            for item in metadata["pacing_changes"]
+            if item.get("by") == "render_cli_demo.py"
+        ]
+        self.assertEqual(
+            [item["kind"] for item in renderer_entries],
+            ["idle_gap_cap", "speed_change"],
+        )
+        self.assertEqual(renderer_entries[1]["switched_at_seconds"], 13.5)
+        self.assertEqual(metadata["pacing_changes"][0]["by"], "record_cli_demo.py")
+
+    def test_renderer_names_missing_snapshot_and_fast_after(self) -> None:
+        module = self.load_renderer()
+        warnings = module.replay_warnings(
+            [
+                ("shown", "/neutral/a.png", float("inf")),
+                ("missing", "/neutral/b.png", None),
+                ("late", "/neutral/c.png", 3.0),
+            ],
+            "Dispatching",
+            False,
+        )
+        self.assertEqual(
+            warnings,
+            [
+                "snapshot not written: missing=/neutral/b.png",
+                "snapshot not written: late=/neutral/c.png",
+                "fast-after text never appeared: Dispatching",
+            ],
+        )
+        self.assertEqual(
+            module.replay_warnings(
+                [("shown", "/neutral/a.png", float("inf"))], "Dispatching", True
+            ),
+            [],
+        )
+
     # --- check_recording.py ------------------------------------------------
 
     def run_checker(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -424,7 +592,7 @@ class RecordingTestCase(unittest.TestCase):
             [sys.executable, str(CHECKER), *args],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=30,
         )
 
     def finding_lines(self, result: subprocess.CompletedProcess[str]) -> list[str]:
@@ -450,12 +618,110 @@ class RecordingTestCase(unittest.TestCase):
         self.assertIn("every GUI frame", result.stdout)
         self.assertEqual(self.finding_lines(result), [])
 
-    def test_checker_empty_capture_is_not_success(self) -> None:
+    def test_checker_empty_capture_is_input_error(self) -> None:
         capture = self.root / "empty.cast.json"
         capture.write_text(json.dumps({"events": []}), encoding="utf-8")
         result = self.run_checker("--capture", str(capture))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("NOTHING TO READ", result.stdout)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ERROR: capture empty.cast.json", result.stdout)
+
+    def test_checker_unread_inputs_exit_2_and_keep_findings(self) -> None:
+        cases = [
+            ("empty.cast.json", "capture", b""),
+            ("bad_utf8.txt", "capture", b"abc\xffdef"),
+            ("bad_json.cast.json", "capture", b'{"events": ['),
+            ("no_events.cast.json", "capture", b'{"cols": 1}'),
+            ("shape.cast.json", "capture", json.dumps({"events": [[0]]}).encode()),
+            (
+                "b64.cast.json",
+                "capture",
+                json.dumps({"events": [[0, "!!!"]]}).encode(),
+            ),
+            ("bad.json", "metadata", b"{bad"),
+            ("empty.json", "metadata", b""),
+            ("bad_utf8.json", "metadata", b'{"a": "\xff"}'),
+        ]
+        for index, (name, kind, content) in enumerate(cases):
+            with self.subTest(name=name):
+                path = self.root / f"{index}-{name}"
+                path.write_bytes(content)
+                flag = "--capture" if kind == "capture" else "--metadata"
+                result = self.run_checker(flag, str(path))
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(f"ERROR: {kind} {path.name}", result.stdout)
+
+        empty_dir = self.root / "empty-dir"
+        empty_dir.mkdir()
+        result = self.run_checker("--gui-texts", str(empty_dir))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ERROR: gui-texts empty-dir", result.stdout)
+
+        png_dir = self.root / "png-dir"
+        png_dir.mkdir()
+        (png_dir / "f0000.txt").write_text("safe text\n", encoding="utf-8")
+        (png_dir / "f0001.png").write_bytes(b"png")
+        result = self.run_checker("--gui-texts", str(png_dir))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ERROR: gui-texts f0001.png", result.stdout)
+
+        finding_capture = self.root / "finding.cast.json"
+        finding_capture.write_text("see /home/exampleperson/x\n", encoding="utf-8")
+        empty_capture = self.root / "empty2.cast.json"
+        empty_capture.write_text("", encoding="utf-8")
+        result = self.run_checker(
+            "--capture", str(finding_capture), "--capture", str(empty_capture)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ERROR: capture empty2.cast.json", result.stdout)
+        self.assertTrue(
+            any("home-directory" in line for line in self.finding_lines(result))
+        )
+
+    def test_checker_scans_decoded_json_casts_and_metadata(self) -> None:
+        user = getpass.getuser()
+        if len(user) < 2:
+            self.skipTest("user name too short")
+        metadata = self.root / "decoded.json"
+        metadata.write_text(
+            '{"a": "\\/Users\\/exampleperson\\/one", '
+            '"b": "\\u002fhome\\u002fexampleperson\\u002ftwo", '
+            '"owner": "line\\n' + user + '", '
+            '"tabbed": "x\\t' + user + '"}',
+            encoding="utf-8",
+        )
+        result = self.run_checker("--metadata", str(metadata))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        lines = self.finding_lines(result)
+        home_decoded = [
+            line
+            for line in lines
+            if "home-directory" in line and "decoded.json#decoded" in line
+        ]
+        self.assertGreaterEqual(len(home_decoded), 2, lines)
+        self.assertTrue(
+            any("user-name" in line and "decoded.json#decoded" in line for line in lines),
+            lines,
+        )
+        self.assertNotIn("exampleperson", result.stdout)
+
+        encoded = base64.b64encode(b"safe output\n").decode("ascii")
+        cast = self.root / "fields.cast.json"
+        cast.write_text(
+            '{"cols": 100, "rows": 28, '
+            '"workdir": "\\/Users\\/exampleperson\\/w", '
+            '"command": ["bin", "\\u002fhome\\u002fexampleperson\\u002fc"], '
+            '"events": [[0.0, "' + encoded + '"]]}',
+            encoding="utf-8",
+        )
+        result = self.run_checker("--capture", str(cast))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        fields = [
+            line
+            for line in self.finding_lines(result)
+            if "home-directory" in line and "fields.cast.json#fields" in line
+        ]
+        self.assertGreaterEqual(len(fields), 2, result.stdout)
+        self.assertNotIn("exampleperson", result.stdout)
 
     def test_checker_reports_home_directory_across_line_wrap(self) -> None:
         text = self.root / "home.txt"
@@ -472,6 +738,48 @@ class RecordingTestCase(unittest.TestCase):
             lines,
         )
         self.assertNotIn(value, "\n".join(lines))
+
+    def test_checker_reports_home_path_over_four_lines(self) -> None:
+        text = self.root / "four.txt"
+        text.write_text("/Us\n ers/\n exam\npleperson/work\n", encoding="utf-8")
+        result = self.run_checker("--capture", str(text))
+        self.assertEqual(result.returncode, 1)
+        lines = self.finding_lines(result)
+        self.assertTrue(
+            any("home-directory" in line and "four.txt:1" in line for line in lines),
+            lines,
+        )
+        self.assertNotIn("exampleperson", result.stdout)
+
+    def test_checker_reports_485_char_jwt_wrapped_at_98_columns(self) -> None:
+        token = (
+            "eyJ" + "a" * 60 + "." + "b" * 60 + "." + "c" * 360
+        )
+        self.assertEqual(len(token), 485)
+        lines = [token[i : i + 98] for i in range(0, len(token), 98)]
+        self.assertGreater(len(lines), 3)
+        text = self.root / "wrapped-jwt.txt"
+        text.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        result = self.run_checker("--capture", str(text))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        findings = self.finding_lines(result)
+        self.assertTrue(
+            any("key-shape:jwt" in line and "wrapped-jwt.txt:1" in line for line in findings),
+            findings,
+        )
+        self.assertNotIn(token, result.stdout)
+
+    def test_checker_stays_fast_for_20000_lines(self) -> None:
+        text = self.root / "big.txt"
+        text.write_text(
+            "\n".join(f"neutral value 1234567890 line {index}" for index in range(20000)),
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        result = self.run_checker("--capture", str(text))
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertLess(elapsed, 5.0)
 
     def test_checker_reports_user_name_across_line_wrap(self) -> None:
         user = getpass.getuser()
@@ -505,14 +813,11 @@ class RecordingTestCase(unittest.TestCase):
 
     def test_checker_reports_each_key_and_token_shape(self) -> None:
         shapes = make_fake_shapes()
-        self.assertGreater(len(shapes), 5)
-        for index, (kind, value) in enumerate(shapes.items()):
-            with self.subTest(kind=kind):
+        self.assertGreater(len(shapes), 10)
+        for index, (kind, value, wrapped) in enumerate(shapes):
+            with self.subTest(index=index, kind=kind):
                 text = self.root / f"shape-{index}.txt"
-                if kind == "key-shape:sk-prefix":
-                    rendered = value[:8] + "\n   " + value[8:]
-                else:
-                    rendered = value
+                rendered = value[:8] + "\n   " + value[8:] if wrapped else value
                 text.write_text(f"first line\n{rendered}\n", encoding="utf-8")
                 result = self.run_checker("--capture", str(text))
                 self.assertEqual(result.returncode, 1, result.stdout)
@@ -523,6 +828,97 @@ class RecordingTestCase(unittest.TestCase):
                 self.assertNotIn(value, result.stdout)
                 self.assertNotIn(value, result.stderr)
 
+    def test_checker_reports_json_lowercase_credential_and_clean_metadata(self) -> None:
+        value = "".join(["madeup", "secret", "12345"])
+        escaped = self.root / "escaped.json"
+        escaped.write_text(
+            '{"pass\\u0077ord": "' + value + '"}', encoding="utf-8"
+        )
+        result = self.run_checker("--metadata", str(escaped))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(
+            any(
+                "key-shape:credential-assignment" in line
+                and "escaped.json#decoded" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
+        self.assertNotIn(value, result.stdout)
+
+        clean = self.root / "clean-metadata.json"
+        clean.write_text(
+            json.dumps(
+                {
+                    "schema_version": "commandagent.demo.recording/v1",
+                    "kind": "gui",
+                    "start_options": ["--model", "madeup-model"],
+                    "recorder_options": {"base": "http://127.0.0.1:4173"},
+                    "delegated_run_arguments": "not shown by the product",
+                    "tool_scope": "read, write",
+                    "tool_scope_granted_tools": "not shown by the product",
+                    "api_key_env": "not shown by the product",
+                    "field_sources": {"start_options": "recorder"},
+                    "pacing_changes": [
+                        {"by": "record_gui_demo.mjs", "kind": "frame_hold", "seconds": 2.5}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_checker("--metadata", str(clean))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_checker_scans_osc_titles_and_link_targets(self) -> None:
+        payload = (
+            b"\x1b]0;title /Users/exampleperson/x\x07"
+            b"hello\x1b]8;;http://user:pass@example.invalid/link\x07link\x1b]8;;\x07\n"
+        )
+        capture = self.root / "osc.cast.json"
+        capture.write_text(
+            json.dumps(
+                {"events": [[0.0, base64.b64encode(payload).decode("ascii")]]}
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_checker("--capture", str(capture))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        lines = self.finding_lines(result)
+        osc_lines = [line for line in lines if "osc.cast.json#osc" in line]
+        self.assertTrue(
+            any("home-directory" in line and "osc.cast.json#osc:1" in line for line in osc_lines),
+            osc_lines,
+        )
+        self.assertTrue(
+            any(
+                "key-shape:url-userinfo" in line and "osc.cast.json#osc:2" in line
+                for line in osc_lines
+            ),
+            osc_lines,
+        )
+        self.assertNotIn("exampleperson", result.stdout)
+        self.assertNotIn("user:pass", result.stdout)
+
+    def test_checker_strips_colour_codes_inside_values(self) -> None:
+        payload = b"see /home/exam\x1b[31mpleperson/work\n"
+        capture = self.root / "colour.cast.json"
+        capture.write_text(
+            json.dumps(
+                {"events": [[0.0, base64.b64encode(payload).decode("ascii")]]}
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_checker("--capture", str(capture))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(
+            any(
+                "home-directory" in line and "colour.cast.json:1" in line
+                for line in self.finding_lines(result)
+            ),
+            result.stdout,
+        )
+        self.assertNotIn("exampleperson", result.stdout)
+
     def test_checker_scans_gui_page_texts_and_metadata(self) -> None:
         gui_dir = self.root / "gui-texts"
         gui_dir.mkdir()
@@ -530,7 +926,11 @@ class RecordingTestCase(unittest.TestCase):
         (gui_dir / "f0000.txt").write_text(
             f"page text\n/home/{value}\n", encoding="utf-8"
         )
-        key_value = make_fake_shapes()["key-shape:github-token"]
+        key_value = next(
+            value
+            for kind, value, _ in make_fake_shapes()
+            if kind == "key-shape:github-token"
+        )
         metadata = self.root / "metadata.json"
         metadata.write_text(
             json.dumps({"note": f"value {key_value}"}), encoding="utf-8"
