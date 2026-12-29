@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::argv_probe::{self, Observation};
+use super::argv_probe::{self, Invocation, Observation};
 
 pub const EVIDENCE_PATH: &str = "evidence/help-binding.json";
 pub const IMPLEMENTATION_TO_HELP_SCOPE: &str = "unknown_option_rejection_with_bound_normal_argv_v1";
@@ -42,19 +42,41 @@ pub fn run(
     normal_args: &[String],
     timeout: Duration,
 ) -> anyhow::Result<Report> {
-    let help = argv_probe::observe(root, entry, &["--help".to_string()], timeout, "help")?;
+    run_with_invocation(
+        root,
+        &Invocation::legacy(entry.to_path_buf()),
+        normal_args,
+        timeout,
+    )
+}
+
+pub(crate) fn run_with_invocation(
+    root: &Path,
+    invocation: &Invocation,
+    normal_args: &[String],
+    timeout: Duration,
+) -> anyhow::Result<Report> {
+    let help = argv_probe::observe_invocation(
+        root,
+        invocation,
+        &["--help".to_string()],
+        None,
+        timeout,
+        "help",
+    )?;
     let help_text = format!("{}\n{}", help.stdout.text, help.stderr.text);
     let help_options = extract_options(&help_text);
     let mut bindings = help_options
         .iter()
-        .map(|option| observe_help_option(root, entry, option, timeout))
+        .map(|option| observe_help_option(root, invocation, option, timeout))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut unknown_args = normal_args.to_vec();
     unknown_args.push(argv_probe::INVALID_OPTION.to_string());
-    let unknown = argv_probe::observe(
+    let unknown = argv_probe::observe_invocation(
         root,
-        entry,
+        invocation,
         &unknown_args,
+        None,
         timeout,
         "implementation-to-help",
     )?;
@@ -98,20 +120,25 @@ pub fn run(
         implementation_to_help_scope: IMPLEMENTATION_TO_HELP_SCOPE.to_string(),
         failure_kinds,
     };
-    argv_probe::write_json(root, EVIDENCE_PATH, &report)?;
+    argv_probe::write_json(
+        root,
+        &argv_probe::evidence_relative(root, "help-binding.json"),
+        &report,
+    )?;
     Ok(report)
 }
 
 fn observe_help_option(
     root: &Path,
-    entry: &Path,
+    invocation: &Invocation,
     option: &str,
     timeout: Duration,
 ) -> anyhow::Result<OptionBinding> {
-    let observation = argv_probe::observe(
+    let observation = argv_probe::observe_invocation(
         root,
-        entry,
+        invocation,
         &[option.to_string()],
+        None,
         timeout,
         "help-to-implementation",
     )?;
@@ -131,7 +158,7 @@ pub(super) fn extract_options(text: &str) -> Vec<String> {
     text.split_whitespace()
         .filter_map(|word| {
             let option = word
-                .trim_matches(|ch: char| "[](){},:".contains(ch))
+                .trim_matches(|ch: char| "[](){},:.;".contains(ch))
                 .split('=')
                 .next()?;
             (option.starts_with('-')

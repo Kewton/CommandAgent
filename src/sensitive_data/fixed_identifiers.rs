@@ -361,6 +361,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "final_acceptance_repair_no_source_change",
     "final_acceptance_repair_start",
     "final_accepted",
+    "final_check_started",
     "final_deferrals",
     "final_deferred",
     "final_repair_artifact_unchanged",

@@ -19,6 +19,39 @@ mod moved {
     }
 
     #[test]
+    fn unadmitted_profile_caps_ultra_final_assurance_without_failing_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.eval_events_path = Some(events.clone());
+        cfg.profile = "external-draft".to_string();
+        std::fs::write(dir.path().join("artifact.txt"), "measured output\n").unwrap();
+        let plan = UltraPlan::deterministic(
+            "Create artifact.txt with measured output",
+            "external-draft",
+            "default",
+            "create",
+        );
+
+        let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
+
+        assert!(report.is_pass(), "{report:?}");
+        let event = latest_event(&events, "ultra_final_acceptance");
+        assert_eq!(
+            event.get("final_acceptance_status").and_then(Value::as_str),
+            Some("full_success")
+        );
+        assert_eq!(
+            event.get("assurance_level").and_then(Value::as_str),
+            Some("static")
+        );
+        assert_eq!(
+            event.get("assurance_reason").and_then(Value::as_str),
+            Some(crate::planner::profile_admission::PROFILE_NOT_ADMITTED_REASON)
+        );
+    }
+
+    #[test]
     fn ultra_run_setup_authority_falls_back_for_later_verify_and_contract_steps() {
         let plan = StepPlan {
             goal: "verify promoted app".to_string(),
@@ -384,18 +417,10 @@ Phase task: Implement paddle movement, collisions, score, and canvas behavior";
             goal: "Ensure the Next.js port scripts".to_string(),
             steps: vec![step.clone()],
         };
-        let mut fake = FakeClient::new(vec![AssistantReply {
-            content: String::new(),
-            tool_calls: vec![crate::state::ToolCall::new(
-                "Write",
-                serde_json::json!({
-                    "path": "package.json",
-                    "content": "{\"scripts\":{\"dev\":\"next dev -p 3011\",\"start\":\"next start -p 3011\",\"build\":\"next build\"}}"
-                }),
-            )],
-            prompt_tokens: None,
-            completion_tokens: None,
-        }]);
+        let mut fake = FakeClient::new(vec![write_reply(
+            "package.json",
+            "{\"scripts\":{\"dev\":\"next dev -p 3011\",\"start\":\"next start -p 3011\",\"build\":\"next build\"}}",
+        )]);
         let mut session = SessionSnapshot::new();
         let context = StepPromptContext {
             overall_goal: "Build a Next.js app on port 3011".to_string(),
@@ -901,18 +926,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
         let mut final_calls = nextjs_interactive_app_tool_calls(&contract_page);
         final_calls.remove(0);
         let mut execution = FakeClient::new(vec![
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path": "package.json",
-                        "content": nextjs_complete_package_json()
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply("package.json", nextjs_complete_package_json()),
             AssistantReply {
                 content: String::new(),
                 tool_calls: final_calls,
@@ -1016,6 +1030,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         let goal = "Build a local text transformer";
         let plan = two_phase_ultra_plan(goal, "generic");
         let mut planner = FakeClient::new(vec![
@@ -1033,18 +1048,37 @@ name = "text-tool"
 version = "0.1.0"
 "#;
         let main_py = r#"#!/usr/bin/env python3
+import argparse
 import sys
 
 def main() -> None:
-    text = sys.stdin.read().strip()
+    parser = argparse.ArgumentParser(prog="text-tool")
+    parser.add_argument("text", nargs="*")
+    args = parser.parse_args()
+    text = " ".join(args.text).strip() or sys.stdin.read().strip()
     print(f"transformed:{text.upper()}:{len(text)}")
 
 if __name__ == "__main__":
     main()
 "#;
+        let readme = "# text-tool\n\n## Usage\n\n```console\n$ printf 'abc\\n' | python3 src/text_tool/main.py\ntransformed:ABC:3\n```\n";
         let mut execution = FakeClient::new(vec![
             write_reply("pyproject.toml", pyproject),
-            write_reply("src/text_tool/main.py", main_py),
+            AssistantReply {
+                content: String::new(),
+                tool_calls: vec![
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"src/text_tool/main.py","content":main_py}),
+                    ),
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"README.md","content":readme}),
+                    ),
+                ],
+                prompt_tokens: None,
+                completion_tokens: None,
+            },
         ]);
 
         let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg).unwrap();
@@ -1542,42 +1576,18 @@ if __name__ == "__main__":
                 prompt_tokens: None,
                 completion_tokens: None,
             },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"src/app/page.tsx",
-                        "content":contract_interactive_game_page_without_restart_variant(1)
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"src/app/page.tsx",
-                        "content":contract_interactive_game_page_without_restart_variant(2)
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"src/app/page.tsx",
-                        "content":contract_interactive_game_page_without_restart_variant(3)
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply(
+                "src/app/page.tsx",
+                &contract_interactive_game_page_without_restart_variant(1),
+            ),
+            write_reply(
+                "src/app/page.tsx",
+                &contract_interactive_game_page_without_restart_variant(2),
+            ),
+            write_reply(
+                "src/app/page.tsx",
+                &contract_interactive_game_page_without_restart_variant(3),
+            ),
         ]);
         let plan = UltraPlan {
             goal: explicit_port_goal("Create an interactive browser game", port),
@@ -2968,6 +2978,7 @@ if __name__ == "__main__":
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "python-cli".to_string();
         cfg.eval_events_path = Some(events.clone());
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         let scaffold_plan = r#"{"goal":"Scaffold Python CSV CLI","steps":[{"id":"scaffold","kind":"setup","expected_result":"pass","instruction":"Create pyproject.toml and src/csv_stats/main.py for a CSV file argument CLI","expected_paths":["pyproject.toml","src/csv_stats/main.py"],"verify":[]}]}"#;
         let deps_plan = r#"{"goal":"Prepare Python CLI dependencies","steps":[{"id":"deps","kind":"verify","expected_result":"pass","instruction":"Verify dependency readiness and syntax","expected_paths":["pyproject.toml","src/csv_stats/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
         let implement_plan = r#"{"goal":"Implement Python CSV CLI behavior","steps":[{"id":"implement","kind":"implement","expected_result":"pass","instruction":"Implement the CLI so it reads a CSV path argument, prints aggregate values, and changes output when the input file changes","expected_paths":["src/csv_stats/main.py"],"verify":["python3 -m compileall -q src"]}]}"#;
@@ -2984,6 +2995,7 @@ version = "0.1.0"
 csv-stats = "csv_stats.main:main"
 "#;
         let valid_cli = r#"#!/usr/bin/env python3
+import argparse
 import csv
 import sys
 from pathlib import Path
@@ -2992,10 +3004,13 @@ def fmt(value: float) -> str:
         return str(int(value))
     return f"{value:.3f}".rstrip("0").rstrip(".")
 def main() -> None:
-    if len(sys.argv) != 2:
+    parser = argparse.ArgumentParser(prog="csv-stats")
+    parser.add_argument("file", nargs="?")
+    args = parser.parse_args()
+    if not args.file:
         print("usage: csv-stats <file>", file=sys.stderr)
         raise SystemExit(2)
-    path = Path(sys.argv[1])
+    path = Path(args.file)
     if not path.is_file():
         print(f"missing file: {path}", file=sys.stderr)
         raise SystemExit(1)
@@ -3022,6 +3037,8 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 "#;
+        let readme = "# csv-stats\n\n## Usage\n\n```console\n$ python3 src/csv_stats/main.py data/sample.csv\ncolumn | sum | average | max | min\namount | 375 | 125 | 175 | 80\n```\n";
+        let sample = "name,amount\nalpha,120\nbeta,80\ngamma,175\n";
         let invalid_cli = r#"#!/usr/bin/env python3
 import sys
 
@@ -3043,6 +3060,14 @@ if __name__ == "__main__":
                     crate::state::ToolCall::new(
                         "Write",
                         serde_json::json!({"path":"src/csv_stats/main.py","content":valid_cli}),
+                    ),
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"README.md","content":readme}),
+                    ),
+                    crate::state::ToolCall::new(
+                        "Write",
+                        serde_json::json!({"path":"data/sample.csv","content":sample}),
                     ),
                 ],
                 prompt_tokens: None,
@@ -3576,18 +3601,10 @@ if __name__ == "__main__":
                 prompt_tokens: None,
                 completion_tokens: None,
             },
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({
-                        "path":"interaction-evidence.json",
-                        "content":contract_interaction_pass_json()
-                    }),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply(
+                "interaction-evidence.json",
+                &contract_interaction_pass_json(),
+            ),
         ];
         execution_replies.extend(
             (0..8).map(|_| AssistantReply::text("final app artifacts and evidence are ready")),
@@ -3810,18 +3827,10 @@ export default function Page(){
         cfg.eval_events_path = Some(events.clone());
         cfg.completion_contract_path = Some(contract);
 
-        let mut fake = FakeClient::new(vec![AssistantReply {
-            content: String::new(),
-            tool_calls: vec![crate::state::ToolCall::new(
-                "Write",
-                serde_json::json!({
-                    "path": "src/app/page.tsx",
-                    "content": interactive_game_page_source()
-                }),
-            )],
-            prompt_tokens: None,
-            completion_tokens: None,
-        }]);
+        let mut fake = FakeClient::new(vec![write_reply(
+            "src/app/page.tsx",
+            interactive_game_page_source(),
+        )]);
         let mut session = SessionSnapshot::new();
         run_session_with_outcome_with_options(
             &mut fake,
@@ -4074,15 +4083,10 @@ export default function Page() {
             AssistantReply::text(verify_plan),
         ]);
         let mut execution = FakeClient::new(vec![
-            AssistantReply {
-                content: String::new(),
-                tool_calls: vec![crate::state::ToolCall::new(
-                    "Write",
-                    serde_json::json!({"path":"src/app/page.tsx","content":"export default function Page(){return <main>recovered</main>;}\n"}),
-                )],
-                prompt_tokens: None,
-                completion_tokens: None,
-            },
+            write_reply(
+                "src/app/page.tsx",
+                "export default function Page(){return <main>recovered</main>;}\n",
+            ),
             AssistantReply {
                 content: String::new(),
                 tool_calls: vec![crate::state::ToolCall::new(
@@ -4153,6 +4157,7 @@ export default function Page() {
                 let events = dir.path().join("events.jsonl");
                 let mut cfg = config(dir.path().to_path_buf());
                 (cfg.profile, cfg.eval_events_path) = (plan.profile.clone(), Some(events.clone()));
+                std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
                 let (mut planner, mut execution) =
                     (FakeClient::new(planner), FakeClient::new(execution));
                 let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg);

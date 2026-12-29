@@ -6,6 +6,8 @@
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::planner::profile::canonical_profile_name;
 use crate::planner::repair::RepairContext;
 use crate::planner::verify::VerificationReport;
@@ -32,9 +34,11 @@ impl LaunchProgram {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum LaunchForm {
     /// The direct program path accepted before #1559.
+    #[default]
     DirectPath,
     /// `PYTHONPATH=src python3 <path>`.
     EnvDirectPath,
@@ -143,6 +147,10 @@ pub(crate) fn classify_line(
             module_form = true;
             break module;
         }
+        if let Some(module) = attached_module_option(word) {
+            module_form = true;
+            break module;
+        }
         if word.starts_with("-c") {
             return None;
         }
@@ -153,7 +161,7 @@ pub(crate) fn classify_line(
     };
     if module_form {
         let module = target.trim_matches(['`', '\'', '"']);
-        return (module == module_of(&location.entrypoint)).then_some(if environment {
+        return module_matches(location, module).then_some(if environment {
             LaunchForm::EnvModule
         } else {
             LaunchForm::Module
@@ -183,6 +191,23 @@ fn normalized_path(word: &str) -> String {
     word.trim_matches(['`', '\'', '"'])
         .trim_start_matches("./")
         .replace('\\', "/")
+}
+
+pub(crate) fn attached_module_option(word: &str) -> Option<&str> {
+    word.strip_prefix("-m")
+        .filter(|module| !module.is_empty() && !module.starts_with('-'))
+}
+
+pub(crate) fn module_matches(location: &ProgramLocation, module: &str) -> bool {
+    let module = module.trim_matches(['`', '\'', '"']);
+    if module == module_of(&location.entrypoint) {
+        return true;
+    }
+    let package_main = location.entrypoint.replace('\\', "/");
+    package_main
+        .strip_prefix("src/")
+        .and_then(|tail| tail.strip_suffix("/__main__.py"))
+        == Some(module)
 }
 
 pub(crate) fn module_of(entrypoint: &str) -> String {
@@ -227,6 +252,43 @@ pub(crate) fn console_scripts_for(root: &Path, location: &ProgramLocation) -> Ve
         }
     }
     scripts
+}
+
+/// Resolve one declared `[project.scripts]` name to its `(module, function)`
+/// target structurally. Only the first colon separates module and callable;
+/// optional extras are ignored.
+pub(crate) fn console_script_entry(root: &Path, name: &str) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(root.join("pyproject.toml")).ok()?;
+    let mut in_scripts = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_scripts = trimmed.split('#').next().unwrap_or("").trim() == "[project.scripts]";
+            continue;
+        }
+        if !in_scripts || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, value) = trimmed.split_once('=')?;
+        let key = key.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+        if key != name {
+            continue;
+        }
+        let value = value
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|ch| ch == '"' || ch == '\'');
+        let (module, function) = value.split_once(':')?;
+        let module = module.trim();
+        let function = function.trim().split('[').next()?.trim();
+        if module.is_empty() || function.is_empty() {
+            return None;
+        }
+        return Some((module.to_string(), function.to_string()));
+    }
+    None
 }
 
 pub(crate) fn append_guidance(
@@ -301,4 +363,60 @@ fn render_repair_guidance(programs: &[LaunchProgram], legacy_cli: bool) -> Strin
         "Put the example in a closed fenced code block (or on a line starting with `$ `) under a heading of level 2 or deeper. Fix README.md only; do not change the program location or package."
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn location(entrypoint: &str) -> ProgramLocation {
+        ProgramLocation {
+            package: "app".to_string(),
+            entrypoint: entrypoint.to_string(),
+        }
+    }
+
+    #[test]
+    fn attached_module_option_equals_spaced_form_and_package_form() {
+        let main = location("src/app/main.py");
+        for line in ["python3 -m app.main hello", "python3 -mapp.main hello"] {
+            assert_eq!(
+                classify_line(line, &main, &[]),
+                Some(LaunchForm::Module),
+                "{line}"
+            );
+        }
+        for line in [
+            "PYTHONPATH=src python3 -m app.main hello",
+            "PYTHONPATH=src python3 -mapp.main hello",
+        ] {
+            assert_eq!(
+                classify_line(line, &main, &[]),
+                Some(LaunchForm::EnvModule),
+                "{line}"
+            );
+        }
+        assert_eq!(classify_line("python3 -module hello", &main, &[]), None);
+
+        let package_main = location("src/app/__main__.py");
+        for line in [
+            "python3 -m app hello",
+            "python3 -mapp hello",
+            "python3 -m app.__main__ hello",
+        ] {
+            assert_eq!(
+                classify_line(line, &package_main, &["app".to_string()]),
+                Some(LaunchForm::Module),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            classify_line(
+                "python3 -m other hello",
+                &package_main,
+                &["app".to_string()]
+            ),
+            None
+        );
+    }
 }

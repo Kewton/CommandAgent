@@ -1,7 +1,17 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport, ProfileId};
 use crate::planner::required_checks::{RequiredChecks, default_required_checks};
+
+/// Per-probe run context. The run key identifies the current run's run_start
+/// event; mid-run verifiers pass the default (no freeze, no key).
+#[derive(Debug, Clone, Default)]
+pub struct BehaviorProbeContext {
+    pub run_key: Option<String>,
+    pub freeze_binding: bool,
+    pub recovery: bool,
+    pub events_path: Option<PathBuf>,
+}
 
 /// Typed runtime surface derived from the E-5b dispatch inventory.
 ///
@@ -176,12 +186,38 @@ pub trait ProfileRuntime: DomainProfile {
         crate::completion_metadata::apply_full_snapshot(snapshot);
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        self.apply_completion_snapshot(profile_id, &config.workspace_root, snapshot);
+    }
+
     fn apply_completion_projection(
         &self,
         _profile_id: &ProfileId,
         _root: &Path,
         _projection: &mut crate::eval_events::CompletionProjection,
     ) {
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        self.apply_completion_projection(profile_id, &config.workspace_root, projection);
+    }
+
+    fn before_final_check(&self, _profile_id: &ProfileId, _config: &crate::config::Config) {}
+
+    /// Artifact paths declared by this profile that the final-acceptance
+    /// repair before/after snapshot must track (for example README/USAGE).
+    fn final_acceptance_artifact_repair_paths(&self, _profile_id: &ProfileId) -> Vec<String> {
+        Vec::new()
     }
 
     fn default_requested_port(&self) -> Option<u16> {
@@ -199,6 +235,7 @@ pub trait ProfileRuntime: DomainProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        _context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         self.behavior_probe(root, goal, required_capabilities, offline)
     }

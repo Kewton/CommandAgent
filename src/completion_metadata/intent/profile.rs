@@ -4,9 +4,9 @@ use crate::planner::profile::{ProfileId, resolve_profile_runtime};
 
 pub(super) fn apply_snapshot(config: &Config, snapshot: &mut CompletionSnapshot) -> bool {
     let profile_id = ProfileId::parse(&snapshot.effective_profile);
-    resolve_profile_runtime(&snapshot.effective_profile).apply_completion_snapshot(
+    resolve_profile_runtime(&snapshot.effective_profile).apply_config_completion_snapshot(
         &profile_id,
-        &config.workspace_root,
+        config,
         snapshot,
     );
     true
@@ -14,9 +14,9 @@ pub(super) fn apply_snapshot(config: &Config, snapshot: &mut CompletionSnapshot)
 
 pub(super) fn apply_terminal_projection(config: &Config, projection: &mut CompletionProjection) {
     let profile_id = ProfileId::parse(&projection.effective_profile);
-    resolve_profile_runtime(&projection.effective_profile).apply_completion_projection(
+    resolve_profile_runtime(&projection.effective_profile).apply_config_completion_projection(
         &profile_id,
-        &config.workspace_root,
+        config,
         projection,
     );
 }

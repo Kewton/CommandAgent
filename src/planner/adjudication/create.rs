@@ -402,6 +402,8 @@ pub(super) fn ultra_final_acceptance_report_with_deterministic_remedies(
             clear_final_acceptance_browser_probe_evidence(config);
         }
     }
+    resolve_profile_runtime(&config.profile)
+        .before_final_check(&ProfileId::parse(&config.profile), config);
     let mut report = ultra_final_acceptance_report_with_cycle(plan, config, cycle_index)?;
     if acceptance_dependency_deterministic_reconcile_needed(config, &report) {
         setup_authority.grant("declared_dependencies_not_ready");
@@ -420,6 +422,8 @@ pub(super) fn ultra_final_acceptance_report_with_deterministic_remedies(
             if resolve_profile_runtime(&plan.profile).browser_release_gate_profile() {
                 clear_final_acceptance_browser_probe_evidence(config);
             }
+            resolve_profile_runtime(&config.profile)
+                .before_final_check(&ProfileId::parse(&config.profile), config);
             report = ultra_final_acceptance_report_with_cycle(plan, config, cycle_index)?;
         }
     }
@@ -672,22 +676,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &profile_report,
     );
     let profile_behavior_failed = profile_behavior_probe.status == "failed";
-    if profile_behavior_failed {
-        mark_release_gate_profile_behavior_failed(&mut release_gate, &profile_behavior_probe);
-    } else if matches!(profile_behavior_probe.status, "partial" | "static") {
-        release_gate.status = "partial".to_string();
-        release_gate.reasons = dedup_strings(
-            release_gate
-                .reasons
-                .iter()
-                .cloned()
-                .chain(std::iter::once(format!(
-                    "profile_behavior_probe_{}",
-                    profile_behavior_probe.status
-                )))
-                .collect(),
-        );
-    }
+    super::acceptance::apply_probe_release_gate(&mut release_gate, &profile_behavior_probe);
     let mut compile_errors = profile_report.compile_errors.clone();
     if let Some(report) = external_report.as_ref() {
         for error in &report.compile_errors {
@@ -727,6 +716,11 @@ pub(super) fn ultra_final_acceptance_report_inner(
         report.push_missing_path(path);
     }
     merge_verification_report(&mut report, profile_report);
+    for path in runtime.final_acceptance_artifact_repair_paths(&effective_profile_id) {
+        if !report.artifact_repair_paths.candidates.contains(&path) {
+            report.artifact_repair_paths.candidates.push(path);
+        }
+    }
     if let Some(unmet) = crate::planner::structured_stages::final_gate_failure(config) {
         report.push_profile_failure(unmet);
     }

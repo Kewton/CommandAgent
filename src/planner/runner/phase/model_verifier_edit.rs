@@ -14,6 +14,7 @@ use super::{
 };
 use crate::minimal_loop::completion::CompletionContract;
 use crate::planner::profile::{build_oracle_for_command, resolve_profile_runtime};
+use crate::planner::profile_behavior::BehaviorProbeContext;
 use crate::planner::recovery_contract_authority::{
     local_script_path,
     verifier_obligations::{checked_paths, generated, normalized},
@@ -156,6 +157,7 @@ fn judge(
         goal,
         &runtime.required_capabilities(goal),
         config.offline,
+        &BehaviorProbeContext::default(),
     );
     let probe_status = match &probe {
         Ok(probe) => probe.status.to_string(),

@@ -123,7 +123,7 @@ sections are always the same:
 | Section (Japanese / English) | Meaning |
 | --- | --- |
 | 実行する内容 / What will run | The request, the resolved intent/profile/family, and the contract it is bound to. |
-| 必須チェック / Required checks | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict. |
+| 必須チェック / Required checks | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict; full also requires recorded C1–C4 evidence and the simpler behaviour probe not failed. |
 | 類似実行の結果 / Similar run results | How many comparable recorded runs passed all checks, and the evidence path. |
 | ファイルへのアクセス / File access | The only directory the run may change, and the scope granted for this confirmed run (such as `read,write,bash:verify`). |
 | モデルとプリセット / Models and presets | Planner/executor models, preset, and any pinned verification pack. |
@@ -311,6 +311,7 @@ readable for compatibility and are not rewritten.
 | `Model ID does not exist` at startup | The ID is not in `ollama list` / the provider catalog. | Use the exact ID; see [troubleshooting](troubleshooting.md#model-id-does-not-exist). |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | You typed `/ultra-plan-run` or `/plan-run` instead of starting with a request. | Type the request as a plain sentence, review the card, then enter `/confirm <hash>`. |
 | Gate 4 with `Assurance: static` | The run stopped before its own verification could run. | Open `summary.md`, read `Stop reason`, then use the printed recovery command or a corrected request. |
+| Python CLI run fails on its README usage example | The README example or output is missing, unreadable, or does not match the program. | Fix the README example in a new run; same-run README edits fail with `cli_case_binding_changed`. |
 | GUI: `Recovery required` lease | A previous delegated run has no terminal event. | Follow the read-only [lease recovery](../../user/gui-trial.md#workspace-lease-inspection-and-recovery); do not delete `.commandagent/` or a legacy `.anvil/` record. |
 | GUI: `403 trial_origin_not_allowed` | You reached the server through a different origin than it allows. | Set `GUI_TRIAL_ALLOWED_ORIGINS` to the exact browser origin and restart. |
 

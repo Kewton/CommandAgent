@@ -119,7 +119,7 @@ CLI のカードは既定で英語です。日本語のロケール（`LANG=ja_J
 | 節（日本語 / English） | 意味 |
 | --- | --- |
 | 実行する内容 / What will run | 依頼、判定された intent / profile / family、束縛される契約。 |
-| 必須チェック / Required checks | full 判定に必要なチェック（`python-cli` なら `C1`〜`C4`）。 |
+| 必須チェック / Required checks | full 判定に必要なチェック（`python-cli` なら `C1`〜`C4`）。full には C1〜C4 の記録された証跡と、より単純な動作プローブの非失敗も必要です。 |
 | 類似実行の結果 / Similar run results | 比較可能な記録のうち全チェックに合格した件数と、証跡の場所。 |
 | ファイルへのアクセス / File access | 実行が変更してよい唯一のディレクトリと、この確認済み実行に限り許可される範囲（`read,write,bash:verify` など）。 |
 | モデルとプリセット / Models and presets | 計画／実行モデル、preset、固定された検証パック。 |
@@ -298,6 +298,7 @@ session は結果詳細へリンクします。診断と artifact は **結果�
 | 起動時に `Model ID does not exist` | その ID が `ollama list` / プロバイダーのカタログに無い。 | 正確な ID を使う。[トラブルシューティング](troubleshooting.md#model-id-が存在しない)参照。 |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | 依頼ではなく `/ultra-plan-run` や `/plan-run` を直接入力した。 | 依頼を普通の文で入力してカードを確認し、`/confirm <hash>` を入力する。 |
 | `Assurance: static` の Gate 4 | 実行が自前の検証に到達する前に止まった。 | `summary.md` の `Stop reason` を読み、提示された復旧コマンドか修正した依頼を使う。 |
+| Python CLI の実行が README の使用例で失敗する | README の使用例または出力が無い・読み取れない・プログラムと一致しない。 | README の使用例は新しい run で修正する。同じ run 内の README 編集は `cli_case_binding_changed` で失敗する。 |
 | GUI: `Recovery required` のリース | 以前の委譲実行に終端イベントが無い。 | 読み取り専用の[リース復旧手順](../../user/gui-trial.md#workspace-lease-inspection-and-recovery)に従う。`.anvil/` を消さない。 |
 | GUI: `403 trial_origin_not_allowed` | サーバーが許可していないオリジンから到達した。 | `GUI_TRIAL_ALLOWED_ORIGINS` にブラウザの正確なオリジンを設定して再起動。 |
 

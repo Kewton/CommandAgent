@@ -24,7 +24,7 @@ use crate::planner::profile::{
     ProfileFixReproducerSuggestion, ProfileHookSnapshotTarget, ProfileId,
     ProfileQualityExpectations, ProfileSnapshot,
 };
-use crate::planner::profile_behavior::ProfileRuntime;
+use crate::planner::profile_behavior::{BehaviorProbeContext, ProfileRuntime};
 use crate::planner::profile_descriptor::ProfileDescriptor;
 use crate::planner::profile_manifest::overlay::LoadedOverlay;
 use crate::planner::profile_manifest::{
@@ -821,6 +821,22 @@ impl ProfileRuntime for ManifestDrivenProfile {
         }
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        match self.base_runtime() {
+            Some(base) => base.apply_config_completion_snapshot(
+                self.base_profile_id(profile_id),
+                config,
+                snapshot,
+            ),
+            None => crate::completion_metadata::apply_full_snapshot(snapshot),
+        }
+    }
+
     fn apply_completion_projection(
         &self,
         profile_id: &ProfileId,
@@ -829,6 +845,27 @@ impl ProfileRuntime for ManifestDrivenProfile {
     ) {
         if let Some(base) = self.base_runtime() {
             base.apply_completion_projection(self.base_profile_id(profile_id), root, projection);
+        }
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        if let Some(base) = self.base_runtime() {
+            base.apply_config_completion_projection(
+                self.base_profile_id(profile_id),
+                config,
+                projection,
+            );
+        }
+    }
+
+    fn before_final_check(&self, profile_id: &ProfileId, config: &crate::config::Config) {
+        if let Some(base) = self.base_runtime() {
+            base.before_final_check(self.base_profile_id(profile_id), config);
         }
     }
 
@@ -850,6 +887,7 @@ impl ProfileRuntime for ManifestDrivenProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         match self.base_runtime() {
             Some(base) => base.run_behavior_probe(
@@ -858,6 +896,7 @@ impl ProfileRuntime for ManifestDrivenProfile {
                 goal,
                 required_capabilities,
                 offline,
+                context,
             ),
             None => self.behavior_probe(root, goal, required_capabilities, offline),
         }

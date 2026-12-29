@@ -1999,7 +1999,7 @@ const FULL_RUN_FILES: &[(&str, &str)] = &[
     ),
     (
         "README.md",
-        "# demo-cli\n\nA small CLI that reads standard input and prints a prefixed line.\n\n## Usage\n\n```sh\npython3 src/app/main.py\n```\n\nThe command reads standard input and prints it with a `demo:` prefix.\n",
+        "# demo-cli\n\nA small CLI that reads standard input and prints a prefixed line.\n\n## Usage\n\n```sh\npython3 src/app/main.py\ndemo: empty\n```\n\nThe command reads standard input and prints it with a `demo:` prefix.\n",
     ),
 ];
 

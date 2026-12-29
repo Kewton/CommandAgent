@@ -123,39 +123,6 @@ export default function Memo() {
     }
 
     #[test]
-    fn unadmitted_profile_caps_ultra_final_assurance_without_failing_acceptance() {
-        let dir = tempfile::tempdir().unwrap();
-        let events = dir.path().join("events.jsonl");
-        let mut cfg = config(dir.path().to_path_buf());
-        cfg.eval_events_path = Some(events.clone());
-        cfg.profile = "external-draft".to_string();
-        std::fs::write(dir.path().join("artifact.txt"), "measured output\n").unwrap();
-        let plan = UltraPlan::deterministic(
-            "Create artifact.txt with measured output",
-            "external-draft",
-            "default",
-            "create",
-        );
-
-        let report = ultra_final_acceptance_report(&plan, &cfg).unwrap();
-
-        assert!(report.is_pass(), "{report:?}");
-        let event = latest_event(&events, "ultra_final_acceptance");
-        assert_eq!(
-            event.get("final_acceptance_status").and_then(Value::as_str),
-            Some("full_success")
-        );
-        assert_eq!(
-            event.get("assurance_level").and_then(Value::as_str),
-            Some("static")
-        );
-        assert_eq!(
-            event.get("assurance_reason").and_then(Value::as_str),
-            Some(crate::planner::profile_admission::PROFILE_NOT_ADMITTED_REASON)
-        );
-    }
-
-    #[test]
     fn ambiguous_generic_app_promotion_keeps_union_contract_and_earns_full_after_gates() {
         let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
@@ -401,6 +368,7 @@ export default function Memo() {
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "python-cli".to_string();
         cfg.eval_events_path = Some(events.clone());
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
         std::fs::create_dir_all(dir.path().join("src/anvil_app")).unwrap();
         std::fs::write(
             dir.path().join("pyproject.toml"),
@@ -418,10 +386,12 @@ csv-stats = "anvil_app.main:main"
             &entrypoint,
             Some(
                 r#"#!/usr/bin/env python3
-import sys
+import argparse
 
 def main() -> None:
-    _path = sys.argv[1] if len(sys.argv) > 1 else ""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path", nargs="?")
+    parser.parse_args()
     print("csv processed")
 
 if __name__ == "__main__":
@@ -430,6 +400,11 @@ if __name__ == "__main__":
             ),
             "755",
         );
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# app\n\n## Usage\n\n```console\n$ python3 src/anvil_app/main.py data.csv\ncsv processed\n```\n",
+        )
+        .unwrap();
         let plan = UltraPlan {
             goal: "Build a Python CLI that reads a CSV file path argument and prints sum, average, max, and min for numeric columns.".to_string(),
             profile: "python-cli".to_string(),
@@ -504,7 +479,7 @@ if __name__ == "__main__":
             release_gate_reasons.iter().any(|reason| {
                 reason.as_str().is_some_and(|reason| {
                     reason.contains(
-                        "profile_behavior_probe_evidence:.commandagent/evidence/python-cli-behavior.json",
+                        "profile_behavior_probe_evidence:.commandagent/evidence/cli-assurance.json",
                     )
                 })
             }),

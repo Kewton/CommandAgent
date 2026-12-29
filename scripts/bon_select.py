@@ -193,7 +193,11 @@ def run_stop(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def score_vector(artifact: Path) -> dict[str, Any]:
-    assurance_path = artifact / "evidence" / "cli-assurance.json"
+    candidates = (
+        artifact / ".commandagent" / "evidence" / "cli-assurance.json",
+        artifact / "evidence" / "cli-assurance.json",
+    )
+    assurance_path = next((path for path in candidates if path.is_file()), candidates[1])
     assurance = load_json_object(assurance_path) if assurance_path.is_file() else {}
     evidence = assurance.get("evidence")
     checks = evidence.get("checks") if isinstance(evidence, dict) else None

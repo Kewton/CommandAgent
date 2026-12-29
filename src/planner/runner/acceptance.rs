@@ -29,8 +29,35 @@ use super::{
 use super::{DEV_SERVER_LIFECYCLE_STAGES, ReleaseRecoveryHandoffSummary};
 use crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
 use crate::planner::adjudication::final_outcome::final_acceptance_status_for_outcome;
-use crate::planner::profile_contract_observations::{non_recovery_failure_kind, registered_probe};
+use crate::planner::profile_contract_observations::non_recovery_failure_kind;
 use std::io::{Read, Write};
+
+pub(in crate::planner::runner) fn apply_probe_release_gate(
+    release_gate: &mut ReleaseGateSummary,
+    profile_behavior_probe: &ProfileBehaviorProbeReport,
+) {
+    if profile_behavior_probe.status == "failed" {
+        super::mark_release_gate_profile_behavior_failed(release_gate, profile_behavior_probe);
+    } else if matches!(profile_behavior_probe.status, "partial" | "static") {
+        release_gate.status = "partial".to_string();
+        let guidance = profile_behavior_probe.reasons.iter().find(|reason| {
+            reason.starts_with("cli_usage_example_missing:")
+                || reason.starts_with("cli_usage_example_unreadable:")
+        });
+        release_gate.reasons = dedup_strings(
+            release_gate
+                .reasons
+                .iter()
+                .cloned()
+                .chain(std::iter::once(format!(
+                    "profile_behavior_probe_{}",
+                    profile_behavior_probe.status
+                )))
+                .chain(guidance.cloned())
+                .collect(),
+        );
+    }
+}
 
 #[path = "acceptance/plan_final_probe.rs"]
 mod plan_final_probe;
@@ -250,43 +277,7 @@ pub(super) fn runtime_required_evidence(
     runtime.required_evidence(goal, required_capabilities)
 }
 
-pub(super) fn run_profile_behavior_probe(
-    config: &Config,
-    profile: &str,
-    goal: &str,
-    required_capabilities: &[String],
-    profile_report: &VerificationReport,
-) -> ProfileBehaviorProbeReport {
-    if !profile_report.is_pass() {
-        return ProfileBehaviorProbeReport::pass();
-    }
-    let profile_id = ProfileId::parse(profile);
-    if let Some(report) = registered_probe(config, &profile_id) {
-        emit_probe_event(config, profile, &report);
-        return report;
-    }
-    match resolve_profile_runtime(profile).run_behavior_probe(
-        &profile_id,
-        &config.workspace_root,
-        goal,
-        required_capabilities,
-        config.offline,
-    ) {
-        Ok(report) => {
-            emit_probe_event(config, profile, &report);
-            report
-        }
-        Err(err) => {
-            let report = ProfileBehaviorProbeReport {
-                status: "failed",
-                reasons: vec![format!("profile_behavior_probe_error: {err}")],
-                evidence_path: None,
-            };
-            emit_probe_event(config, profile, &report);
-            report
-        }
-    }
-}
+pub(super) use plan_final_probe::run_profile_behavior_probe;
 
 pub(super) fn runtime_acceptance_repair_guidance(
     profile: &str,
@@ -2135,6 +2126,8 @@ pub(super) fn verify_plan_final_contract(
     config: &Config,
     bound_contract: Option<&BoundCompletionContract>,
 ) -> anyhow::Result<()> {
+    resolve_profile_runtime(&config.profile)
+        .before_final_check(&ProfileId::parse(&config.profile), config);
     let mut required_paths = required_final_artifacts.to_vec();
     let profile_id = ProfileId::parse(&config.profile);
     let runtime = ProfileRuntimeRegistry::resolve(&profile_id);
@@ -2319,8 +2312,12 @@ pub(super) fn verify_plan_final_contract(
     } else {
         (base_assurance_level, base_assurance_reason)
     };
+    let verdicts_passed = release_gate.status == "pass"
+        && final_acceptance_status == "full_success"
+        && runtime_acceptance_status == "pass"
+        && profile_behavior_probe.event_status() == "pass";
     let (mut assurance_level, mut assurance_reason) =
-        profile_behavior_probe.assurance(&config.workspace_root, base_assurance);
+        profile_behavior_probe.assurance(&config.workspace_root, base_assurance, verdicts_passed);
     super::cap_required(&mut assurance_level, &mut assurance_reason, &required_unmet);
     let release_quality_completion =
         release_quality_completion_status(&release_gate, final_acceptance_status);
