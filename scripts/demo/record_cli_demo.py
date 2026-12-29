@@ -589,10 +589,22 @@ def main() -> int:
                             child_closed = False
                             while time.monotonic() < deadline:
                                 pump_result = pump(0.1)
-                                if result_complete(fresh_text(confirm_offset)):
-                                    completed = True
-                                    end_reason = "result_and_prompt"
-                                    break
+                                fresh = fresh_text(confirm_offset)
+                                if result_complete(fresh):
+                                    settle = min(
+                                        0.15,
+                                        max(deadline - time.monotonic(), 0.0),
+                                    )
+                                    settle_result = pump(settle) if settle > 0 else False
+                                    fresh = fresh_text(confirm_offset)
+                                    if result_complete(fresh):
+                                        completed = True
+                                        end_reason = "result_and_prompt"
+                                        break
+                                    if settle_result is None:
+                                        child_closed = True
+                                        break
+                                    continue
                                 if pump_result is None:
                                     child_closed = True
                                     break
