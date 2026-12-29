@@ -5,10 +5,43 @@
 // whatever the run produced. When the run did not end, no GIF is written and
 // the script exits non-zero.
 import { createRequire } from "node:module";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir, platform, release, arch } from "node:os";
 import { spawnSync } from "node:child_process";
+
+const args = Object.fromEntries(
+  process.argv.slice(2).map((arg) => {
+    const [key, ...rest] = arg.replace(/^--/, "").split("=");
+    return [key, rest.join("=") || "true"];
+  }),
+);
+if (!args.attempt || !/^[1-9][0-9]*$/.test(args.attempt)) {
+  console.error("--attempt is required and must be a positive integer");
+  process.exit(2);
+}
+const ATTEMPT = Number(args.attempt);
+const BASE = args.base ?? "http://127.0.0.1:4173";
+const OUT = resolve(args.out ?? "gui-demo");
+if (existsSync(OUT)) {
+  let entries = null;
+  try {
+    entries = readdirSync(OUT);
+  } catch {
+    entries = null;
+  }
+  if (entries === null || entries.length > 0) {
+    console.error("--out exists and is not empty; refusing to reuse a folder (use one folder per attempt)");
+    process.exit(2);
+  }
+}
+const MODEL = args.model ?? "qwen3.8:27b-mlx";
+const TIMEOUT_MS = Number(args["timeout-ms"] ?? 1_800_000);
+const FFMPEG = args.ffmpeg ?? "ffmpeg";
+const METADATA = args.metadata ? resolve(args.metadata) : join(OUT, "metadata.json");
+const OLLAMA_HOST = args["ollama-host"] ?? "http://127.0.0.1:9";
+const LM_STUDIO_HOST = args["lm-studio-host"] ?? "http://127.0.0.1:9";
+const BASE_URL = args["base-url"] ?? "http://127.0.0.1:9";
 
 const require = createRequire(import.meta.url);
 const playwrightPath =
@@ -24,27 +57,6 @@ try {
   process.exit(1);
 }
 const { chromium } = playwright;
-
-const args = Object.fromEntries(
-  process.argv.slice(2).map((arg) => {
-    const [key, ...rest] = arg.replace(/^--/, "").split("=");
-    return [key, rest.join("=") || "true"];
-  }),
-);
-if (!args.attempt || !/^[1-9][0-9]*$/.test(args.attempt)) {
-  console.error("--attempt is required and must be a positive integer");
-  process.exit(2);
-}
-const ATTEMPT = Number(args.attempt);
-const BASE = args.base ?? "http://127.0.0.1:4173";
-const OUT = resolve(args.out ?? "gui-demo");
-const MODEL = args.model ?? "qwen3.8:27b-mlx";
-const TIMEOUT_MS = Number(args["timeout-ms"] ?? 1_800_000);
-const FFMPEG = args.ffmpeg ?? "ffmpeg";
-const METADATA = args.metadata ? resolve(args.metadata) : join(OUT, "metadata.json");
-const OLLAMA_HOST = args["ollama-host"] ?? "http://127.0.0.1:9";
-const LM_STUDIO_HOST = args["lm-studio-host"] ?? "http://127.0.0.1:9";
-const BASE_URL = args["base-url"] ?? "http://127.0.0.1:9";
 mkdirSync(join(OUT, "frames"), { recursive: true });
 mkdirSync(join(OUT, "shots"), { recursive: true });
 
@@ -58,7 +70,31 @@ async function frame(page, holdSeconds, shotName) {
   const path = join(OUT, "frames", `f${String(frameIndex++).padStart(4, "0")}.png`);
   await page.screenshot({ path, fullPage: false });
   const textPath = path.replace(/\.png$/, ".txt");
-  const visibleText = await page.evaluate(() => document.body.innerText);
+  const visibleText = await page.evaluate(() => {
+    const parts = [document.body.innerText];
+    const isVisible = (element) => {
+      const style = window.getComputedStyle(element);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      return element.getClientRects().length > 0;
+    };
+    for (const element of document.querySelectorAll("input, textarea, select")) {
+      if (!isVisible(element)) continue;
+      if (element.tagName === "INPUT") {
+        if (element.type === "password") continue;
+        if (element.value) parts.push(element.value);
+      } else if (element.tagName === "TEXTAREA") {
+        if (element.value) parts.push(element.value);
+      } else if (element.tagName === "SELECT") {
+        const option = element.options[element.selectedIndex];
+        if (option) {
+          const label = (option.textContent ?? "").trim();
+          if (label) parts.push(label);
+          if (option.value) parts.push(option.value);
+        }
+      }
+    }
+    return parts.join("\n");
+  });
   writeFileSync(textPath, visibleText, "utf8");
   visibleTexts.push(visibleText);
   frames.push({ path, textPath, duration: holdSeconds });
