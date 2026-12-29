@@ -962,6 +962,16 @@ fn file_is_executable(path: &Path) -> bool {
 fn run_python_workspace(label: &str, mode: &str, allow: &str) -> (ScratchWorkspace, Run) {
     let workspace = scratch_workspace(label);
     prepare_python_workspace(&workspace, mode);
+    std::fs::write(
+        workspace.join("src/app/main.py"),
+        "#!/usr/bin/env python3\nimport argparse\nimport sys\n\n\ndef main() -> int:\n    parser = argparse.ArgumentParser(prog=\"app\")\n    parser.parse_args()\n    data = sys.stdin.read().strip() or \"empty\"\n    print(f\"app: {data}\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("README.md"),
+        "# app\n\n```console\n$ python3 src/app/main.py\napp: empty\n```\n",
+    )
+    .unwrap();
     let plan_path = workspace.join("ultra-plan.yaml");
     let server = Server::spawn(python_workspace_responder);
     let run = run_cli(
