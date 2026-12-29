@@ -52,6 +52,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cast", required=True)
     parser.add_argument("--out", required=True, help="output .gif path")
+    parser.add_argument(
+        "--metadata",
+        help="recording metadata JSON to update (default: <cast>.metadata.json)",
+    )
     parser.add_argument("--poster", help="optional PNG of the final frame")
     parser.add_argument(
         "--snapshot",
@@ -193,6 +197,7 @@ def main() -> int:
     clock = 0.0
     previous_t = 0.0
     fast = False
+    time_lapse_at: float | None = None
     for t, payload in cast["events"]:
         gap = min(max(t - previous_t, 0.0), args.max_gap)
         if fast:
@@ -206,6 +211,7 @@ def main() -> int:
             and args.fast_after in "\n".join(screen.display)
         ):
             fast = True
+            time_lapse_at = clock
             print(f"time-lapse x{args.speed} from {clock:.1f}s")
         if snapshots:
             visible = "\n".join(screen.display)
@@ -272,6 +278,41 @@ def main() -> int:
         )
         if args.poster:
             merged[-1][0].save(args.poster, optimize=True)
+    metadata_path = Path(args.metadata or f"{args.cast}.metadata.json")
+    metadata_path.parent.mkdir(parents=True, exist_ok=True)
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    else:
+        metadata = {
+            "schema_version": "commandagent.demo.recording/v1",
+            "kind": "cli",
+            "pacing_changes": [],
+        }
+    if not isinstance(metadata.get("pacing_changes"), list):
+        metadata["pacing_changes"] = []
+    metadata["pacing_changes"].append(
+        {
+            "by": "render_cli_demo.py",
+            "kind": "idle_gap_cap",
+            "max_gap_seconds": args.max_gap,
+            "min_frame_seconds": args.min_frame,
+            "fps": args.fps,
+            "tail_hold_seconds": args.tail_hold,
+        }
+    )
+    if args.fast_after:
+        metadata["pacing_changes"].append(
+            {
+                "by": "render_cli_demo.py",
+                "kind": "speed_change",
+                "after_text": args.fast_after,
+                "speed": args.speed,
+                "switched_at_seconds": time_lapse_at,
+            }
+        )
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     total = sum(duration for _, duration in merged)
     print(
         f"wrote {args.out}: {len(merged)} frames, {total:.1f}s, {os.path.getsize(args.out) / 1024:.0f} KiB"
