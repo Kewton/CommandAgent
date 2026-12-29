@@ -2849,3 +2849,149 @@ fn preserved_contract_fields_never_report_ok_when_unchecked() {
         );
     }
 }
+
+fn write_full_then_stop_events(path: &Path, profile: &str, stop_event: &str, failed: bool) {
+    let acceptance = serde_json::json!({
+        "event": "ultra_final_acceptance",
+        "profile": profile,
+        "effective_profile": profile,
+        "assurance_level": "full",
+        "assurance_reason": "",
+        "runtime_acceptance_status": "pass",
+        "final_acceptance_status": "full_success",
+        "release_gate_status": "pass",
+        "profile_behavior_probe_status": "pass",
+        "profile_behavior_probe_evidence_path": ".commandagent/evidence/cli-assurance.json",
+        "completion_contract_verification_enabled": true,
+        "completion_contract_path_merge_enabled": true,
+        "completion_contract_path": ".commandagent/completion-contract-ultra-plan-run.json",
+        "completion_contract_generated": true,
+        "external_contract_checked": true,
+        "external_contract_ok": true,
+    });
+    let stop = serde_json::json!({
+        "event": stop_event,
+        "ok": !failed,
+        "status": if failed { "failed" } else { "completed" },
+        "completion_status": if failed { "failed" } else { "completed" },
+        "task_status": if failed { "failed" } else { "complete" },
+        "profile": profile,
+        "effective_profile": profile,
+        "assurance_level": "full",
+        "assurance_reason": "",
+        "runtime_acceptance_status": "pass",
+        "final_acceptance_status": "full_success",
+        "release_gate_status": "pass",
+        "profile_behavior_probe_status": "pass",
+        "profile_behavior_probe_evidence_path": ".commandagent/evidence/cli-assurance.json",
+        "stop_reason": if failed { "host write refused by --allow read" } else { "completed" },
+        "failure_kind": if failed { "process_failure" } else { "" },
+        "lifecycle_stage": if stop_event == "tui_command_stop" {
+            "direct_cli_command"
+        } else {
+            "process"
+        },
+    });
+    let run_start = serde_json::json!({"event": "run_start", "profile": profile});
+    std::fs::write(path, format!("{run_start}\n{acceptance}\n{stop}\n")).unwrap();
+}
+
+#[test]
+fn failed_stop_does_not_take_over_contract_fields_for_python_cli_and_cli() {
+    for profile in ["python-cli", "cli"] {
+        for stop_event in ["tui_command_stop", "run_stop"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            write_full_then_stop_events(&path, profile, stop_event, true);
+
+            let snapshot = commandagent::eval_events::latest_completion_snapshot(Some(&path));
+
+            assert!(
+                !snapshot.completion_contract_verification_enabled,
+                "{profile}/{stop_event}: {snapshot:?}"
+            );
+            assert!(
+                !snapshot.completion_contract_path_merge_enabled,
+                "{profile}/{stop_event}: {snapshot:?}"
+            );
+            assert_eq!(
+                snapshot.completion_contract_path, "",
+                "{profile}/{stop_event}"
+            );
+            assert!(
+                !snapshot.completion_contract_generated,
+                "{profile}/{stop_event}"
+            );
+            assert!(
+                !snapshot.external_contract_checked,
+                "{profile}/{stop_event}"
+            );
+            assert!(!snapshot.external_contract_ok, "{profile}/{stop_event}");
+        }
+    }
+}
+
+#[test]
+fn successful_stop_keeps_contract_fields_for_python_cli_and_cli() {
+    for profile in ["python-cli", "cli"] {
+        for stop_event in ["tui_command_stop", "run_stop"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            write_full_then_stop_events(&path, profile, stop_event, false);
+
+            let snapshot = commandagent::eval_events::latest_completion_snapshot(Some(&path));
+
+            assert!(
+                snapshot.completion_contract_verification_enabled,
+                "{profile}/{stop_event}: {snapshot:?}"
+            );
+            assert!(
+                snapshot.completion_contract_path_merge_enabled,
+                "{profile}/{stop_event}: {snapshot:?}"
+            );
+            assert_eq!(
+                snapshot.completion_contract_path,
+                ".commandagent/completion-contract-ultra-plan-run.json"
+            );
+            assert!(
+                snapshot.completion_contract_generated,
+                "{profile}/{stop_event}"
+            );
+            assert!(snapshot.external_contract_checked, "{profile}/{stop_event}");
+            assert!(snapshot.external_contract_ok, "{profile}/{stop_event}");
+        }
+    }
+}
+
+#[test]
+fn runs_json_reports_failed_partial_for_failed_stop_after_full_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let run_dir = root.path().join(".commandagent/runs/fix9-failed-stop");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    write_full_then_stop_events(
+        &run_dir.join("events.jsonl"),
+        "python-cli",
+        "tui_command_stop",
+        true,
+    );
+    std::fs::create_dir_all(root.path().join("home")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_commandagent"))
+        .current_dir(root.path())
+        .env("HOME", root.path().join("home"))
+        .args(["--cwd", root.path().to_str().unwrap(), "--runs", "--json"])
+        .output()
+        .expect("runs output");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Value = serde_json::from_slice(&output.stdout).expect("runs JSON");
+    let run = runs["runs"]
+        .as_array()
+        .and_then(|runs| runs.first())
+        .expect("one run");
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["assurance"], "partial", "{run}");
+}

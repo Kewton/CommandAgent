@@ -569,6 +569,7 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
                     event.get("event").and_then(Value::as_str),
                     Some("tui_command_stop" | "run_stop")
                 )
+                && !stop_event_failed(event)
             {
                 preserve_missing_contract_fields(&mut next, &snapshot, event);
             }
@@ -620,6 +621,11 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
         snapshot.profile_behavior_probe_evidence_path = evidence_path;
     }
     snapshot
+}
+
+fn stop_event_failed(event: &Value) -> bool {
+    event.get("ok").and_then(Value::as_bool) == Some(false)
+        || event.get("status").and_then(Value::as_str) == Some("failed")
 }
 
 fn preserve_missing_contract_fields(
