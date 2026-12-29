@@ -46,17 +46,33 @@ CARD_HEADERS = (
 )
 REQUEST_LABELS = ("Request:", "依頼:")
 SCOPE_LABELS = ("Writable scope:", "変更可能な範囲:")
-RESULT_MARKERS = (
+GATE_MARKERS = (
     "Gate 3 — Acceptance",
     "Gate 4 — Failure and next action",
     "Unmeasured completion — generic",
     "================ TASK FAILED",
-    "Command status:",
-    "Assurance:",
-    "Stop reason:",
-    "TUI command failed:",
+)
+FINAL_VERDICT = re.compile(
+    r"(?m)^\s*(?:[●•▪]\s*|[-*]\s+)?(?:Final acceptance|Final acceptance status)"
+    r"\s*[:：]\s*(\S.*?)\s*$"
 )
 BULLETS = ("- ", "●", "•", "* ", "▪")
+
+
+def result_complete(fresh: str) -> bool:
+    gate_positions = [fresh.rfind(marker) for marker in GATE_MARKERS if marker in fresh]
+    if not gate_positions:
+        return False
+    gate_position = max(gate_positions)
+    verdict = FINAL_VERDICT.search(fresh[gate_position:])
+    if verdict is None or not verdict.group(1).strip():
+        return False
+    prompt_position = fresh.rfind(PROMPT)
+    if prompt_position < gate_position:
+        return False
+    if gate_position + verdict.start() > prompt_position:
+        return False
+    return fresh[prompt_position + len(PROMPT) :].strip() == ""
 
 _SCHEMA = "commandagent.demo.recording/v1"
 
@@ -371,9 +387,26 @@ def build_metadata(
             {
                 "by": "record_cli_demo.py",
                 "kind": "capture_pause",
+                "target": "startup",
+                "seconds": args.startup_pause,
+            },
+            {
+                "by": "record_cli_demo.py",
+                "kind": "capture_pause",
                 "target": "gate_one_card",
                 "seconds": args.read_seconds,
-            }
+            },
+            {
+                "by": "record_cli_demo.py",
+                "kind": "typing_delay",
+                "seconds": args.type_delay,
+            },
+            {
+                "by": "record_cli_demo.py",
+                "kind": "capture_pause",
+                "target": "end",
+                "seconds": args.end_pause,
+            },
         ],
         "field_sources": {
             "schema_version": "recorder",
@@ -488,15 +521,19 @@ def main() -> int:
             if pump(min(0.1, max(limit - time.monotonic(), 0.0))) is None:
                 return
 
-    def type_line(text: str, delay: float) -> None:
-        for char in text:
-            os.write(fd, char.encode("utf-8"))
-            if delay > 0:
-                pause(delay)
-        settle = min(0.4, delay * 8)
-        if settle > 0:
-            pause(settle)
-        os.write(fd, b"\r")
+    def type_line(text: str, delay: float) -> bool:
+        try:
+            for char in text:
+                os.write(fd, char.encode("utf-8"))
+                if delay > 0:
+                    pause(delay)
+            settle = min(0.4, delay * 8)
+            if settle > 0:
+                pause(settle)
+            os.write(fd, b"\r")
+        except OSError:
+            return False
+        return True
 
     def fresh_text(offset: int) -> str:
         return bytes(clean[offset:]).decode("utf-8", errors="replace")
@@ -514,61 +551,59 @@ def main() -> int:
                 break
         if not prompt_seen:
             end_reason = "child_exited" if child_closed else "max_seconds"
-            debug_dump(clean, args.out)
+            if not child_closed:
+                debug_dump(clean, args.out)
         else:
             pause(args.startup_pause)
             card_offset = len(clean)
-            type_line(args.goal, args.type_delay)
-            card_seen = False
-            card_ok = False
-            child_closed = False
-            while time.monotonic() < deadline:
-                pump_result = pump(0.1)
-                fresh = fresh_text(card_offset)
-                if has_card_header(fresh) and has_confirm_prompt(fresh):
-                    card_seen = True
-                    card_ok = card_request_matches(fresh, args.goal)
-                    break
-                if pump_result is None:
-                    child_closed = True
-                    break
-            if not card_seen:
-                end_reason = "child_exited" if child_closed else "max_seconds"
-                debug_dump(clean, args.out)
-            elif not card_ok:
-                end_reason = "card_request_mismatch"
-                debug_dump(clean, args.out)
+            if not type_line(args.goal, args.type_delay):
+                end_reason = "child_exited"
             else:
-                pause(args.read_seconds)
-                if time.monotonic() < deadline:
-                    confirm_offset = len(clean)
-                    type_line("y", args.type_delay)
-                    child_closed = False
-                    while time.monotonic() < deadline:
-                        pump_result = pump(0.1)
-                        fresh = fresh_text(confirm_offset)
-                        marker_positions = [
-                            fresh.rfind(marker)
-                            for marker in RESULT_MARKERS
-                            if marker in fresh
-                        ]
-                        if marker_positions:
-                            last_marker = max(marker_positions)
-                            if fresh.find(PROMPT, last_marker) != -1:
-                                completed = True
-                                end_reason = "result_and_prompt"
-                                break
-                        if pump_result is None:
-                            child_closed = True
-                            break
-                    if completed:
-                        pause(args.end_pause)
-                        type_line("/exit", args.type_delay)
-                        pause(0.3)
-                    elif child_closed:
-                        end_reason = "child_exited"
+                card_seen = False
+                card_ok = False
+                child_closed = False
+                while time.monotonic() < deadline:
+                    pump_result = pump(0.1)
+                    fresh = fresh_text(card_offset)
+                    if has_card_header(fresh) and has_confirm_prompt(fresh):
+                        card_seen = True
+                        card_ok = card_request_matches(fresh, args.goal)
+                        break
+                    if pump_result is None:
+                        child_closed = True
+                        break
+                if not card_seen:
+                    end_reason = "child_exited" if child_closed else "max_seconds"
+                    if not child_closed:
+                        debug_dump(clean, args.out)
+                elif not card_ok:
+                    end_reason = "card_request_mismatch"
+                    debug_dump(clean, args.out)
                 else:
-                    end_reason = "max_seconds"
+                    pause(args.read_seconds)
+                    if time.monotonic() < deadline:
+                        confirm_offset = len(clean)
+                        if not type_line("y", args.type_delay):
+                            end_reason = "child_exited"
+                        else:
+                            child_closed = False
+                            while time.monotonic() < deadline:
+                                pump_result = pump(0.1)
+                                if result_complete(fresh_text(confirm_offset)):
+                                    completed = True
+                                    end_reason = "result_and_prompt"
+                                    break
+                                if pump_result is None:
+                                    child_closed = True
+                                    break
+                            if completed:
+                                pause(args.end_pause)
+                                type_line("/exit", args.type_delay)
+                                pause(0.3)
+                            elif child_closed:
+                                end_reason = "child_exited"
+                    else:
+                        end_reason = "max_seconds"
     finally:
         try:
             os.kill(pid, 15)
