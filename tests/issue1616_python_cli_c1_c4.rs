@@ -2517,14 +2517,6 @@ mod binary_recovery_evidence {
             "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n\n[project.scripts]\napp = \"app.main:main\"\n",
         );
         write_file(root, "src/app/main.py", program);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = root.join("src/app/main.py");
-            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(path, permissions).unwrap();
-        }
         write_file(root, "README.md", readme);
         write_report_plan(root);
         if old_evidence {
