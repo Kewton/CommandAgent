@@ -35,9 +35,7 @@ pub(crate) fn passes(key: &str) -> bool {
 /// The registered secrets of the variables, for a catalog that is built again
 /// for another folder.
 pub(crate) fn secrets() -> SecretCatalog {
-    super::passed_env()
-        .map(|decision| decision.secrets.clone())
-        .unwrap_or_default()
+    super::passed_env().map_or_else(SecretCatalog::new, |decision| decision.secrets.clone())
 }
 
 const SHORT: [&str; 2] = [
@@ -92,10 +90,8 @@ pub(crate) fn stage_sources(
 
 /// Decide for a run whose secrets are registered.
 pub(super) fn decide(config: &Config) -> Arc<Decision> {
-    let key = config
-        .openai_compatible
-        .as_ref()
-        .and_then(|compatible| compatible.api_key_env.as_deref());
+    let compatible = config.openai_compatible.as_ref();
+    let key = compatible.and_then(|compatible| compatible.api_key_env.as_deref());
     let run = sensitive_data::registered_for(Some(&config.workspace_root)).unwrap_or_default();
     let variables = std::env::vars_os();
     Arc::new(decide_with(variables, config.offline, key, run.catalog()))
