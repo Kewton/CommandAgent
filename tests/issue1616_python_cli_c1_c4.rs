@@ -2393,6 +2393,153 @@ mod binary_recovery_evidence {
             "{evidence}"
         );
     }
+
+    const LEGACY_FULL_EVIDENCE: &str = "{\"status\":\"full\",\"assurance\":\"full\",\"evidence\":{\"probe_attempted\":true,\"binding_intact\":true,\"checks\":{\"cli_probe\":\"pass\",\"help_binding\":\"pass\",\"cli_output_claims\":\"pass\",\"cli_rerun_consistency\":\"pass\"}},\"reasons\":[]}";
+
+    fn legacy_workspace_with_old_full_evidence(root: &Path) -> String {
+        write_file(
+            root,
+            "pyproject.toml",
+            "[project]\nname = \"legacy-app\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            root,
+            "cli/main.py",
+            "import argparse\np = argparse.ArgumentParser(prog='legacy')\np.parse_args()\nprint('legacy: ok')\n",
+        );
+        write_file(
+            root,
+            "README.md",
+            "# legacy\n\n```console\n$ python3 cli/main.py\nlegacy: ok\n```\n",
+        );
+        write_file(root, "evidence/cli-assurance.json", LEGACY_FULL_EVIDENCE);
+        write_file(
+            root,
+            "steps.yaml",
+            "goal: \"Report current state\"\nsteps:\n  - id: \"report-state\"\n    kind: \"report\"\n    expected_result: \"pass\"\n    instruction: \"Report the current state without changing files.\"\n    expected_paths: []\n    verify: []\n",
+        );
+        LEGACY_FULL_EVIDENCE.to_string()
+    }
+
+    fn run_legacy_plan_with_allow(root: &Path, allow: &str) -> (bool, String, String, Vec<Value>) {
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let events_path = root.join(".commandagent/runs/legacy-allow/events.jsonl");
+        let server = Server::spawn_with(|_| chat_text("done"));
+        let base_url = format!("http://{}/v1", server.address);
+        let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+            .current_dir(root)
+            .env("HOME", root.join("home"))
+            .env("COMMANDAGENT_EVAL_EVENTS", &events_path)
+            .env_remove("OPENAI_API_KEY")
+            .args([
+                "--no-preset",
+                "--offline",
+                "--cwd",
+                root.to_str().unwrap(),
+                "--state-dir",
+                root.join(".commandagent/state").to_str().unwrap(),
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                &base_url,
+                "--ollama-host",
+                &base_url,
+                "--lm-studio-host",
+                &base_url,
+                "--model",
+                MODEL,
+                "--planner-provider",
+                "openai-compatible",
+                "--planner-model",
+                MODEL,
+                "--profile",
+                "python-cli",
+                "--allow",
+                allow,
+                "--intent",
+                "fix",
+                "--run-plan",
+                "steps.yaml",
+                "--chat-timeout-secs",
+                "30",
+                "--max-iterations",
+                "4",
+                "--no-footer",
+                "--summary-json",
+            ])
+            .output()
+            .expect("commandagent output");
+        let _requests = server.finish();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let events: Vec<Value> = std::fs::read_to_string(&events_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        (output.status.success(), stdout, stderr, events)
+    }
+
+    fn summary_from_stdout(stdout: &str) -> Value {
+        stdout
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+            .expect("summary JSON")
+    }
+
+    #[test]
+    fn legacy_cli_main_read_only_keeps_old_evidence_and_never_reports_full() {
+        let root = tempfile::tempdir().unwrap();
+        let old_evidence = legacy_workspace_with_old_full_evidence(root.path());
+        let old_bytes = std::fs::read(root.path().join("evidence/cli-assurance.json")).unwrap();
+
+        let (success, stdout, stderr, events) = run_legacy_plan_with_allow(root.path(), "read");
+
+        assert!(success, "{stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read(root.path().join("evidence/cli-assurance.json")).unwrap(),
+            old_bytes,
+            "read-only must keep the old cli-assurance.json byte for byte"
+        );
+        let summary = summary_from_stdout(&stdout);
+        assert_ne!(summary["assurance"], "full", "{summary}");
+        assert_ne!(summary["verdict"], "full", "{summary}");
+        let suppressed = events
+            .iter()
+            .find(|event| {
+                event["event"] == "host_write_suppressed"
+                    && event["path"] == "evidence/cli-assurance.json"
+            })
+            .unwrap_or_else(|| panic!("missing evidence refusal event: {events:?}"));
+        assert_eq!(suppressed["operation"], "remove", "{suppressed}");
+        assert_eq!(suppressed["allow_scope"], "read", "{suppressed}");
+        assert_eq!(old_evidence, LEGACY_FULL_EVIDENCE);
+    }
+
+    #[test]
+    fn legacy_cli_main_write_allowed_removes_old_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        legacy_workspace_with_old_full_evidence(root.path());
+
+        let (success, stdout, stderr, events) =
+            run_legacy_plan_with_allow(root.path(), "read,write");
+
+        assert!(success, "{stdout}\n{stderr}");
+        assert!(
+            !root.path().join("evidence/cli-assurance.json").exists(),
+            "write-allowed must remove the old cli-assurance.json as before"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event["event"] == "host_write_suppressed"
+                    && event["path"] == "evidence/cli-assurance.json"
+            }),
+            "{events:?}"
+        );
+        let summary = summary_from_stdout(&stdout);
+        assert_ne!(summary["assurance"], "full", "{summary}");
+    }
 }
 
 fn write_completion_pair(path: &Path, profile: &str, assurance: &str, contract: bool) {

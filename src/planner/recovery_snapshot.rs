@@ -331,7 +331,11 @@ fn promote_python_cli_evidence(root: &Path, treatment: &Path, events_path: Optio
     if root.join("cli/main.py").is_file() || treatment.join("cli/main.py").is_file() {
         return;
     }
-    let _ = std::fs::remove_file(root.join("evidence/cli-assurance.json"));
+    let _ = crate::tools::host_write::remove_file(
+        root,
+        &root.join("evidence/cli-assurance.json"),
+        "recovery_evidence",
+    );
     let main_dir = root.join(".commandagent/evidence");
     let treatment_dir = treatment.join(".commandagent/evidence");
     let run_key = events_path
@@ -1464,6 +1468,53 @@ mod tests {
                 "test",
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn read_only_refused_source_copy_moves_no_evidence_record() {
+        use crate::tools::allow_policy::{AllowTarget, install};
+        use crate::tools::host_write::{TestEventsGuard, reset_for_tests};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let events = root.join(".commandagent/test-events.jsonl");
+        let _events = TestEventsGuard::enter(&events);
+        reset_for_tests();
+        let _policy = install(false, &[AllowTarget::Read]);
+        std::fs::create_dir_all(root.join(".commandagent/evidence")).unwrap();
+        std::fs::write(
+            root.join(".commandagent/evidence/cli-assurance.json"),
+            b"main-old",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("evidence")).unwrap();
+        std::fs::write(root.join("evidence/cli-assurance.json"), b"legacy-old").unwrap();
+        let treatment = root.join(".commandagent/recovery-treatments/attempt-1/workspace");
+        std::fs::create_dir_all(treatment.join(".commandagent/evidence")).unwrap();
+        std::fs::write(
+            treatment.join(".commandagent/evidence/cli-assurance.json"),
+            b"treatment-new",
+        )
+        .unwrap();
+        std::fs::write(treatment.join("README.md"), b"treatment README\n").unwrap();
+
+        let error =
+            promote_treatment_for_profile(&root, &treatment, None, "python-cli").unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("host write refused by --allow read"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read(root.join(".commandagent/evidence/cli-assurance.json")).unwrap(),
+            b"main-old"
+        );
+        assert_eq!(
+            std::fs::read(root.join("evidence/cli-assurance.json")).unwrap(),
+            b"legacy-old"
         );
     }
 

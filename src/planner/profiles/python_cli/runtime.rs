@@ -398,7 +398,7 @@ fn clear_cli_assurance_records(root: &Path) {
         root.join(".commandagent/evidence/cli-assurance.json"),
     ] {
         if path.exists() {
-            let _ = std::fs::remove_file(path);
+            let _ = crate::tools::host_write::remove_file(root, &path, "cli_assurance_clear");
         }
     }
 }
@@ -408,7 +408,7 @@ fn clear_stale_probe_evidence(root: &Path) {
     for name in ["cli-assurance.json", "cli-probe.json", "help-binding.json"] {
         let path = dir.join(name);
         if path.exists() {
-            let _ = std::fs::remove_file(path);
+            let _ = crate::tools::host_write::remove_file(root, &path, "probe_evidence_clear");
         }
     }
 }
@@ -423,7 +423,7 @@ pub(crate) fn clear_final_check_evidence(root: &Path) {
         root.join(".anvil/evidence/python-cli-behavior.json"),
     ] {
         if path.exists() {
-            let _ = std::fs::remove_file(path);
+            let _ = crate::tools::host_write::remove_file(root, &path, "probe_evidence_clear");
         }
     }
 }
@@ -715,7 +715,7 @@ pub(crate) fn run_python_cli_probe(
         root.join(".anvil/evidence/python-cli-behavior.json"),
     ] {
         if evidence.exists() {
-            let _ = std::fs::remove_file(evidence);
+            let _ = crate::tools::host_write::remove_file(root, &evidence, "probe_evidence_clear");
         }
     }
     let c1_result = run_manifest_checks_with(root, goal, context);

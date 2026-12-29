@@ -763,7 +763,6 @@ fn console_shim(root: &Path, name: &str) -> anyhow::Result<String> {
     let (module, function) = launch_form::console_script_entry(root, name)
         .with_context(|| format!("console script `{name}` has no module:function target"))?;
     let dir = evidence_dir(root).join("console-scripts");
-    std::fs::create_dir_all(&dir)?;
     let path = dir.join(name);
     let src = root.join("src");
     let body = format!(
@@ -772,7 +771,15 @@ fn console_shim(root: &Path, name: &str) -> anyhow::Result<String> {
         serde_json::to_string(&module)?,
         serde_json::to_string(&function)?,
     );
-    std::fs::write(&path, body)?;
+    let outcome =
+        crate::tools::host_write::write_file_status(root, &path, body.as_bytes(), "console_shim")?;
+    if outcome == crate::tools::host_write::MutationOutcome::Refused {
+        let reason = crate::tools::host_write::last_refusal_reason(root)
+            .unwrap_or_else(|| "host write refused by --allow policy".to_string());
+        return Err(anyhow!(
+            "{reason}: console shim `{name}` is required for this example"
+        ));
+    }
     Ok(path.to_string_lossy().to_string())
 }
 
