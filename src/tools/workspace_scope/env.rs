@@ -172,19 +172,37 @@ fn secret_pieces(name: &str, value: &OsStr) -> Option<Vec<Piece>> {
     if credential && !value.trim().is_empty() {
         push(&mut pieces, value, true);
     }
+    // White space can cut a password, so in more than one word less is read.
+    let several = !credential && value.split_whitespace().nth(1).is_some();
     for word in value.split_whitespace() {
         let head = word.split("://").next().unwrap_or_default();
         if let Some((user, _)) = head.split_once('@').filter(|_| !credential) {
-            if head != word || !user.contains(':') {
+            if several || head != word || !user.contains(':') {
                 return None;
             }
             push_userinfo(&mut pieces, word);
         }
         for (at, mark) in word.match_indices("://") {
-            push_userinfo(&mut pieces, &word[at + mark.len()..]);
+            let text = &word[at + mark.len()..];
+            if several && !text.contains('@') && !ends_with_a_port(text) {
+                return None;
+            }
+            push_userinfo(&mut pieces, text);
         }
     }
     Some(pieces)
+}
+
+/// Whether nothing but a port number follows the host of a URL without `@`.
+fn ends_with_a_port(text: &str) -> bool {
+    let authority = text.split(['/', '?', '#']).next().unwrap_or_default();
+    // The colons of an IPv6 host stand in brackets.
+    let after = match authority.strip_prefix('[') {
+        Some(host) => host.split_once(']').map_or(host, |(_, after)| after),
+        None => authority.find(':').map_or("", |at| &authority[at..]),
+    };
+    let port = after.strip_prefix(':').unwrap_or(after);
+    port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// The userinfo ends at the last `@` before the path. A password can also hold
@@ -199,6 +217,12 @@ fn push_userinfo(pieces: &mut Vec<Piece>, text: &str) {
             continue;
         }
         push(pieces, secret, true);
+        // Beside such a password the token is the user part.
+        let plain = String::from_utf8_lossy(&percent_decoded(password)).into_owned();
+        let filler = plain == "x-oauth-basic" || plain.chars().count() < MIN_GENERIC_SECRET_LEN;
+        if filler && !user.is_empty() && !password.is_empty() {
+            push(pieces, user, true);
+        }
         push(pieces, info, false);
         let mut pair = percent_decoded(user);
         pair.push(b':');
@@ -257,7 +281,7 @@ mod tests {
 
     #[test]
     fn the_password_or_token_of_a_value_is_found() {
-        let rows: [(&str, &str, &[&str]); 18] = [
+        let rows: [(&str, &str, &[&str]); 23] = [
             ("https_proxy", "http://127.0.0.1:3128", &[]),
             ("https_proxy", "", &[]),
             (
@@ -287,6 +311,28 @@ mod tests {
                 "one=https://u:madeup-pw1@h/s two=https://madeup-tok@h/s",
                 &["madeup-pw1", "madeup-tok"],
             ),
+            // Beside such a password the token stands in the user part.
+            (
+                "PIP_INDEX_URL",
+                "https://madeup%2Dtok:x-oauth-basic@h/s",
+                &["madeup%2Dtok", "madeup-tok", "x-oauth-basic"],
+            ),
+            (
+                "PIP_INDEX_URL",
+                "https://madeup-tok:x@h/s",
+                &["madeup-tok", "x"],
+            ),
+            (
+                "UV_INDEX",
+                "https://h/s one=http://h:8080/s?q=a:b http://[::1] http://[::1]:3128",
+                &[],
+            ),
+            (
+                "UV_INDEX",
+                "http://h:3128 http://u:madeup-pw1@h:1",
+                &["madeup-pw1"],
+            ),
+            ("https_proxy", "http://rev:willowtree99", &[]),
             ("PIP_INDEX_URL", "https://h/simple", &[]),
             ("PIP_USERNAME", "somebody-long", &[]),
             ("UV_INDEX_A_PASSWORD", "made@up pw", &["made@up pw"]),
@@ -324,6 +370,20 @@ mod tests {
             "/opt/a@b/pip.conf",
         ] {
             assert_eq!(secrets_of("PIP_X", value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_password_that_white_space_cuts_makes_the_value_unreadable() {
+        for value in [
+            "http://rev:willowtree99 b:cedarwood77@h:9",
+            "u:madeup-pw1@h http://h",
+            "http://rev:willowtree99 x://b:cedarwood77@h",
+            "http://rev:12345678 x://b:cedarwood77@h",
+            "http://[::1]:willowtree99 x://b:cedarwood77@h",
+            "http://[::1 x://b:cedarwood77@h",
+        ] {
+            assert_eq!(secrets_of("https_proxy", value), None, "{value}");
         }
     }
 

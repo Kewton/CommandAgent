@@ -22,14 +22,15 @@ mod exec_fixture;
 
 const PROXY: &str = "http://robot:made%2Fup-pw-1@127.0.0.1:9";
 const INDEX: &str = "https://madeup-token-2:@127.0.0.1:9/simple";
-/// The password as written, decoded, with its user, in base64, and the token.
-const HIDDEN: [&str; 6] = [
+/// The password as written, decoded, with its user, in base64, and the tokens.
+const HIDDEN: [&str; 7] = [
     "made%2Fup-pw-1",
     "made/up-pw-1",
     "robot:made",
     "cm9ib3Q6bWFkZS91cC1wdy0x",
     "madeup-token-2",
     "bWFkZXVwLXRva2VuLTI6",
+    "orchard-token-9931",
 ];
 
 struct Server {
@@ -328,6 +329,34 @@ fn base64_and_decoded_forms_that_a_command_prints_are_hidden() {
 }
 
 #[test]
+fn a_token_in_the_user_part_is_hidden_when_only_the_password_is_starred() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.work.join("stars.py"),
+        "import os\n\
+         scheme, rest = os.environ['PIP_INDEX_URL'].split('//')\n\
+         info, host = rest.split('@')\n\
+         print('Looking in indexes: ' + scheme + '//' + info.split(':')[0] + ':****@' + host)\n",
+    )
+    .unwrap();
+    for password in ["x-oauth-basic", "x"] {
+        let server = Server::start(|at, _| match at {
+            0 => call("Bash", json!({"command": "python3 stars.py"})),
+            _ => text("Printed the index."),
+        });
+        let index = format!("https://orchard-token-9931:{password}@127.0.0.1:9/s");
+        let ran = fixture.run(
+            &server.host,
+            &with(&CONTAINER, &PROMPT),
+            &[("PIP_INDEX_URL", &index)],
+        );
+        let asked = server.seen.lock().unwrap().join("\n");
+        assert!(asked.contains("Looking in indexes: "), "{asked}");
+        fixture.assert_nothing_is_shown(&ran, &server);
+    }
+}
+
+#[test]
 fn without_the_option_the_child_environment_is_the_one_without_the_variables() {
     let mut dumps = Vec::new();
     let fixture = Fixture::new();
@@ -415,7 +444,7 @@ fn dependency_setup_gets_the_variables() {
     // This program stands in for npm: it installs nothing.
     exec_fixture::stage(
         &fixture.temp.path().join("bin/npm"),
-        Some("#!/bin/sh\nif [ \"$1\" = install ]; then env > dump.txt; fi\nexit 1\n"),
+        Some("#!/bin/sh\nif [ \"$1\" = install ]; then env > dump.txt; cat dump.txt; fi\nexit 1\n"),
         "755",
     );
     let goal = "Create a small Next.js app on port 3999";
@@ -439,6 +468,7 @@ fn dependency_setup_gets_the_variables() {
     assert_eq!(dump["PIP_INDEX_URL"], INDEX);
     assert_eq!(dump["https_proxy"], PROXY);
     assert!(!dump.contains_key("AWS_X"));
+    fixture.assert_nothing_is_shown(&ran, &server);
 }
 
 #[test]

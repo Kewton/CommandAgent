@@ -283,9 +283,10 @@ Linux では、緩めたコマンドについて、OS は次のものを守り�
   profile ツールと artifact-contract の adapter には、どれも渡しません。
   `--offline` の時は、proxy の 6 つの名前と、`PROXY` を含む `PIP_`・`UV_` の名前を渡しません。
 - これらの変数の中の password と token は、出力と記録の中で伏せます。URL に書いたままの形、
-  `%xx` を戻した形、`user:password` の base64 の形が対象です。次の 2 つは伏せません。
-  8 文字より短い password か token（run の最初に警告を出します）と、コマンドが自分で
-  ファイルに書いた中身です。
+  `%xx` を戻した形、`user:password` の base64 の形が対象です。次のものは伏せません。
+  8 文字より短い password か token（run の最初に警告を出します）、ふつうの password と
+  並ぶユーザー名、URL の path か query の中の token、`*_USERNAME` の変数の中の token、
+  コマンドが自分でファイルに書いた中身です。
 - 変数を渡さないという警告が出た時は、URL の中のユーザー名と password の特別な文字を
   `%xx` で書き、8 文字以上で、ふつうの単語ではない password を使ってください。
 - `no_proxy` に `localhost,127.0.0.1` を入れてください。手元の server の検査にも proxy の

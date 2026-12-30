@@ -317,9 +317,10 @@ Documented limits of `--workspace-scope container`:
   contains `PROXY` are not passed.
 - Passwords and tokens in these variables are hidden in the output and in the
   records: as written in the URL, with `%xx` decoded, and as the base64 form of
-  `user:password`. Two things are not hidden: a password or token shorter than 8
-  characters (the run starts with a warning), and what a command itself writes
-  into a file.
+  `user:password`. These are not hidden: a password or token shorter than 8
+  characters (the run starts with a warning); a user name beside an ordinary
+  password; a token in the path or the query of a URL; a token in a
+  `*_USERNAME` variable; and what a command itself writes into a file.
 - When the run warns that a variable is not passed, write the special characters
   of the user name and the password in the URL as `%xx`, and use a password of
   at least 8 characters that is not an ordinary word.
