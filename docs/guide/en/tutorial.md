@@ -3,11 +3,11 @@
 [日本語版](../ja/tutorial.md) | [CLI getting started](../../user/getting-started-cli.md)
 | [CLI reference](cli-reference.md) | [GUI getting started](../../user/getting-started-gui.md)
 
-This walkthrough takes about 20 minutes and uses only real screens: every
-terminal excerpt and screenshot below was captured from this repository's
-build (`commandagent 0.1.0`, commit `15b7e362`) running a local Ollama model.
-Your model will answer differently, so your plan, phases, and verdict will
-differ; the flow and the screens stay the same.
+This walkthrough takes about 20 minutes and uses only real screens: the
+recordings below were captured from this repository's build (`commandagent
+0.1.28`, commit `a5a7ccf5`) running the local Ollama model
+`qwen3.6:27b-coding-nvfp4`. Your model will answer differently, so your plan,
+phases, and verdict will differ; the flow and the screens stay the same.
 
 ## Before you start
 
@@ -75,7 +75,7 @@ above only appears because the doctor was run from a script, not a terminal.
 ### Start the REPL
 
 ```bash
-commandagent --provider ollama --model "<your-model>" --profile python-cli
+commandagent --provider ollama --model "<your-model>"
 ```
 
 The banner shows exactly which model, provider, profile, and workspace are in
@@ -87,11 +87,11 @@ status footer that stays pinned to the bottom of the terminal:
   │   COMMANDAGENT · local-first agent   │
   ╰──────────────────────────────────────╯
 
-commandagent 0.1.0 build=15b7e362
+commandagent 0.1.28 build=a5a7ccf5
 model=qwen3.6:27b-coding-nvfp4 (flag) provider=ollama (flag) planner=qwen3.6:27b-coding-nvfp4 (default) planner_provider=ollama (default)
-mode=Act cwd=/private/tmp/commandagent-demo/cli-workspace-2
-context_budget=65536 (default) timeout=600s (default:local_provider) profile=python-cli (flag) ...
-run_log=/private/tmp/commandagent-demo/cli-workspace-2/.commandagent/runs/<run-id>/events.jsonl
+mode=Act cwd=/Volumes/SSD_NX/demo/cli-r3/cli-workspace
+context_budget=65536 (default) timeout=600s (default:local_provider) profile=generic (default) prompt_layout=legacy (default) narration=normal (default) footer=on (default) stream=on (default:repl) yes=false
+run_log=/Volumes/SSD_NX/demo/cli-r3/cli-workspace/.commandagent/runs/01a2c57d-a962-72e3-82ea-585c05e588cb/events.jsonl
 start: plain-text request → review Gate 1 → /confirm <hash> | help: /help
 [act] provider:ollama model:qwen3.6:27b-coding-nvfp4 ctx:65536 tokens:n/a
 commandagent>
@@ -115,8 +115,10 @@ commandagent> Create a CLI --pattern filter command
 The CLI card is rendered in English by default. Run under a Japanese locale
 (`LANG=ja_JP.UTF-8`), start with `--lang ja`, or set a top-level `lang = "ja"` in
 `config.toml` to render the same card in Japanese; `--lang en` and top-level
-`lang = "en"` override a Japanese locale. The recording above shows the Japanese
-card (a Japanese locale or `--lang ja`). The management GUI labels remain
+`lang = "en"` override a Japanese locale. The recording above shows the English
+card. The picture shows the short card (summary); the table below describes the
+full card, which `/detail` shows while a Gate 1 card awaits confirmation (strict
+or non-TTY output shows the full card directly). The management GUI labels remain
 Japanese. The card
 sections are always the same:
 
@@ -155,22 +157,25 @@ permissive host-write behaviour as a known limit.
 
 ### Confirm and watch the run
 
-The last line of the card tells you the exact command. You can also confirm
-the interactive card with `y` (`[y] run`), or copy the hash from your screen —
-the value below is from the recording and will not match yours:
+The card ends with `Confirm: [y] run / [n] cancel / [/detail] details`; the
+recording was answered with `y`. `/confirm <hash>` is still accepted: the full
+card from `/detail` shows the confirmation ID and `In the CLI, use /confirm
+sha256:<hash>`, and after confirmation the REPL prints `Persisted confirmation:
+sha256:<full hash>`. Strict mode and non-TTY input require an explicit hash, not
+`y`. In the recording:
 
 ```text
-commandagent> /confirm sha256:<card-hash>
+commandagent> y
+Persisted confirmation: sha256:7088270d012848d9e4fc81874fdc65060271768e3b9d8bdeb1564e555a858ca6
 ```
 
 The REPL answers `Persisted confirmation` and `Dispatching python-cli × create
 × filter.`, then the phased `ultra-plan` run starts. The footer shows the
 current phase, the step inside it, the running tool, and the total/provider
 time; `Esc` interrupts and leaves a recovery plan behind. In the recording the
-planner produced three phases — `project-scaffolding`, `core-filter-logic`,
-and `edge-cases-and-validation` — and each one ended with its own `✓ verify`
-lines. The whole run took about 11 minutes on the recording machine; a
-smaller model or a shorter goal finishes sooner.
+planner produced three phases — `cli-scaffold`, `cli-implementation`, and
+`cli-validation` — and each one ended with its own `✓ verify` lines. The whole
+run took 110 seconds; a smaller model or a shorter goal can finish sooner.
 
 ### Read the result
 
@@ -182,17 +187,19 @@ deliberately keeps three facts apart:
    `interrupted`)?
 2. **Acceptance** — `Runtime acceptance` and `Final acceptance` report whether
    the plan's own checks passed (`full_success` in the recording).
-3. **Assurance** — how much independent verification actually ran. `static
-   (cli_probe_not_run)` means the CLI behaviour probe did not execute, so only
-   static evidence exists.
+3. **Assurance** — how much independent verification actually ran. The recording
+   has `Assurance: full`. In attempt 2 the result was `partial` with
+   `required_check_not_run:C3`: the generated README had no output example, so
+   check C3 did not run. A required check that did not run keeps the result below
+   `full`. `static (cli_probe_not_run)` means the CLI behaviour probe did not run.
 
-The gate is derived from all three. This is why the recording ends with
-`Gate 4 — Failure and next action` even though the command completed and the
-final acceptance was `full_success`: without the probe, the result cannot be
-called a full `Gate 3`. The sheet then lists the `Typed next actions` that are
-available — `retry`, `elevated_model`, `pack_change`, `human_directive`, or
-`close` — and never upgrades the verdict on its own. When a tool was refused
-outside the granted scope, the next action is `approval_required` instead of
+A run with a local model does not always end `full`. The gate is derived from
+all three facts. The recording ends with `Gate 3 — Acceptance` at `full_success`,
+`Assurance: full`, and release gate `pass`. On a `Gate 4` result, the sheet lists
+`Typed next actions` (`retry`, `recovery_circle`, `elevated_model`, `pack_change`,
+`human_directive`, and `close`) with each marked available or unavailable; it
+never upgrades the verdict on its own. When a tool was refused outside the
+granted scope, the recommended next action is `approval_required` instead of
 `elevated_model`.
 
 Type `/exit` to leave. The next section shows where all of this is persisted.
@@ -243,8 +250,9 @@ status reads never appear as green success:
 
 ### Sample goal and Gate 1
 
-**サンプル目標を Trial に入力** opens the Trial page with the same goal as
-Step 2, the `python-cli` profile, and an admitted verification pack
+**サンプル目標を Trial に入力** opens the Trial page with the same task as
+Step 2 in Japanese (`--pattern で行を絞り込む CLI コマンドを作ってください`),
+the `python-cli` profile, and an admitted verification pack
 (`cli-assist@1.0.0`) pre-selected. It deliberately leaves both model fields
 empty; type the exact model ID into **実行モデル** and **計画モデル**.
 
@@ -273,29 +281,35 @@ measured mean matches the value shown before launch.
 ### Result and history
 
 At terminal state the browser moves to
-`/try/history/detail/?session=<id>`. **結果詳細** shows the verdict, assurance,
-and process status as three separate facts, lets you open `summary.md`, the
-event tail, and the confirmation record, and offers an optional follow-up
-request that goes through its own confirmation:
+`/try/history/detail/?session=<id>`. **結果詳細** shows the Gate 3 result, the
+reason, and the next action (`結果`, `判定理由`, `次の一手`), the probe result,
+and the session's files; it lets you open `summary.md` and the event tail, and
+offers an optional follow-up request that goes through its own confirmation:
 
-![Gate 3/4 result](../../assets/tutorial/gui-07-result.png)
+![Gate 3 result](../../assets/tutorial/gui-07-result.png)
 
-Every GUI-launched session is listed separately under
-`/try/history/` (**実行履歴**). Compact rows show summary identity and link an
-active session to status or a terminal session to result detail; diagnosis and
-artifacts remain owned by **結果詳細**:
+The result detail can open this session's `summary.md` and event tail. Every
+GUI-launched session is also listed separately under `/try/history/`
+(**実行履歴**). Compact rows show summary identity and link an active session to
+status or a terminal session to result detail; diagnosis and artifacts remain
+owned by **結果詳細**:
 
-![Trial history](../../assets/tutorial/gui-09-history.png)
+![Result detail with summary.md open](../../assets/tutorial/gui-09-history.png)
 
 ## Step 4 — Where the evidence lives
 
-Both paths write to the workspace they ran in, never to the repository:
+Both paths write their run records to the workspace they ran in, never to the
+repository. The confirmed Gate 1 record is the exception: the REPL keeps it in
+its state directory (`~/.local/state/commandagent/boundary-confirmations/` by
+default, or `<state-dir>/boundary-confirmations/` with `--state-dir`), outside
+the workspace; the GUI keeps it under the run folder in
+`state/boundary-confirmations/`.
 
-| Path (under the workspace) | Content |
+| Path | Content |
 | --- | --- |
 | `.commandagent/runs/<run-id>/events.jsonl` | Every event of the run, one JSON object per line. The GUI's phase list and the REPL footer are projections of this file. |
 | `.commandagent/runs/<run-id>/summary.md` | Status, verdict, assurance, `Stop reason`, `Next action`, and recovery commands. Read this first after a Gate 4. |
-| `.commandagent/runs/<run-id>/<card-hash>.json` | The confirmed Gate 1 identity: request, profile, models, pack pin, and the required checks. |
+| `~/.local/state/commandagent/boundary-confirmations/<hash>.json` (or `<state-dir>/boundary-confirmations/<hash>.json` with `--state-dir`); GUI: `.commandagent/runs/<run-id>/state/boundary-confirmations/<hash>.json` | The confirmed Gate 1 identity: request, profile, models, pack pin, and the required checks. |
 | `.commandagent/plans/`, `.commandagent/repairs/` | Recovery plans and repair prompts that `/resume` and the suggested commands use. |
 
 New runs use `.commandagent/`. Existing `.anvil/runs/<run-id>/` records remain
@@ -310,7 +324,7 @@ readable for compatibility and are not rewritten.
 | --- | --- | --- |
 | `Model ID does not exist` at startup | The ID is not in `ollama list` / the provider catalog. | Use the exact ID; see [troubleshooting](troubleshooting.md#model-id-does-not-exist). |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | You typed `/ultra-plan-run` or `/plan-run` instead of starting with a request. | Type the request as a plain sentence, review the card, then enter `/confirm <hash>`. |
-| Gate 4 with `Assurance: static` | The run stopped before its own verification could run. | Open `summary.md`, read `Stop reason`, then use the printed recovery command or a corrected request. |
+| Gate 4 with `Assurance: static` | The CLI behaviour probe did not run, so the result is not `full`. | Open `summary.md`, read `Stop reason`, then use the printed recovery command or a corrected request. |
 | Python CLI run fails on its README usage example | The README example or output is missing, unreadable, or does not match the program. | Fix the README example in a new run; same-run README edits fail with `cli_case_binding_changed`. |
 | GUI: `Recovery required` lease | A previous delegated run has no terminal event. | Follow the read-only [lease recovery](../../user/gui-trial.md#workspace-lease-inspection-and-recovery); do not delete `.commandagent/` or a legacy `.anvil/` record. |
 | GUI: `403 trial_origin_not_allowed` | You reached the server through a different origin than it allows. | Set `GUI_TRIAL_ALLOWED_ORIGINS` to the exact browser origin and restart. |

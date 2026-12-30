@@ -3,9 +3,9 @@
 [English](../en/tutorial.md) | [CLI 入門](../../user/getting-started-cli.md)
 | [CLI リファレンス](cli-reference.md) | [GUI 入門](../../user/getting-started-gui.md)
 
-所要時間は約 20 分です。掲載しているターミナル出力とスクリーンショットは
-すべて実際の画面で、このリポジトリのビルド（`commandagent 0.1.0`、コミット
-`15b7e362`）をローカルの Ollama モデルで動かして取得しました。モデルが違えば
+所要時間は約 20 分です。掲載している実際の画面は、このリポジトリのビルド
+（`commandagent 0.1.28`、コミット `a5a7ccf5`）をローカルの Ollama モデル
+`qwen3.6:27b-coding-nvfp4` で動かして取得した録画です。モデルが違えば
 計画・phase・判定は変わりますが、流れと画面は同じです。
 
 ## はじめる前に
@@ -72,7 +72,7 @@ CommandAgent doctor: warnings
 ### REPL を起動する
 
 ```bash
-commandagent --provider ollama --model "<your-model>" --profile python-cli
+commandagent --provider ollama --model "<your-model>"
 ```
 
 バナーには、有効なモデル・プロバイダー・profile・ワークスペース、この
@@ -84,11 +84,11 @@ commandagent --provider ollama --model "<your-model>" --profile python-cli
   │   COMMANDAGENT · local-first agent   │
   ╰──────────────────────────────────────╯
 
-commandagent 0.1.0 build=15b7e362
+commandagent 0.1.28 build=a5a7ccf5
 model=qwen3.6:27b-coding-nvfp4 (flag) provider=ollama (flag) planner=qwen3.6:27b-coding-nvfp4 (default) planner_provider=ollama (default)
-mode=Act cwd=/private/tmp/commandagent-demo/cli-workspace-2
-context_budget=65536 (default) timeout=600s (default:local_provider) profile=python-cli (flag) ...
-run_log=/private/tmp/commandagent-demo/cli-workspace-2/.anvil/runs/<run-id>/events.jsonl
+mode=Act cwd=/Volumes/SSD_NX/demo/cli-r3/cli-workspace
+context_budget=65536 (default) timeout=600s (default:local_provider) profile=generic (default) prompt_layout=legacy (default) narration=normal (default) footer=on (default) stream=on (default:repl) yes=false
+run_log=/Volumes/SSD_NX/demo/cli-r3/cli-workspace/.commandagent/runs/01a2c57d-a962-72e3-82ea-585c05e588cb/events.jsonl
 start: plain-text request → review Gate 1 → /confirm <hash> | help: /help
 [act] provider:ollama model:qwen3.6:27b-coding-nvfp4 ctx:65536 tokens:n/a
 commandagent>
@@ -112,8 +112,10 @@ commandagent> Create a CLI --pattern filter command
 CLI のカードは既定で英語です。日本語のロケール（`LANG=ja_JP.UTF-8`）で実行するか、
 `--lang ja` を指定するか、`config.toml` のトップレベル `lang = "ja"` を設定すると、
 同じカードを日本語で表示できます。`--lang en` とトップレベルの `lang = "en"` は
-日本語のロケールを上書きします。上の録画は日本語表示のカードです（日本語の
-ロケールか `--lang ja` のとき）。管理 GUI のラベルは日本語のままです。カードの構成は
+日本語のロケールを上書きします。上の録画は英語表示のカードです。画像は短いカード
+（summary）で、下の表は完全なカードの説明です。完全なカードは Gate 1 カードの
+確認待ちの間に `/detail` で表示されます（strict モードまたは非 TTY 出力では最初から
+完全なカードが表示されます）。管理 GUI のラベルは日本語のままです。カードの構成は
 毎回同じです。
 
 | 節（日本語 / English） | 意味 |
@@ -149,21 +151,24 @@ backend が使えないとき字句検査だけで続けます。検証コマン
 
 ### 確認して実行を見守る
 
-カードの最後の行に、入力すべきコマンドがそのまま書かれています。対話カードでは
-`y`（`[y] 実行`）でも確認できます。画面に出たハッシュをコピーしてください。
-下の値は録画のもので、手元とは一致しません。
+カードの最後の行は `Confirm: [y] run / [n] cancel / [/detail] details` になり、
+録画は `y` で確認しています。`/confirm <hash>` も引き続き受け付けられます。
+`/detail` の完全なカードに確認 ID と `In the CLI, use /confirm sha256:<hash>` が
+表示され、確認後は REPL が `Persisted confirmation: sha256:<full hash>` を表示します。
+strict モードと非 TTY 入力では `y` ではなく明示的なハッシュが必要です。録画では:
 
 ```text
-commandagent> /confirm sha256:<card-hash>
+commandagent> y
+Persisted confirmation: sha256:7088270d012848d9e4fc81874fdc65060271768e3b9d8bdeb1564e555a858ca6
 ```
 
 REPL は `Persisted confirmation` と `Dispatching python-cli × create × filter.`
 を表示し、phase 分割された `ultra-plan` 実行が始まります。フッターには現在の
 phase、その中の step、実行中のツール、合計／プロバイダーの経過時間が出ます。
 `Esc` で中断すると復旧用プランが残ります。録画では planner が
-`project-scaffolding`、`core-filter-logic`、`edge-cases-and-validation` の
-3 phase を生成し、それぞれが自身の `✓ verify` 行で終わりました。実行全体は
-録画マシンで約 11 分でした。小さいモデルや短い目標なら早く終わります。
+`cli-scaffold`、`cli-implementation`、`cli-validation` の 3 phase を生成し、
+それぞれが自身の `✓ verify` 行で終わりました。実行全体は 110 秒でした。
+小さいモデルや短い目標なら早く終わります。
 
 ### 結果を読む
 
@@ -175,17 +180,19 @@ phase、その中の step、実行中のツール、合計／プロバイダー�
    `interrupted`）。
 2. **Acceptance** — `Runtime acceptance` と `Final acceptance` は、プラン自身の
    チェックが通ったか（録画では `full_success`）。
-3. **Assurance** — 独立した検証が実際にどこまで走ったか。
-   `static (cli_probe_not_run)` は CLI 動作プローブが実行されておらず、静的な
-   証跡しか無いことを意味します。
+3. **Assurance** — 独立した検証が実際にどこまで走ったか。録画は
+   `Assurance: full` です。2 回目は `partial` で `required_check_not_run:C3`
+   でした（生成 README に出力例が無くチェック C3 が実行されず）。実行されなかった
+   必須チェックがあると結果は `full` 未満のままです。`static (cli_probe_not_run)`
+   は CLI 動作プローブが実行されていないことを意味します。
 
-Gate はこの 3 つから導かれます。録画がコマンド完了・final acceptance
-`full_success` なのに `Gate 4 — Failure and next action` で終わるのはこのため
-です。プローブ無しでは完全な `Gate 3` とは呼べません。シートはそのあとに
-利用できる `Typed next actions` — `retry`、`elevated_model`、`pack_change`、
-`human_directive`、`close` — を列挙し、判定を勝手に引き上げることはしません。
-許可された範囲外のツールが拒否されたときは、`elevated_model` ではなく
-`approval_required` が次の一手になります。
+ローカルモデルの実行は常に `full` で終わるとは限りません。Gate はこの 3 つの
+事実から導かれます。録画は `Gate 3 — Acceptance` で終わり、`full_success`、
+`Assurance: full`、リリースゲート `pass` です。`Gate 4` の結果では、シートが
+`Typed next actions`（`retry`、`recovery_circle`、`elevated_model`、`pack_change`、
+`human_directive`、`close`）を利用可否付きで列挙し、判定を勝手に引き上げることは
+ありません。許可された範囲外のツールが拒否されたときは、推奨される次の一手は
+`elevated_model` ではなく `approval_required` です。
 
 `/exit` で終了します。これらがどこに保存されるかは次のセクションで示します。
 
@@ -235,10 +242,11 @@ extension-root 状態だけを表示します。読み込み中や取得失敗�
 
 ### サンプル目標と Gate 1
 
-**サンプル目標を Trial に入力** を押すと、Step 2 と同じ目標、`python-cli`
-profile、承認済みの検証パック（`cli-assist@1.0.0`）が入った状態でトライアル
-ページが開きます。モデル欄は意図的に空です。**実行モデル** と **計画モデル**
-に正確なモデル ID を入力してください。
+**サンプル目標を Trial に入力** を押すと、Step 2 と同じ依頼を日本語にした目標
+（`--pattern で行を絞り込む CLI コマンドを作ってください`）、`python-cli` profile、
+承認済みの検証パック（`cli-assist@1.0.0`）が入った状態でトライアルページが
+開きます。モデル欄は意図的に空です。**実行モデル** と **計画モデル** に正確な
+モデル ID を入力してください。
 
 ![サンプル目標が入ったトライアルフォーム](../../assets/tutorial/gui-03-trial-form-filled.png)
 
@@ -264,29 +272,33 @@ profile、承認済みの検証パック（`cli-assist@1.0.0`）が入った状�
 ### 結果と履歴
 
 終端に到達すると、ブラウザは `/try/history/detail/?session=<id>` へ移動します。
-**結果詳細**では、判定・保証水準・プロセス状態が 3 つの別々の事実として表示され、
-`summary.md`、イベント末尾、確認記録を開けます。任意で追加の依頼を入力でき、
-それも独自の確認を通ります。
+**結果詳細**では Gate 3 の結果・理由・次の一手（`結果`、`判定理由`、`次の一手`）、
+プローブ結果、セッションのファイルを表示し、`summary.md` とイベント末尾を
+開けます。任意で追加の依頼を入力でき、それも独自の確認を通ります:
 
-![Gate 3/4 の結果](../../assets/tutorial/gui-07-result.png)
+![Gate 3 の結果](../../assets/tutorial/gui-07-result.png)
 
-GUI から起動したセッションは `/try/history/` の **実行履歴** に分けて表示します。
+結果詳細では、このセッションの `summary.md` とイベント末尾を開けます。
+GUI から起動したセッションは `/try/history/` の **実行履歴** にも分けて表示します。
 compact row は identity の要約だけを持ち、active session は実行状況、terminal
-session は結果詳細へリンクします。診断と artifact は **結果詳細**が所有します。
+session は結果詳細へリンクします。診断と artifact は **結果詳細**が所有します:
 
-![Trial 履歴](../../assets/tutorial/gui-09-history.png)
+![summary.md を開いた結果詳細](../../assets/tutorial/gui-09-history.png)
 
 ## Step 4 — 証跡はどこにあるか
 
-どちらの経路も、実行したワークスペースの中に書き込み、リポジトリには
-書き込みません。
+どちらの経路も実行記録を実行したワークスペースの中に書き込み、リポジトリには
+書き込みません。ただし確定した Gate 1 の記録は例外で、REPL は状態ディレクトリ
+（既定は `~/.local/state/commandagent/boundary-confirmations/`、`--state-dir` 指定時は
+`<state-dir>/boundary-confirmations/`）にワークスペース外で置き、GUI は実行フォルダー
+配下の `state/boundary-confirmations/` に置きます。
 
-| パス（ワークスペース配下） | 内容 |
+| パス | 内容 |
 | --- | --- |
-| `.anvil/runs/<run-id>/events.jsonl` | 実行の全イベント。1 行 1 JSON。GUI の phase 一覧と REPL のフッターはこのファイルの投影です。 |
-| `.anvil/runs/<run-id>/summary.md` | Status、verdict、assurance、`Stop reason`、`Next action`、復旧コマンド。Gate 4 のあとは最初にこれを読みます。 |
-| `.anvil/runs/<run-id>/<card-hash>.json` | 確認済みの Gate 1 identity: 依頼、profile、モデル、pack pin、必須チェック。 |
-| `.anvil/plans/`、`.anvil/repairs/` | `/resume` や提示されたコマンドが使う復旧プランと修復プロンプト。 |
+| `.commandagent/runs/<run-id>/events.jsonl` | 実行の全イベント。1 行 1 JSON。GUI の phase 一覧と REPL のフッターはこのファイルの投影です。 |
+| `.commandagent/runs/<run-id>/summary.md` | Status、verdict、assurance、`Stop reason`、`Next action`、復旧コマンド。Gate 4 のあとは最初にこれを読みます。 |
+| `~/.local/state/commandagent/boundary-confirmations/<hash>.json`（`--state-dir` 指定時は `<state-dir>/boundary-confirmations/<hash>.json`）; GUI: `.commandagent/runs/<run-id>/state/boundary-confirmations/<hash>.json` | 確認済みの Gate 1 identity: 依頼、profile、モデル、pack pin、必須チェック。 |
+| `.commandagent/plans/`、`.commandagent/repairs/` | `/resume` や提示されたコマンドが使う復旧プランと修復プロンプト。 |
 
 スクリプトから同じ terminal facts を得るには `commandagent --summary-json` を
 使います。[headless サマリー](../../user/headless.md)を参照してください。
@@ -297,9 +309,9 @@ session は結果詳細へリンクします。診断と artifact は **結果�
 | --- | --- | --- |
 | 起動時に `Model ID does not exist` | その ID が `ollama list` / プロバイダーのカタログに無い。 | 正確な ID を使う。[トラブルシューティング](troubleshooting.md#model-id-が存在しない)参照。 |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | 依頼ではなく `/ultra-plan-run` や `/plan-run` を直接入力した。 | 依頼を普通の文で入力してカードを確認し、`/confirm <hash>` を入力する。 |
-| `Assurance: static` の Gate 4 | 実行が自前の検証に到達する前に止まった。 | `summary.md` の `Stop reason` を読み、提示された復旧コマンドか修正した依頼を使う。 |
+| `Assurance: static` の Gate 4 | CLI 動作プローブが実行されておらず、結果は `full` ではない。 | `summary.md` の `Stop reason` を読み、提示された復旧コマンドか修正した依頼を使う。 |
 | Python CLI の実行が README の使用例で失敗する | README の使用例または出力が無い・読み取れない・プログラムと一致しない。 | README の使用例は新しい run で修正する。同じ run 内の README 編集は `cli_case_binding_changed` で失敗する。 |
-| GUI: `Recovery required` のリース | 以前の委譲実行に終端イベントが無い。 | 読み取り専用の[リース復旧手順](../../user/gui-trial.md#workspace-lease-inspection-and-recovery)に従う。`.anvil/` を消さない。 |
+| GUI: `Recovery required` のリース | 以前の委譲実行に終端イベントが無い。 | 読み取り専用の[リース復旧手順](../../user/gui-trial.md#workspace-lease-inspection-and-recovery)に従う。`.commandagent/` やレガシー `.anvil/` の記録を消さない。 |
 | GUI: `403 trial_origin_not_allowed` | サーバーが許可していないオリジンから到達した。 | `GUI_TRIAL_ALLOWED_ORIGINS` にブラウザの正確なオリジンを設定して再起動。 |
 
 ## 次のステップ
