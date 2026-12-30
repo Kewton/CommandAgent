@@ -105,11 +105,52 @@ async function bringTopIntoView(page, selector, extra = 12) {
   await page.waitForTimeout(300);
 }
 
-async function frame(page, holdSeconds, shotName) {
-  const path = join(OUT, "frames", `f${String(frameIndex++).padStart(4, "0")}.png`);
-  await page.screenshot({ path, fullPage: false });
-  const textPath = path.replace(/\.png$/, ".txt");
-  const visibleText = await page.evaluate(() => {
+async function waitForNavigationSettle(page) {
+  await page.waitForLoadState("domcontentloaded").catch(() => null);
+  await page.waitForLoadState("networkidle").catch(() => null);
+  await page.waitForTimeout(500);
+}
+
+async function waitForLaunchPage(page) {
+  await page
+    .waitForURL(
+      (url) =>
+        url.pathname.includes("/try/status/") ||
+        url.pathname.includes("/try/history/detail/"),
+      { timeout: 60_000 },
+    )
+    .catch(() => null);
+  await waitForNavigationSettle(page);
+  await page.waitForTimeout(1_000);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await page.waitForFunction(
+        () => {
+          const text = document.body?.innerText ?? "";
+          if (text.includes("session パラメーター未指定")) return false;
+          if (location.pathname.includes("/try/history/detail/")) {
+            return (
+              document.querySelector('[data-testid="trial-working-directory-path"]') !== null ||
+              document.querySelector('[data-testid="terminal-result-heading"]') !== null
+            );
+          }
+          return (
+            document.querySelector(".phase-row") !== null ||
+            document.querySelector('[data-testid="terminal-result-heading"]') !== null
+          );
+        },
+        { timeout: 30_000 },
+      );
+      return;
+    } catch {
+      await waitForNavigationSettle(page);
+      await page.waitForTimeout(400);
+    }
+  }
+}
+
+async function readVisibleText(page) {
+  return page.evaluate(() => {
     const parts = [document.body.innerText];
     const isVisible = (element) => {
       const style = window.getComputedStyle(element);
@@ -134,6 +175,47 @@ async function frame(page, holdSeconds, shotName) {
     }
     return parts.join("\n");
   });
+}
+
+async function readMonitorState(page) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await page.evaluate(() => ({
+        phases: [...document.querySelectorAll(".phase-row")].map((row) => row.innerText.replace(/\s+/g, " ")).join(" | "),
+        terminal: document.querySelector('[data-testid="terminal-result-heading"]') !== null,
+        elapsed: document.body.innerText.match(/経過時間\s*\n?\s*(\d\d:\d\d:\d\d)/)?.[1] ?? "",
+      }));
+    } catch (error) {
+      if (attempt >= 3 || !String(error).includes("context was destroyed")) throw error;
+      await page.waitForTimeout(400);
+      await waitForNavigationSettle(page);
+    }
+  }
+}
+
+async function frame(page, holdSeconds, shotName) {
+  const path = join(OUT, "frames", `f${String(frameIndex++).padStart(4, "0")}.png`);
+  const textPath = path.replace(/\.png$/, ".txt");
+  let visibleText = "";
+  let captured = false;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      const before = await readVisibleText(page);
+      await page.screenshot({ path, fullPage: false });
+      const after = await readVisibleText(page);
+      if (before === after) {
+        visibleText = after;
+        captured = true;
+        break;
+      }
+      await page.waitForTimeout(300);
+    } catch (error) {
+      if (!String(error).includes("context was destroyed")) throw error;
+      await page.waitForTimeout(400);
+      await waitForNavigationSettle(page);
+    }
+  }
+  if (!captured) throw new Error(`page text did not settle while capturing ${path}`);
   writeFileSync(textPath, visibleText, "utf8");
   visibleTexts.push(visibleText);
   const picture = readFileSync(path);
@@ -150,9 +232,18 @@ async function frame(page, holdSeconds, shotName) {
   }
   if (shotName) {
     const shotPath = join(OUT, "shots", `${shotName}.png`);
-    await withTopbarAtTop(page, () =>
-      page.screenshot({ path: shotPath, fullPage: true }),
-    );
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await withTopbarAtTop(page, () =>
+          page.screenshot({ path: shotPath, fullPage: true }),
+        );
+        break;
+      } catch (error) {
+        if (attempt >= 3 || !String(error).includes("context was destroyed")) throw error;
+        await page.waitForTimeout(400);
+        await waitForNavigationSettle(page);
+      }
+    }
   }
 }
 
@@ -397,7 +488,7 @@ try {
 } catch (error) {
   log("session creation response unavailable:", error?.name ?? String(error));
 }
-await page.waitForTimeout(2_000);
+await waitForLaunchPage(page);
 await frame(page, 2.0, "gui-05-gate2-start");
 log("launched", page.url(), "session", sessionId);
 
@@ -407,11 +498,7 @@ const started = Date.now();
 let terminal = false;
 while (Date.now() - started < TIMEOUT_MS) {
   await page.waitForTimeout(10_000);
-  const state = await page.evaluate(() => ({
-    phases: [...document.querySelectorAll(".phase-row")].map((row) => row.innerText.replace(/\s+/g, " ")).join(" | "),
-    terminal: document.querySelector('[data-testid="terminal-result-heading"]') !== null,
-    elapsed: document.body.innerText.match(/経過時間\s*\n?\s*(\d\d:\d\d:\d\d)/)?.[1] ?? "",
-  }));
+  const state = await readMonitorState(page);
   if (state.terminal) {
     terminal = true;
     break;
@@ -425,6 +512,13 @@ while (Date.now() - started < TIMEOUT_MS) {
 log("terminal reached:", terminal);
 
 if (terminal) {
+  await page
+    .waitForURL((url) => url.pathname.includes("/try/history/detail/"), {
+      timeout: 60_000,
+    })
+    .catch(() => null);
+  await waitForNavigationSettle(page);
+  await page.waitForSelector('[data-testid="terminal-result-heading"]', { timeout: 60_000 }).catch(() => null);
   // 5. result
   await page.waitForTimeout(800);
   await frame(page, 2.0, "gui-06-result-top");
