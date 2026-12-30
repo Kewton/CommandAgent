@@ -608,8 +608,8 @@ pub fn render_activity_line(event: &Value) -> Option<String> {
         "ultra_final_acceptance" => {
             let status =
                 text(event, "final_acceptance_status").unwrap_or_else(|| "unknown".to_string());
-            if status == "pass" {
-                Some("✓ final acceptance pass".to_string())
+            if status == "pass" || status == "full_success" {
+                Some(format!("✓ final acceptance {status}"))
             } else {
                 Some(format!(
                     "✗ final acceptance {}",
@@ -1460,6 +1460,32 @@ mod tests {
                 "ok empty response recovered after 2 retries",
                 "~ plan quality retry 1: missing verification",
             ]
+        );
+    }
+
+    #[test]
+    fn activity_final_acceptance_shows_a_tick_only_for_a_passed_run() {
+        for status in ["full_success", "pass"] {
+            assert_eq!(
+                render_activity_line(&json!({
+                    "event": "ultra_final_acceptance",
+                    "final_acceptance_status": status
+                })),
+                Some(format!("✓ final acceptance {status}"))
+            );
+        }
+        for status in ["partial", "failed", "incomplete", "not_checked", "success"] {
+            assert_eq!(
+                render_activity_line(&json!({
+                    "event": "ultra_final_acceptance",
+                    "final_acceptance_status": status
+                })),
+                Some(format!("✗ final acceptance {status}"))
+            );
+        }
+        assert_eq!(
+            render_activity_line(&json!({"event": "ultra_final_acceptance"})),
+            Some("✗ final acceptance unknown".to_string())
         );
     }
 
