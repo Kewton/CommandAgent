@@ -81,11 +81,41 @@ a cast with `complete: false` is refused.
 
 ### Record the GUI session
 
-Start `gui_server` as described in [GUI setup](../user/gui-setup.md#serve-at-)
-with a throwaway execution root and the address flags set to your own model
-server, then run the GUI recorder with an already installed Playwright (the
-script does not install one). Use one folder per attempt; the recorder refuses
-(exit 2) when `--out` exists and is not empty:
+Create an isolated `HOME` and a new execution root. Run this `gui_server`
+command once with `--check` first, then start it with the same arguments
+without `--check`:
+
+```bash
+mkdir -p /path/to/neutral/gui-home /path/to/neutral/gui-exec-1
+HOME=/path/to/neutral/gui-home \
+target/release/gui_server --check \
+  --port 4173 \
+  --base-path / \
+  --static-dir gui/out \
+  --repository-root . \
+  --execution-root /path/to/neutral/gui-exec-1 \
+  --trial-token-auth off \
+  --commandagent-bin target/release/commandagent \
+  --ollama-host http://127.0.0.1:<port> \
+  --lm-studio-host http://127.0.0.1:9
+HOME=/path/to/neutral/gui-home \
+target/release/gui_server \
+  --port 4173 \
+  --base-path / \
+  --static-dir gui/out \
+  --repository-root . \
+  --execution-root /path/to/neutral/gui-exec-1 \
+  --trial-token-auth off \
+  --commandagent-bin target/release/commandagent \
+  --ollama-host http://127.0.0.1:<port> \
+  --lm-studio-host http://127.0.0.1:9
+```
+
+If you add `--extension-root`, create that folder with mode 700; the server
+refuses it otherwise. Then run the GUI recorder with an already installed
+Playwright (the script does not install one) against the same port. Use one
+folder per attempt; the recorder refuses (exit 2) when `--out` exists and is not
+empty:
 
 ```bash
 node scripts/demo/record_gui_demo.mjs \
