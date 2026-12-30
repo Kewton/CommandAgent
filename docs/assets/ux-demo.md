@@ -26,9 +26,12 @@ confirmation. Their metadata files are
 | CLI 1 | cbf3ad8e | full; not used, because the product still showed a wrong cross on a success line (#1651) | 113 |
 | CLI 2 | a5a7ccf5 | partial: the generated README had no output example, so check C3 did not run | 122 |
 | **CLI 3, used** | a5a7ccf5 | full, release gate pass | 110 |
-| GUI 1 | a5a7ccf5 | failed: check C1 did not run, because of the examples in the generated README | about 160 |
+| GUI 1 | a5a7ccf5 | failed: check C1 did not run, because of the examples in the generated README | 151 |
 | GUI 2 | a5a7ccf5 | partial: no output example in the generated README, so C3 had nothing to check | 81 |
 | **GUI 3, used** | a5a7ccf5 | full, gate pass | 91 |
+
+GUI seconds are measured from `launched` to `terminal reached` in `record.log`
+(GUI 1 = 151 s, GUI 2 = 81 s, GUI 3 = 91 s).
 
 - CLI pacing values: capture pauses 2.0 s (startup), 6.0 s (Gate 1 card),
   1.0 s (end); typing delay 0.045 s; idle gap cap 1.5 s, min frame 0.08 s,
@@ -37,8 +40,10 @@ confirmation. Their metadata files are
   `Status: completed` (24.32–27.32 s), `Assurance: full` (27.42–30.42 s), and
   `Release gate: pass` (30.42–33.42 s); 110 s run, 43.5 s GIF (about 44 s).
 - GUI pacing values: 15 frame holds of 2.5, 1.8, 1.5, 3.0, 3.5, 1.2, 2.0,
-  1.4, 1.4, 1.4, 1.4, 2.0, 4.0, 3.0, 2.5 s; GIF timing 8 fps, scale width
-  1000, with those same frame durations; 91 s run, 35.1 s GIF (about 35 s).
+  1.4, 1.4, 1.4, 1.4, 2.0, 4.0, 3.0, 2.5 s (the last screen is listed twice
+  and stays about 5.0 s, so the GIF is 35.1 s and not the sum 32.6 s); GIF
+  timing 8 fps, scale width 1000, with those same frame durations; 91 s run,
+  35.1 s GIF (about 35 s).
 
 Every recording has a metadata JSON written from the product's own output and
 records (and from the recorder where it is a recording fact). It records the binary

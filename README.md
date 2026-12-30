@@ -131,7 +131,7 @@ not always end `full`.
 </p>
 
 - Build, date, model: `commandagent 0.1.28` (commit `a5a7ccf5`), 2026-12-30, `qwen3.6:27b-coding-nvfp4` on a local Ollama.
-- Start: default scope, no `--yes`, Gate 1 card confirmed with `y`.
+- Start: default scope, no `--yes`, Gate 1 card confirmed with `y`; a separate state folder and the addresses of the local model servers were given (the full command is in the notes and metadata).
 - Result: `full_success`, `Assurance: full`, release gate `pass`.
 - Attempts: attempt 3 of 3; 1 (`cbf3ad8e`, full, 113 s): not used, wrong cross on a success line (#1651); 2 (`a5a7ccf5`, partial, 122 s): no README output example, so C3 did not run.
 - Pace: waiting times are shortened, the run plays at 6×, the result appears line by line with three pauses of 3 seconds; 110 s became about 44 s.
@@ -146,8 +146,8 @@ not always end `full`.
 - Build, date, model: `commandagent 0.1.28` (commit `a5a7ccf5`), 2026-12-30, `qwen3.6:27b-coding-nvfp4` on a local Ollama.
 - Start: sample goal, both model fields filled in, one confirmation.
 - Result: `full_success`, `Assurance: full`, release gate `pass`.
-- Attempts: attempt 3 of 3; 1 (`a5a7ccf5`, failed, about 160 s): README examples kept C1 from running; 2 (`a5a7ccf5`, partial, 81 s): no README output example, so C3 had nothing to check.
-- Pace: a series of still screens, each held for 1.2 to 4 seconds; 91 s became about 35 s.
+- Attempts: attempt 3 of 3; 1 (`a5a7ccf5`, failed, 151 s): README examples kept C1 from running; 2 (`a5a7ccf5`, partial, 81 s): no README output example, so C3 had nothing to check.
+- Pace: a series of still screens, each held for about 1 to 5 seconds; 91 s became about 35 s.
 - The other values are in the [recording notes](docs/assets/ux-demo.md).
 
 The GUI **Overview** is the product landing page: **Goal -> pre-execution
