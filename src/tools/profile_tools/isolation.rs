@@ -1436,5 +1436,52 @@ mod tests {
                 },
             );
         }
+
+        #[test]
+        fn the_passed_variables_of_the_container_scope_do_not_reach_the_child() {
+            const TEST: &str = "tools::profile_tools::isolation::tests::real_isolation::the_passed_variables_of_the_container_scope_do_not_reach_the_child";
+            const PARENT: [(&str, &str); 4] = [
+                ("http_proxy", "http://robot:madeup-pw1@127.0.0.1:9"),
+                ("HTTPS_PROXY", "http://robot:madeup-pw2@127.0.0.1:9"),
+                ("PIP_INDEX_URL", "https://robot:madeup-pw3@127.0.0.1:9/s"),
+                ("UV_INDEX_URL", "https://robot:madeup-pw4@127.0.0.1:9/s"),
+            ];
+            crate::cli_pack::tests::own_process::run_holding_with_env(
+                TEST,
+                || {
+                    use clap::Parser as _;
+                    let stage = stage();
+                    let cwd = stage.outside.to_string_lossy().into_owned();
+                    let mut cli =
+                        crate::cli::Cli::parse_from(["commandagent", "--cwd", cwd.as_str()]);
+                    cli.workspace_scope =
+                        Some(crate::tools::workspace_scope::WorkspaceScopeArg::Container);
+                    let scope = cli.workspace_scope;
+                    let config = crate::config::Config::from_cli(cli).unwrap();
+                    let locale = crate::tui::boundary_shell::locale::GateOneLocale::En;
+                    let _scope = crate::tools::workspace_scope::install_for_run(
+                        scope,
+                        &config,
+                        locale,
+                        &stage.outside,
+                    );
+                    for (name, _) in PARENT {
+                        assert!(crate::tools::workspace_scope::env::passes(name), "{name}");
+                    }
+                    let observation = run(&stage, "export -p\nexit 0\n", &BTreeMap::new());
+                    let stdout = String::from_utf8_lossy(&observation.stdout);
+                    assert!(stdout.contains("PWD="), "{stdout}");
+                    for (name, value) in PARENT {
+                        assert!(!stdout.contains(name), "{stdout}");
+                        assert!(!stdout.contains(value), "{stdout}");
+                    }
+                    assert!(!stdout.contains("madeup-pw"), "{stdout}");
+                    crate::cli_pack::tests::own_process::hold();
+                },
+                &PARENT,
+                &[],
+                || {},
+            );
+        }
     }
 }

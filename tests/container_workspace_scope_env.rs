@@ -585,13 +585,16 @@ fn one_place_adds_the_variables_and_the_isolated_launches_do_not_use_it() {
     let read = |path: &str| std::fs::read_to_string(source.join(path)).unwrap();
     let place = "workspace_scope::env::passes(";
     assert_eq!(read("bounded_process.rs").matches(place).count(), 1);
-    for path in [
-        "tools/profile_tools/isolation.rs",
-        "tools/profile_tools/process.rs",
-        "planner/artifact_contract_checks/process.rs",
+    // `profile_tools/process.rs` starts the command that `isolation.rs` builds.
+    for (path, builds) in [
+        ("tools/profile_tools/isolation.rs", true),
+        ("tools/profile_tools/process.rs", false),
+        ("planner/artifact_contract_checks/process.rs", true),
     ] {
         let text = read(path);
-        assert!(text.contains(".env_clear()"), "{path}");
+        // The tests of a file may name the scope.
+        let text = text.split("\nmod tests {").next().unwrap();
+        assert_eq!(text.contains(".env_clear()"), builds, "{path}");
         assert!(!text.contains("bounded_process::spawn_child("), "{path}");
         assert!(!text.contains("workspace_scope"), "{path}");
     }
