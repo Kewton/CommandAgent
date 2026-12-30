@@ -16,7 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- REPL: confirming a Gate 1 card now lets that run read and write inside the workspace and run verification commands (`read,write,bash:verify`), the same scope as the GUI. Before, the first write was refused without `--yes`, so the README Quickstart failed. The card shows the scope, and a narrower `--allow` is never widened. (#1601)
+- REPL: confirming a Gate 1 card now lets that run read and write inside the workspace and run verification commands (`read,write,bash:verify`), the same scope as the GUI. Before, the first write was refused without `--yes`, so the README Quickstart failed. The card shows the scope, and a narrower `--allow` is never widened. When a tool is refused outside the granted scope, the next action is now `approval_required` instead of `elevated_model`; update scripts that read this value. (#1601)
 - REPL and GUI: a request whose profile and intent are clear but whose task family is not now reaches Gate 1 as unmeasured instead of being refused. In the REPL, a refusal shows its reason, the words that were read and working next steps, and is recorded as a new event, `route_refused`. (#1622)
 - With `--yes`, a first start in a terminal goes straight to the REPL and does not ask the setup question. (#1600)
 - CommandInfer: with no model chosen, the served model is now picked before anything is displayed. If the server is not ready, a saved plan that needs no model, and an error in a plan file's content, can therefore wait for it first (120 seconds by default). Other providers do not change. (#1631)
