@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.1.28] - 2026-12-31
+## [0.1.28] - 2026-12-30
 
 ### Added
 
