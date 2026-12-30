@@ -1,0 +1,129 @@
+{
+  "schema_version": "commandagent.demo.recording/v1",
+  "kind": "cli",
+  "complete": true,
+  "end_reason": "result_and_prompt",
+  "attempt": 3,
+  "date": "2026-12-30T14:49:46+09:00",
+  "operating_system": "macOS-27.3.1-arm64-arm-64bit",
+  "binary_version_line": "commandagent 0.1.28 build=a5a7ccf5",
+  "build_commit": "a5a7ccf5",
+  "provider": "ollama",
+  "model": "qwen3.6:27b-coding-nvfp4",
+  "planner_provider": "ollama",
+  "planner_model": "qwen3.6:27b-coding-nvfp4",
+  "start_options": [
+    "/Volumes/SSD_NX/demo/bin/commandagent",
+    "--provider",
+    "ollama",
+    "--model",
+    "qwen3.6:27b-coding-nvfp4",
+    "--ollama-host",
+    "http://127.0.0.1:11434",
+    "--lm-studio-host",
+    "http://127.0.0.1:9",
+    "--state-dir",
+    "/Volumes/SSD_NX/demo/cli-r3/state"
+  ],
+  "tool_scope": "read, write, verification commands (bash:verify); other commands are refused — /Volumes/SSD_NX/demo/cli-r3/cli-workspace",
+  "final_verdict": "full_success",
+  "status": "completed",
+  "release_gate": "pass",
+  "gate": "Gate 3 — Acceptance",
+  "assurance": "full",
+  "pacing_changes": [
+    {
+      "by": "record_cli_demo.py",
+      "kind": "capture_pause",
+      "target": "startup",
+      "seconds": 2.0
+    },
+    {
+      "by": "record_cli_demo.py",
+      "kind": "capture_pause",
+      "target": "gate_one_card",
+      "seconds": 6.0
+    },
+    {
+      "by": "record_cli_demo.py",
+      "kind": "typing_delay",
+      "seconds": 0.045
+    },
+    {
+      "by": "record_cli_demo.py",
+      "kind": "capture_pause",
+      "target": "end",
+      "seconds": 1.0
+    },
+    {
+      "by": "render_cli_demo.py",
+      "kind": "idle_gap_cap",
+      "max_gap_seconds": 1.5,
+      "min_frame_seconds": 0.08,
+      "fps": 10,
+      "tail_hold_seconds": 4.0
+    },
+    {
+      "by": "render_cli_demo.py",
+      "kind": "speed_change",
+      "after_text": "Dispatching",
+      "speed": 6.0,
+      "switched_at_seconds": 6.1795
+    },
+    {
+      "by": "render_cli_demo.py",
+      "kind": "slow_from",
+      "text": "2. Terminal projection",
+      "seconds": 0.1,
+      "from_seconds": 22.322316666666605,
+      "to_seconds": 30.422316666666635
+    },
+    {
+      "by": "render_cli_demo.py",
+      "kind": "hold_at",
+      "text": "Status: completed",
+      "seconds": 3.0,
+      "from_seconds": 24.322316666666634,
+      "to_seconds": 27.322316666666634
+    },
+    {
+      "by": "render_cli_demo.py",
+      "kind": "hold_at",
+      "text": "Assurance: full",
+      "seconds": 3.0,
+      "from_seconds": 27.422316666666635,
+      "to_seconds": 30.422316666666635
+    },
+    {
+      "by": "render_cli_demo.py",
+      "kind": "hold_at",
+      "text": "Release gate: pass",
+      "seconds": 3.0,
+      "from_seconds": 30.422516666666628,
+      "to_seconds": 33.422516666666624
+    }
+  ],
+  "field_sources": {
+    "schema_version": "recorder",
+    "kind": "recorder",
+    "complete": "recorder",
+    "end_reason": "recorder",
+    "attempt": "recorder",
+    "date": "recorder",
+    "operating_system": "recorder",
+    "binary_version_line": "product",
+    "build_commit": "product",
+    "provider": "product",
+    "model": "product",
+    "planner_provider": "product",
+    "planner_model": "product",
+    "start_options": "recorder",
+    "tool_scope": "product",
+    "final_verdict": "product",
+    "status": "product",
+    "release_gate": "product",
+    "gate": "product",
+    "assurance": "product",
+    "pacing_changes": "recorder"
+  }
+}

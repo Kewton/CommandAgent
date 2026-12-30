@@ -119,23 +119,48 @@ maps every Japanese label to its meaning.
 ## Demo
 
 Both recordings below are real screens captured from this repository's build
-(`commandagent 0.1.0`, commit `15b7e362`, 2026-08-20) running against a local
-Ollama model. Nothing is staged or edited: the REPL output, the Gate 1 card,
-the phase progress, and the final verdict are what the binary produced. Only
-the pacing is changed — idle gaps are shortened and the running phases are
-played as a time-lapse.
+running against a local Ollama model. Nothing is staged or edited: the REPL
+output, the Gate 1 card, the phase progress, and the final verdict are what
+the binary produced. Only the pacing is changed. A run with a local model does
+not always end `full`.
 
-**CLI — a request in the REPL, the Gate 1 card, `/confirm`, and the run**
+**CLI — a request in the REPL, the Gate 1 card, `y`, and the run**
 
 <p align="center">
-  <img src="docs/assets/demo/cli-demo.gif" alt="Real terminal recording of the CommandAgent REPL: a request, the Gate 1 confirmation card, /confirm, and the phased run" width="900">
+  <img src="docs/assets/demo/cli-demo.gif" alt="Real terminal recording of the CommandAgent REPL: a request, the Gate 1 confirmation card answered with y, and the phased run" width="900">
 </p>
+
+Recorded on 2026-12-30 with `commandagent 0.1.28` (commit `a5a7ccf5`) and the
+local Ollama model `qwen3.6:27b-coding-nvfp4`. It was started with the default
+scope, no `--yes`, and the Gate 1 card was confirmed with `y`. Final verdict
+`full_success`; assurance `full`. Attempts: 1 (`cbf3ad8e`, full, 113 s) was
+not used because the product still showed a wrong cross on a success line
+(#1651); 2 (`a5a7ccf5`, partial, 122 s) had no output example in the generated
+README, so check C3 did not run; attempt 3 (`a5a7ccf5`, full, release gate pass,
+110 s) is used. Pacing from the metadata: capture pauses at startup 2.0 s,
+Gate 1 card 6.0 s, end 1.0 s, typing delay 0.045 s; idle gaps capped at 1.5 s,
+min frame 0.08 s, 10 fps, tail 4.0 s; 6.0× from `Dispatching` at 6.18 s; 0.1 s
+lines from `2. Terminal projection` (22.32–30.42 s); 3.0 s holds at
+`Status: completed` (24.32–27.32 s), `Assurance: full` (27.42–30.42 s), and
+`Release gate: pass` (30.42–33.42 s). The 110 s run is 43.5 s in the GIF.
 
 **GUI — one delegated Run from the management GUI**
 
 <p align="center">
-  <img src="docs/assets/demo/gui-demo.gif" alt="Real screen recording of the CommandAgent management GUI: sample goal, Gate 1 card, running phases, and the result" width="900">
+  <img src="docs/assets/demo/gui-demo.gif" alt="Real screen recording of the CommandAgent management GUI: sample goal, Gate 1 card, running phases, and the full_success result" width="900">
 </p>
+
+Recorded on 2026-12-30 with `commandagent 0.1.28` (commit `a5a7ccf5`) and the
+local Ollama model `qwen3.6:27b-coding-nvfp4`. It was started with the sample
+goal, both model fields filled, and one confirmation. Final verdict
+`full_success`; assurance `full`. Attempts: 1 (`a5a7ccf5`, failed, about
+160 s) failed because check C1 did not run because of the examples in the
+generated README; 2 (`a5a7ccf5`, partial, 81 s) had no output example in the
+generated README, so C3 had nothing to check; attempt 3 (`a5a7ccf5`, full, gate
+pass, 91 s) is used. Pacing from the metadata: 15 frame holds of 2.5, 1.8, 1.5, 3.0,
+3.5, 1.2, 2.0, 1.4, 1.4, 1.4, 1.4, 2.0, 4.0, 3.0, 2.5 s; GIF timing 8 fps,
+width 1000, with those same frame durations. The 91 s run is 35.1 s in the
+GIF.
 
 The GUI **Overview** is the product landing page: **Goal -> pre-execution
 confirmation -> plan/implement -> verify/repair -> verified result or honest

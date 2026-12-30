@@ -1,0 +1,219 @@
+{
+  "schema_version": "commandagent.demo.recording/v1",
+  "kind": "gui",
+  "complete": true,
+  "end_reason": "terminal_result",
+  "attempt": 3,
+  "date": "2026-12-30T05:57:04.446Z",
+  "operating_system": "darwin 27.3.0 arm64",
+  "binary_version_line": "commandagent 0.1.28 a5a7ccf5 2026-12-30T14:29:51+09:00",
+  "build_commit": "a5a7ccf5",
+  "provider": "ollama",
+  "model": "qwen3.6:27b-coding-nvfp4",
+  "planner_provider": "ollama",
+  "planner_model": "qwen3.6:27b-coding-nvfp4",
+  "confirmed_identity": {
+    "request": "--pattern で行を絞り込む CLI コマンドを作ってください",
+    "workspace": "<execution-root>",
+    "profile": "python-cli",
+    "intent": "create",
+    "task_family": "filter",
+    "route_bases": [
+      "explicit.profile=python-cli",
+      "request.intent.create=create",
+      "request.profile.cli=python-cli",
+      "request.family=filter"
+    ],
+    "contract_ref": "docs/cli-profile-contract.md",
+    "contract_checks": [
+      "C1",
+      "C2",
+      "C3",
+      "C4"
+    ],
+    "band_full": 0,
+    "band_denominator": 3,
+    "band_rate": "0%",
+    "band_arm": "formal Window B",
+    "band_measurement": "uat-test0725-cli-elev-004",
+    "band_source": "workspace/management/runs/band_summary_cli.md",
+    "full_meaning": "C1-C4 pass, including README output claims bound to live CLI output by C3; testimony binding is active as C3.",
+    "pins": {
+      "planner_provider": "ollama",
+      "planner_model": "qwen3.6:27b-coding-nvfp4",
+      "executor_provider": "ollama",
+      "executor_model": "qwen3.6:27b-coding-nvfp4",
+      "preset": "profile"
+    },
+    "pack": {
+      "selection": "pinned",
+      "id": "cli-assist",
+      "version": "1.0.0",
+      "hash": "sha256:b1dcee70c1a0536954c25639e2d67508d8029328e414aaff030368e7fac844fd",
+      "point": "cli-validation",
+      "source": "admitted"
+    }
+  },
+  "recorder_options": {
+    "base": "http://127.0.0.1:4173",
+    "out": "/Volumes/SSD_NX/demo/gui-r3/gui-demo-1",
+    "model": "qwen3.6:27b-coding-nvfp4",
+    "attempt": 3,
+    "timeout-ms": 1800000,
+    "ffmpeg": "ffmpeg",
+    "metadata": "/Volumes/SSD_NX/demo/gui-r3/gui-demo-1/metadata.json",
+    "bin": null,
+    "ollama-host": "http://127.0.0.1:11434",
+    "lm-studio-host": "http://127.0.0.1:9",
+    "base-url": "http://127.0.0.1:9"
+  },
+  "delegated_run_arguments": "not shown by the product",
+  "tool_scope": "<execution-root>",
+  "tool_scope_granted_tools": "not shown by the product",
+  "final_verdict": "full_success",
+  "status": "completed",
+  "gate": "gate_3",
+  "stop_reason": "completed",
+  "assurance": "full",
+  "pacing_changes": [
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 0,
+      "seconds": 2.5
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 1,
+      "seconds": 1.8
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 2,
+      "seconds": 1.5
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 3,
+      "seconds": 3
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 4,
+      "seconds": 3.5
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 5,
+      "seconds": 1.2
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 6,
+      "seconds": 2
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 7,
+      "seconds": 1.4
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 8,
+      "seconds": 1.4
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 9,
+      "seconds": 1.4
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 10,
+      "seconds": 1.4
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 11,
+      "seconds": 2
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 12,
+      "seconds": 4
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 13,
+      "seconds": 3
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "frame_hold",
+      "frame": 14,
+      "seconds": 2.5
+    },
+    {
+      "by": "record_gui_demo.mjs",
+      "kind": "gif_timing",
+      "fps": 8,
+      "scale_width": 1000,
+      "frame_durations_seconds": [
+        2.5,
+        1.8,
+        1.5,
+        3,
+        3.5,
+        1.2,
+        2,
+        1.4,
+        1.4,
+        1.4,
+        1.4,
+        2,
+        4,
+        3,
+        2.5
+      ]
+    }
+  ],
+  "field_sources": {
+    "schema_version": "recorder",
+    "kind": "recorder",
+    "complete": "recorder",
+    "end_reason": "recorder",
+    "attempt": "recorder",
+    "date": "recorder",
+    "operating_system": "recorder",
+    "binary_version_line": "product",
+    "build_commit": "product",
+    "provider": "product",
+    "model": "product",
+    "planner_provider": "product",
+    "planner_model": "product",
+    "confirmed_identity": "product",
+    "recorder_options": "recorder",
+    "delegated_run_arguments": "recorder",
+    "tool_scope": "product",
+    "tool_scope_granted_tools": "recorder",
+    "final_verdict": "product",
+    "status": "product",
+    "gate": "product",
+    "stop_reason": "product",
+    "assurance": "product",
+    "pacing_changes": "recorder"
+  }
+}

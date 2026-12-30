@@ -11,8 +11,34 @@ this page: read the metadata file written by the recorder before using any
 recording. Every metadata file must be read before use; do not assume an
 existing GIF was made with the current build, model, or confirmation flow.
 
-The GIFs in `demo/` today were recorded before these scripts and have no metadata
-file; the CLI one was started with `--yes` and confirmed with `/confirm`.
+The GIFs in `demo/` today are real recordings made with these scripts: the CLI
+GIF is attempt 3 (110 s) and the GUI GIF is attempt 3 (91 s), both recorded on
+2026-12-30 with `commandagent 0.1.28` (commit `a5a7ccf5`) and the local Ollama
+model `qwen3.6:27b-coding-nvfp4`; both end `full_success` with assurance `full`.
+The CLI recording started with the default scope, no `--yes`, and confirmed the
+Gate 1 card with `y`; the GUI recording started with the sample goal and one
+confirmation. Their metadata files are
+`docs/assets/demo/cli-demo.cast.json.metadata.json` and
+`docs/assets/demo/gui-demo.metadata.json`.
+
+| Attempt | Build | Result | Seconds |
+|---|---|---|---|
+| CLI 1 | cbf3ad8e | full; not used, because the product still showed a wrong cross on a success line (#1651) | 113 |
+| CLI 2 | a5a7ccf5 | partial: the generated README had no output example, so check C3 did not run | 122 |
+| **CLI 3, used** | a5a7ccf5 | full, release gate pass | 110 |
+| GUI 1 | a5a7ccf5 | failed: check C1 did not run, because of the examples in the generated README | about 160 |
+| GUI 2 | a5a7ccf5 | partial: no output example in the generated README, so C3 had nothing to check | 81 |
+| **GUI 3, used** | a5a7ccf5 | full, gate pass | 91 |
+
+The CLI metadata pacing values are: capture pauses 2.0 s (startup), 6.0 s
+(Gate 1 card), 1.0 s (end); typing delay 0.045 s; idle gap cap 1.5 s, min
+frame 0.08 s, 10 fps, tail hold 4.0 s; speed 6.0 from `Dispatching` at 6.18 s;
+0.1 s lines from `2. Terminal projection` (22.32–30.42 s); 3.0 s holds at
+`Status: completed` (24.32–27.32 s), `Assurance: full` (27.42–30.42 s), and
+`Release gate: pass` (30.42–33.42 s). The GUI metadata pacing values are 15
+frame holds of 2.5, 1.8, 1.5, 3.0, 3.5, 1.2, 2.0, 1.4, 1.4, 1.4, 1.4, 2.0,
+4.0, 3.0, 2.5 s and GIF timing 8 fps, scale width 1000, with those same frame
+durations.
 
 Every recording has a metadata JSON written from the product's own output and
 records (and from the recorder where it is a recording fact). It records the binary

@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `--yes`, a first start in a terminal goes straight to the REPL and does not ask the setup question. (#1600)
 - CommandInfer: with no model chosen, the served model is now picked before anything is displayed. If the server is not ready, a saved plan that needs no model, and an error in a plan file's content, can therefore wait for it first (120 seconds by default). Other providers do not change. (#1631)
 - Release: a tag now runs the terminal (PTY) tests first, and no archive or GitHub Release is built if they fail. Publishing to crates.io is manual and is not covered. (#1600)
+- README demos were recorded again with 0.1.28 and the current confirmation; the README states the build, model, verdict, and attempts for each. (#1611)
 
 ### Fixed
 
