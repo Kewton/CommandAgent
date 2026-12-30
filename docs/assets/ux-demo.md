@@ -30,15 +30,15 @@ confirmation. Their metadata files are
 | GUI 2 | a5a7ccf5 | partial: no output example in the generated README, so C3 had nothing to check | 81 |
 | **GUI 3, used** | a5a7ccf5 | full, gate pass | 91 |
 
-The CLI metadata pacing values are: capture pauses 2.0 s (startup), 6.0 s
-(Gate 1 card), 1.0 s (end); typing delay 0.045 s; idle gap cap 1.5 s, min
-frame 0.08 s, 10 fps, tail hold 4.0 s; speed 6.0 from `Dispatching` at 6.18 s;
-0.1 s lines from `2. Terminal projection` (22.32–30.42 s); 3.0 s holds at
-`Status: completed` (24.32–27.32 s), `Assurance: full` (27.42–30.42 s), and
-`Release gate: pass` (30.42–33.42 s). The GUI metadata pacing values are 15
-frame holds of 2.5, 1.8, 1.5, 3.0, 3.5, 1.2, 2.0, 1.4, 1.4, 1.4, 1.4, 2.0,
-4.0, 3.0, 2.5 s and GIF timing 8 fps, scale width 1000, with those same frame
-durations.
+- CLI pacing values: capture pauses 2.0 s (startup), 6.0 s (Gate 1 card),
+  1.0 s (end); typing delay 0.045 s; idle gap cap 1.5 s, min frame 0.08 s,
+  10 fps, tail hold 4.0 s; speed 6.0 from `Dispatching` at 6.18 s; 0.1 s lines
+  from `2. Terminal projection` (22.32–30.42 s); 3.0 s holds at
+  `Status: completed` (24.32–27.32 s), `Assurance: full` (27.42–30.42 s), and
+  `Release gate: pass` (30.42–33.42 s); 110 s run, 43.5 s GIF (about 44 s).
+- GUI pacing values: 15 frame holds of 2.5, 1.8, 1.5, 3.0, 3.5, 1.2, 2.0,
+  1.4, 1.4, 1.4, 1.4, 2.0, 4.0, 3.0, 2.5 s; GIF timing 8 fps, scale width
+  1000, with those same frame durations; 91 s run, 35.1 s GIF (about 35 s).
 
 Every recording has a metadata JSON written from the product's own output and
 records (and from the recorder where it is a recording fact). It records the binary

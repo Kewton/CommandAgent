@@ -130,21 +130,15 @@ CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードは既定
 **CLI — REPL への依頼、Gate 1 カード、`y`、そして実行**
 
 <p align="center">
-  <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、`y` で確認した Gate 1 確認カード、phase 分割された実行" width="900">
+  <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、y で確認した Gate 1 確認カード、phase 分割された実行" width="900">
 </p>
 
-2026-12-30 に `commandagent 0.1.28`（コミット `a5a7ccf5`）とローカルの Ollama モデル
-`qwen3.6:27b-coding-nvfp4` で録画しました。既定のスコープで `--yes` を使わずに開始し、
-Gate 1 カードを `y` で確認しています。最終判定は `full_success`、保証水準は `full` です。
-試行回数: 1 回目（`cbf3ad8e`、full、113 秒）は成功行に誤った×が表示されたため使用せず
-（#1651）、2 回目（`a5a7ccf5`、partial、122 秒）は生成 README に出力例が無くチェック C3
-が実行されず、3 回目（`a5a7ccf5`、full、release gate pass、110 秒）を使用しました。
-メタデータの再生速度: 起動時 2.0 秒、Gate 1 カード 6.0 秒、終了 1.0 秒のキャプチャ休止、
-入力遅延 0.045 秒、待ち時間の上限 1.5 秒、最小フレーム 0.08 秒、10 fps、末尾 4.0 秒、
-`Dispatching` から 6.0×（6.18 秒地点）、`2. Terminal projection` から 1 行 0.1 秒
-（22.32〜30.42 秒）、`Status: completed`（24.32〜27.32 秒）・`Assurance: full`
-（27.42〜30.42 秒）・`Release gate: pass`（30.42〜33.42 秒）で各 3.0 秒停止。
-110 秒の実行を 43.5 秒の GIF にしています。
+- ビルド・日付・モデル: `commandagent 0.1.28`（コミット `a5a7ccf5`）、2026-12-30、ローカルの Ollama の `qwen3.6:27b-coding-nvfp4`。
+- 開始: 既定のスコープ、`--yes` なし、Gate 1 カードを `y` で確認。
+- 結果: `full_success`、`Assurance: full`、リリースゲート `pass`。
+- 試行: 3 回中 3 回目。1 回目（`cbf3ad8e`、full、113 秒）は成功行に誤った✗が表示されたため使用せず（#1651）、2 回目（`a5a7ccf5`、partial、122 秒）は生成 README に出力例が無く C3 が実行されず。
+- 再生: 待ち時間を詰め、実行は 6 倍速、結果は 1 行ずつ表示し 3 秒の停止を 3 回入れる。110 秒が約 44 秒になった。
+- その他の値は[録画メモ](docs/assets/ux-demo.md)にあります。
 
 **GUI — 管理 GUI から Run を 1 本委譲する**
 
@@ -152,15 +146,12 @@ Gate 1 カードを `y` で確認しています。最終判定は `full_success
   <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、full_success の結果" width="900">
 </p>
 
-2026-12-30 に `commandagent 0.1.28`（コミット `a5a7ccf5`）とローカルの Ollama モデル
-`qwen3.6:27b-coding-nvfp4` で録画しました。サンプル目標から開始し、両方のモデル欄を
-入力し、1 回の確認を経ています。最終判定は `full_success`、保証水準は `full` です。
-試行回数: 1 回目（`a5a7ccf5`、failed、約 160 秒）は生成 README の例のためチェック C1 が
-未実行、2 回目（`a5a7ccf5`、partial、81 秒）は生成 README に出力例が無く C3 が確認する
-対象なし、3 回目（`a5a7ccf5`、full、gate pass、91 秒）を使用しました。メタデータの
-再生速度: 15 回のフレーム停止 2.5, 1.8, 1.5, 3.0, 3.5, 1.2, 2.0, 1.4, 1.4, 1.4, 1.4,
-2.0, 4.0, 3.0, 2.5 秒、GIF タイミング 8 fps、幅 1000、同じフレーム時間。91 秒の実行を
-35.1 秒の GIF にしています。
+- ビルド・日付・モデル: `commandagent 0.1.28`（コミット `a5a7ccf5`）、2026-12-30、ローカルの Ollama の `qwen3.6:27b-coding-nvfp4`。
+- 開始: サンプル目標、両方のモデル欄を入力、1 回の確認。
+- 結果: `full_success`、`Assurance: full`、リリースゲート `pass`。
+- 試行: 3 回中 3 回目。1 回目（`a5a7ccf5`、failed、約 160 秒）は生成 README の例で C1 が実行されず、2 回目（`a5a7ccf5`、partial、81 秒）は生成 README に出力例が無く C3 が確認する対象なし。
+- 再生: 静止画面を順に表示し、各画面を 1.2～4 秒表示する。91 秒が約 35 秒になった。
+- その他の値は[録画メモ](docs/assets/ux-demo.md)にあります。
 
 GUI の **概要** は製品のランディングページです。**Goal → 実行前確認 →
 計画・実装 → 検証・修復 → 検証済み結果または正直な失敗**の流れを示し、
