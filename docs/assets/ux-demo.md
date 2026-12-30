@@ -11,8 +11,39 @@ this page: read the metadata file written by the recorder before using any
 recording. Every metadata file must be read before use; do not assume an
 existing GIF was made with the current build, model, or confirmation flow.
 
-The GIFs in `demo/` today were recorded before these scripts and have no metadata
-file; the CLI one was started with `--yes` and confirmed with `/confirm`.
+The GIFs in `demo/` today are real recordings made with these scripts: the CLI
+GIF is attempt 3 (110 s) and the GUI GIF is attempt 3 (91 s), both recorded on
+2026-12-30 with `commandagent 0.1.28` (commit `a5a7ccf5`) and the local Ollama
+model `qwen3.6:27b-coding-nvfp4`; both end `full_success` with assurance `full`.
+The CLI recording started with the default scope, no `--yes`, and confirmed the
+Gate 1 card with `y`; the GUI recording started with the sample goal and one
+confirmation. Their metadata files are
+`docs/assets/demo/cli-demo.cast.json.metadata.json` and
+`docs/assets/demo/gui-demo.metadata.json`.
+
+| Attempt | Build | Result | Seconds |
+|---|---|---|---|
+| CLI 1 | cbf3ad8e | full; not used, because the product still showed a wrong cross on a success line (#1651) | 113 |
+| CLI 2 | a5a7ccf5 | partial: the generated README had no output example, so check C3 did not run | 122 |
+| **CLI 3, used** | a5a7ccf5 | full, release gate pass | 110 |
+| GUI 1 | a5a7ccf5 | failed: check C1 did not run, because of the examples in the generated README | 151 |
+| GUI 2 | a5a7ccf5 | partial: no output example in the generated README, so C3 had nothing to check | 81 |
+| **GUI 3, used** | a5a7ccf5 | full, gate pass | 91 |
+
+GUI seconds are measured from `launched` to `terminal reached` in `record.log`
+(GUI 1 = 151 s, GUI 2 = 81 s, GUI 3 = 91 s).
+
+- CLI pacing values: capture pauses 2.0 s (startup), 6.0 s (Gate 1 card),
+  1.0 s (end); typing delay 0.045 s; idle gap cap 1.5 s, min frame 0.08 s,
+  10 fps, tail hold 4.0 s; speed 6.0 from `Dispatching` at 6.18 s; 0.1 s lines
+  from `2. Terminal projection` (22.32–30.42 s); 3.0 s holds at
+  `Status: completed` (24.32–27.32 s), `Assurance: full` (27.42–30.42 s), and
+  `Release gate: pass` (30.42–33.42 s); 110 s run, 43.5 s GIF (about 44 s).
+- GUI pacing values: 15 frame holds of 2.5, 1.8, 1.5, 3.0, 3.5, 1.2, 2.0,
+  1.4, 1.4, 1.4, 1.4, 2.0, 4.0, 3.0, 2.5 s (the last screen is listed twice
+  and stays about 5.0 s, so the GIF is 35.1 s and not the sum 32.6 s); GIF
+  timing 8 fps, scale width 1000, with those same frame durations; 91 s run,
+  35.1 s GIF (about 35 s).
 
 Every recording has a metadata JSON written from the product's own output and
 records (and from the recorder where it is a recording fact). It records the binary
@@ -60,6 +91,10 @@ python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow \
   --metadata /path/to/neutral/cli-demo-1/cli-demo.cast.json.metadata.json \
   --snapshot "Gate 1 — Confirmation before execution=/path/to/neutral/cli-demo-1/cli-gate1.png" --snapshot-delay 0.3 \
   --fast-after Dispatching --speed 6 \
+  --slow-from "2. Terminal projection" --line-seconds 0.1 \
+  --hold-at "Status: completed=3" \
+  --hold-at "Assurance: full=3" \
+  --hold-at "Release gate: pass=3" \
   --title "commandagent — real terminal recording (<date>, <model>)" \
   && python3 scripts/demo/check_recording.py \
     --capture /path/to/neutral/cli-demo-1/cli-demo.cast.json \
@@ -73,19 +108,52 @@ python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow \
 
 `ffmpeg` must be on `PATH`. The renderer caps idle gaps at 1.5 s and, from the
 `Dispatching` line on, plays the run at 6× so a long run fits in a watchable
-GIF; `--snapshot` writes a still at the first screen that shows its text. A
-`--snapshot` text that is never written, or a `--fast-after` text that never
-appears, is named on stderr and exits non-zero. The pacing options used are
-written to `pacing_changes` (a second run replaces the renderer's own entries);
-a cast with `complete: false` is refused.
+GIF; `--slow-from` reveals the event that holds its text line by line at
+`--line-seconds` per line (then resumes normal speed), and each
+`--hold-at TEXT=SECONDS` pauses on the first screen that shows its text;
+`--snapshot` writes a still at the first screen that shows its text. A
+`--snapshot` text that is never written, or a `--fast-after`, `--slow-from`, or
+`--hold-at` text that never appears, is named on stderr and exits non-zero. The
+pacing options used are written to `pacing_changes` (a second run replaces the
+renderer's own entries); a cast with `complete: false` is refused.
 
 ### Record the GUI session
 
-Start `gui_server` as described in [GUI setup](../user/gui-setup.md#serve-at-)
-with a throwaway execution root and the address flags set to your own model
-server, then run the GUI recorder with an already installed Playwright (the
-script does not install one). Use one folder per attempt; the recorder refuses
-(exit 2) when `--out` exists and is not empty:
+Create an isolated `HOME` and a new execution root. Run this `gui_server`
+command once with `--check` first, then start it with the same arguments
+without `--check`:
+
+```bash
+mkdir -p /path/to/neutral/gui-home /path/to/neutral/gui-exec-1
+HOME=/path/to/neutral/gui-home \
+target/release/gui_server --check \
+  --port 4173 \
+  --base-path / \
+  --static-dir gui/out \
+  --repository-root . \
+  --execution-root /path/to/neutral/gui-exec-1 \
+  --trial-token-auth off \
+  --commandagent-bin target/release/commandagent \
+  --ollama-host http://127.0.0.1:<port> \
+  --lm-studio-host http://127.0.0.1:9
+HOME=/path/to/neutral/gui-home \
+target/release/gui_server \
+  --port 4173 \
+  --base-path / \
+  --static-dir gui/out \
+  --repository-root . \
+  --execution-root /path/to/neutral/gui-exec-1 \
+  --trial-token-auth off \
+  --commandagent-bin target/release/commandagent \
+  --ollama-host http://127.0.0.1:<port> \
+  --lm-studio-host http://127.0.0.1:9
+```
+
+If you add `--extension-root`, create that folder with mode 700; the server
+refuses it otherwise. Then run the GUI recorder with an already installed
+Playwright (the script does not install one) against the same port. Use one
+folder per attempt; the recorder refuses (exit 2) when `--out` exists and is not
+empty:
 
 ```bash
 node scripts/demo/record_gui_demo.mjs \
@@ -93,6 +161,8 @@ node scripts/demo/record_gui_demo.mjs \
   --model="<your-model>" \
   --attempt=1 \
   --out=/path/to/neutral/gui-demo-1 \
+  --ollama-host=http://127.0.0.1:<port> \
+  --lm-studio-host=http://127.0.0.1:9 \
   && python3 scripts/demo/check_recording.py \
     --gui-texts /path/to/neutral/gui-demo-1/frames \
     --metadata /path/to/neutral/gui-demo-1/metadata.json \

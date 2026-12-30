@@ -122,23 +122,36 @@ CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードは既定
 
 ## デモ
 
-以下の 2 本は、このリポジトリのビルド（`commandagent 0.1.0`、コミット `15b7e362`、
-2026-08-20）をローカルの Ollama モデルで動かして撮影した実際の画面です。演出や
-編集はありません。REPL の出力、Gate 1 カード、phase の進捗、最終判定はすべて
-バイナリが実際に出力したものです。変えているのは再生速度だけで、待ち時間を
-詰め、実行中の phase は早回しにしています。
+以下の 2 本は、このリポジトリのビルドをローカルの Ollama モデルで動かして撮影した
+実際の画面です。演出や編集はありません。REPL の出力、Gate 1 カード、phase の進捗、
+最終判定はすべてバイナリが実際に出力したものです。変えているのは再生速度だけです。
+ローカルモデルの実行は常に `full` で終わるとは限りません。
 
-**CLI — REPL への依頼、Gate 1 カード、`/confirm`、そして実行**
+**CLI — REPL への依頼、Gate 1 カード、`y`、そして実行**
 
 <p align="center">
-  <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、Gate 1 確認カード、/confirm、phase 分割された実行" width="900">
+  <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、y で確認した Gate 1 確認カード、phase 分割された実行" width="900">
 </p>
+
+- ビルド・日付・モデル: `commandagent 0.1.28`（コミット `a5a7ccf5`）、2026-12-30、ローカルの Ollama の `qwen3.6:27b-coding-nvfp4`。
+- 開始: 既定のスコープ、`--yes` なし、Gate 1 カードを `y` で確認。別の state フォルダーとローカルモデルサーバーのアドレスを指定した（完全なコマンドは録画メモと metadata にある）。
+- 結果: `full_success`、`Assurance: full`、リリースゲート `pass`。
+- 試行: 3 回中 3 回目。1 回目（`cbf3ad8e`、full、113 秒）は成功行に誤った✗が表示されたため使用せず（#1651）、2 回目（`a5a7ccf5`、partial、122 秒）は生成 README に出力例が無く C3 が実行されず。
+- 再生: 待ち時間を詰め、実行は 6 倍速、結果は 1 行ずつ表示し 3 秒の停止を 3 回入れる。110 秒が約 44 秒になった。
+- その他の値は[録画メモ](docs/assets/ux-demo.md)にあります。
 
 **GUI — 管理 GUI から Run を 1 本委譲する**
 
 <p align="center">
-  <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、結果" width="900">
+  <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、full_success の結果" width="900">
 </p>
+
+- ビルド・日付・モデル: `commandagent 0.1.28`（コミット `a5a7ccf5`）、2026-12-30、ローカルの Ollama の `qwen3.6:27b-coding-nvfp4`。
+- 開始: サンプル目標、両方のモデル欄を入力、1 回の確認。
+- 結果: `full_success`、`Assurance: full`、リリースゲート `pass`。
+- 試行: 3 回中 3 回目。1 回目（`a5a7ccf5`、failed、151 秒）は生成 README の例で C1 が実行されず、2 回目（`a5a7ccf5`、partial、81 秒）は生成 README に出力例が無く C3 が確認する対象なし。
+- 再生: 静止画面を順に表示し、各画面を約 1～5 秒表示する。91 秒が約 35 秒になった。
+- その他の値は[録画メモ](docs/assets/ux-demo.md)にあります。
 
 GUI の **概要** は製品のランディングページです。**Goal → 実行前確認 →
 計画・実装 → 検証・修復 → 検証済み結果または正直な失敗**の流れを示し、
