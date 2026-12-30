@@ -8,12 +8,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-30
+
+### Added
+
+- **`--workspace-scope container`, for use only in a disposable container.** With it, Bash, Read, Write and Edit can use paths outside the workspace; relative paths still start at `--cwd`. Bash is relaxed only for commands that can be read completely; any other command keeps the ordinary checks. Refusals for destructive commands and credential files stay, only the command line can turn it on, and the run record says that it was used. Child commands also get the proxy, `PIP_*` and `UV_*` variables, and passwords and tokens in them are hidden in the output and the records. Without the option nothing changes. In such a password, write a space as `%20`; one that contains both a raw space and `://` may be shown in part. The other limits are in the CLI reference. It has not been run with a real model. (#1624)
+
+### Changed
+
+- REPL: confirming a Gate 1 card now lets that run read and write inside the workspace and run verification commands (`read,write,bash:verify`), the same scope as the GUI. Before, the first write was refused without `--yes`, so the README Quickstart failed. The card shows the scope, and a narrower `--allow` is never widened. (#1601)
+- REPL and GUI: a request whose profile and intent are clear but whose task family is not now reaches Gate 1 as unmeasured instead of being refused. In the REPL, a refusal shows its reason, the words that were read and working next steps, and is recorded as a new event, `route_refused`. (#1622)
+- With `--yes`, a first start in a terminal goes straight to the REPL and does not ask the setup question. (#1600)
+- CommandInfer: with no model chosen, the served model is now picked before anything is displayed. If the server is not ready, a saved plan that needs no model, and an error in a plan file's content, can therefore wait for it first (120 seconds by default). Other providers do not change. (#1631)
+- Release: a tag now runs the terminal (PTY) tests first, and no archive or GitHub Release is built if they fail. Publishing to crates.io is manual and is not covered. (#1600)
+
 ### Fixed
 
+- REPL: a new request is accepted after a finished run in the same session. It gets its own card, confirmation and run directory. With `COMMANDAGENT_EVAL_EVENTS` set, only the first run writes to that file. (#1607)
+- REPL: the next start no longer fails with "persisted boundary session has no terminal evidence" after a confirmed run. (#1602)
+- REPL: a very short request, or a card or confirmation that cannot be recorded, no longer ends the session. (#1617)
+- CommandInfer: a model chosen by preset, flag or `/model` is now also used for planning and routing, where the first served model was used before. This was not checked against a real CommandInfer server. (#1631)
+- Bash: `.` as an argument after `cd <absolute path inside the workspace>` is no longer refused, for example `cd <workspace> && ruff check . --fix`. (#1621)
+- python-cli: a working program is no longer judged failed because a model repair created the entry file without the executable bit. A symlinked entry file without that bit now fails, because CommandAgent no longer changes the mode of the link target. (#1599)
 - python-cli: C1–C4 now run for the accepted layouts (`cli/main.py` unchanged, plus `src/<package>/main.py`, `src/<package>/__main__.py`, module and `[project.scripts]` console entry points) and `full` requires recorded evidence that all C1–C4 ran and passed together with the simpler behaviour probe not failed. Any check that did not run prevents full and names `required_check_not_run:<card id>`; README reading is shell-free with structural comment/output rules, unreadable examples are shown, frozen bindings are run-scoped (same run for auto-recovery), and evidence is read from both `evidence/` and `.commandagent/evidence/`. Request output examples are checked too, and CLI kinds the simpler probe cannot pass stay non-full as a documented limit tracked in #1618. (#1616)
 - For python-cli and cli, `run_stop` and `summary.md` carry the verified completion contract, and `--runs` shows `full` instead of `partial` for a run that verified its completion contract and ended `full`; other profiles and a run that was not `full` do not change. (#1616)
 - `--allow` without `write` now also stops CommandAgent's own workspace writes: scaffold, manifest/config repair, entrypoint chmod, dependency setup, hook restore, compile rollback and recovery source synchronization are refused, emit `host_write_suppressed` once per path and trigger, and leave required files missing or invalid so the run ends non-full instead of looping. `.commandagent/`, `.anvil/` and run records stay writable; files left by verification commands and probes remain outside the boundary; headless runs with neither `--allow` nor `--yes` keep the legacy permissive host-write behaviour (known limit). (#1609)
-- Next.js create: the Gate 1 card and final verdict now read one profile-level required-checks decision. Browser route and interaction checks are required by default for wordless app requests, only an exact final closed static shape drops `interaction_state`, and a required check that did not run can no longer earn `full`. Static screen-only evidence is written to the separate `browser-screen.json` file, recovery uses the recorded original intent, and overlays keep the base profile checks. (#1610)
+- Next.js create: the Gate 1 card and final verdict now read one profile-level required-checks decision. Browser route and interaction checks are required by default for wordless app requests, only an exact final closed static shape drops `interaction_state`, and a required check that did not run can no longer earn `full`. Static screen-only evidence is written to the separate `browser-screen.json` file, recovery uses the recorded original intent, and overlays keep the base profile checks. The browser checks need Playwright (`/setup-interaction-probe`); without it the run ends `partial`. `--plan-run` and `--run-plan` can run one more production build at the end. (#1610)
+- REPL: a run that ends `full` now shows `✓ final acceptance full_success`; before, the line had a cross although the run had passed. (#1651)
 - CLI/GUI: panic, argument and final error text on the terminal is redacted like the records, a fixed sentence is printed when redaction is not available, and other terminal output is unchanged; limits are in `docs/dev/panic-boundaries.md`. (#1613)
 
 ## [0.1.27] - 2026-12-26
