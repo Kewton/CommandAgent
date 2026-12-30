@@ -174,8 +174,9 @@ The REPL answers `Persisted confirmation` and `Dispatching python-cli × create
 current phase, the step inside it, the running tool, and the total/provider
 time; `Esc` interrupts and leaves a recovery plan behind. In the recording the
 planner produced three phases — `cli-scaffold`, `cli-implementation`, and
-`cli-validation` — and each one ended with its own `✓ verify` lines. The whole
-run took 110 seconds; a smaller model or a shorter goal can finish sooner.
+`cli-validation` — and each one ended with its own `✓ verify` lines. The
+recording is 110 seconds long; a smaller model or a shorter goal can finish
+sooner.
 
 ### Read the result
 
@@ -188,10 +189,11 @@ deliberately keeps three facts apart:
 2. **Acceptance** — `Runtime acceptance` and `Final acceptance` report whether
    the plan's own checks passed (`full_success` in the recording).
 3. **Assurance** — how much independent verification actually ran. The recording
-   has `Assurance: full`. In attempt 2 the result was `partial` with
-   `required_check_not_run:C3`: the generated README had no output example, so
-   check C3 did not run. A required check that did not run keeps the result below
-   `full`. `static (cli_probe_not_run)` means the CLI behaviour probe did not run.
+   has `Assurance: full`. In an earlier attempt of the same recording the result
+   was `partial` with `required_check_not_run:C3`: the generated README had no
+   output example, so check C3 did not run. A required check that did not run
+   keeps the result below `full`. `static (cli_probe_not_run)` means the CLI
+   behaviour probe did not run.
 
 A run with a local model does not always end `full`. The gate is derived from
 all three facts. The recording ends with `Gate 3 — Acceptance` at `full_success`,
@@ -283,13 +285,14 @@ measured mean matches the value shown before launch.
 At terminal state the browser moves to
 `/try/history/detail/?session=<id>`. **結果詳細** shows the Gate 3 result, the
 reason, and the next action (`結果`, `判定理由`, `次の一手`), the probe result,
-and the session's files; it lets you open `summary.md` and the event tail, and
-offers an optional follow-up request that goes through its own confirmation:
+and the session's files (`events.jsonl`, the confirmation record, and
+`summary.md`); it lets you open `summary.md`, the event tail, and the
+confirmation record, and offers an optional follow-up request that goes through
+its own confirmation:
 
 ![Gate 3 result](../../assets/tutorial/gui-07-result.png)
 
-The result detail can open this session's `summary.md` and event tail. Every
-GUI-launched session is also listed separately under `/try/history/`
+Every GUI-launched session is listed separately under `/try/history/`
 (**実行履歴**). Compact rows show summary identity and link an active session to
 status or a terminal session to result detail; diagnosis and artifacts remain
 owned by **結果詳細**:
@@ -324,7 +327,7 @@ readable for compatibility and are not rewritten.
 | --- | --- | --- |
 | `Model ID does not exist` at startup | The ID is not in `ollama list` / the provider catalog. | Use the exact ID; see [troubleshooting](troubleshooting.md#model-id-does-not-exist). |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | You typed `/ultra-plan-run` or `/plan-run` instead of starting with a request. | Type the request as a plain sentence, review the card, then enter `/confirm <hash>`. |
-| Gate 4 with `Assurance: static` | The CLI behaviour probe did not run, so the result is not `full`. | Open `summary.md`, read `Stop reason`, then use the printed recovery command or a corrected request. |
+| Gate 4 with `Assurance: static` | The run stopped before its own verification could run. | Open `summary.md`, read `Stop reason`, then use the printed recovery command or a corrected request. |
 | Python CLI run fails on its README usage example | The README example or output is missing, unreadable, or does not match the program. | Fix the README example in a new run; same-run README edits fail with `cli_case_binding_changed`. |
 | GUI: `Recovery required` lease | A previous delegated run has no terminal event. | Follow the read-only [lease recovery](../../user/gui-trial.md#workspace-lease-inspection-and-recovery); do not delete `.commandagent/` or a legacy `.anvil/` record. |
 | GUI: `403 trial_origin_not_allowed` | You reached the server through a different origin than it allows. | Set `GUI_TRIAL_ALLOWED_ORIGINS` to the exact browser origin and restart. |

@@ -167,8 +167,8 @@ REPL は `Persisted confirmation` と `Dispatching python-cli × create × filte
 phase、その中の step、実行中のツール、合計／プロバイダーの経過時間が出ます。
 `Esc` で中断すると復旧用プランが残ります。録画では planner が
 `cli-scaffold`、`cli-implementation`、`cli-validation` の 3 phase を生成し、
-それぞれが自身の `✓ verify` 行で終わりました。実行全体は 110 秒でした。
-小さいモデルや短い目標なら早く終わります。
+それぞれが自身の `✓ verify` 行で終わりました。録画の長さは 110 秒です。
+小さいモデルや短い目標なら早く終わることがあります。
 
 ### 結果を読む
 
@@ -181,10 +181,11 @@ phase、その中の step、実行中のツール、合計／プロバイダー�
 2. **Acceptance** — `Runtime acceptance` と `Final acceptance` は、プラン自身の
    チェックが通ったか（録画では `full_success`）。
 3. **Assurance** — 独立した検証が実際にどこまで走ったか。録画は
-   `Assurance: full` です。2 回目は `partial` で `required_check_not_run:C3`
-   でした（生成 README に出力例が無くチェック C3 が実行されず）。実行されなかった
-   必須チェックがあると結果は `full` 未満のままです。`static (cli_probe_not_run)`
-   は CLI 動作プローブが実行されていないことを意味します。
+   `Assurance: full` です。同じ録画の前の試行では `partial` で
+   `required_check_not_run:C3` でした（生成 README に出力例が無くチェック C3 が
+   実行されず）。実行されなかった必須チェックがあると結果は `full` 未満のまま
+   です。`static (cli_probe_not_run)` は CLI 動作プローブが実行されていないことを
+   意味します。
 
 ローカルモデルの実行は常に `full` で終わるとは限りません。Gate はこの 3 つの
 事実から導かれます。録画は `Gate 3 — Acceptance` で終わり、`full_success`、
@@ -273,13 +274,13 @@ extension-root 状態だけを表示します。読み込み中や取得失敗�
 
 終端に到達すると、ブラウザは `/try/history/detail/?session=<id>` へ移動します。
 **結果詳細**では Gate 3 の結果・理由・次の一手（`結果`、`判定理由`、`次の一手`）、
-プローブ結果、セッションのファイルを表示し、`summary.md` とイベント末尾を
-開けます。任意で追加の依頼を入力でき、それも独自の確認を通ります:
+プローブ結果、セッションのファイル（`events.jsonl`、確認記録、`summary.md`）を
+表示し、`summary.md`、イベント末尾、確認記録を開けます。任意で追加の依頼を
+入力でき、それも独自の確認を通ります:
 
 ![Gate 3 の結果](../../assets/tutorial/gui-07-result.png)
 
-結果詳細では、このセッションの `summary.md` とイベント末尾を開けます。
-GUI から起動したセッションは `/try/history/` の **実行履歴** にも分けて表示します。
+GUI から起動したセッションは `/try/history/` の **実行履歴** に分けて表示します。
 compact row は identity の要約だけを持ち、active session は実行状況、terminal
 session は結果詳細へリンクします。診断と artifact は **結果詳細**が所有します:
 
@@ -309,7 +310,7 @@ session は結果詳細へリンクします。診断と artifact は **結果�
 | --- | --- | --- |
 | 起動時に `Model ID does not exist` | その ID が `ollama list` / プロバイダーのカタログに無い。 | 正確な ID を使う。[トラブルシューティング](troubleshooting.md#model-id-が存在しない)参照。 |
 | `Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.` | 依頼ではなく `/ultra-plan-run` や `/plan-run` を直接入力した。 | 依頼を普通の文で入力してカードを確認し、`/confirm <hash>` を入力する。 |
-| `Assurance: static` の Gate 4 | CLI 動作プローブが実行されておらず、結果は `full` ではない。 | `summary.md` の `Stop reason` を読み、提示された復旧コマンドか修正した依頼を使う。 |
+| `Assurance: static` の Gate 4 | 実行が自前の検証に到達する前に止まった。 | `summary.md` の `Stop reason` を読み、提示された復旧コマンドか修正した依頼を使う。 |
 | Python CLI の実行が README の使用例で失敗する | README の使用例または出力が無い・読み取れない・プログラムと一致しない。 | README の使用例は新しい run で修正する。同じ run 内の README 編集は `cli_case_binding_changed` で失敗する。 |
 | GUI: `Recovery required` のリース | 以前の委譲実行に終端イベントが無い。 | 読み取り専用の[リース復旧手順](../../user/gui-trial.md#workspace-lease-inspection-and-recovery)に従う。`.commandagent/` やレガシー `.anvil/` の記録を消さない。 |
 | GUI: `403 trial_origin_not_allowed` | サーバーが許可していないオリジンから到達した。 | `GUI_TRIAL_ALLOWED_ORIGINS` にブラウザの正確なオリジンを設定して再起動。 |
