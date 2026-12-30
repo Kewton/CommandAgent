@@ -11,18 +11,83 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 pyte = None
 Image = None
 ImageDraw = None
 ImageFont = None
+
+ANSI_SEQUENCE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[()][A-Z0-9]"
+    r"|\x1b[=>]"
+    r"|\x1b[@-_]"
+)
+DEFAULT_FALLBACK_FONTS = (
+    "/System/Library/Fonts/Apple Braille.ttf",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+)
+
+
+class MissingGlyphError(Exception):
+    def __init__(self, char: str) -> None:
+        self.char = char
+        super().__init__(char)
+
+
+def strip_terminal_codes(text: str) -> str:
+    return ANSI_SEQUENCE.sub("", text)
+
+
+def plain_event_text(data: bytes) -> str:
+    return strip_terminal_codes(data.decode("utf-8", errors="replace"))
+
+
+def screen_text(screen) -> str:
+    return strip_terminal_codes("\n".join(screen.display))
+
+
+def split_after_line_feed(data: bytes) -> list[bytes]:
+    chunks: list[bytes] = []
+    start = 0
+    while True:
+        position = data.find(b"\n", start)
+        if position == -1:
+            break
+        chunks.append(data[start : position + 1])
+        start = position + 1
+    if start < len(data):
+        chunks.append(data[start:])
+    return chunks
+
+
+def parse_hold_specs(items: list[str] | None) -> list[tuple[str, float]]:
+    specs: list[tuple[str, float]] = []
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"expected TEXT=SECONDS, got {item!r}")
+        text, seconds_text = item.rsplit("=", 1)
+        if not text:
+            raise ValueError(f"empty hold text in {item!r}")
+        try:
+            seconds = float(seconds_text)
+        except ValueError as error:
+            raise ValueError(f"invalid seconds in {item!r}") from error
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError(f"seconds must be a non-negative number in {item!r}")
+        specs.append((text, seconds))
+    return specs
 
 
 def load_render_dependencies() -> None:
@@ -45,7 +110,11 @@ def cast_refusal(cast: dict) -> str | None:
 
 
 def update_pacing_changes(
-    metadata: dict, args: argparse.Namespace, time_lapse_at: float | None
+    metadata: dict,
+    args: argparse.Namespace,
+    time_lapse_at: float | None,
+    slow_range: tuple[float, float] | None = None,
+    hold_ranges: list[tuple[float, float] | None] | None = None,
 ) -> None:
     existing = metadata.get("pacing_changes")
     changes = (
@@ -77,6 +146,33 @@ def update_pacing_changes(
                 "switched_at_seconds": time_lapse_at,
             }
         )
+    slow_from = getattr(args, "slow_from", None)
+    if slow_from:
+        start, end = slow_range if slow_range is not None else (None, None)
+        changes.append(
+            {
+                "by": "render_cli_demo.py",
+                "kind": "slow_from",
+                "text": slow_from,
+                "seconds": getattr(args, "line_seconds", 0.25),
+                "from_seconds": start,
+                "to_seconds": end,
+            }
+        )
+    hold_specs = parse_hold_specs(getattr(args, "hold_at", None))
+    ranges = hold_ranges if hold_ranges is not None else [None] * len(hold_specs)
+    for index, (text, seconds) in enumerate(hold_specs):
+        start, end = ranges[index] if index < len(ranges) and ranges[index] else (None, None)
+        changes.append(
+            {
+                "by": "render_cli_demo.py",
+                "kind": "hold_at",
+                "text": text,
+                "seconds": seconds,
+                "from_seconds": start,
+                "to_seconds": end,
+            }
+        )
     metadata["pacing_changes"] = changes
 
 
@@ -84,6 +180,9 @@ def replay_warnings(
     snapshots: list[tuple[str, str, float | None]],
     fast_after: str | None,
     fast_after_seen: bool,
+    slow_from: str | None = None,
+    slow_from_seen: bool = True,
+    missing_holds: list[str] | None = None,
 ) -> list[str]:
     warnings = [
         f"snapshot not written: {text}={path}"
@@ -92,6 +191,10 @@ def replay_warnings(
     ]
     if fast_after and not fast_after_seen:
         warnings.append(f"fast-after text never appeared: {fast_after}")
+    if slow_from and not slow_from_seen:
+        warnings.append(f"slow-from text never appeared: {slow_from}")
+    for text in missing_holds or []:
+        warnings.append(f"hold-at text never appeared: {text}")
     return warnings
 
 PALETTE = {
@@ -143,6 +246,24 @@ def parse_args() -> argparse.Namespace:
         help="once TEXT is on screen, play the rest at --speed (time-lapse of the run)",
     )
     parser.add_argument("--speed", type=float, default=1.0)
+    parser.add_argument(
+        "--slow-from",
+        metavar="TEXT",
+        help="from the event that holds TEXT on, reveal output line by line",
+    )
+    parser.add_argument(
+        "--line-seconds",
+        type=float,
+        default=0.25,
+        help="seconds each slow-from line is shown before the next line",
+    )
+    parser.add_argument(
+        "--hold-at",
+        action="append",
+        default=[],
+        metavar="TEXT=SECONDS",
+        help="when TEXT is on screen, hold that screen for SECONDS (repeatable)",
+    )
     parser.add_argument("--font-size", type=int, default=15)
     parser.add_argument("--max-gap", type=float, default=1.5)
     parser.add_argument("--min-frame", type=float, default=0.08)
@@ -152,6 +273,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mono-font", default="/System/Library/Fonts/Menlo.ttc")
     parser.add_argument(
         "--cjk-font", default="/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc"
+    )
+    parser.add_argument(
+        "--fallback-font",
+        action="append",
+        default=[],
+        help="additional font tried after mono and cjk for a missing glyph (repeatable)",
     )
     return parser.parse_args()
 
@@ -180,6 +307,22 @@ class Renderer:
         self.font = ImageFont.truetype(args.mono_font, args.font_size, index=0)
         self.bold = ImageFont.truetype(args.mono_font, args.font_size, index=1)
         self.cjk = ImageFont.truetype(args.cjk_font, args.font_size)
+        fallback_paths = getattr(args, "fallback_font", None) or DEFAULT_FALLBACK_FONTS
+        fallbacks = []
+        for path in fallback_paths:
+            try:
+                fallbacks.append(ImageFont.truetype(path, args.font_size))
+            except OSError:
+                continue
+        candidates = [self.font, self.cjk, *fallbacks]
+        bold_candidates = [self.bold, *candidates]
+        self._regular_candidates = [
+            (font, self._missing_mask(font)) for font in candidates
+        ]
+        self._bold_candidates = [
+            (font, self._missing_mask(font)) for font in bold_candidates
+        ]
+        self._font_cache: dict[tuple[str, bool], Any] = {}
         ascent, descent = self.font.getmetrics()
         self.cell_w = round(self.font.getlength("M"))
         self.cell_h = ascent + descent + 2
@@ -189,6 +332,24 @@ class Renderer:
         self.height = self.rows * self.cell_h + self.pad * 2 + self.chrome_h
         self.title = args.title
 
+    @staticmethod
+    def _missing_mask(font) -> tuple[tuple[int, int], bytes]:
+        mask = font.getmask("\U0010FFFF")
+        return (mask.size, bytes(mask))
+
+    def _choose_font(self, char: str, bold: bool):
+        key = (char, bold)
+        cached = self._font_cache.get(key)
+        if cached is not None:
+            return cached
+        candidates = self._bold_candidates if bold else self._regular_candidates
+        for font, missing in candidates:
+            mask = font.getmask(char)
+            if (mask.size, bytes(mask)) != missing:
+                self._font_cache[key] = font
+                return font
+        raise MissingGlyphError(char)
+
     def draw(self, screen: pyte.Screen) -> Image.Image:
         image = Image.new("RGB", (self.width, self.height), BACKGROUND)
         canvas = ImageDraw.Draw(image)
@@ -196,7 +357,11 @@ class Renderer:
         for index, dot in enumerate(("#ff5f57", "#febc2e", "#28c840")):
             x = 14 + index * 20
             canvas.ellipse([x, 11, x + 12, 23], fill=dot)
-        canvas.text((82, 9), self.title, font=self.font, fill="#9aa3b5")
+        title_x = 82.0
+        for title_char in self.title:
+            title_font = self._choose_font(title_char, False)
+            canvas.text((title_x, 9), title_char, font=title_font, fill="#9aa3b5")
+            title_x += title_font.getlength(title_char)
         top = self.chrome_h + self.pad
         for row in range(self.rows):
             line = screen.buffer[row]
@@ -220,11 +385,7 @@ class Renderer:
                         [x0, y0, x0 + self.cell_w * span, y0 + self.cell_h], fill=bg
                     )
                 if char.strip():
-                    font = (
-                        self.cjk
-                        if needs_cjk_font(char)
-                        else (self.bold if cell.bold else self.font)
-                    )
+                    font = self._choose_font(char, bool(cell.bold))
                     canvas.text((x0, y0 + 1), char, font=font, fill=fg or FOREGROUND)
                     if cell.underscore:
                         canvas.line(
@@ -247,7 +408,8 @@ class Renderer:
             )
             cell = screen.buffer[screen.cursor.y][screen.cursor.x]
             if cell.data and cell.data.strip():
-                canvas.text((cx, cy + 1), cell.data, font=self.font, fill="#ffffff")
+                font = self._choose_font(cell.data, bool(cell.bold))
+                canvas.text((cx, cy + 1), cell.data, font=font, fill="#ffffff")
         return image
 
 
@@ -268,6 +430,24 @@ def main() -> int:
         (text, path, None)
         for text, path in (item.split("=", 1) for item in args.snapshot)
     ]
+    try:
+        hold_specs = parse_hold_specs(args.hold_at)
+    except ValueError as error:
+        print(f"invalid --hold-at: {error}", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.line_seconds) or args.line_seconds <= 0:
+        print("--line-seconds must be a positive number", file=sys.stderr)
+        return 2
+    hold_states = [
+        {
+            "text": text,
+            "seconds": seconds,
+            "done": False,
+            "from_seconds": None,
+            "to_seconds": None,
+        }
+        for text, seconds in hold_specs
+    ]
     frames: list[tuple[Image.Image, float]] = []
     last_capture_time = 0.0
     pending: Image.Image | None = None
@@ -275,43 +455,127 @@ def main() -> int:
     previous_t = 0.0
     fast = False
     fast_after_seen = False
+    slow_seen = False
+    slow_range: tuple[float, float] | None = None
     time_lapse_at: float | None = None
-    for t, payload in cast["events"]:
-        gap = min(max(t - previous_t, 0.0), args.max_gap)
-        if fast:
-            gap /= args.speed
-        previous_t = t
-        clock += gap
-        stream.feed(base64.b64decode(payload))
+
+    def capture(force: bool = False) -> None:
+        nonlocal pending, last_capture_time
+        if pending is None:
+            pending = renderer.draw(screen)
+            last_capture_time = clock
+            return
+        elapsed = clock - last_capture_time
+        if not force and elapsed < args.min_frame:
+            return
+        frames.append((pending, max(elapsed, args.min_frame)))
+        pending = renderer.draw(screen)
+        last_capture_time = clock
+
+    def note_fast_after() -> None:
+        nonlocal fast, fast_after_seen, time_lapse_at
         if (
             args.fast_after
             and not fast
-            and args.fast_after in "\n".join(screen.display)
+            and not fast_after_seen
+            and args.fast_after in screen_text(screen)
         ):
-            fast = True
             fast_after_seen = True
-            time_lapse_at = clock
-            print(f"time-lapse x{args.speed} from {clock:.1f}s")
-        if snapshots:
-            visible = "\n".join(screen.display)
-            for index, (text, path, seen_at) in enumerate(snapshots):
-                if seen_at is None and text in visible:
-                    snapshots[index] = (text, path, clock)
-                elif seen_at is not None and clock - seen_at >= args.snapshot_delay:
-                    renderer.draw(screen).save(path, optimize=True)
-                    print(f"snapshot {path} at {clock:.1f}s")
-                    snapshots[index] = (text, path, float("inf"))
-        if pending is None or clock - last_capture_time >= args.min_frame:
-            if pending is not None:
-                frames.append((pending, max(clock - last_capture_time, args.min_frame)))
-            pending = renderer.draw(screen)
-            last_capture_time = clock
-    warnings = replay_warnings(snapshots, args.fast_after, fast_after_seen)
+            if not slow_seen:
+                fast = True
+                time_lapse_at = clock
+                print(f"time-lapse x{args.speed} from {clock:.1f}s")
+
+    def apply_holds() -> None:
+        nonlocal clock
+        if not hold_states:
+            return
+        visible = screen_text(screen)
+        for hold in hold_states:
+            if hold["done"] or hold["text"] not in visible:
+                continue
+            hold["done"] = True
+            start = clock
+            clock += hold["seconds"]
+            hold["from_seconds"] = start
+            hold["to_seconds"] = clock
+            print(f"hold {hold['seconds']:.1f}s at {start:.1f}s: {hold['text']}")
+
+    def check_snapshots() -> None:
+        if not snapshots:
+            return
+        visible = screen_text(screen)
+        for index, (text, path, seen_at) in enumerate(snapshots):
+            if seen_at is None and text in visible:
+                snapshots[index] = (text, path, clock)
+            elif seen_at is not None and clock - seen_at >= args.snapshot_delay:
+                renderer.draw(screen).save(path, optimize=True)
+                print(f"snapshot {path} at {clock:.1f}s")
+                snapshots[index] = (text, path, float("inf"))
+
+    try:
+        for t, payload in cast["events"]:
+            gap = min(max(t - previous_t, 0.0), args.max_gap)
+            if fast:
+                gap /= args.speed
+            previous_t = t
+            clock += gap
+            data = base64.b64decode(payload)
+            if (
+                args.slow_from
+                and not slow_seen
+                and args.slow_from in plain_event_text(data)
+            ):
+                slow_seen = True
+                fast = False
+                slow_started_at = clock
+                for chunk in split_after_line_feed(data):
+                    stream.feed(chunk)
+                    capture(force=True)
+                    note_fast_after()
+                    check_snapshots()
+                    clock += args.line_seconds
+                    apply_holds()
+                slow_range = (slow_started_at, clock)
+                print(
+                    f"slow lines {args.line_seconds:.2f}s from "
+                    f"{slow_started_at:.1f}s to {clock:.1f}s: {args.slow_from}"
+                )
+                continue
+            stream.feed(data)
+            note_fast_after()
+            capture()
+            apply_holds()
+            check_snapshots()
+    except MissingGlyphError as error:
+        print(
+            f"no font has a glyph for U+{ord(error.char):04X}",
+            file=sys.stderr,
+        )
+        return 1
+    warnings = replay_warnings(
+        snapshots,
+        args.fast_after,
+        fast_after_seen,
+        slow_from=args.slow_from,
+        slow_from_seen=slow_seen,
+        missing_holds=[hold["text"] for hold in hold_states if not hold["done"]],
+    )
     if warnings:
         for warning in warnings:
             print(warning, file=sys.stderr)
         return 1
     if pending is not None:
+        try:
+            final_image = renderer.draw(screen)
+            if final_image.tobytes() != pending.tobytes():
+                pending = final_image
+        except MissingGlyphError as error:
+            print(
+                f"no font has a glyph for U+{ord(error.char):04X}",
+                file=sys.stderr,
+            )
+            return 1
         frames.append((pending, args.tail_hold))
 
     # merge identical consecutive frames
@@ -372,7 +636,17 @@ def main() -> int:
             "kind": "cli",
             "pacing_changes": [],
         }
-    update_pacing_changes(metadata, args, time_lapse_at)
+    hold_ranges = [
+        (hold["from_seconds"], hold["to_seconds"]) if hold["done"] else None
+        for hold in hold_states
+    ]
+    update_pacing_changes(
+        metadata,
+        args,
+        time_lapse_at,
+        slow_range=slow_range,
+        hold_ranges=hold_ranges,
+    )
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )

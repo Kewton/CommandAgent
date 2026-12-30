@@ -589,6 +589,98 @@ class RecordingTestCase(unittest.TestCase):
         self.assertEqual(renderer_entries[1]["switched_at_seconds"], 13.5)
         self.assertEqual(metadata["pacing_changes"][0]["by"], "record_cli_demo.py")
 
+    def test_renderer_pacing_entries_for_slow_from_and_hold_at(self) -> None:
+        module = self.load_renderer()
+        metadata = {
+            "pacing_changes": [
+                {"by": "record_cli_demo.py", "kind": "capture_pause", "seconds": 1.0},
+            ]
+        }
+        args = SimpleNamespace(
+            max_gap=1.5,
+            min_frame=0.08,
+            fps=10,
+            tail_hold=4.0,
+            fast_after="Dispatching",
+            speed=6.0,
+            slow_from="2. Terminal projection",
+            line_seconds=0.1,
+            hold_at=["Status: completed=3", "Assurance: full=2.5"],
+        )
+        module.update_pacing_changes(
+            metadata,
+            args,
+            12.5,
+            slow_range=(20.0, 40.0),
+            hold_ranges=[(21.0, 24.0), (30.0, 32.5)],
+        )
+        entries = [
+            item
+            for item in metadata["pacing_changes"]
+            if item.get("by") == "render_cli_demo.py"
+        ]
+        self.assertEqual(
+            [item["kind"] for item in entries],
+            ["idle_gap_cap", "speed_change", "slow_from", "hold_at", "hold_at"],
+        )
+        slow = entries[2]
+        self.assertEqual(slow["text"], "2. Terminal projection")
+        self.assertEqual(slow["seconds"], 0.1)
+        self.assertEqual(
+            (slow["from_seconds"], slow["to_seconds"]), (20.0, 40.0)
+        )
+        self.assertEqual(
+            entries[3],
+            {
+                "by": "render_cli_demo.py",
+                "kind": "hold_at",
+                "text": "Status: completed",
+                "seconds": 3.0,
+                "from_seconds": 21.0,
+                "to_seconds": 24.0,
+            },
+        )
+        self.assertEqual(
+            entries[4],
+            {
+                "by": "render_cli_demo.py",
+                "kind": "hold_at",
+                "text": "Assurance: full",
+                "seconds": 2.5,
+                "from_seconds": 30.0,
+                "to_seconds": 32.5,
+            },
+        )
+
+    def test_renderer_splits_slow_bytes_after_line_feeds(self) -> None:
+        module = self.load_renderer()
+        data = (
+            b"\x1b[31mGate 3 \xe2\x80\x94 Acceptance\x1b[0m\r\n"
+            b"\x1b[1mStatus: completed\x1b[0m\n"
+            b"tail"
+        )
+        parts = module.split_after_line_feed(data)
+        self.assertEqual(b"".join(parts), data)
+        self.assertEqual(
+            parts,
+            [
+                b"\x1b[31mGate 3 \xe2\x80\x94 Acceptance\x1b[0m\r\n",
+                b"\x1b[1mStatus: completed\x1b[0m\n",
+                b"tail",
+            ],
+        )
+        for part in parts[:-1]:
+            self.assertTrue(part.endswith(b"\n"))
+        with_trailing_newline = b"a\x1b[2K\r\nb\n"
+        self.assertEqual(
+            module.split_after_line_feed(with_trailing_newline),
+            [b"a\x1b[2K\r\n", b"b\n"],
+        )
+        self.assertEqual(
+            b"".join(module.split_after_line_feed(with_trailing_newline)),
+            with_trailing_newline,
+        )
+
     def test_renderer_names_missing_snapshot_and_fast_after(self) -> None:
         module = self.load_renderer()
         warnings = module.replay_warnings(
@@ -613,6 +705,21 @@ class RecordingTestCase(unittest.TestCase):
                 [("shown", "/neutral/a.png", float("inf"))], "Dispatching", True
             ),
             [],
+        )
+        self.assertEqual(
+            module.replay_warnings(
+                [],
+                None,
+                True,
+                slow_from="missing-slow",
+                slow_from_seen=False,
+                missing_holds=["Status: completed", "Release gate: pass"],
+            ),
+            [
+                "slow-from text never appeared: missing-slow",
+                "hold-at text never appeared: Status: completed",
+                "hold-at text never appeared: Release gate: pass",
+            ],
         )
 
     def test_renderer_returns_1_after_warning(self) -> None:
@@ -661,6 +768,10 @@ class RecordingTestCase(unittest.TestCase):
             "never=/neutral/never.png",
             "--fast-after",
             "never-appears",
+            "--slow-from",
+            "never-slow",
+            "--hold-at",
+            "Never hold=2",
         ]
         stderr = io.StringIO()
         with (
@@ -669,6 +780,7 @@ class RecordingTestCase(unittest.TestCase):
             mock.patch.object(module, "pyte", fake_pyte),
             mock.patch.object(module, "Renderer", FakeRenderer),
             contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(io.StringIO()),
         ):
             code = module.main()
         self.assertEqual(code, 1)
@@ -677,6 +789,12 @@ class RecordingTestCase(unittest.TestCase):
         )
         self.assertIn(
             "fast-after text never appeared: never-appears", stderr.getvalue()
+        )
+        self.assertIn(
+            "slow-from text never appeared: never-slow", stderr.getvalue()
+        )
+        self.assertIn(
+            "hold-at text never appeared: Never hold", stderr.getvalue()
         )
         self.assertFalse(out.exists())
 

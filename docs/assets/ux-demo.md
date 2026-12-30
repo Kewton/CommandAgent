@@ -60,6 +60,10 @@ python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow \
   --metadata /path/to/neutral/cli-demo-1/cli-demo.cast.json.metadata.json \
   --snapshot "Gate 1 — Confirmation before execution=/path/to/neutral/cli-demo-1/cli-gate1.png" --snapshot-delay 0.3 \
   --fast-after Dispatching --speed 6 \
+  --slow-from "2. Terminal projection" --line-seconds 0.1 \
+  --hold-at "Status: completed=3" \
+  --hold-at "Assurance: full=3" \
+  --hold-at "Release gate: pass=3" \
   --title "commandagent — real terminal recording (<date>, <model>)" \
   && python3 scripts/demo/check_recording.py \
     --capture /path/to/neutral/cli-demo-1/cli-demo.cast.json \
@@ -73,11 +77,14 @@ python3 -m venv .venv-demo && .venv-demo/bin/pip install pyte pillow \
 
 `ffmpeg` must be on `PATH`. The renderer caps idle gaps at 1.5 s and, from the
 `Dispatching` line on, plays the run at 6× so a long run fits in a watchable
-GIF; `--snapshot` writes a still at the first screen that shows its text. A
-`--snapshot` text that is never written, or a `--fast-after` text that never
-appears, is named on stderr and exits non-zero. The pacing options used are
-written to `pacing_changes` (a second run replaces the renderer's own entries);
-a cast with `complete: false` is refused.
+GIF; `--slow-from` reveals the event that holds its text line by line at
+`--line-seconds` per line (then resumes normal speed), and each
+`--hold-at TEXT=SECONDS` pauses on the first screen that shows its text;
+`--snapshot` writes a still at the first screen that shows its text. A
+`--snapshot` text that is never written, or a `--fast-after`, `--slow-from`, or
+`--hold-at` text that never appears, is named on stderr and exits non-zero. The
+pacing options used are written to `pacing_changes` (a second run replaces the
+renderer's own entries); a cast with `complete: false` is refused.
 
 ### Record the GUI session
 
