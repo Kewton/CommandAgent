@@ -66,6 +66,45 @@ const pacingChanges = [];
 let frameIndex = 0;
 const log = (...items) => console.log(new Date().toISOString(), ...items);
 
+async function withTopbarAtTop(page, action) {
+  const held = await page.evaluate(() => {
+    const bar = document.querySelector(".topbar");
+    if (bar === null) return false;
+    bar.dataset.recordingStyle = bar.getAttribute("style") ?? "";
+    bar.style.position = "static";
+    return true;
+  });
+  try {
+    await action();
+  } finally {
+    if (held) {
+      await page.evaluate(() => {
+        const bar = document.querySelector(".topbar");
+        if (bar === null) return;
+        const previous = bar.dataset.recordingStyle ?? "";
+        delete bar.dataset.recordingStyle;
+        if (previous) bar.setAttribute("style", previous);
+        else bar.removeAttribute("style");
+      });
+    }
+  }
+}
+
+async function bringTopIntoView(page, selector, extra = 12) {
+  await page.evaluate(
+    ({ selector, extra }) => {
+      const target = document.querySelector(selector);
+      if (target === null) return;
+      const topbar = document.querySelector(".topbar");
+      const topbarHeight = topbar === null ? 0 : topbar.getBoundingClientRect().height;
+      const top = window.scrollY + target.getBoundingClientRect().top - topbarHeight - extra;
+      window.scrollTo(0, Math.max(0, top));
+    },
+    { selector, extra },
+  );
+  await page.waitForTimeout(300);
+}
+
 async function frame(page, holdSeconds, shotName) {
   const path = join(OUT, "frames", `f${String(frameIndex++).padStart(4, "0")}.png`);
   await page.screenshot({ path, fullPage: false });
@@ -97,14 +136,24 @@ async function frame(page, holdSeconds, shotName) {
   });
   writeFileSync(textPath, visibleText, "utf8");
   visibleTexts.push(visibleText);
-  frames.push({ path, textPath, duration: holdSeconds });
-  pacingChanges.push({
-    by: "record_gui_demo.mjs",
-    kind: "frame_hold",
-    frame: frames.length - 1,
-    seconds: holdSeconds,
-  });
-  if (shotName) await page.screenshot({ path: join(OUT, "shots", `${shotName}.png`), fullPage: true });
+  const picture = readFileSync(path);
+  const previousPicture =
+    frames.length > 0 ? readFileSync(frames[frames.length - 1].path) : null;
+  if (previousPicture === null || !picture.equals(previousPicture)) {
+    frames.push({ path, textPath, duration: holdSeconds });
+    pacingChanges.push({
+      by: "record_gui_demo.mjs",
+      kind: "frame_hold",
+      frame: frames.length - 1,
+      seconds: holdSeconds,
+    });
+  }
+  if (shotName) {
+    const shotPath = join(OUT, "shots", `${shotName}.png`);
+    await withTopbarAtTop(page, () =>
+      page.screenshot({ path: shotPath, fullPage: true }),
+    );
+  }
 }
 
 function apiUrl(path) {
@@ -320,6 +369,9 @@ await frame(page, 1.5, "gui-03-trial-form-filled");
 await page.getByRole("button", { name: /契約と見積りを確認/ }).click();
 await page.waitForSelector('[data-testid="gate-one-card"]');
 await page.waitForTimeout(900);
+await bringTopIntoView(page, '[data-testid="gate-one-card"]', 12);
+await frame(page, 3.0);
+await bringTopIntoView(page, ".gate-one-actions", 16);
 await frame(page, 3.5, "gui-04-gate1");
 await page.locator(".confirm-check input[type=checkbox]").check();
 await page.waitForTimeout(500);
@@ -384,7 +436,14 @@ if (terminal) {
   const summaryButton = page.locator(".session-file-list button", { hasText: "summary.md" });
   if (await summaryButton.count()) {
     await summaryButton.first().click();
+    await page.waitForSelector('[data-testid="document-content"]');
     await page.waitForTimeout(900);
+    await bringTopIntoView(page, '[data-testid="trial-file-viewer"]', 12);
+    await page.evaluate(() => {
+      const content = document.querySelector('[data-testid="document-content"]');
+      if (content !== null) content.scrollTop = 0;
+    });
+    await page.waitForTimeout(300);
     await frame(page, 3.0, "gui-08-summary");
   }
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
