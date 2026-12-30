@@ -67,26 +67,31 @@ let frameIndex = 0;
 const log = (...items) => console.log(new Date().toISOString(), ...items);
 
 async function withTopbarAtTop(page, action) {
-  const held = await page.evaluate(() => {
+  const previous = await page.evaluate(() => {
     const bar = document.querySelector(".topbar");
-    if (bar === null) return false;
-    bar.dataset.recordingStyle = bar.getAttribute("style") ?? "";
-    bar.style.position = "static";
-    return true;
+    const scroll = { x: window.scrollX, y: window.scrollY };
+    if (bar !== null) {
+      bar.dataset.recordingStyle = bar.getAttribute("style") ?? "";
+      bar.style.position = "static";
+    }
+    window.scrollTo(0, 0);
+    return { held: bar !== null, scroll };
   });
   try {
     await action();
   } finally {
-    if (held) {
-      await page.evaluate(() => {
+    await page.evaluate(({ held, scroll }) => {
+      if (held) {
         const bar = document.querySelector(".topbar");
-        if (bar === null) return;
-        const previous = bar.dataset.recordingStyle ?? "";
-        delete bar.dataset.recordingStyle;
-        if (previous) bar.setAttribute("style", previous);
-        else bar.removeAttribute("style");
-      });
-    }
+        if (bar !== null) {
+          const previous = bar.dataset.recordingStyle ?? "";
+          delete bar.dataset.recordingStyle;
+          if (previous) bar.setAttribute("style", previous);
+          else bar.removeAttribute("style");
+        }
+      }
+      window.scrollTo(scroll.x, scroll.y);
+    }, previous);
   }
 }
 
@@ -105,9 +110,22 @@ async function bringTopIntoView(page, selector, extra = 12) {
   await page.waitForTimeout(300);
 }
 
+async function scrollToProgress(page) {
+  const visible = await page
+    .locator(".phase-list")
+    .first()
+    .isVisible()
+    .catch(() => false);
+  if (visible) await bringTopIntoView(page, ".phase-list", 16);
+}
+
+const NETWORK_IDLE_TIMEOUT_MS = 5_000;
+
 async function waitForNavigationSettle(page) {
   await page.waitForLoadState("domcontentloaded").catch(() => null);
-  await page.waitForLoadState("networkidle").catch(() => null);
+  await page
+    .waitForLoadState("networkidle", { timeout: NETWORK_IDLE_TIMEOUT_MS })
+    .catch(() => null);
   await page.waitForTimeout(500);
 }
 
@@ -198,11 +216,15 @@ async function frame(page, holdSeconds, shotName) {
   const textPath = path.replace(/\.png$/, ".txt");
   let visibleText = "";
   let captured = false;
+  let lastBefore = "";
+  let lastAfter = "";
   for (let attempt = 0; attempt < 6; attempt += 1) {
     try {
       const before = await readVisibleText(page);
       await page.screenshot({ path, fullPage: false });
       const after = await readVisibleText(page);
+      lastBefore = before;
+      lastAfter = after;
       if (before === after) {
         visibleText = after;
         captured = true;
@@ -211,13 +233,20 @@ async function frame(page, holdSeconds, shotName) {
       await page.waitForTimeout(300);
     } catch (error) {
       if (!String(error).includes("context was destroyed")) throw error;
+      if (attempt === 5) throw error;
       await page.waitForTimeout(400);
       await waitForNavigationSettle(page);
     }
   }
-  if (!captured) throw new Error(`page text did not settle while capturing ${path}`);
-  writeFileSync(textPath, visibleText, "utf8");
-  visibleTexts.push(visibleText);
+  if (captured) {
+    writeFileSync(textPath, visibleText, "utf8");
+    visibleTexts.push(visibleText);
+  } else {
+    log("frame text did not settle:", path, "saving before and after text");
+    const beforeAndAfter = `${lastBefore}\n\n--- after frame ---\n\n${lastAfter}\n`;
+    writeFileSync(textPath, beforeAndAfter, "utf8");
+    visibleTexts.push(beforeAndAfter);
+  }
   const picture = readFileSync(path);
   const previousPicture =
     frames.length > 0 ? readFileSync(frames[frames.length - 1].path) : null;
@@ -439,13 +468,15 @@ const context = await browser.newContext({ viewport: { width: 1280, height: 800 
 const page = await context.newPage();
 
 // 1. overview with the first-run card
-await page.goto(`${BASE}/`, { waitUntil: "networkidle" });
+await page
+  .goto(`${BASE}/`, { waitUntil: "networkidle", timeout: NETWORK_IDLE_TIMEOUT_MS })
+  .catch(() => null);
 await page.waitForTimeout(600);
 await frame(page, 2.5, "gui-01-overview");
 
 // 2. sample goal -> trial form
 await page.getByRole("link", { name: /サンプル目標/ }).click();
-await page.waitForLoadState("networkidle");
+await page.waitForLoadState("networkidle", { timeout: NETWORK_IDLE_TIMEOUT_MS }).catch(() => null);
 await page.waitForTimeout(700);
 await frame(page, 1.8, "gui-02-trial-form");
 const modelInputs = page.locator('input[placeholder="正確なモデル ID"]');
@@ -489,6 +520,7 @@ try {
   log("session creation response unavailable:", error?.name ?? String(error));
 }
 await waitForLaunchPage(page);
+await scrollToProgress(page);
 await frame(page, 2.0, "gui-05-gate2-start");
 log("launched", page.url(), "session", sessionId);
 
@@ -505,6 +537,7 @@ while (Date.now() - started < TIMEOUT_MS) {
   }
   if (state.phases !== lastPhases) {
     lastPhases = state.phases;
+    await scrollToProgress(page);
     await frame(page, 1.4);
     log("phases:", state.phases, "elapsed", state.elapsed);
   }
@@ -545,10 +578,14 @@ if (terminal) {
   await frame(page, 2.5, "gui-09-history");
 
   // 6. extensions catalog for the tutorial
-  await page.goto(`${BASE}/assets/`, { waitUntil: "networkidle" });
+  await page
+    .goto(`${BASE}/assets/`, { waitUntil: "networkidle", timeout: NETWORK_IDLE_TIMEOUT_MS })
+    .catch(() => null);
   await page.waitForTimeout(600);
   await page.screenshot({ path: join(OUT, "shots", "gui-10-extensions.png"), fullPage: true });
-  await page.goto(`${BASE}/runs/`, { waitUntil: "networkidle" });
+  await page
+    .goto(`${BASE}/runs/`, { waitUntil: "networkidle", timeout: NETWORK_IDLE_TIMEOUT_MS })
+    .catch(() => null);
   await page.waitForTimeout(600);
   await page.screenshot({ path: join(OUT, "shots", "gui-11-runs.png"), fullPage: true });
 }

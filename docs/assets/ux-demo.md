@@ -123,6 +123,8 @@ node scripts/demo/record_gui_demo.mjs \
   --model="<your-model>" \
   --attempt=1 \
   --out=/path/to/neutral/gui-demo-1 \
+  --ollama-host=http://127.0.0.1:<port> \
+  --lm-studio-host=http://127.0.0.1:9 \
   && python3 scripts/demo/check_recording.py \
     --gui-texts /path/to/neutral/gui-demo-1/frames \
     --metadata /path/to/neutral/gui-demo-1/metadata.json \
