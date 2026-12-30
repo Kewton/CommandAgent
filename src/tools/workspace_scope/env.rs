@@ -233,11 +233,21 @@ fn push_userinfo(pieces: &mut Vec<Piece>, text: &str) {
     }
 }
 
-/// Add a text as it is written and with its `%xx` decoded.
+/// Add a text as it is written, with its `%xx` decoded, and with the digits of
+/// its `%xx` in upper case, as some programs print it.
 fn push(pieces: &mut Vec<Piece>, text: &str, secret: bool) {
     let decoded = String::from_utf8_lossy(&percent_decoded(text)).into_owned();
-    if decoded != text {
-        pieces.push((decoded, secret));
+    let mut upper = text.to_string();
+    for (at, _) in text.match_indices('%') {
+        let code = text.get(at + 1..at + 3).unwrap_or_default();
+        if code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            upper.replace_range(at + 1..at + 3, &code.to_ascii_uppercase());
+        }
+    }
+    for form in [decoded, upper] {
+        if form != text {
+            pieces.push((form, secret));
+        }
     }
     pieces.push((text.to_string(), secret));
 }
@@ -281,7 +291,7 @@ mod tests {
 
     #[test]
     fn the_password_or_token_of_a_value_is_found() {
-        let rows: [(&str, &str, &[&str]); 23] = [
+        let rows: [(&str, &str, &[&str]); 24] = [
             ("https_proxy", "http://127.0.0.1:3128", &[]),
             ("https_proxy", "", &[]),
             (
@@ -306,6 +316,11 @@ mod tests {
                 &["made%2Fup%40pw", "made/up@pw"],
             ),
             ("https_proxy", "http://u:made%zzup%2@h", &["made%zzup%2"]),
+            (
+                "https_proxy",
+                "http://u:made%2fup%zz%2@h",
+                &["made%2Fup%zz%2", "made%2fup%zz%2", "made/up%zz%2"],
+            ),
             (
                 "UV_INDEX",
                 "one=https://u:madeup-pw1@h/s two=https://madeup-tok@h/s",

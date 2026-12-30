@@ -20,10 +20,11 @@ use tempfile::TempDir;
 #[path = "support/exec_fixture.rs"]
 mod exec_fixture;
 
-const PROXY: &str = "http://robot:made%2Fup-pw-1@127.0.0.1:9";
+const PROXY: &str = "http://robot:made%2fup-pw-1@127.0.0.1:9";
 const INDEX: &str = "https://madeup-token-2:@127.0.0.1:9/simple";
-/// The password as written, decoded, with its user, in base64, and the tokens.
-const HIDDEN: [&str; 7] = [
+/// The password as written, with its `%xx` in upper case, decoded, with its user, in base64, and the tokens.
+const HIDDEN: [&str; 8] = [
+    "made%2fup-pw-1",
     "made%2Fup-pw-1",
     "made/up-pw-1",
     "robot:made",
@@ -307,12 +308,13 @@ fn no_password_is_shown_saved_or_sent() {
 }
 
 #[test]
-fn base64_and_decoded_forms_that_a_command_prints_are_hidden() {
+fn base64_decoded_and_upper_case_forms_that_a_command_prints_are_hidden() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.work.join("forms.py"),
         "import base64, os, urllib.parse\n\
          user, pw = os.environ['https_proxy'].split('//')[1].split('@')[0].split(':')\n\
+         print('upper case:', os.environ['https_proxy'].replace('%2f', '%2F'))\n\
          pw = urllib.parse.unquote(pw)\n\
          print(pw, user + ':' + pw, base64.b64encode((user + ':' + pw).encode()).decode())\n\
          print('forms were printed')\n",
@@ -324,6 +326,7 @@ fn base64_and_decoded_forms_that_a_command_prints_are_hidden() {
     });
     let ran = fixture.run(&server.host, &with(&CONTAINER, &PROMPT), &VARIABLES);
     let asked = server.seen.lock().unwrap().join("\n");
+    assert!(asked.contains("upper case: http://"), "{asked}");
     assert!(asked.contains("forms were printed"), "{asked}");
     fixture.assert_nothing_is_shown(&ran, &server);
 }
