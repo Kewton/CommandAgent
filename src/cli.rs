@@ -674,7 +674,7 @@ pub struct Cli {
         long,
         action = ArgAction::SetTrue,
         help_heading = "Workspace and State",
-        help = "Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Use only in a trusted workspace."
+        help = "Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Skips the first-run setup question; a first bare start in a terminal without it still asks. Use only in a trusted workspace."
     )]
     pub yes: bool,
     #[arg(
@@ -712,6 +712,15 @@ pub struct Cli {
         help = "Select the OS write sandbox for Bash and verifier commands. `auto` applies it when the backend is available and otherwise continues with lexical checks only; `required` fails those commands when the backend is unavailable; `off` keeps the previous behavior."
     )]
     pub sandbox: crate::tools::os_sandbox::SandboxMode,
+    #[arg(
+        hide_short_help = true,
+        long = "workspace-scope",
+        value_enum,
+        value_name = "container",
+        help_heading = "Workspace and State",
+        help = "Relax the workspace path checks of Bash, Read, Write, and Edit for a disposable container: relative paths still start at --cwd (.. and absolute paths outside are allowed). Credential files (including /run/secrets and /var/run/secrets), /proc/.../environ and other /proc environment paths, records and state, destructive commands, --allow, --offline, and profile-tool isolation stay in force; verification commands keep write confinement when the OS sandbox is applied. Refused with --sandbox required, COMMANDAGENT_RUN_BUDGET, or a state dir equal to or above the workspace. Proxy and package-index variables (http_proxy, https_proxy, no_proxy, their upper-case forms, PIP_*, UV_*) are passed to child commands; with --offline the proxy variables are not. On Linux a program started from Bash such as Python can rewrite record and state files outside the workspace (see the CLI reference). Use only in a disposable container."
+    )]
+    pub workspace_scope: Option<crate::tools::workspace_scope::WorkspaceScopeArg>,
     #[arg(
         hide_short_help = true,
         long,

@@ -7,6 +7,51 @@ TUI の `/status` は実効設定と readiness、`/runs` は最近の run と re
 runtime evidence は通常 `<workspace>/.commandagent/runs/<run-id>/` に書き込まれます。既存の
 `.anvil/` run 入力は移行期間中も読み取り可能です。
 
+## 前回の run 後に REPL が Collecting で始まる
+
+確認済みの run が終わって CommandAgent を終了したあと、次に起動した REPL は通常の Collecting 状態から
+始まり、新しい Gate 1 へ進みます。確認が復元されるのは、現在の event stream に一致する
+`route_confirmed` カードと、そのあとの Gate 1 実行の `tui_command_stop` があり、
+記録の workspace が現在の workspace と一致する場合だけです。
+state directory（`--state-dir`、既定は `~/.local/state/commandagent`）配下の
+`boundary-confirmations` を移動または掃除する必要はありません。
+
+確認レコードが壊れている場合、起動時に件数と最初のパスだけを 1 行で警告し、レコードには触れずに
+Collecting のまま続行します。同じカードを再確認したいときは、壊れたレコードファイルを
+`boundary-confirmations` の外へ自分で移動してください。CommandAgent は削除も移動もしません。
+
+## 同じ REPL セッションで run が終わったあとに新しい依頼を出す
+
+full・limited・failed・interrupted のいずれの run が終わったあとも、同じ REPL セッションで
+新しいプレーンテキストの依頼を入力すると新しい Gate 1 カードが表示されます。このカードは
+それ自体の確認が必要で、前のカードの確認や confirmed-run のツールスコープは引き継がれません。
+新しい Gate 1 が始まるまでは、終了した run の `/directive`、`/pack`、`/packs`、recovery
+操作は従来どおり使えます。新しいカードを `n` でキャンセルすると、終了した run の操作へ戻ります
+（終了した run がない場合は Collecting へ戻ります）。終了した run の証拠、判定、sheet、event
+stream は変わりません。同じカードハッシュの 2 回目は、1 回目の sheet を上書きせず run 用の
+サフィックス付き名前に書き込みます。
+
+現在の event stream に `route_confirmed` が既にある場合、次の依頼は既定の
+`.commandagent/runs/<new id>/events.jsonl` に新しい run event stream を作ります
+（`COMMANDAGENT_EVAL_EVENTS` が設定されていても同じです）。回転した Gate 1 カードには確認前に
+新しいパスの 1 行通知が表示されます。`UnmeasuredComplete` のあとの 2 回目の依頼も同じように
+回転するようになります（以前は古い stream のまま Gate 1 に進んでいました）。run の直後に
+入力した `y` や `n` は確認ではなく通常の依頼として扱われます。
+
+既知の制限: `/pack` の run は終了した run と同じ stream を共有するため summary を上書きし、
+`/pack` の run が stop を書く前に失敗すると前の stop を読むことがあります。route が拒否された
+場合は classifier の event だけが入った run ディレクトリが残り、回転したカードを `n` でキャンセル
+した場合も `bash_sandbox_status` と `route_proposed` だけのディレクトリが残ります。`/runs` には
+これらが結果なしで表示されます。後から回転した run（および回転後に保護された 1 つ目の run）の
+`Changed files` は runner の tool/step event が記録したパスだけになり、Bash や記録されない
+外部プロセスによる変更は含まれません。記録がない場合は workspace 全体の git status を使わず
+`not recorded`（日本語では未記録）、切り詰められた一覧は `at least N` 相当として表示し、plan・
+evidence・run ディレクトリは載りません。単発の REPL、headless、GUI からの委譲は従来どおり
+git status の一覧です。終了済み run のファイルを `COMMANDAGENT_EVAL_EVENTS` で開き直すと、起動時に
+その run の `run_start` が追記され summary が running に書き換わる既存挙動は制限として残ります
+（終了時には開いたままの区間を閉じます）。2 枚目のカードをキャンセルした後の `/directive` や
+`/pack` は保護された stream の記録済み一覧を使い、キャンセルした run のディレクトリを加えません。
+
 ## `GEMINI_API_KEY is not set`
 
 選択したいずれかのプロバイダ役割が Gemini で、プロセス環境とアクティブなワークスペースの
@@ -75,6 +120,51 @@ partial になることがあります。ワークスペースから setup コ�
 完了してから再試行してください。管理対象ファイルは `.anvil/tools/interaction-probe` に残ります。
 明示的な module 探索ディレクトリは `COMMANDAGENT_PLAYWRIGHT_DIR` または旧名の
 `ANVIL_PLAYWRIGHT_DIR` で指定できます。
+
+## Next.js の必須ブラウザチェックで partial になる
+
+Next.js create は Gate 1 カードに表示されるチェックを既定で必須にします。
+`browser_route`、`interaction_state`、`T1_testimony` などです。必須チェックが
+実行されていない run は `full` にならず、`partial` として
+`required_check_not_run:browser_route` や
+`required_check_not_run:interaction_state`（T1 が実行されていなければ
+`required_check_not_run:T1_testimony`）を名指しします。Playwright がない場合は
+カードと `/setup-interaction-probe` の案内に従ってください。
+
+カードと verdict から `interaction_state` を省略できるのは、依頼全体が最終的な
+閉じた静的形のいずれかと完全一致する場合だけです。カードは省略理由を英語／日本語で
+表示し、`full` の意味にも interaction が不要であることを表示します。開いた画面は
+共通の操作要素 selector で検査し、操作要素があれば
+`required_check_not_run:interaction_state` を名指しして `partial` のままにします。
+リンクだけでは数えません。semantic role や列挙された属性がなく click handler だけを
+持つ要素は検出できないという制限があります。画面専用の証跡は別ファイル
+`browser-screen.json` に保存され、interaction 証跡として読まれることはありません。
+静的形で画面証跡がない場合は `partial` となり
+`required_check_not_run:browser_route` を名指しします。
+
+recovery では記録された元の intent（`create` または `fix`）を使います。記録が
+ないか壊れている場合は `create` を使い、release-gate reasons に
+`recovery_original_intent_unavailable:missing` または
+`recovery_original_intent_unavailable:invalid_record` を記録します。overlay profile は
+base profile の必須チェックを引き継ぎます。
+
+設定された契約の capability または evidence が旧 interaction 要件名を含む場合は、
+カードと verdict の両方で `interaction_state` を追加します。読めない契約はカードで
+`interaction_state` を残します。verdict は同じ契約に対してカードより多くを要求しても
+少なくはしません。カードにないチェックを追加した場合は、結果シートに
+`check added by the contract's requirements`（日本語: `契約の求めで増えた確かめ`）を
+表示します。直接の `/plan-run` にはカードがなく、この行は表示しません。
+
+`/plan-run` は必須チェック表に `build` がある場合、最終検証の最後に本番ビルドを
+もう一度実行します。step のビルドは数えません。追加ビルドには最大約2分かかる場合が
+あります（`DEFAULT_VERIFY_TIMEOUT` 120 秒）。失敗・中断・タイムアウトした最終ビルドは
+run を失敗にし、依存不足・blocked・policy rejected の最終ビルドは
+`required_check_not_run:build` を名指しした `partial` のままになります。
+
+既知の制限:
+
+- model が command の実行や build の中で、作業場所の node_modules に偽の Playwright を置いた場合は、見分けられない。普通の使い方では、まれです。作業場所の外に入れた Playwright も、作業場所の後に探します。（#1625）
+- 契約の file で `browser_interaction` を求めた Next.js の実行（依頼から始めた ultra の実行、headless の `--ultra-plan-run`、回復の計画）は、画面の確かめに合格しても incomplete になり、最終の修理が上限まで走ります（#1626）。契約の file を渡さない普通の実行では起きません。以前は、作業フォルダに残った確かめの記録を読んで合格になる事がありましたが、その記録は判定に使わなくなりました。step plan（headless の `--plan-run`）でこの契約を使うと、最終の判定の前に step の契約の確かめで止まります（以前と同じ）。
 
 ## フッター描画の問題
 

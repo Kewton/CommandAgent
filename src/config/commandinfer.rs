@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::bail;
 
+use super::model_origin::{self, RoleModelFact};
 use super::{
     Config, DEFAULT_CONTEXT_BUDGET, OpenAiCompatibleConfig, PresetConfig, ProviderRole, Sourced,
 };
@@ -310,7 +311,41 @@ pub(super) fn apply(
                 compatible.applies_to(ProviderRole::Planner),
                 compatible.applies_to(ProviderRole::Classifier),
             ];
-            if applies[0] && final_sources[0] == "default" {
+            // Judge the true origin from the pre-replacement snapshot: a role
+            // only follows the automatic first-served model when its whole
+            // inheritance chain ends at the built-in default. A model chosen by
+            // the preset/flag, or inherited from one, keeps its own model.
+            let role_provider = |index: usize, fallback: &'static str| {
+                if applies[index] {
+                    "openai-compatible"
+                } else {
+                    fallback
+                }
+            };
+            let executor_fact = RoleModelFact::new(
+                &final_sources[0],
+                &final_models[0],
+                role_provider(0, "executor"),
+            );
+            let planner_fact = RoleModelFact::new(
+                &final_sources[1],
+                &final_models[1],
+                role_provider(1, "planner"),
+            );
+            let classifier_fact = RoleModelFact::new(
+                &final_sources[2],
+                &final_models[2],
+                role_provider(2, "classifier"),
+            );
+            let executor_origin_default = model_origin::executor_is_builtin_default(executor_fact);
+            let planner_origin_default =
+                model_origin::planner_is_builtin_default(planner_fact, executor_fact);
+            let classifier_origin_default = model_origin::classifier_is_builtin_default(
+                classifier_fact,
+                planner_fact,
+                executor_fact,
+            );
+            if applies[0] && executor_origin_default {
                 let Some(first) = first_writable else {
                     status.outcome = Outcome::NotNegotiated {
                         reason: "no usable model reported".to_string(),
@@ -323,14 +358,11 @@ pub(super) fn apply(
                     final_sources[0] = "commandinfer:negotiated".to_string();
                 }
             }
-            if applies[1] && final_sources[1] == "default" && final_models[1] != final_models[0] {
+            if applies[1] && planner_origin_default && final_models[1] != final_models[0] {
                 final_models[1] = final_models[0].clone();
                 final_sources[1] = final_sources[0].clone();
             }
-            if applies[2]
-                && final_sources[2] == "default:planner"
-                && final_models[2] != final_models[1]
-            {
+            if applies[2] && classifier_origin_default && final_models[2] != final_models[1] {
                 final_models[2] = final_models[1].clone();
                 final_sources[2] = final_sources[1].clone();
             }

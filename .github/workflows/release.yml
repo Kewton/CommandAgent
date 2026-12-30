@@ -46,9 +46,26 @@ jobs:
           COMMANDAGENT_TEST_LINUX_STRICT: available
         run: cargo test --locked
 
+  pty:
+    name: PTY cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record the PTY helper
+        run: |
+          # The cases open their pseudo-terminal through script(1) from util-linux.
+          command -v script
+          uname -sr
+      - name: Run the PTY cases
+        run: bash scripts/ci-pty.sh
+
   build:
     name: Build ${{ matrix.target }}
-    needs: test
+    needs: [test, pty]
     strategy:
       fail-fast: false
       matrix:

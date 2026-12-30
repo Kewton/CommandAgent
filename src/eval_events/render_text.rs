@@ -215,6 +215,12 @@ pub fn render_terminal_summary_card_for_scope(
             super::phase_count_display(completed, total)
         ),
     ];
+    if !projection.unverified_readme_lines.is_empty() {
+        lines.push(format!(
+            "- {}",
+            super::readme_lines_not_verified_text(&projection.unverified_readme_lines)
+        ));
+    }
     if let Some(resumed_from) = super::latest_event_field(&events, &["resumed_from"]) {
         lines.push(format!("- Resumed from: {resumed_from}"));
     }

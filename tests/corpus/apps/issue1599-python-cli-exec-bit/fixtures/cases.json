@@ -1,0 +1,86 @@
+{
+  "source": {
+    "issue": "Kewton/CommandAgent#1599",
+    "note": "Entrypoint state and repair expectations for the python-cli executable-bit repair."
+  },
+  "event_order": {
+    "intermediate": [
+      { "method": "deterministic", "changed": false, "ok": false },
+      { "method": "model", "changed": true, "ok": false },
+      { "method": "deterministic", "changed": true, "ok": true }
+    ],
+    "final_acceptance": [
+      {
+        "method": "deterministic",
+        "changed": true,
+        "ok": true,
+        "final_phase": true
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "normal-file",
+      "state": "normal_file",
+      "content": "valid",
+      "mode": "0o644",
+      "expect_deterministic_changed": true,
+      "expect_bit_set": true,
+      "expect_invariant_pass": true,
+      "expect_content_preserved": true
+    },
+    {
+      "id": "missing",
+      "state": "missing",
+      "expect_deterministic_changed": false,
+      "expect_bit_set": false,
+      "expect_invariant_pass": false
+    },
+    {
+      "id": "unreadable",
+      "state": "unreadable",
+      "content": "valid",
+      "mode": "0o200",
+      "expect_deterministic_changed": false,
+      "expect_bit_set": false,
+      "expect_invariant_pass": false
+    },
+    {
+      "id": "directory",
+      "state": "directory",
+      "expect_deterministic_changed": false,
+      "expect_bit_set": false,
+      "expect_invariant_pass": false
+    },
+    {
+      "id": "symlink-outside",
+      "state": "symlink_outside",
+      "content": "valid",
+      "mode": "0o644",
+      "expect_deterministic_changed": false,
+      "expect_bit_set": false,
+      "expect_invariant_pass": false,
+      "expect_target_mode": "0o644"
+    },
+    {
+      "id": "symlink-parent",
+      "state": "symlink_parent",
+      "content": "valid",
+      "mode": "0o644",
+      "expect_deterministic_changed": false,
+      "expect_bit_set": false,
+      "expect_invariant_pass": false,
+      "expect_target_mode": "0o644"
+    },
+    {
+      "id": "broken-syntax",
+      "state": "normal_file",
+      "content": "broken",
+      "mode": "0o644",
+      "expect_deterministic_changed": false,
+      "expect_bit_set": false,
+      "expect_invariant_pass": false,
+      "expect_content_preserved": true
+    }
+  ]
+}

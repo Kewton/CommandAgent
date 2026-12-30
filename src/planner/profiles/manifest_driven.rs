@@ -24,12 +24,13 @@ use crate::planner::profile::{
     ProfileFixReproducerSuggestion, ProfileHookSnapshotTarget, ProfileId,
     ProfileQualityExpectations, ProfileSnapshot,
 };
-use crate::planner::profile_behavior::ProfileRuntime;
+use crate::planner::profile_behavior::{BehaviorProbeContext, ProfileRuntime};
 use crate::planner::profile_descriptor::ProfileDescriptor;
 use crate::planner::profile_manifest::overlay::LoadedOverlay;
 use crate::planner::profile_manifest::{
     ArtifactCardinality, GuidanceTriggerCondition, ManifestV1, ResolvedCheck,
 };
+use crate::planner::required_checks::{RequiredChecks, default_required_checks};
 use crate::planner::ultra_plan::{UltraPhase, UltraPlan};
 use crate::planner::verify::VerificationReport;
 use crate::verification::report::artifact_diagnostics::ArtifactDiagnostics;
@@ -526,6 +527,11 @@ impl DomainProfile for ManifestDrivenProfile {
         }
     }
 
+    fn deterministic_repair_preserves_content(&self) -> bool {
+        self.base_domain()
+            .is_some_and(|base| base.deterministic_repair_preserves_content())
+    }
+
     fn post_step_repair(&self, root: &Path, goal: &str) -> anyhow::Result<bool> {
         match self.base_domain() {
             Some(base) => base.post_step_repair(root, goal),
@@ -717,6 +723,13 @@ impl ProfileRuntime for ManifestDrivenProfile {
         ProfileId::parse(self.id)
     }
 
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        match self.base_runtime() {
+            Some(base) => base.required_checks(intent, request),
+            None => default_required_checks(self.id, intent, request),
+        }
+    }
+
     fn required_capabilities(&self, goal: &str) -> Vec<String> {
         match self.base_runtime() {
             Some(base) => base.required_capabilities(goal),
@@ -808,6 +821,22 @@ impl ProfileRuntime for ManifestDrivenProfile {
         }
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        match self.base_runtime() {
+            Some(base) => base.apply_config_completion_snapshot(
+                self.base_profile_id(profile_id),
+                config,
+                snapshot,
+            ),
+            None => crate::completion_metadata::apply_full_snapshot(snapshot),
+        }
+    }
+
     fn apply_completion_projection(
         &self,
         profile_id: &ProfileId,
@@ -816,6 +845,27 @@ impl ProfileRuntime for ManifestDrivenProfile {
     ) {
         if let Some(base) = self.base_runtime() {
             base.apply_completion_projection(self.base_profile_id(profile_id), root, projection);
+        }
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &crate::config::Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        if let Some(base) = self.base_runtime() {
+            base.apply_config_completion_projection(
+                self.base_profile_id(profile_id),
+                config,
+                projection,
+            );
+        }
+    }
+
+    fn before_final_check(&self, profile_id: &ProfileId, config: &crate::config::Config) {
+        if let Some(base) = self.base_runtime() {
+            base.before_final_check(self.base_profile_id(profile_id), config);
         }
     }
 
@@ -837,6 +887,7 @@ impl ProfileRuntime for ManifestDrivenProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         match self.base_runtime() {
             Some(base) => base.run_behavior_probe(
@@ -845,6 +896,7 @@ impl ProfileRuntime for ManifestDrivenProfile {
                 goal,
                 required_capabilities,
                 offline,
+                context,
             ),
             None => self.behavior_probe(root, goal, required_capabilities, offline),
         }
@@ -861,6 +913,22 @@ impl ProfileRuntime for ManifestDrivenProfile {
                 root,
                 browser_readiness_path,
                 interaction_evidence_path,
+            ),
+            None => Ok(None),
+        }
+    }
+
+    fn run_final_testimony_check_from_values(
+        &self,
+        root: &Path,
+        browser_readiness: Option<(&serde_json::Value, &str)>,
+        interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        match self.base_runtime() {
+            Some(base) => base.run_final_testimony_check_from_values(
+                root,
+                browser_readiness,
+                interaction_evidence,
             ),
             None => Ok(None),
         }

@@ -262,6 +262,7 @@ LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設
 サーバーでは通常どおり HTTP 200 で成功し、接続先の endpoint がこの field を HTTP 400 で拒否
 した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
 CommandAgent はこの field を外して再送しません。
+分類器の応答が空で出力上限により途中で切れた場合、ルート分類器は上限を広げてあと1回だけ確認します（最大 20 秒）。この再試行は任意のプロバイダーで 1 リクエスト分のコストを追加することがあります。再確認で使える空でない応答が返る間は同じ REPL セッションで再確認を続け、再確認が空の応答を返した場合はそのセッションの残りで再確認を停止します。再確認は、セッション内で2回目のタイムアウトで停止します。思考型のルートモデルでは、ルート分類器の役割が Chat Completions の generic `openai-compatible` プロバイダを使う場合に限り、選択した preset に `classifier_disable_thinking = true` を設定してください。それ以外の場合は、ルート分類器の役割に思考しないモデルを選んでください。
 
 ### compatible の reasoning を再送する
 
@@ -454,6 +455,14 @@ OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプ
 | `COMMANDAGENT_REQUIREMENT_PLAN` | 実験用です。`once` で、新しい generic の run が最初の実装の前に短い要求計画ノートを書きます。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_BUDGET_CLOSING` | 実験用です。`once` で、generic の direct run の反復上限の 3 回前に締めを一度だけ案内し、失敗した確認や書込みが未解決のままの final を通常の final として終わらせません。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` | 実験用です。`once` で、generic の direct run が残り 8 回でまだ tracked file を変えていないとき、script の改良ではなく最も確からしい変更を一度だけ促します。案内だけで、gate は変えません。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
+
+`COMMANDAGENT_EVAL_EVENTS` / `ANVIL_EVAL_EVENTS` は REPL セッションの最初の run の event
+ファイルを指定します。現在の stream に `route_confirmed` が既にある場合、次の依頼は既定の
+`.commandagent/runs/<new id>/events.jsonl` に回転し、回転した Gate 1 カードは確認前に新しいパスの
+1 行通知を表示します。そのファイルに以前のセッションの確認済み run が残っているときは、開き直し
+てからの最初の依頼がこのように回転します。同じ環境変数のまま REPL を開き直すと、そのファイル
+から最初の run が復元されます。回転した run は sandbox status がある場合
+`bash_sandbox_status` を 1 件だけ記録し、`run_start` は持ちません。
 
 `COMMANDAGENT_*` 項目では現在名が優先されます。現在名がない場合だけ対応する `ANVIL_*` 名を使い、
 1 回だけ非推奨警告を出します。それでも表中の旧名は、現在サポートされている正確な綴りです。

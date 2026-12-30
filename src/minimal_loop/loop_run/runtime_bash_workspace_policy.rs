@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use super::RuntimeBashPolicyDecision;
 use crate::planner::verify::VerifyCommandViolationKind;
 use crate::tools::bash_write_guard::verifier_mutation;
+use crate::tools::workspace_scope::bash_decision::{self, BashAnswer};
 
 #[allow(
     dead_code,
@@ -14,6 +15,22 @@ pub(super) fn apply(
     root: &Path,
 ) -> RuntimeBashPolicyDecision {
     apply_with_allowed_read_dirs(decision, command, root, &[])
+}
+
+/// Make the one container answer for the text that will run. Verify and Report
+/// steps are never relaxed.
+pub(super) fn attach_bash_access(
+    decision: &mut RuntimeBashPolicyDecision,
+    command: &str,
+    root: &Path,
+    allowed_read_dirs: &[PathBuf],
+) {
+    decision.bash_access = Some(bash_decision::decide_in_scope(
+        decision.normalized_command.as_deref().unwrap_or(command),
+        root,
+        allowed_read_dirs,
+        !decision.verifier_policy_checked,
+    ));
 }
 
 pub(super) fn apply_with_allowed_read_dirs(
@@ -63,6 +80,24 @@ pub(super) fn apply_with_allowed_read_dirs(
             decision.normalization_reason.clear();
         }
         return decision;
+    }
+    match decision.bash_access.as_ref().map(|access| &access.answer) {
+        Some(BashAnswer::Refused(refusal)) => {
+            let (reason, violation_kind) = (refusal.reason().to_string(), refusal.violation_kind);
+            decision.verifier_policy_ok = !decision.verifier_policy_checked;
+            decision.deterministic_verifier_evidence = false;
+            decision.blocked = true;
+            decision.policy_error_kind = "bash_path_confinement_error";
+            decision.violation_kind = violation_kind;
+            decision.reason = reason;
+            decision.normalized_command = None;
+            decision.split_segments.clear();
+            decision.normalization_kind = "";
+            decision.normalization_reason.clear();
+            return decision;
+        }
+        Some(BashAnswer::Relaxed) => return reject_verifier_mutation(decision, command),
+        Some(BashAnswer::NotReadable { .. }) | None => {}
     }
     let Some(rejection) = crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
         command,
@@ -1249,6 +1284,642 @@ mod tests {
                 decision.policy_error_kind, "bash_path_confinement_error",
                 "{command}: {}",
                 decision.reason
+            );
+        }
+    }
+
+    /// Decide a step in container scope the way the loop does.
+    fn container_decide(
+        step: RunSessionStepKind,
+        command: &str,
+        root: &Path,
+    ) -> RuntimeBashPolicyDecision {
+        let mut decision = RuntimeBashPolicyDecision::for_step(step, command, root);
+        attach_bash_access(&mut decision, command, root, &[]);
+        apply_with_allowed_read_dirs(decision, command, root, &[])
+    }
+
+    /// Decide a step under the ordinary scope.
+    fn plain_decide(
+        step: RunSessionStepKind,
+        command: &str,
+        root: &Path,
+    ) -> RuntimeBashPolicyDecision {
+        let decision = RuntimeBashPolicyDecision::for_step(step, command, root);
+        apply_with_allowed_read_dirs(decision, command, root, &[])
+    }
+
+    fn container_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::tools::workspace_scope::ScopeGuard,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let guard = crate::tools::workspace_scope::install_for_test(
+            true,
+            &root,
+            Path::new("/root"),
+            Path::new("/root/.local/state/commandagent"),
+            None,
+            Path::new("/tmp/commandagent-canary"),
+        );
+        (temp, root, guard)
+    }
+
+    #[test]
+    fn container_policy_keeps_verify_strict_and_allows_implement_outside_touch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let spill = temp.path().join("spill");
+        let _guard = crate::tools::workspace_scope::install_for_test(
+            true, &root, &home, &state, None, &spill,
+        );
+        let outside = temp.path().join("outside-touch.txt");
+        let command = format!("touch {}", outside.display());
+        let verify = container_decide(RunSessionStepKind::Verify, &command, &root);
+        assert!(verify.blocked, "verify must keep strict path checks");
+        assert_eq!(verify.policy_error_kind, "bash_path_confinement_error");
+        let implement = container_decide(RunSessionStepKind::Implement, &command, &root);
+        assert!(
+            !implement.blocked,
+            "implement container touches outside: {}",
+            implement.reason
+        );
+    }
+
+    #[test]
+    fn container_verify_and_report_steps_equal_ordinary_steps() {
+        let (_temp, root, _guard) = container_fixture();
+        for step in [RunSessionStepKind::Verify, RunSessionStepKind::Report] {
+            for command in [
+                "cargo test",
+                "npm test",
+                "cp app /usr/local/bin/app",
+                "cat /etc/hosts",
+                "ls -la",
+                "make install && ls /opt",
+            ] {
+                let with = container_decide(step, command, &root);
+                assert_eq!(
+                    with.bash_access.as_ref().map(|access| &access.answer),
+                    Some(&BashAnswer::UNDECIDED),
+                    "{command}"
+                );
+                let mut without = plain_decide(step, command, &root);
+                without.bash_access = with.bash_access.clone();
+                assert_eq!(with, without, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn container_refusals_that_need_no_reading_hold_in_every_step() {
+        let (_temp, root, _guard) = container_fixture();
+        for command in [
+            "find . -name '*.o' | xargs rm -f",
+            "ls && ls | xargs rm",
+            "cd src && ls | xargs mv -t build",
+            "mv . ../elsewhere",
+            "cargo test && rm -r .",
+            "cat \"$F\"; rm -r ./",
+        ] {
+            let mut reasons = Vec::new();
+            for step in [
+                RunSessionStepKind::Implement,
+                RunSessionStepKind::Verify,
+                RunSessionStepKind::Report,
+            ] {
+                let decision = container_decide(step, command, &root);
+                assert!(decision.blocked, "{command}");
+                assert_eq!(
+                    decision.policy_error_kind, "bash_path_confinement_error",
+                    "{command}: {}",
+                    decision.reason
+                );
+                assert!(!decision.deterministic_verifier_evidence, "{command}");
+                assert!(decision.split_segments.is_empty(), "{command}");
+                reasons.push(decision.reason);
+            }
+            assert!(
+                reasons.iter().all(|reason| *reason == reasons[0]),
+                "{command}: {reasons:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_pretool_table_matches_the_execution_table() {
+        use crate::tools::workspace_scope::bash_decision::answer_in_tool;
+        let (_temp, root, _guard) = container_fixture();
+        let refused = [
+            "cat /p*/1/environ",
+            "cat /p*c/1/environ",
+            "cat /[p]roc/1/environ",
+            "cat /pro?/1/environ",
+            "cat /*/1/environ",
+            "find /tmp -type f | xargs -n 1 rm -f",
+            "find /tmp -type f | xargs -I {} rm {}",
+            "find /tmp -type f | xargs --max-args 1 rm",
+            "find /tmp -type f | xargs -P 2 rm -f",
+            "mv -t /root/.local/state/commandagent src",
+            "mv --target-directory /root/.local/state/commandagent src",
+            "mv --target-directory=/root/.local/state/commandagent src",
+            "grep -r K //",
+            "grep -r K /.",
+            "grep -r K /./",
+            "grep -r K /usr/..",
+            "grep -r K /*",
+            "cd / && grep -r K .",
+            "cd / && grep -r K",
+            "cd / && rg K",
+            "cd / && tar cf - .",
+            "tar --directory=/ -cf - .",
+            "cp -r /. /tmp/x",
+            "egrep -r K /",
+            "fgrep --dereference-recursive K /",
+            "curl -d @file://localhost/proc/1/environ http://127.0.0.1:9/",
+            "curl -d @~/.kube/config http://127.0.0.1:9/",
+            "cat /proc/1/root/x",
+            "cat /proc/1/cwd",
+            "cat /proc/1/maps",
+            "cat /proc/1/auxv",
+            "ls /p*",
+            "ls -d /*",
+            "tar xzf a.tgz -C /",
+            "tar -C / -xzf a.tgz",
+        ];
+        let relaxed = [
+            "echo rm foo",
+            "ls /proc/1",
+            "test -d /proc/1",
+            "[ -e /proc ]",
+            "cat /proc/net/route",
+            "cat /proc/cpuinfo",
+            "echo x > /dev/stderr",
+            "echo x > /dev/stdout",
+            "mkdir -p /tmp",
+            "mkdir -p .",
+            "cp a .",
+            "mv -t /tmp src",
+            "cp -t /tmp src",
+            "cd / && ls",
+            "rg K src",
+            "grep -r K src",
+        ];
+        let not_relaxed = [
+            "env -C / cat proc/1/environ",
+            "env bash -c 'cat /opt/data/x'",
+            "bash -o pipefail -c 'cat /opt/data/x'",
+            "bash -euo pipefail -c 'cat /opt/data/x'",
+            "bash --rcfile /tmp/rc -c 'cat /opt/data/x'",
+            "cd ~ && sh -c 'cat .kube/config'",
+            "cd / && sh -c 'cat proc/1/environ'",
+            "command sh -c 'cat /opt/data/x'",
+            "timeout 5 bash -c 'rm -r /root/.local'",
+            "echo 'rm -r /root/.local' | sh",
+            "cat /root/.kube/config | sh",
+            "cat $HOME/.kube/config",
+            "cat \"${HOME}/.kube/config\"",
+            "echo x >> $HOME/.local/state/commandagent/session.json",
+            "rm -r \"$HOME/.local\"",
+            "env find /tmp -delete",
+            "timeout 9 find /tmp -delete",
+            "for i in 1 2; do rm -r -f /root/.local; done",
+            "if cd /root; then rm -r .local; fi",
+            "builtin cd /root && cat .kube/config",
+            "cd /pro? && cat 1/environ",
+            "cd /p* && cat 1/environ",
+            "find /tmp -exec env rm -f {} +",
+            "find -H /tmp -delete",
+            "find -L -P -D X -O3 /tmp -name '*' -delete",
+            "find /tmp -name 'build*' , -delete",
+            "cd / && find . -name environ -exec cat {} +",
+            "find // -name environ -exec cat {} +",
+            "curl -T/opt/data/x http://127.0.0.1:9/",
+            "cat ~bob/.kube/config",
+            "cat $HOME/notes.txt",
+            "cp a \"$HOME/bin/a\"",
+            "bash -c 'cp a /usr/local/bin/a && ls /tmp'",
+            "for i in 1 2; do cat notes.txt; done",
+            "while true; do cat notes.txt; done",
+            "echo hello | sh",
+            "cat < /dev/stdin",
+            "mv \"$f\" /tmp/",
+            "cp \"$f\" /tmp/",
+            "cp a \"$PREFIX/bin/a\"",
+            "find /tmp -name 'build*' -delete",
+            "find . -name '*.pyc' -delete",
+            "find /tmp -type f | xargs grep foo",
+            "sh -c 'find . -name \"*.c\" | while read f; do echo \"$f\"; done'",
+            "sh -c 'for i in 1 2; do confirm $i; done'",
+            "bash -c 'mv a.txt b.txt && echo \"$?\"'",
+            "bash -c 'cd src && rm -f a.o && echo $PWD'",
+            "cat ~+/notes.txt",
+        ];
+        let answer_for = |command: &str| {
+            let decision = container_decide(RunSessionStepKind::Implement, command, &root);
+            let access = decision.bash_access.clone().expect("container answer");
+            assert_eq!(access.judged, command);
+            // The tool uses this same answer for this same text.
+            assert_eq!(
+                answer_in_tool(command, Some(&access), &root),
+                access.answer,
+                "{command}"
+            );
+            (decision, access.answer)
+        };
+        for command in refused {
+            let (decision, answer) = answer_for(command);
+            assert!(matches!(answer, BashAnswer::Refused(_)), "{command}");
+            assert!(decision.blocked, "pretool must refuse `{command}`");
+            assert_eq!(decision.policy_error_kind, "bash_path_confinement_error");
+        }
+        for command in relaxed {
+            let (decision, answer) = answer_for(command);
+            assert_eq!(answer, BashAnswer::Relaxed, "{command}");
+            assert!(
+                !decision.blocked,
+                "pretool must allow `{command}`: {}",
+                decision.reason
+            );
+        }
+        for command in not_relaxed {
+            let (mut decision, answer) = answer_for(command);
+            assert_eq!(
+                answer,
+                BashAnswer::NotReadable {
+                    relaxation_possible: true
+                },
+                "{command}"
+            );
+            decision.bash_access = None;
+            let without = plain_decide(RunSessionStepKind::Implement, command, &root);
+            assert_eq!(decision, without, "{command}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::super::*;
+    use crate::minimal_loop::loop_run::{
+        RunSessionOptions, RunSessionStepKind, run_session_with_outcome_with_options,
+    };
+    use crate::providers::AssistantReply;
+    use crate::tools::os_sandbox::{self, SandboxMode, SandboxPolicy, SandboxTestState};
+    use crate::tools::workspace_scope;
+    use crate::tui::NOOP_UI;
+
+    const NOT_READ: &str = "note: this command was handled without the container relaxation; simple commands with literal words are more likely to be relaxed";
+    const SEGMENTS: &str =
+        "note: the segments of this command run without the container relaxation";
+
+    /// Answers from a list and keeps the messages of every request.
+    #[derive(Clone)]
+    struct Fake {
+        replies: Arc<Mutex<Vec<AssistantReply>>>,
+        requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
+    }
+
+    impl ChatClient for Fake {
+        fn label(&self) -> &str {
+            "fake"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            messages: &[ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            self.requests.lock().unwrap().push(messages.to_vec());
+            Ok(self.replies.lock().unwrap().remove(0))
+        }
+    }
+
+    fn config(root: &Path, offline: bool) -> Config {
+        Config {
+            workspace_root: root.to_path_buf(),
+            state_dir: root.join("state"),
+            yes: true,
+            offline,
+            context_budget: 100_000,
+            model: "m".to_string(),
+            provider: crate::config::Provider::Ollama,
+            tool_protocol: None,
+            openai_api: crate::config::OpenAiApi::ChatCompletions,
+            prompt_layout: crate::config::PromptLayout::Stable,
+            plan_preset: crate::config::PlanPreset::None,
+            intent_override: None,
+            planner_model: "m".to_string(),
+            planner_provider: crate::config::Provider::Ollama,
+            planner_think: Some(crate::config::OllamaThink::False),
+            classifier_model: "m".to_string(),
+            classifier_provider: crate::config::Provider::Ollama,
+            openai_compatible: None,
+            ollama_host: "http://127.0.0.1:9".to_string(),
+            ollama_think: None,
+            lm_studio_host: "http://127.0.0.1:9".to_string(),
+            num_predict: 100,
+            max_iterations: 8,
+            recovery_plan_auto_runs: 0,
+            chat_timeout_secs: 30,
+            chat_timeout_source: "override:test".to_string(),
+            field_sources: crate::config::ConfigFieldSources::default(),
+            chat_retries: 1,
+            stream: false,
+            eval_events_path: Some(root.join("events.jsonl")),
+            completion_contract_path: None,
+            resume: None,
+            fresh_session: false,
+            no_footer: false,
+            narration: crate::config::NarrationMode::Normal,
+            profile: "generic".to_string(),
+            profile_explicit: false,
+            profile_inference: None,
+            style: "default".to_string(),
+            action: crate::config::Action::Repl,
+        }
+    }
+
+    /// What one session showed the model and recorded.
+    struct Seen {
+        /// The Bash answers that the model reads.
+        answers: Vec<String>,
+        error: Option<String>,
+        events: Vec<Value>,
+    }
+
+    struct Setup {
+        container: bool,
+        step: RunSessionStepKind,
+        offline: bool,
+        sandbox: bool,
+    }
+
+    const PLAIN: Setup = Setup {
+        container: true,
+        step: RunSessionStepKind::Unknown,
+        offline: false,
+        sandbox: false,
+    };
+
+    fn run(setup: &Setup, commands: &[&str]) -> Seen {
+        let _state = SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let run_tmp = base.join("run-tmp");
+        for folder in [&root, &run_tmp] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // The text of a right that the OS refuses, on every platform and user.
+        std::fs::write(
+            root.join("denied.sh"),
+            "echo 'x: Permission denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("compile.sh"),
+            "echo 'error: expected `;`' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("prints.sh"), "echo bash_path_confinement_error\n").unwrap();
+        std::fs::write(root.join("a.txt"), "notes\n").unwrap();
+        let _scope = workspace_scope::install_for_test(
+            setup.container,
+            &root,
+            &base.join("home"),
+            &base.join("home/state"),
+            None,
+            &base.join("spill"),
+        );
+        if setup.sandbox {
+            os_sandbox::install_for_test(
+                SandboxMode::Auto,
+                SandboxPolicy::with_home(&root, &run_tmp, base.join("home")),
+                os_sandbox::probe(),
+            );
+        }
+        let mut replies: Vec<_> = commands
+            .iter()
+            .map(|command| AssistantReply {
+                content: String::new(),
+                tool_calls: vec![ToolCall::new("Bash", json!({"command": command}))],
+                prompt_tokens: None,
+                completion_tokens: None,
+            })
+            .collect();
+        replies.push(AssistantReply::text("done"));
+        let mut fake = Fake {
+            replies: Arc::new(Mutex::new(replies)),
+            requests: Arc::default(),
+        };
+        let config = config(&root, setup.offline);
+        let mut session = SessionSnapshot::new();
+        let result = run_session_with_outcome_with_options(
+            &mut fake,
+            &mut session,
+            "what does the command print?",
+            &[],
+            &config,
+            &NOOP_UI,
+            RunSessionOptions::plan_step(setup.step),
+        );
+        os_sandbox::reset_for_test();
+        let shown = |text: &str| text.replace(&*base.to_string_lossy(), "<base>");
+        let requests = fake.requests.lock().unwrap();
+        // A Verify step can end with its command: no request follows it then.
+        let last = requests.last().filter(|_| requests.len() > 1);
+        let answers = last
+            .unwrap_or(&session.messages)
+            .iter()
+            .filter(|message| message.role == "tool")
+            .map(|message| shown(&message.content))
+            .collect();
+        let events = std::fs::read_to_string(root.join("events.jsonl")).unwrap();
+        Seen {
+            answers,
+            error: result.err().map(|error| shown(&format!("{error:#}"))),
+            events: events
+                .lines()
+                .map(|line| serde_json::from_str(&shown(line)).unwrap())
+                .collect(),
+        }
+    }
+
+    /// Printed, so that a log shows which half of a test ran.
+    fn sandbox_is_applied() -> bool {
+        let applied = os_sandbox::probe() == os_sandbox::SandboxAvailability::Available;
+        // Not `eprintln!`, which a passing test keeps to itself.
+        writeln!(
+            std::io::stderr(),
+            "notice_tests: OS sandbox applied: {applied}"
+        )
+        .unwrap();
+        applied
+    }
+
+    fn one(setup: &Setup, command: &str) -> String {
+        let seen = run(setup, &[command]);
+        assert_eq!(seen.answers.len(), 1, "{command}: {:?}", seen.error);
+        seen.answers[0].clone()
+    }
+
+    #[test]
+    fn the_next_request_says_why_an_unread_command_met_a_limit() {
+        let refused = one(&PLAIN, "cat \"$D/file\"");
+        assert!(refused.contains("bash_path_confinement_error"), "{refused}");
+        assert!(refused.ends_with(&format!("\n{NOT_READ}")), "{refused}");
+
+        let applied = sandbox_is_applied();
+        let sandboxed = Setup {
+            sandbox: true,
+            ..PLAIN
+        };
+        let failed = one(&sandboxed, "sh denied.sh");
+        assert!(failed.contains("Permission denied"), "{failed}");
+        assert_eq!(failed.ends_with(NOT_READ), applied, "{failed}");
+
+        for (setup, command) in [
+            (&sandboxed, "sh compile.sh"),
+            (&PLAIN, "sh denied.sh"),
+            (&PLAIN, "cat /proc/1/environ"),
+            // The output of a successful command decides nothing.
+            (&PLAIN, "sh prints.sh"),
+            (&sandboxed, "sh prints.sh"),
+        ] {
+            let text = one(setup, command);
+            assert!(!text.contains("note: "), "{command}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_verify_step_gets_only_the_line_about_segments() {
+        let verify = Setup {
+            step: RunSessionStepKind::Verify,
+            sandbox: true,
+            ..PLAIN
+        };
+        let applied = sandbox_is_applied();
+        let split = one(&verify, "sh denied.sh && cat a.txt");
+        assert!(split.starts_with("combined_outcome: "), "{split}");
+        assert_eq!(split.ends_with(SEGMENTS), applied, "{split}");
+        assert!(!split.contains(NOT_READ), "{split}");
+        for command in [
+            "sh denied.sh",
+            "sh compile.sh && cat a.txt",
+            "cat /etc/hosts",
+        ] {
+            let text = one(&verify, command);
+            assert!(!text.contains("note: "), "{command}: {text}");
+        }
+        let without = Setup {
+            container: false,
+            ..verify
+        };
+        let text = one(&without, "sh denied.sh && cat a.txt");
+        assert!(!text.contains("note: "), "{text}");
+    }
+
+    /// These refusals need no reading, so a split command meets them too.
+    #[test]
+    fn deletes_without_a_known_target_are_refused_in_a_session() {
+        let verify = Setup {
+            step: RunSessionStepKind::Verify,
+            ..PLAIN
+        };
+        for (setup, command) in [
+            (&PLAIN, "ls | xargs rm -f"),
+            (&PLAIN, "rm -r ."),
+            (&verify, "cat a.txt && ls | xargs rm -f"),
+            (&verify, "cat a.txt && rm -r ."),
+        ] {
+            let seen = run(setup, &[command]);
+            let text = seen.answers.join("\n");
+            assert!(
+                text.contains("bash_path_confinement_error"),
+                "{command}: {text}"
+            );
+            assert!(!text.contains("segment 1"), "{command}: {text}");
+            assert!(
+                seen.events
+                    .iter()
+                    .all(|event| event["event"] != "tool_execute")
+            );
+        }
+    }
+
+    /// The line changes only what the model reads: stops, refusal types, counts
+    /// and events of the two runs are equal.
+    #[test]
+    fn stops_and_events_do_not_know_the_line() {
+        let refused = "cat \"$D/file\"";
+        for (offline, commands) in [
+            (false, vec![refused; 5]),
+            (false, vec![refused, "echo ok", refused]),
+            (false, vec!["sudo ls \"$D\""; 5]),
+            (true, vec!["curl \"http://$HOST/\""; 5]),
+        ] {
+            let [with, without] = [true, false].map(|container| {
+                run(
+                    &Setup {
+                        container,
+                        offline,
+                        ..PLAIN
+                    },
+                    &commands,
+                )
+            });
+            assert_eq!(with.error, without.error, "{commands:?}");
+            let events = |seen: &Seen| -> Vec<Value> {
+                let mut events = seen.events.clone();
+                for event in &mut events {
+                    let fields = event.as_object_mut().unwrap();
+                    fields.retain(|name, _| {
+                        !name.ends_with("_ms") && !name.starts_with("estimated_") && name != "ts"
+                    });
+                }
+                events
+            };
+            assert_eq!(events(&with), events(&without), "{commands:?}");
+            assert!(!format!("{:?}", with.events).contains("note: this command"));
+            let text = |seen: &Seen| -> Vec<String> {
+                let all = seen.answers.join("\n");
+                all.lines()
+                    .filter(|line| *line != NOT_READ && !line.starts_with("elapsed_ms: "))
+                    .map(str::to_string)
+                    .collect()
+            };
+            assert_eq!(text(&with), text(&without), "{commands:?}");
+        }
+    }
+
+    #[test]
+    fn neither_line_reads_as_an_environment_failure() {
+        for line in [NOT_READ, SEGMENTS] {
+            let outcome =
+                format!("outcome: CommandFailed\nstatus: exit status: 1\nstderr:\n{line}");
+            assert_eq!(
+                crate::tools::bash::formatted_environment_failure_kind(&outcome),
+                None
             );
         }
     }

@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use anyhow::bail;
+
 use super::workspace_policy::{WorkspacePolicy, should_skip_path};
 
 mod display;
@@ -56,6 +58,92 @@ impl ReadOutput {
     pub(crate) fn text(&self) -> String {
         format!("{}\n{}", self.heading, self.body)
     }
+}
+
+/// Container-scope Read: open through a no-follow fd walk from `/` and decide
+/// the target type from the opened fd's metadata.
+pub(crate) fn run_container(
+    root: &Path,
+    prepared: &crate::tools::workspace_scope::paths::PreparedRead,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> anyhow::Result<String> {
+    let mut file = crate::tools::dir_fd::open_read_absolute(&prepared.resolved)?;
+    let metadata = file.metadata()?;
+    let checked_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let heading = display::heading(root, Some(&checked_root), &prepared.resolved);
+    if metadata.is_file() {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let body = read_body(&content, start_line, end_line);
+        return Ok(ReadOutput { heading, body }.text());
+    }
+    if metadata.is_dir() {
+        let mut entries = Vec::new();
+        let mut excluded = 0usize;
+        for entry in std::fs::read_dir(&prepared.resolved)? {
+            let entry = entry?;
+            let child = entry.path();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if matches!(name.as_ref(), ".git" | "node_modules" | "target") {
+                excluded += 1;
+                continue;
+            }
+            if crate::tools::workspace_scope::paths::rejection_for_word_path(&child).is_some() {
+                excluded += 1;
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&child) else {
+                excluded += 1;
+                continue;
+            };
+            if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir()) {
+                excluded += 1;
+                continue;
+            }
+            let mut label = name.into_owned();
+            if metadata.is_dir() {
+                label.push('/');
+            }
+            entries.push(label);
+        }
+        entries.sort();
+        let listing = entries.join("\n");
+        let body = if excluded == 0 {
+            listing
+        } else if listing.is_empty() {
+            crate::tools::sensitive_path::exclusion_notice(excluded)
+        } else {
+            format!(
+                "{listing}\n{}",
+                crate::tools::sensitive_path::exclusion_notice(excluded)
+            )
+        };
+        return Ok(ReadOutput { heading, body }.text());
+    }
+    bail!(
+        "not a regular file or directory: {}",
+        prepared.resolved.display()
+    )
+}
+
+fn read_body(content: &str, start_line: Option<usize>, end_line: Option<usize>) -> String {
+    if start_line.is_none() && end_line.is_none() && content.len() > SUMMARY_THRESHOLD_BYTES {
+        return summarize_large_file(content);
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(lines.len()).min(lines.len());
+    let selected = if start > end || lines.is_empty() {
+        String::new()
+    } else {
+        let end = end.min(start.saturating_add(MAX_READ_LINES).saturating_sub(1));
+        lines[start - 1..end].join("\n")
+    };
+    truncate_with_marker(&selected, MAX_READ_BYTES)
 }
 
 /// [`run_checked`], returning the heading and the body separately.

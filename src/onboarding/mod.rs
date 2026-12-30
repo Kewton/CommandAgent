@@ -194,12 +194,15 @@ fn bare_trigger_allowed(cli: &Cli, provider_options: &ProviderCliOptions) -> boo
     if cli.trailing_goal().is_some() {
         return false;
     }
+    // `--yes` is non-interactive: it suppresses the first-run setup question
+    // and the wizard, like a direct selector, and continues to the REPL.
     if cli.model.is_some()
         || cli.provider.is_some()
         || cli.planner_model.is_some()
         || cli.planner_provider.is_some()
         || cli.preset.is_some()
         || cli.no_preset
+        || cli.yes
         || provider_options.base_url.is_some()
         || provider_options.api_key_env.is_some()
     {
@@ -209,8 +212,8 @@ fn bare_trigger_allowed(cli: &Cli, provider_options: &ProviderCliOptions) -> boo
 }
 
 /// Decide whether bare `commandagent` should offer the wizard. `None` means
-/// no prompt: non-TTY, a selector was supplied, the workspace root cannot be
-/// canonicalized, or the config could not be resolved cleanly.
+/// no prompt: non-TTY, a selector or `--yes` was supplied, the workspace root
+/// cannot be canonicalized, or the config could not be resolved cleanly.
 pub(crate) fn bare_prompt_decision(
     cli: &Cli,
     provider_options: &ProviderCliOptions,

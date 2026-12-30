@@ -77,6 +77,9 @@ use crate::planner::recovery_contract_authority::handoff_commands;
 use crate::planner::ultra_plan::follow_up_continuation;
 #[path = "phase/compile_snapshot.rs"]
 mod compile_snapshot;
+#[path = "phase/content_free_repair.rs"]
+mod content_free_repair;
+use content_free_repair::final_repair_step;
 #[path = "phase/effects.rs"]
 mod effects;
 #[path = "phase/flow.rs"]
@@ -1943,7 +1946,12 @@ pub(super) fn run_step(
                         let regeneration = match regeneration {
                             Ok(regeneration) => regeneration,
                             Err(err) => {
-                                let _ = std::fs::write(&target_abs, &before_content);
+                                let _ = crate::tools::host_write::write_file(
+                                    &config.workspace_root,
+                                    &target_abs,
+                                    &before_content,
+                                    "compile_regeneration_restore",
+                                );
                                 emit_compile_regeneration_event(
                                     config,
                                     Some(&step.id),
@@ -2085,7 +2093,12 @@ pub(super) fn run_step(
                             current_report = regenerated_report;
                             continue;
                         }
-                        let _ = std::fs::write(&target_abs, &before_content);
+                        let _ = crate::tools::host_write::write_file(
+                            &config.workspace_root,
+                            &target_abs,
+                            &before_content,
+                            "compile_regeneration_restore",
+                        );
                         emit_compile_regeneration_event(
                             config,
                             Some(&step.id),
@@ -2216,11 +2229,13 @@ pub(super) fn run_step(
             }
         }
     }
+    let prefixed_report =
+        crate::tools::host_write::prefix_verification_report_scope_refusal(config, &current_report);
     Err(StepFailureHandoff {
         config,
         plan_goal: &plan.goal,
         step_id: &step.id,
-        report: &current_report,
+        report: &prefixed_report,
         context: &context,
         failure_kind: &final_failure_kind,
         repair_target: final_repair_target,
@@ -2573,59 +2588,22 @@ pub(super) fn repair_intermediate_profile_invariant(
     failed_report: VerificationReport,
     setup_authority_state: &mut UltraRunSetupAuthorityState,
 ) -> anyhow::Result<VerificationReport> {
-    let mut retry = failed_report.clone();
     let runtime = resolve_profile_runtime(&plan.profile);
-    let deterministic_error =
-        match runtime.deterministic_repair(&config.workspace_root, &plan.goal, &failed_report) {
-            Ok(changed) => {
-                if changed {
-                    setup_authority_state.grant("manifest_repair");
-                    reconcile_run_dependency_setup(
-                        config,
-                        &plan.profile,
-                        DependencyReconciliationTrigger::ManifestRepair,
-                        setup_authority_state,
-                    )?;
-                }
-                retry = verify_invariant_with_hooks(
-                    config,
-                    resolve_profile_runtime(&plan.profile),
-                    plan,
-                    profile_snapshot,
-                );
-                emit_profile_invariant_repair_event(
-                    config,
-                    plan,
-                    phase,
-                    index,
-                    "deterministic",
-                    changed,
-                    retry.is_pass(),
-                    &retry.primary_reason(),
-                );
-                None
-            }
-            Err(err) => {
-                let message = err.to_string();
-                emit_profile_invariant_repair_event(
-                    config,
-                    plan,
-                    phase,
-                    index,
-                    "deterministic",
-                    false,
-                    false,
-                    &message,
-                );
-                Some(message)
-            }
-        };
+    let (mut retry, deterministic_error) = content_free_repair::first_pass(
+        config,
+        runtime,
+        plan,
+        phase,
+        index,
+        profile_snapshot,
+        failed_report,
+        setup_authority_state,
+    )?;
     if retry.is_pass() {
         return Ok(confirm_phase_build_after_profile_repair(
             config, plan, phase, index, step_plan, retry,
         ));
     }
-
     let expected_paths = runtime.filter_invariant_expected_paths(
         &config.workspace_root,
         runtime.expected_scaffold_paths(&config.workspace_root, &plan.goal),
@@ -2754,6 +2732,18 @@ pub(super) fn repair_intermediate_profile_invariant(
             );
             crate::minimal_loop::loop_run::continue_unless_run_cap_stop(err)?;
         }
+    }
+    if let Some(report) = content_free_repair::after_model(
+        config,
+        runtime,
+        plan,
+        phase,
+        index,
+        profile_snapshot,
+        &retry,
+        step_plan,
+    )? {
+        return Ok(report);
     }
     let fresh_evidence = fresh_profile_invariant_failure_evidence(
         config,
@@ -3278,17 +3268,19 @@ pub(super) fn save_ultra_phase_recovery_handoff_with_evidence(
     request: UltraPhaseRecoveryRequest<'_>,
     failure_evidence: &[String],
 ) -> Option<eval_events::StopReasonParts> {
+    let (prefixed_reason, prefixed_evidence) =
+        crate::tools::host_write::prefix_scope_refusal_handoff(
+            config,
+            request.reason,
+            failure_evidence,
+        );
     let handoff = RecoveryHandoff {
         profile: plan.profile.clone(),
         original_goal: plan.goal.clone(),
         failed_phase: Some(phase.id.clone()),
         failed_step: None,
         failure_kind: request.failure_kind.to_string(),
-        failure_evidence: if failure_evidence.is_empty() {
-            vec![request.reason.to_string()]
-        } else {
-            failure_evidence.to_vec()
-        },
+        failure_evidence: prefixed_evidence,
         missing_paths: request.missing_paths.to_vec(),
         missing_capabilities: request.missing_signals.to_vec(),
         verify_commands: handoff_commands(config, request.verify_commands),
@@ -3296,7 +3288,7 @@ pub(super) fn save_ultra_phase_recovery_handoff_with_evidence(
         repair_targets: request.repair_targets.to_vec(),
     };
     let failure_kind = request.failure_kind;
-    let reason = request.reason;
+    let reason = prefixed_reason.as_str();
     let scope = format!("phase-{}", recovery_scope_token(&phase.id));
     let path = match save_ultra_recovery_prompt(&config.workspace_root, &scope, &handoff) {
         Ok(path) => path,

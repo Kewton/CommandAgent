@@ -29,7 +29,16 @@ pub(crate) fn final_acceptance_testimony_artifact_paths(
     {
         return Vec::new();
     }
-    let Ok(path) = crate::tools::path_guard::resolve_existing(root, CLI_C3_EVIDENCE_PATH) else {
+    let commandagent_relative =
+        CLI_C3_EVIDENCE_PATH.replacen("evidence/", ".commandagent/evidence/", 1);
+    let (preferred, fallback) = if root.join("cli/main.py").is_file() {
+        (CLI_C3_EVIDENCE_PATH, commandagent_relative.as_str())
+    } else {
+        (commandagent_relative.as_str(), CLI_C3_EVIDENCE_PATH)
+    };
+    let Ok(path) = crate::tools::path_guard::resolve_existing(root, preferred)
+        .or_else(|_| crate::tools::path_guard::resolve_existing(root, fallback))
+    else {
         return Vec::new();
     };
     let Ok(text) = std::fs::read_to_string(path) else {

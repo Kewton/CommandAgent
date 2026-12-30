@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,10 +111,11 @@ pub struct LmStudioClient {
     renegotiate_default_model: bool,
     negotiation: Arc<Mutex<NegotiationState>>,
     cold_start_progress: RefCell<ColdStartProgress>,
+    last_length_cutoff: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct ColdStartProgress {
+pub(crate) struct ColdStartProgress {
     started: Option<Instant>,
     attempts: usize,
 }
@@ -125,6 +126,267 @@ enum NegotiationState {
     Pending,
     Negotiated(String),
     Unchanged,
+}
+
+/// The shared cold-start wait and typed-error path for the `/v1/models` read
+/// and the chat POST retries.
+struct ColdStartWait<'a> {
+    cancel: &'a CancelToken,
+    cold_start: &'a cold_start::Resolved,
+    timeout_secs: u64,
+    eval_events_path: Option<&'a Path>,
+    display_name: &'a str,
+}
+
+impl ColdStartWait<'_> {
+    fn emit_cold_start_event(
+        &self,
+        event: &str,
+        status: u16,
+        waited_secs: u64,
+        attempt: usize,
+        ceiling_secs: u64,
+    ) {
+        eval_events::emit(
+            self.eval_events_path,
+            json!({
+                "event": event,
+                "status": status,
+                "waited_secs": waited_secs,
+                "attempt": attempt,
+                "ceiling_secs": ceiling_secs,
+            }),
+        );
+    }
+
+    fn exhausted_error(
+        &self,
+        model: &str,
+        status: Option<u16>,
+        waited_secs: u64,
+        ceiling_secs: u64,
+        limit: cold_start::WaitLimit,
+    ) -> anyhow::Error {
+        let detail = match status {
+            Some(code) => format!("last response was HTTP {code}"),
+            None => "the endpoint refused the connection".to_string(),
+        };
+        let stop_reason = match limit {
+            cold_start::WaitLimit::Ceiling => {
+                "stopped by the cold-start ceiling (raise the cold-start ceiling in the preset)"
+            }
+            cold_start::WaitLimit::CallTimeout => {
+                "stopped by the request limit (raise the request limit in the preset)"
+            }
+            cold_start::WaitLimit::StageDeadline => "stopped by the stage limit",
+        };
+        let outer = format!(
+            "{} cold start wait exhausted after {waited_secs}s: {detail}; {stop_reason}\nHint: Wait for the backend to finish warming, then run `commandagent --doctor`.",
+            self.display_name
+        );
+        let inner = match limit {
+            cold_start::WaitLimit::Ceiling => format!(
+                "cold_start_timeout_secs ceiling of {ceiling_secs}s reached for model `{model}`; raise cold_start_timeout_secs in the preset if the backend needs longer"
+            ),
+            cold_start::WaitLimit::CallTimeout => format!(
+                "chat_timeout_secs call limit of {}s reached for model `{model}`; raise chat_timeout_secs in the preset if the provider call needs longer",
+                self.timeout_secs
+            ),
+            cold_start::WaitLimit::StageDeadline => format!(
+                "the stage wall-clock deadline stopped the cold-start wait for model `{model}`; the remaining step/run time ran out"
+            ),
+        };
+        anyhow::Error::new(cold_start::ColdStartExhausted::new(outer, inner))
+    }
+
+    fn wait_retry(
+        &self,
+        call: &HttpCall,
+        status: Option<u16>,
+        retry_after: Option<u64>,
+        model: &str,
+        progress: &RefCell<ColdStartProgress>,
+    ) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(super::streaming::aborted_by_user());
+        }
+        let configured_ceiling = self.cold_start.timeout_secs();
+        let mut progress = progress.borrow_mut();
+        let started = *progress.started.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(started);
+        let (remaining, limit) = cold_start::wait_budget(
+            Duration::from_secs(configured_ceiling),
+            Duration::from_secs(self.timeout_secs),
+            elapsed,
+            self.cold_start.stage_deadline(),
+            now,
+        );
+        progress.attempts = progress.attempts.saturating_add(1);
+        let attempt = progress.attempts;
+        let waited_secs = elapsed.as_secs();
+        if remaining.is_zero() {
+            self.emit_cold_start_event(
+                "provider_cold_start_exhausted",
+                status.unwrap_or(0),
+                waited_secs,
+                attempt,
+                configured_ceiling,
+            );
+            return Err(self.exhausted_error(
+                model,
+                status,
+                waited_secs,
+                configured_ceiling,
+                limit,
+            ));
+        }
+        let requested = Duration::from_secs(
+            retry_after
+                .unwrap_or_else(|| cold_start::backoff_secs(attempt))
+                .max(1),
+        );
+        let wait = requested.min(remaining);
+        self.emit_cold_start_event(
+            "provider_cold_start_wait",
+            status.unwrap_or(0),
+            elapsed.saturating_add(wait).as_secs(),
+            attempt,
+            configured_ceiling,
+        );
+        drop(progress);
+        call.run(async { tokio::time::sleep(wait).await })?;
+        Ok(())
+    }
+}
+
+/// The read of `/v1/models` for the bounded cold-start negotiation.
+struct ModelListRead<'a> {
+    http: &'a Client,
+    api_token: Option<&'a str>,
+    base_url: &'a str,
+    cancel: &'a CancelToken,
+    cold_start: &'a cold_start::Resolved,
+    timeout_secs: u64,
+    eval_events_path: Option<&'a Path>,
+    display_name: &'a str,
+    model: &'a str,
+}
+
+impl ModelListRead<'_> {
+    fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
+        match self.api_token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+
+    fn cold_start_wait(&self) -> ColdStartWait<'_> {
+        ColdStartWait {
+            cancel: self.cancel,
+            cold_start: self.cold_start,
+            timeout_secs: self.timeout_secs,
+            eval_events_path: self.eval_events_path,
+            display_name: self.display_name,
+        }
+    }
+}
+
+/// Read `/v1/models` within the cold-start ceiling: the first writable model in
+/// the first 50 entries, or `None` when the server reported no usable model or
+/// a non-cold failure. Warm-up statuses and refused connections wait with the
+/// same bounded backoff and typed events as the chat retries.
+fn read_first_writable_model(
+    read: &ModelListRead<'_>,
+    progress: &RefCell<ColdStartProgress>,
+) -> anyhow::Result<Option<String>> {
+    loop {
+        if read.cancel.is_cancelled() {
+            return Err(super::streaming::aborted_by_user());
+        }
+        let request = read.authorize(read.http.get(format!("{}/v1/models", read.base_url)));
+        let call = HttpCall::new(read.cancel)?;
+        match call.run(async { request.send().await }) {
+            Ok(Ok(response)) => {
+                let status = response.status();
+                if status.is_success() {
+                    let body = call.run(response.text())??;
+                    let selected = parse_models_metadata(&body).ok().and_then(|entries| {
+                        entries
+                            .into_iter()
+                            .take(50)
+                            .find(|entry| crate::onboarding::detect::model_id_writable(&entry.id))
+                            .map(|entry| entry.id)
+                    });
+                    return Ok(selected);
+                }
+                let code = status.as_u16();
+                if cold_start::is_cold_start_status(code) {
+                    let retry_after = cold_start::retry_after_secs(
+                        response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|value| value.to_str().ok()),
+                    );
+                    drop(response);
+                    read.cold_start_wait().wait_retry(
+                        &call,
+                        Some(code),
+                        retry_after,
+                        read.model,
+                        progress,
+                    )?;
+                    continue;
+                }
+                return Ok(None);
+            }
+            Ok(Err(error)) => {
+                if is_connection_refused(&error) {
+                    read.cold_start_wait()
+                        .wait_retry(&call, None, None, read.model, progress)?;
+                    continue;
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Read the CommandInfer server's model list within the same bounded cold-start
+/// wait as the compatible client, for resolving an unchosen default model
+/// before display (Issue #1631).
+pub(crate) fn negotiate_commandinfer_model_list(
+    config: &Config,
+    cancel: CancelToken,
+    model: &str,
+) -> anyhow::Result<Option<String>> {
+    let compatible = config
+        .openai_compatible
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("openai-compatible role configuration is missing"))?;
+    let api_token = compatible
+        .api_key_env
+        .as_deref()
+        .map(crate::config::load_process_api_key)
+        .transpose()?;
+    let base_url = normalize_openai_compatible_base_url(&compatible.base_url)?;
+    let http = super::streaming::http_client(config.chat_timeout_secs)?;
+    let resolved_cold_start =
+        cold_start::for_role(config, crate::config::commandinfer::is_commandinfer(config));
+    let progress = RefCell::new(ColdStartProgress::default());
+    let read = ModelListRead {
+        http: &http,
+        api_token: api_token.as_deref(),
+        base_url: &base_url,
+        cancel: &cancel,
+        cold_start: &resolved_cold_start,
+        timeout_secs: config.chat_timeout_secs,
+        eval_events_path: config.eval_events_path.as_deref(),
+        display_name: CompatibleKind::Generic.display_name(),
+        model,
+    };
+    read_first_writable_model(&read, &progress)
 }
 
 impl fmt::Debug for LmStudioClient {
@@ -477,6 +739,7 @@ impl LmStudioClient {
             renegotiate_default_model: false,
             negotiation: Arc::new(Mutex::new(NegotiationState::Pending)),
             cold_start_progress: RefCell::new(ColdStartProgress::default()),
+            last_length_cutoff: false,
         })
     }
 
@@ -591,6 +854,7 @@ impl LmStudioClient {
         };
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
+                self.last_length_cutoff = metadata.finish_reason.as_deref() == Some("length");
                 let record = if self.replay_reasoning {
                     Some(self.capture_reasoning(&body))
                 } else {
@@ -711,8 +975,10 @@ impl LmStudioClient {
         let PostOutcome::Text(body) = body else {
             unreachable!("a batch send yields a body text")
         };
+        let cutoff = openai_responses::is_length_cutoff(&body);
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
+                self.last_length_cutoff = cutoff;
                 self.responses_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -886,6 +1152,16 @@ impl LmStudioClient {
             .unwrap_or(0)
     }
 
+    fn cold_start_wait(&self) -> ColdStartWait<'_> {
+        ColdStartWait {
+            cancel: &self.cancel,
+            cold_start: &self.cold_start,
+            timeout_secs: self.timeout_secs,
+            eval_events_path: self.eval_path(),
+            display_name: self.kind.display_name(),
+        }
+    }
+
     fn emit_cold_start_event(
         &self,
         event: &str,
@@ -894,56 +1170,13 @@ impl LmStudioClient {
         attempt: usize,
         ceiling_secs: u64,
     ) {
-        eval_events::emit(
-            self.eval_path(),
-            json!({
-                "event": event,
-                "status": status,
-                "waited_secs": waited_secs,
-                "attempt": attempt,
-                "ceiling_secs": ceiling_secs,
-            }),
+        self.cold_start_wait().emit_cold_start_event(
+            event,
+            status,
+            waited_secs,
+            attempt,
+            ceiling_secs,
         );
-    }
-
-    fn cold_start_exhausted_error(
-        &self,
-        model: &str,
-        status: Option<u16>,
-        waited_secs: u64,
-        ceiling_secs: u64,
-        limit: cold_start::WaitLimit,
-    ) -> anyhow::Error {
-        let detail = match status {
-            Some(code) => format!("last response was HTTP {code}"),
-            None => "the endpoint refused the connection".to_string(),
-        };
-        let stop_reason = match limit {
-            cold_start::WaitLimit::Ceiling => {
-                "stopped by the cold-start ceiling (raise the cold-start ceiling in the preset)"
-            }
-            cold_start::WaitLimit::CallTimeout => {
-                "stopped by the request limit (raise the request limit in the preset)"
-            }
-            cold_start::WaitLimit::StageDeadline => "stopped by the stage limit",
-        };
-        let outer = format!(
-            "{} cold start wait exhausted after {waited_secs}s: {detail}; {stop_reason}\nHint: Wait for the backend to finish warming, then run `commandagent --doctor`.",
-            self.kind.display_name()
-        );
-        let inner = match limit {
-            cold_start::WaitLimit::Ceiling => format!(
-                "cold_start_timeout_secs ceiling of {ceiling_secs}s reached for model `{model}`; raise cold_start_timeout_secs in the preset if the backend needs longer"
-            ),
-            cold_start::WaitLimit::CallTimeout => format!(
-                "chat_timeout_secs call limit of {}s reached for model `{model}`; raise chat_timeout_secs in the preset if the provider call needs longer",
-                self.timeout_secs
-            ),
-            cold_start::WaitLimit::StageDeadline => format!(
-                "the stage wall-clock deadline stopped the cold-start wait for model `{model}`; the remaining step/run time ran out"
-            ),
-        };
-        anyhow::Error::new(cold_start::ColdStartExhausted::new(outer, inner))
     }
 
     fn wait_cold_start_retry(
@@ -953,56 +1186,13 @@ impl LmStudioClient {
         retry_after: Option<u64>,
         model: &str,
     ) -> anyhow::Result<()> {
-        if self.cancel.is_cancelled() {
-            return Err(super::streaming::aborted_by_user());
-        }
-        let configured_ceiling = self.cold_start.timeout_secs();
-        let mut progress = self.cold_start_progress.borrow_mut();
-        let started = *progress.started.get_or_insert_with(Instant::now);
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(started);
-        let (remaining, limit) = cold_start::wait_budget(
-            Duration::from_secs(configured_ceiling),
-            Duration::from_secs(self.timeout_secs),
-            elapsed,
-            self.cold_start.stage_deadline(),
-            now,
-        );
-        progress.attempts = progress.attempts.saturating_add(1);
-        let attempt = progress.attempts;
-        let waited_secs = elapsed.as_secs();
-        if remaining.is_zero() {
-            self.emit_cold_start_event(
-                "provider_cold_start_exhausted",
-                status.unwrap_or(0),
-                waited_secs,
-                attempt,
-                configured_ceiling,
-            );
-            return Err(self.cold_start_exhausted_error(
-                model,
-                status,
-                waited_secs,
-                configured_ceiling,
-                limit,
-            ));
-        }
-        let requested = Duration::from_secs(
-            retry_after
-                .unwrap_or_else(|| cold_start::backoff_secs(attempt))
-                .max(1),
-        );
-        let wait = requested.min(remaining);
-        self.emit_cold_start_event(
-            "provider_cold_start_wait",
-            status.unwrap_or(0),
-            elapsed.saturating_add(wait).as_secs(),
-            attempt,
-            configured_ceiling,
-        );
-        drop(progress);
-        call.run(async { tokio::time::sleep(wait).await })?;
-        Ok(())
+        self.cold_start_wait().wait_retry(
+            call,
+            status,
+            retry_after,
+            model,
+            &self.cold_start_progress,
+        )
     }
 
     fn current_negotiation(&self) -> NegotiationState {
@@ -1032,8 +1222,15 @@ impl LmStudioClient {
     /// Issue #1508: for cold-start-enabled CommandInfer with a default model,
     /// re-read `/v1/models` before the first chat request, within the same
     /// cold-start ceiling and cancel path. An explicit model is never changed.
+    /// Issue #1631: a read before display that found no usable model settles the
+    /// decision for the run or session, so this client keeps the configured
+    /// model and sends what is shown instead of reading again.
     fn resolve_chat_model(&mut self, default_model: &str) -> anyhow::Result<String> {
-        if !self.renegotiate_default_model || self.retries == 0 || !self.cold_start.enabled() {
+        if !self.renegotiate_default_model
+            || self.retries == 0
+            || !self.cold_start.enabled()
+            || self.cold_start.renegotiation_settled()
+        {
             return Ok(default_model.to_string());
         }
         match self.current_negotiation() {
@@ -1041,52 +1238,21 @@ impl LmStudioClient {
             NegotiationState::Unchanged => return Ok(default_model.to_string()),
             NegotiationState::Pending => {}
         }
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(super::streaming::aborted_by_user());
-            }
-            let request = self.authorize(self.http.get(format!("{}/v1/models", self.base_url)));
-            let call = HttpCall::new(&self.cancel)?;
-            match call.run(async { request.send().await }) {
-                Ok(Ok(response)) => {
-                    let status = response.status();
-                    if status.is_success() {
-                        let body = call.run(response.text())??;
-                        let selected = parse_models_metadata(&body).ok().and_then(|entries| {
-                            entries
-                                .into_iter()
-                                .take(50)
-                                .find(|entry| {
-                                    crate::onboarding::detect::model_id_writable(&entry.id)
-                                })
-                                .map(|entry| entry.id)
-                        });
-                        return Ok(self.finish_negotiation(default_model, selected));
-                    }
-                    let code = status.as_u16();
-                    if cold_start::is_cold_start_status(code) {
-                        let retry_after = cold_start::retry_after_secs(
-                            response
-                                .headers()
-                                .get(reqwest::header::RETRY_AFTER)
-                                .and_then(|value| value.to_str().ok()),
-                        );
-                        drop(response);
-                        self.wait_cold_start_retry(&call, Some(code), retry_after, default_model)?;
-                        continue;
-                    }
-                    return Ok(self.finish_negotiation(default_model, None));
-                }
-                Ok(Err(error)) => {
-                    if is_connection_refused(&error) {
-                        self.wait_cold_start_retry(&call, None, None, default_model)?;
-                        continue;
-                    }
-                    return Ok(self.finish_negotiation(default_model, None));
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let selected = {
+            let read = ModelListRead {
+                http: &self.http,
+                api_token: self.api_token.as_deref(),
+                base_url: &self.base_url,
+                cancel: &self.cancel,
+                cold_start: &self.cold_start,
+                timeout_secs: self.timeout_secs,
+                eval_events_path: self.eval_path(),
+                display_name: self.kind.display_name(),
+                model: default_model,
+            };
+            read_first_writable_model(&read, &self.cold_start_progress)?
+        };
+        Ok(self.finish_negotiation(default_model, selected))
     }
 
     /// The one POST site. The body is either a plain `Value` to serialize or the
@@ -1589,6 +1755,10 @@ impl ChatClient for LmStudioClient {
         self.response_metadata.take()
     }
 
+    fn take_length_cutoff(&mut self) -> bool {
+        std::mem::take(&mut self.last_length_cutoff)
+    }
+
     fn take_reasoning_carry(&mut self) -> Option<super::reasoning_replay::ReasoningCarry> {
         self.reasoning_carry.take()
     }
@@ -1640,6 +1810,7 @@ impl ChatClient for LmStudioClient {
         on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.last_length_cutoff = false;
         self.reasoning_carry = None;
         self.reset_cold_start_call();
         let resolved = self.resolve_chat_model(model)?;
@@ -1703,6 +1874,7 @@ impl ChatClient for LmStudioClient {
         );
         let (reply, metadata, replay, attempt) =
             self.post_stream(model, &body, send_body.as_deref(), on_chunk)?;
+        self.last_length_cutoff = metadata.finish_reason.as_deref() == Some("length");
         let record = self.replay_reasoning.then_some(replay);
         self.response_metadata = Some(metadata.clone());
         self.emit_response(
@@ -1724,6 +1896,7 @@ impl ChatClient for LmStudioClient {
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
         self.response_metadata = None;
+        self.last_length_cutoff = false;
         self.reset_cold_start_call();
         let resolved = self.resolve_chat_model(model)?;
         let model = resolved.as_str();
@@ -2183,6 +2356,82 @@ mod tests {
         for status in [429_u16, 500, 502, 503, 504] {
             assert!(is_retryable_status(status), "HTTP {status}");
         }
+    }
+
+    #[test]
+    fn chat_completions_length_and_responses_max_output_tokens_mark_length_cutoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0_u8; 16 * 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"id":"chatcmpl-1","model":"qwen/test","choices":[{"finish_reason":"length","message":{"content":""}}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut client = LmStudioClient::new(
+            format!("http://{address}/v1"),
+            None,
+            2,
+            128,
+            0,
+            OpenAiApi::ChatCompletions,
+            None,
+        )
+        .unwrap();
+        let reply = client
+            .chat_completions(
+                "qwen/test",
+                &[ConversationMessage::user("hello")],
+                &[],
+                false,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert!(reply.content.is_empty());
+        assert!(client.take_length_cutoff());
+        assert!(!client.take_length_cutoff());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0_u8; 16 * 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":""}]}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut client = LmStudioClient::new(
+            format!("http://{address}/v1"),
+            None,
+            2,
+            128,
+            0,
+            OpenAiApi::Responses,
+            None,
+        )
+        .unwrap();
+        let reply = client
+            .responses(
+                "qwen/test",
+                &[ConversationMessage::user("hello")],
+                &[],
+                false,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert!(reply.content.is_empty());
+        assert!(client.take_length_cutoff());
     }
 }
 

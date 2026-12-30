@@ -3,7 +3,10 @@ use crate::planner::pack::catalog::PackLocator;
 use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::locale::GateOneLocale;
 use super::pack_catalog;
-use super::presentation::{contract_check_description, declaration_lines, work_type};
+use super::presentation::{
+    contract_check_description, declaration_lines, model_profile_guidance,
+    request_profile_mismatch_guidance, work_type,
+};
 
 pub fn render_gate_one_compact(
     identity: &ConfirmationIdentity,
@@ -27,6 +30,22 @@ pub fn render_gate_one_compact_with_locale(
     )
 }
 
+pub fn render_gate_one_compact_with_locale_and_note(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+    note: Option<&str>,
+) -> anyhow::Result<String> {
+    super::presentation::render_gate_one_compact_for_events_with_locale_and_note(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+        note,
+    )
+}
+
 pub(super) fn compact_card_body(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
@@ -38,7 +57,12 @@ pub(super) fn compact_card_body(
         format!("{}{}", copy.request_heading, identity.request),
         format!("{}{}", copy.work_heading, work_type(identity, locale)),
         compact_profile_line(identity, locale),
-        format!("{}{}", copy.scope_heading, identity.workspace),
+        format!(
+            "{}{} — {}",
+            copy.scope_heading,
+            locale.granted_scope_summary(&crate::tools::allow_policy::effective_confirmed_scope()),
+            identity.workspace
+        ),
         format!(
             "{}{} / {}",
             copy.planner_model_heading, identity.pins.planner_provider, identity.pins.planner_model
@@ -51,6 +75,12 @@ pub(super) fn compact_card_body(
             compact_openai_compatible_suffix(identity, copy)
         ),
     ];
+    if let Some(guidance) = request_profile_mismatch_guidance(identity, locale) {
+        lines.push(guidance);
+    }
+    if let Some(guidance) = model_profile_guidance(identity, locale) {
+        lines.push(guidance);
+    }
     lines.extend(declaration_lines(identity, locale));
     lines.extend(identity.contract_checks.iter().map(|check| {
         format!(

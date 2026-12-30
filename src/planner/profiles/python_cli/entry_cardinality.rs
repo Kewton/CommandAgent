@@ -46,7 +46,11 @@ fn src_main_files(root: &Path) -> Vec<String> {
     };
     let mut paths = entries
         .flatten()
-        .map(|entry| entry.path().join("main.py"))
+        .flat_map(|entry| {
+            ["main.py", "__main__.py"]
+                .into_iter()
+                .map(move |name| entry.path().join(name))
+        })
         .filter(|path| path.is_file())
         .map(|path| display_path(root, &path))
         .collect::<Vec<_>>();

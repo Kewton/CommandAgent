@@ -11,6 +11,7 @@ use crate::cli::{
 pub use crate::planner::adjudication::contract::IntentId;
 use crate::planner::intent::detect_intent;
 use crate::planner::profile::{ProfileInference, resolve_profile_runtime};
+use crate::tools::workspace_scope::env as workspace_env;
 
 pub mod cold_start;
 pub mod commandinfer;
@@ -21,6 +22,7 @@ pub mod declared_verify;
 pub(crate) mod default_preset;
 mod env_deferral;
 pub(crate) mod lang;
+pub(crate) mod model_origin;
 mod num_predict;
 pub(crate) mod ollama_host;
 pub mod openrouter_routing;
@@ -675,6 +677,7 @@ impl Config {
         // config, so a rejected `${ENV}` base_url never echoes its expansion
         // value through an error chain.
         crate::sensitive_data::config_staging::begin();
+        workspace_env::stage(cli.workspace_scope, cli.offline);
         secret_sources::stage_store_values(credentials_store::snapshot());
         let workspace_root = cli
             .cwd
@@ -715,7 +718,7 @@ impl Config {
         let secret_sources = build_secret_sources(&workspace_root, openai_compatible.as_ref());
         match secret_sources {
             Ok(sources) => {
-                crate::sensitive_data::config_staging::try_merge(&sources)?;
+                workspace_env::stage_sources(cli.workspace_scope, cli.offline, &sources)?;
             }
             Err(failure) => {
                 // Keep the partial catalog staged so the rejection message is
@@ -1884,6 +1887,9 @@ pub fn install_run_secret_scope(
                 refusal = Some(anyhow::Error::new(failure));
             }
         }
+    }
+    if let Err(error) = catalog.try_merge(&workspace_env::secrets()) {
+        refusal = Some(anyhow::Error::new(error));
     }
     let context = crate::sensitive_data::install_scope(
         catalog,

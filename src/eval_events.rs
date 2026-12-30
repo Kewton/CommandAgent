@@ -286,6 +286,7 @@ pub struct CompletionSnapshot {
     pub external_contract_ok: bool,
     pub release_gate_reasons: Vec<String>,
     pub unverified_evidence: Vec<String>,
+    pub unverified_readme_lines: Vec<String>,
     pub browser_readiness_applicable: bool,
     pub browser_readiness_execution_status: String,
     pub browser_readiness_status: String,
@@ -359,6 +360,7 @@ impl CompletionSnapshot {
             external_contract_ok: false,
             release_gate_reasons: Vec::new(),
             unverified_evidence: Vec::new(),
+            unverified_readme_lines: Vec::new(),
             browser_readiness_applicable: false,
             browser_readiness_execution_status: "not_applicable".to_string(),
             browser_readiness_status: "not_applicable".to_string(),
@@ -453,6 +455,7 @@ pub struct CompletionProjection {
     pub external_contract_ok: bool,
     pub release_gate_reasons: Vec<String>,
     pub unverified_evidence: Vec<String>,
+    pub unverified_readme_lines: Vec<String>,
     pub browser_readiness_applicable: bool,
     pub browser_readiness_execution_status: String,
     pub browser_readiness: String,
@@ -538,8 +541,38 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
         crate::minimal_loop::probe_preflight::latest_interaction_probe_preflight(&events);
     let mut snapshot = CompletionSnapshot::empty();
     let mut latest_completion_index = None;
+    let mut latest_boundary_index = None;
     for (index, event) in events.iter().enumerate() {
+        if matches!(
+            event.get("event").and_then(Value::as_str),
+            Some("run_start" | "tui_command_start" | "resume_start")
+        ) {
+            latest_boundary_index = Some(index);
+        }
         if let Some(next) = snapshot_from_completion_event(event) {
+            let mut next = next;
+            let same_command = latest_completion_index.is_some_and(|completion| {
+                latest_boundary_index.is_none_or(|boundary| completion > boundary)
+            });
+            let previous_profile = snapshot_effective_profile(&snapshot);
+            let preserve_profile = if previous_profile.trim().is_empty() {
+                snapshot_effective_profile(&next)
+            } else {
+                previous_profile
+            };
+            let preserve_profile =
+                crate::planner::profile::canonical_profile_name(&preserve_profile);
+            if same_command
+                && snapshot.assurance_level == "full"
+                && matches!(preserve_profile.as_str(), "python-cli" | "cli")
+                && matches!(
+                    event.get("event").and_then(Value::as_str),
+                    Some("tui_command_stop" | "run_stop")
+                )
+                && !stop_event_failed(event)
+            {
+                preserve_missing_contract_fields(&mut next, &snapshot, event);
+            }
             snapshot = next;
             latest_completion_index = Some(index);
         }
@@ -588,6 +621,47 @@ pub fn latest_completion_snapshot(path: Option<&Path>) -> CompletionSnapshot {
         snapshot.profile_behavior_probe_evidence_path = evidence_path;
     }
     snapshot
+}
+
+fn stop_event_failed(event: &Value) -> bool {
+    event.get("ok").and_then(Value::as_bool) == Some(false)
+        || event.get("status").and_then(Value::as_str) == Some("failed")
+}
+
+fn preserve_missing_contract_fields(
+    next: &mut CompletionSnapshot,
+    previous: &CompletionSnapshot,
+    event: &Value,
+) {
+    if event
+        .get("completion_contract_verification_enabled")
+        .is_none()
+    {
+        next.completion_contract_verification_enabled =
+            previous.completion_contract_verification_enabled;
+    }
+    if event
+        .get("completion_contract_path_merge_enabled")
+        .is_none()
+    {
+        next.completion_contract_path_merge_enabled =
+            previous.completion_contract_path_merge_enabled;
+    }
+    if event.get("completion_contract_path").is_none() {
+        next.completion_contract_path = previous.completion_contract_path.clone();
+    }
+    if event.get("completion_contract_generated").is_none() {
+        next.completion_contract_generated = previous.completion_contract_generated;
+    }
+    if event.get("external_contract_checked").is_none() {
+        next.external_contract_checked = previous.external_contract_checked;
+    }
+    if event.get("external_contract_ok").is_none() {
+        next.external_contract_ok = previous.external_contract_ok;
+    }
+    if !next.external_contract_checked {
+        next.external_contract_ok = false;
+    }
 }
 
 fn latest_unfinalized_contract_binding(events: &[Value]) -> Option<&Value> {
@@ -937,6 +1011,7 @@ pub fn project_completion(ok: bool, snapshot: &CompletionSnapshot) -> Completion
         external_contract_ok: snapshot.external_contract_ok,
         release_gate_reasons: snapshot.release_gate_reasons.clone(),
         unverified_evidence: snapshot.unverified_evidence.clone(),
+        unverified_readme_lines: snapshot.unverified_readme_lines.clone(),
         browser_readiness_applicable: snapshot.browser_readiness_applicable,
         browser_readiness_execution_status: snapshot.browser_readiness_execution_status.clone(),
         browser_readiness: snapshot.browser_readiness_status.clone(),
@@ -1293,6 +1368,14 @@ fn resume_command_for_run(path: Option<&Path>) -> Option<String> {
         .filter(|value| !value.trim().is_empty())?;
     let short = crate::util::truncate_at_char_boundary(run_id, 8);
     Some(format!("/resume {short}"))
+}
+
+pub(crate) fn readme_lines_not_verified_text(lines: &[String]) -> String {
+    let first_three = lines.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    format!(
+        "README lines not verified: {} (first 3: {first_three})",
+        lines.len()
+    )
 }
 
 fn assurance_display(projection: &CompletionProjection) -> String {
@@ -2026,6 +2109,7 @@ fn snapshot_from_completion_event(event: &Value) -> Option<CompletionSnapshot> {
             .unwrap_or(false),
         release_gate_reasons: event_string_array(event, "release_gate_reasons"),
         unverified_evidence: event_string_array(event, "unverified_evidence"),
+        unverified_readme_lines: event_string_array(event, "unverified_readme_lines"),
         browser_readiness_applicable: event
             .get("browser_readiness_applicable")
             .and_then(Value::as_bool)

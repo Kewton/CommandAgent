@@ -8,6 +8,59 @@ model IDs. In the TUI, `/status` shows effective configuration and readiness;
 written under `<workspace>/.commandagent/runs/<run-id>/`; existing `.anvil/` run
 inputs remain readable during migration.
 
+## REPL starts in Collecting after a previous run
+
+After a confirmed run ends and CommandAgent exits, the next REPL process starts in
+the normal Collecting state and leads to a new Gate 1. A confirmation is restored
+only when the current event stream has a matching `route_confirmed` card and a
+later Gate-1 execution `tui_command_stop`, and the record's workspace is the
+current workspace. You do not need to move or clean `boundary-confirmations` under
+the state directory (`--state-dir`, default `~/.local/state/commandagent`).
+
+If a confirmation record is damaged, startup prints one warning line with the
+count and first path, leaves the record untouched, and continues in Collecting.
+To confirm that same card again, move the damaged record file out of
+`boundary-confirmations` yourself; CommandAgent never deletes or moves it.
+
+## A new request in the same REPL session after a run ends
+
+After a full, limited, failed, or interrupted run ends, typing a new plain-text
+request in the same REPL session shows a new Gate 1 card. That card needs its
+own confirmation; nothing from the previous card carries over, including the
+earlier confirmed-run tool scope. Until the new Gate 1 starts, `/directive`,
+`/pack`, `/packs`, and the recovery actions for the finished run keep working.
+Cancelling the new card with `n` returns to the finished run's actions (or to
+Collecting when there was no finished run). The finished run's evidence,
+verdict, sheet, and event stream stay unchanged; a second request with the same
+card hash writes a run-suffixed sheet name instead of overwriting the first.
+
+When the current event stream already contains a `route_confirmed` event, the
+next request starts a fresh run event stream under the default
+`.commandagent/runs/<new id>/events.jsonl` location (even when
+`COMMANDAGENT_EVAL_EVENTS` is set). The rotated Gate 1 card prints a one-line
+notice with the new path before confirmation. After `UnmeasuredComplete`, a
+second request now also rotates this way (it previously reached Gate 1 on the
+old stream). A request typed right after a run that starts with `y` or `n` is an
+ordinary request, not a confirmation.
+
+Known limits: `/pack` flows still share the finished run's stream, so their
+summary overwrites it, and a `/pack` run that fails before its own stop can read
+the previous stop; a route refusal leaves a run directory with only classifier
+events, and cancelling a rotated card with `n` leaves a directory with only
+`bash_sandbox_status` and `route_proposed`; `/runs` lists such directories
+without a result. Later rotated runs (and protected first runs after rotation)
+list in `Changed files` only the paths recorded by the runner's tool/step
+events; edits made by Bash or other unrecorded processes are not captured, and
+when no paths were recorded the list says `not recorded` (a truncated list says
+`at least N`) rather than using workspace-wide git status; plan, evidence and
+run directories are not listed. Single-request REPLs, headless runs and GUI
+delegation keep the git-status list. Reopening a finished run with
+`COMMANDAGENT_EVAL_EVENTS` still appends its return `run_start` and rewrites
+the summary to running at startup (existing behavior kept as a limit); ending
+that session closes the open segment. `/directive` or `/pack` after cancelling
+a second card keeps the protected stream's recorded list and never adds the
+cancelled run directory.
+
 ## `GEMINI_API_KEY is not set`
 
 This is the exact startup error when either selected provider role is Gemini
@@ -82,6 +135,53 @@ the setup command from the workspace, allow its Playwright installation to
 finish, then retry. The managed files remain under
 `.anvil/tools/interaction-probe`. An explicit module search directory can be
 set with `COMMANDAGENT_PLAYWRIGHT_DIR` or legacy `ANVIL_PLAYWRIGHT_DIR`.
+
+## Next.js required browser checks stay partial
+
+A Next.js create requires the checks on its Gate 1 card by default, including
+`browser_route`, `interaction_state`, and `T1_testimony`. A required check that
+did not run cannot produce `full`: the run reports `partial` and names
+`required_check_not_run:browser_route` or
+`required_check_not_run:interaction_state` (and
+`required_check_not_run:T1_testimony` when the T1 check did not run). Follow
+the card and the `/setup-interaction-probe` line when Playwright is missing.
+
+Only an exact final closed static shape request drops `interaction_state` from
+the card and verdict. The card shows the English/Japanese drop reason and its
+`full` meaning says interaction is not required. The opened screen is checked
+with the shared interactive-element selector; any interactive element found
+keeps the run `partial` naming `required_check_not_run:interaction_state`.
+Links alone do not count, and an element that only has a click handler with no
+semantic role or listed attribute cannot be detected. Screen-only evidence is
+stored in the separate `browser-screen.json` file and is never read as
+interaction evidence. A static shape whose screen evidence is missing is
+`partial` naming `required_check_not_run:browser_route`.
+
+Recovery uses the recorded original intent (`create` or `fix`) when available;
+if the record is missing or invalid it uses `create` and records
+`recovery_original_intent_unavailable:missing` or
+`recovery_original_intent_unavailable:invalid_record` in the release-gate
+reasons. Overlay profiles keep their base profile's required checks.
+
+A configured contract whose capabilities or evidence name an old interaction
+requirement adds `interaction_state` on card and verdict; an unreadable contract
+keeps it on the card. The verdict may require more than the card, never less for
+the same contract; when it adds a check the card did not list, the result sheet
+shows `check added by the contract's requirements` (Japanese:
+`契約の求めで増えた確かめ`). Direct `/plan-run` has no card and shows no such
+line.
+
+`/plan-run` runs the production build once more at the end of final verification
+when the required table has `build`; step builds never count. The extra build
+can add up to about 2 minutes (`DEFAULT_VERIFY_TIMEOUT` 120 s). A failed,
+interrupted, or timed-out final build fails the run; a dependency-missing,
+blocked, or policy-rejected final build stays `partial` naming
+`required_check_not_run:build`.
+
+Known limits:
+
+- If the model, while running commands or a build, places a fake Playwright in the workspace's node_modules, CommandAgent cannot tell it apart. This is rare in normal use. A Playwright installed outside the workspace is still searched after the workspace. (#1625)
+- A Next.js run whose contract file requires `browser_interaction` (an ultra run started from a request or with headless `--ultra-plan-run`, and a recovery plan) ends incomplete even when the browser check passes, and the final repair runs up to its limit (#1626). Ordinary runs that pass no contract file are not affected. Before, a run could pass by reading a check record left in the workspace folder; that record is no longer used for the verdict. With a step plan (headless `--plan-run`) and such a contract, the run stops at the step contract check before the final verdict (as before).
 
 ## Footer rendering problems
 

@@ -1,0 +1,45 @@
+case_id = "issue1599-python-cli-exec-bit"
+source = "Issue #1599 python-cli executable-bit repair after model repairs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["python-cli", "executable bit"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"id\": \"normal-file\"",
+  "\"id\": \"missing\"",
+  "\"id\": \"unreadable\"",
+  "\"id\": \"directory\"",
+  "\"id\": \"symlink-outside\"",
+  "\"id\": \"symlink-parent\"",
+  "\"id\": \"broken-syntax\"",
+  "\"expect_deterministic_changed\": true",
+  "\"expect_deterministic_changed\": false",
+  "\"event_order\"",
+  "\"final_phase\": true"
+]
+README.md = [
+  "deterministic -> model -> deterministic",
+  "one content-preserving pass after each model repair",
+  "no `manifest_repair` grant",
+  "not repaired"
+]

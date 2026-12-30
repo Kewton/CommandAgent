@@ -13,6 +13,8 @@ const probeOptions = (() => {
 const persistenceRequired = !!probeOptions.persistence_required;
 const textEntryRequired = !!probeOptions.text_entry_required;
 const tokenEchoRequired = !!probeOptions.token_echo_required;
+const screenOnly = !!probeOptions.screen_only;
+const INTERACTIVE_ELEMENTS_SELECTOR = "canvas, button, [role=button], input, select, textarea, [contenteditable], [data-anvil-action], [data-anvil-state], summary, [role=checkbox], [role=switch], [role=tab]";
 const started = Date.now();
 const LAUNCH_TIMEOUT_MS = 20000;
 const GOTO_TIMEOUT_MS = 12000;
@@ -22,6 +24,11 @@ const SERVER_CHECK_TIMEOUT_MS = 5000;
 const RENDER_POLL_INTERVAL_MS = 250;
 const MARKER_POLL_INTERVAL_MS = 80;
 const RENDER_SETTLE_MS = 120;
+const SCREEN_CHECK_WAIT_MS = 3000;
+const SCREEN_CHECK_POLL_MS = 100;
+const SCREEN_CHECK_SETTLE_MS = 250;
+const SCREEN_NETWORK_UNFINISHED_REMEDIATION = "not verified because network activity did not finish";
+const SCREEN_VISIBLE_SELECTOR = "img, svg, canvas, video, picture, iframe, object, embed, input, button, select, textarea, summary, [role], [data-anvil-action], [data-anvil-state], [contenteditable]";
 const RECOVERY_ATTEMPT_MS = 2500;
 const RECOVERY_EFFECT_WINDOW_MS = 700;
 const RECOVERY_QUIET_MS = 450;
@@ -73,6 +80,7 @@ let http_mutation_observations = [];
 let http_mutation_failure = "";
 let server_check = { ok: false, status: null, error: "" };
 let post_js_surface = null;
+const screenPendingRequests = new Set();
 let cold_start_ms = null;
 let measured_navigation_ms = null;
 let warmup_attempts = 0;
@@ -175,7 +183,7 @@ async function surfaceSnapshot(page) {
 }
 
 async function surfaceFitSnapshot(page) {
-  return await page.evaluate(() => {
+  return await page.evaluate((interactiveSelector) => {
     const visibleElement = (el) => {
       if (!el) return false;
       const style = window.getComputedStyle(el);
@@ -189,7 +197,7 @@ async function surfaceFitSnapshot(page) {
       ["canvas", "canvas"],
       ['[data-anvil-state]', "state"],
       ['[data-anvil-action="primary"]', "primary"],
-      ["button,[role=button],input,select,textarea,[contenteditable='true'],[data-anvil-action]", "interactive"]
+      [interactiveSelector, "interactive"]
     ];
     let selected = null;
     let surface = "";
@@ -221,7 +229,36 @@ async function surfaceFitSnapshot(page) {
       rect_width_px: Math.round(rect.width),
       rect_height_px: Math.round(rect.height)
     };
-  });
+  }, INTERACTIVE_ELEMENTS_SELECTOR);
+}
+
+async function screenSnapshot(page) {
+  return await page.evaluate(({ selector, visibleSelector }) => {
+    const interactive = Array.from(document.querySelectorAll(selector)).slice(0, 20).map((el) => {
+      const tag = el.tagName ? el.tagName.toLowerCase() : "element";
+      const action = el.getAttribute ? el.getAttribute("data-anvil-action") : "";
+      return action ? `${tag}[data-anvil-action=${action}]` : tag;
+    });
+    const body = document.body;
+    const text = body && body.innerText ? body.innerText.trim() : "";
+    const visibleElement = (el) => {
+      if (!el || !el.getBoundingClientRect) return false;
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : { display: "block", visibility: "visible", opacity: "1" };
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity || "1") <= 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const visibleSized = Array.from(document.querySelectorAll(visibleSelector)).some(visibleElement);
+    const rendered = !!body && (text.length > 0 || visibleSized);
+    const signature = body ? String(body.innerHTML || "") : "";
+    return { interactive, rendered, signature };
+  }, { selector: INTERACTIVE_ELEMENTS_SELECTOR, visibleSelector: SCREEN_VISIBLE_SELECTOR });
+}
+
+function trackScreenNetwork(page) {
+  page.on("request", (request) => screenPendingRequests.add(request));
+  page.on("requestfinished", (request) => screenPendingRequests.delete(request));
+  page.on("requestfailed", (request) => screenPendingRequests.delete(request));
 }
 
 async function recordCanvasSnapshot(page, name) {
@@ -648,7 +685,7 @@ async function persistenceMarkerAfterReload(page, mode, beforeReloadText) {
 }
 
 async function waitForAnySurface(page) {
-  const surface = page.locator("canvas, button, [role=button], input, select, textarea, [contenteditable='true'], [data-anvil-action], [data-anvil-state]").first();
+  const surface = page.locator(INTERACTIVE_ELEMENTS_SELECTOR).first();
   await surface.waitFor({ timeout: 10000 });
 }
 
@@ -1450,9 +1487,84 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
       throw err;
     }
     await warmUpNavigation(page, url);
+    if (screenOnly) trackScreenNetwork(page);
     await measuredNavigation(page, url);
+    if (screenOnly) {
+      mark("screen_check");
+      const startedAt = Date.now();
+      const deadline = startedAt + SCREEN_CHECK_WAIT_MS;
+      let last = { interactive: [], rendered: false, signature: "" };
+      let lastKey = JSON.stringify(last);
+      let lastChangeAt = startedAt;
+      let present = null;
+      while (true) {
+        const snapshot = await screenSnapshot(page);
+        const key = JSON.stringify({
+          interactive: snapshot.interactive,
+          rendered: snapshot.rendered,
+          signature: snapshot.signature,
+        });
+        if (key !== lastKey) {
+          last = snapshot;
+          lastKey = key;
+          lastChangeAt = Date.now();
+        }
+        if (snapshot.rendered && snapshot.interactive.length > 0) {
+          present = snapshot;
+          break;
+        }
+        const now = Date.now();
+        if (now >= deadline) break;
+        await page.waitForTimeout(Math.min(SCREEN_CHECK_POLL_MS, Math.max(0, deadline - now)));
+      }
+      const now = Date.now();
+      if (present) {
+        steps.push("screen_rendered");
+        write({
+          ok: true,
+          status: "passed",
+          screen_rendered: true,
+          interactive_elements: present.interactive,
+          steps,
+          failure_kind: "",
+          remediation: "",
+        });
+        await browser.close();
+        process.exit(0);
+      }
+      const pendingAtBound = screenPendingRequests.size > 0;
+      const settled = now - lastChangeAt >= SCREEN_CHECK_SETTLE_MS;
+      if (!pendingAtBound && last.rendered && settled) {
+        steps.push("screen_rendered");
+        write({
+          ok: true,
+          status: "passed",
+          screen_rendered: true,
+          interactive_elements: last.interactive,
+          steps,
+          failure_kind: "",
+          remediation: "",
+        });
+        await browser.close();
+        process.exit(0);
+      }
+      if (last.rendered) steps.push("screen_rendered");
+      if (pendingAtBound) steps.push("screen_network_unfinished");
+      steps.push("screen_check_unverified");
+      write({
+        ok: false,
+        status: "unavailable",
+        screen_rendered: last.rendered,
+        interactive_elements: last.interactive,
+        steps,
+        failure_kind: "screen_check_unverified",
+        remediation: pendingAtBound ? SCREEN_NETWORK_UNFINISHED_REMEDIATION : "",
+      });
+      await browser.close();
+      process.exit(1);
+    }
     mark("surface_wait");
-    const surface = page.locator("canvas, button, [role=button], input, select, textarea, [contenteditable='true'], [data-anvil-action], [data-anvil-state]").first();
+    const surface = page.locator(INTERACTIVE_ELEMENTS_SELECTOR).first();
     await surface.waitFor({ timeout: 10000 });
     steps.push("surface_visible");
     mark("observing");
@@ -1631,7 +1743,7 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
       inputEvaluated || startlessInputObserved,
       inputStateChanged
     );
-    write({
+    const result = {
       ok,
       status: ok ? "passed" : "failed",
       interaction_success: ok,
@@ -1702,8 +1814,9 @@ function interactionFailureKind(transitionObserved, inputEvaluated, inputStateCh
       interactive_control_count: post_js_surface ? post_js_surface.interactive_control_count : 0,
       title_text_excerpt: post_js_surface ? post_js_surface.title_text_excerpt : "",
       duration_ms: Date.now() - started
-    });
+    };
     await browser.close();
+    write(result);
     process.exit(ok ? 0 : 1);
   } catch (err) {
     if (browser) {

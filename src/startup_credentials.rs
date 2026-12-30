@@ -24,8 +24,20 @@
 
 use std::collections::BTreeMap;
 use std::env::VarError;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::sync::OnceLock;
+
+use crate::config::credentials_store::{self, StoreState};
+use crate::sensitive_data::{
+    CollectionRefusal, MIN_GENERIC_SECRET_LEN, TerminalBaseSnapshot, install_terminal_base,
+    install_terminal_extra_values,
+};
+
+/// Command-line flag naming the CLI's compatible provider key environment variable.
+pub const CLI_API_KEY_ENV_FLAG: &str = "--api-key-env";
+/// Command-line flag naming the GUI server's compatible provider key environment variable.
+pub const GUI_API_KEY_ENV_FLAG: &str = "--openai-compatible-api-key-env";
 
 /// The provider keys a run always treats as credentials, selected or not.
 pub const BUILT_IN_CREDENTIAL_NAMES: [&str; 5] = [
@@ -142,6 +154,127 @@ pub(crate) fn held_values() -> Vec<&'static str> {
     HELD.get()
         .map(|held| held.0.values().map(String::as_str).collect())
         .unwrap_or_default()
+}
+
+/// Build the process terminal-redaction base before arguments are parsed.
+pub fn init_terminal_redaction_base(flag: &str) {
+    install_terminal_base(terminal_base_snapshot(flag, std::env::args_os()));
+}
+
+/// Add the compatible provider key variable named after argument parsing.
+pub fn record_terminal_redaction_key_env(name: Option<&str>) {
+    let mut values = Vec::new();
+    if let Some(name) = name.map(str::trim).filter(|name| is_key_env_name(name))
+        && let Ok(value) = var(name)
+    {
+        push_terminal_value(&mut values, &value);
+    }
+    install_terminal_extra_values(values);
+}
+
+fn terminal_base_snapshot<I>(flag: &str, arguments: I) -> TerminalBaseSnapshot
+where
+    I: IntoIterator,
+    I::Item: AsRef<OsStr>,
+{
+    let mut values = Vec::new();
+    for value in held_values() {
+        push_terminal_value(&mut values, value);
+    }
+    for name in BUILT_IN_CREDENTIAL_NAMES {
+        if let Ok(value) = var(name) {
+            push_terminal_value(&mut values, &value);
+        }
+    }
+    for name in argument_key_env_names(arguments, flag) {
+        if let Ok(value) = var(&name) {
+            push_terminal_value(&mut values, &value);
+        }
+    }
+    let mut failure_reason: Option<Option<String>> = None;
+    match credentials_store::snapshot() {
+        StoreState::Loaded(store) => {
+            for (_, value) in store.pairs() {
+                push_terminal_value(&mut values, value);
+            }
+        }
+        StoreState::Absent | StoreState::Ignored(_) => {}
+        StoreState::Refused(refusal) => {
+            failure_reason = Some(terminal_refusal_reason(refusal));
+        }
+    }
+    match failure_reason {
+        Some(reason) => TerminalBaseSnapshot::Failed { values, reason },
+        None => TerminalBaseSnapshot::Ready(values),
+    }
+}
+
+fn terminal_refusal_reason(refusal: &CollectionRefusal) -> Option<String> {
+    match refusal {
+        CollectionRefusal::Read { .. } | CollectionRefusal::FileTooLarge { .. } => {
+            Some(refusal.to_string())
+        }
+        CollectionRefusal::TooManyFiles { .. }
+        | CollectionRefusal::TooManyValues { .. }
+        | CollectionRefusal::CredentialTooShort { .. }
+        | CollectionRefusal::ReservedValue { .. } => None,
+    }
+}
+
+fn push_terminal_value(values: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.chars().count() >= MIN_GENERIC_SECRET_LEN {
+        values.push(trimmed.to_string());
+    }
+}
+
+fn is_key_env_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
+fn argument_key_env_names<I>(arguments: I, flag: &str) -> Vec<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<OsStr>,
+{
+    let arguments: Vec<OsString> = arguments
+        .into_iter()
+        .map(|argument| argument.as_ref().to_os_string())
+        .collect();
+    let mut names = Vec::new();
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        if argument.as_os_str() == OsStr::new("--") {
+            break;
+        }
+        let Some(text) = argument.to_str() else {
+            index += 1;
+            continue;
+        };
+        if text == flag
+            && let Some(name) = arguments
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .map(|name| name.trim())
+            && is_key_env_name(name)
+        {
+            names.push(name.to_string());
+        } else if let Some(name) = text
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(|name| name.trim())
+            && is_key_env_name(name)
+        {
+            names.push(name.to_string());
+        }
+        index += 1;
+    }
+    names
 }
 
 /// Step 0 or 1 for the command-line binary. Call this first in `main`, while one thread runs.
@@ -913,5 +1046,182 @@ mod tests {
         };
         let said = std::fs::read_to_string(log.path()).unwrap();
         assert!(status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    fn in_issue1613_process(test: &str, scenario: fn()) {
+        const MARKER: &str = "G3_ISSUE1613_OWN_PROCESS";
+        if std::env::var_os(MARKER).is_some() {
+            scenario();
+            return;
+        }
+        let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/issue1613-startup-unit")
+            .join(format!("{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env_clear()
+            .env(MARKER, "1")
+            .env("HOME", &scratch)
+            .env("TMPDIR", &scratch)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn issue1613_terminal_base_snapshot_includes_held_values() {
+        in_issue1613_process(
+            "issue1613_terminal_base_snapshot_includes_held_values",
+            || {
+                const VALUE: &str = "H1613_HELD_VALUE_CANARY_4f8a";
+                super::hold_for_test(BTreeMap::from([(
+                    "FAKE_HELD_KEY_NAME".to_string(),
+                    VALUE.to_string(),
+                )]));
+                match super::terminal_base_snapshot("--api-key-env", ["commandagent"]) {
+                    crate::sensitive_data::TerminalBaseSnapshot::Ready(values) => {
+                        assert!(
+                            values.iter().any(|value| value == VALUE),
+                            "held value missing from BASE"
+                        );
+                    }
+                    crate::sensitive_data::TerminalBaseSnapshot::Failed { .. } => {
+                        panic!("BASE unexpectedly failed")
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn issue1613_terminal_extra_values_are_installed_for_redaction() {
+        in_issue1613_process(
+            "issue1613_terminal_extra_values_are_installed_for_redaction",
+            || {
+                const NAME: &str = "H1613_EXTRA_KEY_ENV";
+                const VALUE: &str = "H1613_EXTRA_VALUE_CANARY_6b2e";
+                super::hold_for_test(BTreeMap::from([(NAME.to_string(), VALUE.to_string())]));
+                super::record_terminal_redaction_key_env(Some(NAME));
+                match crate::sensitive_data::redact_terminal_text(
+                    VALUE,
+                    crate::sensitive_data::RedactionMode::FinalError,
+                ) {
+                    crate::sensitive_data::TerminalRedaction::Redacted(text) => {
+                        assert!(!text.contains(VALUE), "{text}");
+                        assert!(text.contains("<redacted>"), "{text}");
+                    }
+                    crate::sensitive_data::TerminalRedaction::Unavailable(sentence) => {
+                        panic!("unexpected unavailable: {sentence}")
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn terminal_argument_key_env_names_trims_surrounding_whitespace() {
+        let names = super::argument_key_env_names(
+            [
+                "commandagent",
+                "--api-key-env",
+                "  MYKEY  ",
+                "--api-key-env= OTHER ",
+            ],
+            super::CLI_API_KEY_ENV_FLAG,
+        );
+        assert_eq!(names, vec!["MYKEY".to_string(), "OTHER".to_string()]);
+    }
+
+    #[test]
+    fn terminal_argument_key_env_names_collects_all_forms_and_stops_at_double_dash() {
+        let names = super::argument_key_env_names(
+            [
+                "commandagent",
+                "--api-key-env",
+                "FIRST_KEY_NAME",
+                "--api-key-env=SECOND_KEY_NAME",
+                "--api-key-env",
+                "BAD-NAME",
+                "--api-key-env=",
+                "--api-key-env",
+                "--api-key-env=THIRD_KEY_NAME",
+                "--",
+                "--api-key-env",
+                "AFTER_DOUBLE_DASH",
+            ],
+            super::CLI_API_KEY_ENV_FLAG,
+        );
+        assert_eq!(
+            names,
+            vec![
+                "FIRST_KEY_NAME".to_string(),
+                "SECOND_KEY_NAME".to_string(),
+                "THIRD_KEY_NAME".to_string()
+            ]
+        );
+
+        let gui_names = super::argument_key_env_names(
+            [
+                "gui_server",
+                "--openai-compatible-api-key-env=GUI_KEY_NAME",
+                "--openai-compatible-api-key-env",
+                "_underscore_name1",
+            ],
+            super::GUI_API_KEY_ENV_FLAG,
+        );
+        assert_eq!(
+            gui_names,
+            vec!["GUI_KEY_NAME".to_string(), "_underscore_name1".to_string()]
+        );
+    }
+
+    #[test]
+    fn terminal_values_skip_short_and_keep_reserved_values() {
+        let mut values = Vec::new();
+        super::push_terminal_value(&mut values, "short");
+        super::push_terminal_value(&mut values, "<redacted>");
+        assert_eq!(values, vec!["<redacted>".to_string()]);
+    }
+
+    #[test]
+    fn terminal_refusal_reason_only_uses_path_and_reason_kinds() {
+        let path = "/fake/home/.commandagent/credentials.env".to_string();
+        let read = crate::sensitive_data::CollectionRefusal::Read {
+            path: path.clone(),
+            message: "credentials.env is accessible by group or others; use mode 0600".to_string(),
+        };
+        assert_eq!(
+            super::terminal_refusal_reason(&read),
+            Some(read.to_string())
+        );
+        let large = crate::sensitive_data::CollectionRefusal::FileTooLarge {
+            path: path.clone(),
+            limit: 1024,
+        };
+        assert_eq!(
+            super::terminal_refusal_reason(&large),
+            Some(large.to_string())
+        );
+        for refusal in [
+            crate::sensitive_data::CollectionRefusal::TooManyFiles { limit: 64 },
+            crate::sensitive_data::CollectionRefusal::TooManyValues { limit: 1024 },
+            crate::sensitive_data::CollectionRefusal::CredentialTooShort {
+                name: "FAKE_SECRET_NAME".to_string(),
+                limit: 8,
+            },
+            crate::sensitive_data::CollectionRefusal::ReservedValue {
+                name: "FAKE_SECRET_NAME".to_string(),
+            },
+        ] {
+            assert_eq!(super::terminal_refusal_reason(&refusal), None);
+        }
     }
 }

@@ -249,6 +249,15 @@ HTTP 400, so the default is off. Against a server that accepts the field the
 request succeeds normally (HTTP 200); only when the connected endpoint rejects
 it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
 non-retryable provider error, and CommandAgent does not resend without the field.
+When a classifier reply is empty and cut off by the output limit, the route
+classifier asks once more with a larger limit (up to 20 s); that retry can add
+one request's cost on any provider. Re-asking stays available while each re-ask
+returns a usable non-empty answer; an empty re-ask stops re-asking for the rest
+of the REPL session, and a timeout during a re-ask stops it only after the
+second timeout in the session. For thinking-type route models, set
+`classifier_disable_thinking = true` in the selected preset only when the
+route/classifier role uses the generic `openai-compatible` provider on Chat
+Completions; otherwise choose a non-thinking model for the route/classifier role.
 
 ### Replaying compatible reasoning
 
@@ -461,6 +470,16 @@ variables also affect normal user-visible behavior:
 | `COMMANDAGENT_REQUIREMENT_PLAN` | Experimental. `once` asks a new generic run to write a short requirement plan note before its first implementation step. Unset, empty, or `off` (the default) changes nothing. See below. |
 | `COMMANDAGENT_BUDGET_CLOSING` | Experimental. `once` tells a generic direct run once, three calls before its iteration limit, to close out, and keeps a final with an unresolved failed check or write from ending the run as a normal final. Unset, empty, or `off` (the default) changes nothing. See below. |
 | `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` | Experimental. `once` tells a generic direct run once, when eight calls remain and no tracked file has been changed, to make its most likely change instead of refining scripts; it is guidance only. Unset, empty, or `off` (the default) changes nothing. See below. |
+
+`COMMANDAGENT_EVAL_EVENTS` / `ANVIL_EVAL_EVENTS` names the first run's event file
+in a REPL session. When the current stream already contains a `route_confirmed`
+event, the next request rotates to the default
+`.commandagent/runs/<new id>/events.jsonl` location and the rotated Gate 1 card
+prints one line with the new path before confirmation. If that file already
+holds a confirmed run from an earlier session, the first request after
+reopening rotates this way; reopening with the same variable restores the first
+run from that file. A rotated run records one `bash_sandbox_status` event when
+sandbox status exists and has no `run_start`.
 
 For `COMMANDAGENT_*` entries, the current name wins. The matching `ANVIL_*`
 name is used only when the current name is absent, and emits a one-time

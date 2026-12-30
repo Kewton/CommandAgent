@@ -9,7 +9,8 @@ use crate::minimal_loop::dependency_setup::{
 };
 use crate::minimal_loop::evidence::required_evidence_for_capability;
 use crate::planner::adjudication::contract::{ProbeOutcome, is_fix_intent};
-use crate::planner::profile_behavior::ProfileRuntime;
+use crate::planner::profile_behavior::{BehaviorProbeContext, ProfileRuntime};
+use crate::planner::required_checks::{RequiredChecks, intent_required_checks};
 use crate::planner::signals;
 use crate::planner::step_plan::{PlanStep, StepPlan};
 use crate::planner::ultra_plan::UltraPlan;
@@ -323,6 +324,12 @@ pub trait DomainProfile: Sync {
         Ok(false)
     }
 
+    /// True only when `deterministic_repair` preserves file contents (for
+    /// example, it changes modes) and is safe to run again after a model repair.
+    fn deterministic_repair_preserves_content(&self) -> bool {
+        false
+    }
+
     fn post_step_repair(&self, _root: &Path, _goal: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -539,6 +546,10 @@ impl ProfileRuntime for crate::planner::profiles::nextjs::NextjsProfile {
         ProfileId::Nextjs
     }
 
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        crate::planner::profiles::nextjs::required_checks::required_checks(intent, request)
+    }
+
     fn default_requested_port(&self) -> Option<u16> {
         Some(crate::planner::profiles::nextjs::DEFAULT_REQUESTED_PORT)
     }
@@ -557,6 +568,36 @@ impl ProfileRuntime for crate::planner::profiles::nextjs::NextjsProfile {
             root,
             browser_readiness_path,
             interaction_evidence_path,
+        )?;
+        crate::planner::profiles::nextjs::testimony_binding::write_evidence(root, &report)?;
+        let reachability = crate::planner::profiles::nextjs::route_reachability::evaluate(root);
+        crate::planner::profiles::nextjs::route_reachability::write_evidence(root, &reachability)?;
+        let (status, reasons) =
+            crate::planner::profiles::nextjs::route_reachability::merge_with_testimony(
+                report.failed(),
+                report.violations,
+                &reachability,
+            );
+        Ok(Some(ProfileBehaviorProbeReport {
+            status,
+            reasons,
+            evidence_path: Some(
+                crate::planner::profiles::nextjs::testimony_binding::EVIDENCE_RELATIVE_PATH
+                    .to_string(),
+            ),
+        }))
+    }
+
+    fn run_final_testimony_check_from_values(
+        &self,
+        root: &Path,
+        browser_readiness: Option<(&serde_json::Value, &str)>,
+        interaction_evidence: Option<(&serde_json::Value, &str)>,
+    ) -> anyhow::Result<Option<ProfileBehaviorProbeReport>> {
+        let report = crate::planner::profiles::nextjs::testimony_binding::evaluate_from_records(
+            root,
+            browser_readiness,
+            interaction_evidence,
         )?;
         crate::planner::profiles::nextjs::testimony_binding::write_evidence(root, &report)?;
         let reachability = crate::planner::profiles::nextjs::route_reachability::evaluate(root);
@@ -737,6 +778,10 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         ProfileId::PythonCli
     }
 
+    fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
+        crate::planner::profiles::python_cli::manifest::required_checks(intent, request)
+    }
+
     fn plan_final_behavior_probe_required(&self, _profile_id: &ProfileId) -> bool {
         true
     }
@@ -748,18 +793,16 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
-        if !root.join("cli/main.py").is_file() {
-            return self.behavior_probe(root, goal, required_capabilities, offline);
-        }
-        let summary = crate::planner::profiles::python_cli::runtime::run_manifest_checks(root)?;
-        Ok(ProfileBehaviorProbeReport {
-            status: summary.assurance.behavior_status(),
-            reasons: summary.reasons,
-            evidence_path: Some(
-                crate::planner::profiles::python_cli::runtime::EVIDENCE_PATH.to_string(),
-            ),
-        })
+        crate::planner::profiles::python_cli::runtime::run_python_cli_probe(
+            self,
+            root,
+            goal,
+            required_capabilities,
+            offline,
+            context,
+        )
     }
 
     fn apply_completion_snapshot(
@@ -771,6 +814,15 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         crate::completion_metadata::cli::apply_snapshot_runtime(root, snapshot);
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        _profile_id: &ProfileId,
+        config: &Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        crate::completion_metadata::cli::apply_snapshot_runtime_for_config(config, snapshot);
+    }
+
     fn apply_completion_projection(
         &self,
         _profile_id: &ProfileId,
@@ -778,6 +830,27 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         projection: &mut crate::eval_events::CompletionProjection,
     ) {
         crate::completion_metadata::cli::apply_terminal_projection_runtime(root, projection);
+    }
+
+    fn apply_config_completion_projection(
+        &self,
+        _profile_id: &ProfileId,
+        config: &Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        crate::completion_metadata::cli::apply_terminal_projection_runtime_for_config(
+            config, projection,
+        );
+    }
+
+    fn before_final_check(&self, _profile_id: &ProfileId, config: &Config) {
+        crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
+            &config.workspace_root,
+        );
+    }
+
+    fn final_acceptance_artifact_repair_paths(&self, _profile_id: &ProfileId) -> Vec<String> {
+        crate::planner::profiles::python_cli::manifest::artifact_repair_paths()
     }
 
     fn canonicalize_create_plan(
@@ -840,6 +913,14 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
 impl ProfileRuntime for DataProfile {
     fn profile_id(&self) -> ProfileId {
         ProfileId::Data
+    }
+
+    fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
+        if intent == "create" {
+            RequiredChecks::new(["E1", "E2", "E3", "E4"])
+        } else {
+            intent_required_checks(intent)
+        }
     }
 
     fn assurance_for_completion(
@@ -953,6 +1034,14 @@ impl ProfileRuntime for crate::planner::profiles::ingest::IngestProfile {
         ProfileId::Ingest
     }
 
+    fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
+        if intent == "create" {
+            RequiredChecks::new(["N1", "N2", "N3", "N4", "N5"])
+        } else {
+            intent_required_checks(intent)
+        }
+    }
+
     fn apply_completion_snapshot(
         &self,
         _profile_id: &ProfileId,
@@ -1049,6 +1138,21 @@ impl ProfileRuntime for GenericProfile {
         }
     }
 
+    fn apply_config_completion_snapshot(
+        &self,
+        profile_id: &ProfileId,
+        config: &Config,
+        snapshot: &mut crate::eval_events::CompletionSnapshot,
+    ) {
+        if profile_id == &ProfileId::Cli {
+            crate::completion_metadata::cli::apply_snapshot_runtime_for_config(config, snapshot);
+        } else if profile_id == &ProfileId::Generic {
+            crate::completion_metadata::apply_generic_snapshot(snapshot);
+        } else {
+            crate::completion_metadata::apply_full_snapshot(snapshot);
+        }
+    }
+
     fn apply_completion_projection(
         &self,
         profile_id: &ProfileId,
@@ -1060,6 +1164,35 @@ impl ProfileRuntime for GenericProfile {
         }
     }
 
+    fn apply_config_completion_projection(
+        &self,
+        profile_id: &ProfileId,
+        config: &Config,
+        projection: &mut crate::eval_events::CompletionProjection,
+    ) {
+        if profile_id == &ProfileId::Cli {
+            crate::completion_metadata::cli::apply_terminal_projection_runtime_for_config(
+                config, projection,
+            );
+        }
+    }
+
+    fn before_final_check(&self, profile_id: &ProfileId, config: &Config) {
+        if profile_id == &ProfileId::Cli {
+            crate::planner::profiles::python_cli::runtime::clear_final_check_evidence(
+                &config.workspace_root,
+            );
+        }
+    }
+
+    fn final_acceptance_artifact_repair_paths(&self, profile_id: &ProfileId) -> Vec<String> {
+        if profile_id == &ProfileId::Cli {
+            crate::planner::profiles::python_cli::manifest::artifact_repair_paths()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn run_behavior_probe(
         &self,
         profile_id: &ProfileId,
@@ -1067,15 +1200,20 @@ impl ProfileRuntime for GenericProfile {
         goal: &str,
         required_capabilities: &[String],
         offline: bool,
+        context: &BehaviorProbeContext,
     ) -> anyhow::Result<ProfileBehaviorProbeReport> {
         if profile_id == &ProfileId::Cli {
-            let summary = crate::planner::profiles::python_cli::runtime::run_manifest_checks(root)?;
+            let summary = crate::planner::profiles::python_cli::runtime::run_manifest_checks_with(
+                root, goal, context,
+            )?;
+            let relative = crate::planner::profiles::python_cli::argv_probe::evidence_relative(
+                root,
+                "cli-assurance.json",
+            );
             return Ok(ProfileBehaviorProbeReport {
                 status: summary.assurance.behavior_status(),
                 reasons: summary.reasons,
-                evidence_path: Some(
-                    crate::planner::profiles::python_cli::runtime::EVIDENCE_PATH.to_string(),
-                ),
+                evidence_path: Some(relative),
             });
         }
         self.behavior_probe(root, goal, required_capabilities, offline)

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use anyhow::{Context, bail};
 
 use crate::planner::pack::catalog::PackLocator;
@@ -102,13 +104,29 @@ pub(super) fn render_gate_one_compact_for_events_with_locale(
     events_path: Option<&std::path::Path>,
     locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    render_gate_one_compact_for_events_with_locale_and_note(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+        None,
+    )
+}
+
+pub(super) fn render_gate_one_compact_for_events_with_locale_and_note(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+    note: Option<&str>,
+) -> anyhow::Result<String> {
     render_gate_one_for_surface(
         identity,
         pack_locator,
         GateOneSurface::CliCompact,
         events_path,
         locale,
-        None,
+        note,
     )
 }
 
@@ -160,6 +178,16 @@ fn render_gate_one_for_surface(
         copy.section_required_checks.to_string(),
         String::new(),
     ];
+    let mut guidance_lines = Vec::new();
+    if let Some(guidance) = request_profile_mismatch_guidance(identity, locale) {
+        guidance_lines.push(guidance);
+    }
+    if let Some(guidance) = model_profile_guidance(identity, locale) {
+        guidance_lines.push(guidance);
+    }
+    for (offset, guidance) in guidance_lines.into_iter().enumerate() {
+        lines.insert(6 + offset, guidance);
+    }
     if let Some(manifest) = identity.draft_manifest.as_ref() {
         let mut profile_lines = vec![
             locale.profile_draft_line(&identity.profile, &manifest.assurance_ceiling),
@@ -190,6 +218,17 @@ fn render_gate_one_for_surface(
             contract_check_description(&identity.profile, check, &identity.contract_ref, locale)
         )
     }));
+    if identity
+        .contract_checks
+        .iter()
+        .any(|check| check == "browser_route")
+        && !identity
+            .contract_checks
+            .iter()
+            .any(|check| check == "interaction_state")
+    {
+        lines.push(format!("- {}", locale.static_interaction_omitted_line()));
+    }
     if surface != GateOneSurface::Gui {
         lines.extend(declaration_lines(identity, locale));
     }
@@ -221,6 +260,13 @@ fn render_gate_one_for_surface(
         copy.section_file_access.to_string(),
         String::new(),
         format!("{}{}", copy.scope_heading, identity.workspace),
+    ]);
+    if surface == GateOneSurface::Cli {
+        lines.push(
+            locale.granted_scope_line(&crate::tools::allow_policy::effective_confirmed_scope()),
+        );
+    }
+    lines.extend([
         String::new(),
         copy.section_models_and_presets.to_string(),
         String::new(),
@@ -357,6 +403,66 @@ pub(super) fn work_type(identity: &ConfirmationIdentity, locale: GateOneLocale) 
     )
 }
 
+pub(super) fn request_profile_mismatch_guidance(
+    identity: &ConfirmationIdentity,
+    locale: GateOneLocale,
+) -> Option<String> {
+    let mut request_profiles = BTreeSet::new();
+    for basis in &identity.route_bases {
+        let Some((rule, observation)) = basis.split_once('=') else {
+            continue;
+        };
+        if rule.starts_with("request.profile.") {
+            request_profiles.insert(super::route::canonical_profile_name(observation));
+        }
+    }
+    if request_profiles.is_empty() {
+        return None;
+    }
+    let chosen = super::route::canonical_profile_name(&identity.profile);
+    if request_profiles.contains(&chosen) {
+        return None;
+    }
+    let request_profiles = request_profiles.into_iter().collect::<Vec<_>>().join(", ");
+    let request_words = super::route::request_profile_words(&identity.request);
+    let request_words = (!request_words.is_empty()).then(|| request_words.join(", "));
+    Some(match (locale, request_words) {
+        (GateOneLocale::En, Some(words)) => format!(
+            "- Note: The request words ({words}) point to {request_profiles}; the chosen profile is {chosen}."
+        ),
+        (GateOneLocale::En, None) => format!(
+            "- Note: The request words point to {request_profiles}; the chosen profile is {chosen}."
+        ),
+        (GateOneLocale::Ja, Some(words)) => format!(
+            "- 注: 依頼の語（{words}）は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
+        ),
+        (GateOneLocale::Ja, None) => format!(
+            "- 注: 依頼の語は {request_profiles} を示していますが、選ばれたプロファイルは {chosen} です。"
+        ),
+    })
+}
+
+pub(super) fn model_profile_guidance(
+    identity: &ConfirmationIdentity,
+    locale: GateOneLocale,
+) -> Option<String> {
+    if !identity
+        .route_bases
+        .iter()
+        .any(|basis| basis.starts_with("model.profile="))
+    {
+        return None;
+    }
+    Some(match locale {
+        GateOneLocale::En => {
+            "- Note: The model chose this profile. If it is wrong, change it with /profile <name> or --profile <name>, or rephrase the request.".to_string()
+        }
+        GateOneLocale::Ja => {
+            "- 注: この profile は model が選びました。違う場合は、/profile <名> か --profile <名> で変えるか、依頼を言い直してください。".to_string()
+        }
+    })
+}
+
 pub(super) fn contract_check_description(
     profile: &str,
     check: &str,
@@ -410,7 +516,17 @@ fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str 
         ("python-cli", "create") => locale.full_meaning_text(FullMeaningKey::PythonCliCreate),
         ("data", "create") => locale.full_meaning_text(FullMeaningKey::DataCreate),
         ("ingest", "create") => locale.full_meaning_text(FullMeaningKey::IngestCreate),
-        ("nextjs", "create") => locale.full_meaning_text(FullMeaningKey::NextjsCreate),
+        ("nextjs", "create") => {
+            if identity
+                .contract_checks
+                .iter()
+                .any(|check| check == "interaction_state")
+            {
+                locale.full_meaning_text(FullMeaningKey::NextjsCreate)
+            } else {
+                locale.full_meaning_text(FullMeaningKey::NextjsStaticPage)
+            }
+        }
         ("generic", _) => locale.generic_full_meaning(),
         (_, "fix") => locale.full_meaning_text(FullMeaningKey::Fix),
         (_, "investigate") => locale.full_meaning_text(FullMeaningKey::Investigate),
@@ -425,7 +541,7 @@ pub fn render_gate_three(
     identity: &ConfirmationIdentity,
     terminal: &TerminalPresentation,
 ) -> anyhow::Result<String> {
-    render_gate_three_with(identity, terminal, validate_terminal_identity)
+    render_gate_three_with(identity, terminal, validate_terminal_identity, &[])
 }
 
 /// [`render_gate_three`] whose identity is validated through a locator, for a
@@ -436,15 +552,30 @@ pub fn render_gate_three_with_locator(
     terminal: &TerminalPresentation,
     locator: &PackLocator,
 ) -> anyhow::Result<String> {
-    render_gate_three_with(identity, terminal, |identity, terminal| {
-        validate_terminal_identity_with_locator(identity, terminal, locator)
-    })
+    render_gate_three_with_locator_and_unverified(identity, terminal, locator, &[])
+}
+
+/// [`render_gate_three_with_locator`] with the run-key-matched unverified
+/// README line list supplied by a config-aware caller.
+pub fn render_gate_three_with_locator_and_unverified(
+    identity: &ConfirmationIdentity,
+    terminal: &TerminalPresentation,
+    locator: &PackLocator,
+    unverified: &[String],
+) -> anyhow::Result<String> {
+    render_gate_three_with(
+        identity,
+        terminal,
+        |identity, terminal| validate_terminal_identity_with_locator(identity, terminal, locator),
+        unverified,
+    )
 }
 
 fn render_gate_three_with(
     identity: &ConfirmationIdentity,
     terminal: &TerminalPresentation,
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
+    unverified_lines: &[String],
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
     if super::generic_route::is_generic_profile(&identity.profile)
@@ -465,8 +596,12 @@ fn render_gate_three_with(
     } else {
         "- human_directive: available — enter `/directive <instruction>`; the full check set is frozen before confirmed dispatch"
     };
+    let unverified = unverified_readme_lines_note(unverified_lines, GateOneLocale::En);
+    let unverified = unverified
+        .map(|line| format!("\n\n{line}"))
+        .unwrap_or_default();
     Ok(format!(
-        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n{continued_modification}",
+        "# Gate 3 — Acceptance\n\nConfirmed Full meaning: {}\n\n{}\n\n## Continued modification\n\n{continued_modification}{unverified}",
         confirmed_meaning, terminal.acceptance_sheet
     ))
 }
@@ -491,6 +626,7 @@ pub fn render_gate_four_with_locale(
         actions,
         validate_terminal_identity,
         locale,
+        &[],
     )
 }
 
@@ -518,12 +654,33 @@ pub fn render_gate_four_with_locator_and_locale(
     locator: &PackLocator,
     locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    render_gate_four_with_locator_and_locale_and_unverified(
+        identity,
+        terminal,
+        actions,
+        locator,
+        locale,
+        &[],
+    )
+}
+
+/// [`render_gate_four_with_locator_and_locale`] with the run-key-matched
+/// unverified README line list supplied by a config-aware caller.
+pub fn render_gate_four_with_locator_and_locale_and_unverified(
+    identity: &ConfirmationIdentity,
+    terminal: &TerminalPresentation,
+    actions: &[(NextAction, bool, &str)],
+    locator: &PackLocator,
+    locale: GateOneLocale,
+    unverified: &[String],
+) -> anyhow::Result<String> {
     render_gate_four_with(
         identity,
         terminal,
         actions,
         |identity, terminal| validate_terminal_identity_with_locator(identity, terminal, locator),
         locale,
+        unverified,
     )
 }
 
@@ -533,6 +690,7 @@ fn render_gate_four_with(
     actions: &[(NextAction, bool, &str)],
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
     locale: GateOneLocale,
+    unverified_lines: &[String],
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
     if !terminal.full && terminal.unmeasured_complete {
@@ -569,8 +727,12 @@ fn render_gate_four_with(
     } else {
         full_meaning(identity, locale)
     };
+    let unverified = unverified_readme_lines_note(unverified_lines, locale);
+    let unverified = unverified
+        .map(|line| format!("\n\n{line}"))
+        .unwrap_or_default();
     Ok(format!(
-        "# Gate 4 — Failure and next action\n\n{}\n\nConfirmed Full meaning: {}\n\n{}\n\n## Section 5\n\n{}\n\n## Typed next actions\n\n{}",
+        "# Gate 4 — Failure and next action\n\n{}\n\nConfirmed Full meaning: {}\n\n{}\n\n## Section 5\n\n{}\n\n## Typed next actions\n\n{}\n{unverified}",
         summary, confirmed_meaning, terminal.acceptance_sheet, section5, action_lines
     ))
 }
@@ -651,6 +813,13 @@ fn gate_four_summary(
     ]
 }
 
+fn unverified_readme_lines_note(lines: &[String], locale: GateOneLocale) -> Option<String> {
+    crate::completion_metadata::cli::unverified_readme_lines_note(
+        lines,
+        locale == GateOneLocale::Ja,
+    )
+}
+
 fn sheet_value<'a>(sheet: &'a str, label: &str) -> Option<&'a str> {
     let prefix = format!("- {label}: ");
     sheet
@@ -662,6 +831,12 @@ fn recommended_gate_four_action(
     actions: &[(NextAction, bool, &str)],
     assurance_level: &str,
 ) -> NextAction {
+    if actions
+        .iter()
+        .any(|(action, enabled, _)| *action == NextAction::ApprovalRequired && *enabled)
+    {
+        return NextAction::ApprovalRequired;
+    }
     if assurance_level == "static"
         && actions
             .iter()
@@ -675,6 +850,22 @@ fn recommended_gate_four_action(
         .unwrap_or(NextAction::Close)
 }
 
+fn approval_required_guidance() -> &'static str {
+    if crate::tools::allow_policy::effective_confirmed_scope().covers_confirmed_scope() {
+        "承認が不足している: 確認したカードの許可範囲内で依頼し直すか、信頼できる workspace で `--yes` を使って再起動してください（拒否メッセージの `--allow ...` は確認で付与された範囲を表します）"
+    } else {
+        "承認が不足している: 確認したカードの許可範囲内で依頼し直すか、`/exit` 後に `--allow` を広げるか、信頼できる workspace で `--yes` を使って再起動してください（拒否メッセージの `--allow ...` は確認で付与された範囲を表します）"
+    }
+}
+
+fn approval_required_operation() -> &'static str {
+    if crate::tools::allow_policy::effective_confirmed_scope().covers_confirmed_scope() {
+        "確認したカードの許可範囲内で再入力するか、`/exit` 後に信頼できる workspace で `--yes` を付けて再起動する"
+    } else {
+        "確認したカードの許可範囲内で再入力するか、`/exit` 後に `--allow` を広げて再起動する（または信頼できる workspace で `--yes`）"
+    }
+}
+
 fn next_action_guidance(action: NextAction) -> &'static str {
     match action {
         NextAction::Retry => "同じ依頼を再入力し、新しい Gate 1 を確認",
@@ -682,6 +873,7 @@ fn next_action_guidance(action: NextAction) -> &'static str {
             "`/resume <run-id|yaml-path>` で失敗証拠を引き継ぎ、Gate 1 を確認"
         }
         NextAction::ElevatedModel => "`/exit` 後に上位モデルを指定して再起動し、同じ依頼を再入力",
+        NextAction::ApprovalRequired => approval_required_guidance(),
         NextAction::PackChange => "`/pack <id@version>` で互換 pack を選び、Gate 1 を確認",
         NextAction::HumanDirective => "`/directive <instruction>` で追加指示を保存し、継続前に確認",
         NextAction::Close => "`/exit` で証拠を保存したまま終了",
@@ -697,6 +889,7 @@ fn next_action_operation(action: NextAction) -> &'static str {
         NextAction::ElevatedModel => {
             "`/exit` で終了し、上位モデルを指定して再起動後、同じ依頼を入力する"
         }
+        NextAction::ApprovalRequired => approval_required_operation(),
         NextAction::PackChange => "`/pack <id@version>` を入力し、新しい Gate 1 を確認する",
         NextAction::HumanDirective => {
             "`/directive <instruction>` を入力し、表示された確認 ID を確認する"
@@ -1041,6 +1234,126 @@ mod tests {
         let other =
             TerminalPresentation::new("sha256:other".to_string(), sheet, true, None).unwrap();
         assert!(render_gate_three(&identity, &other).is_err());
+    }
+
+    #[test]
+    fn unverified_readme_lines_note_is_appended_to_gate_three_and_gate_four() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(&events, "{\"event\":\"run_start\"}\n").unwrap();
+        let mut config = crate::config::Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--profile",
+            "python-cli",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(events);
+        let run_key = crate::planner::profiles::python_cli::runtime::run_key_for_config(&config)
+            .expect("run key for test events file");
+        let evidence = dir.path().join(".commandagent/evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(
+            evidence.join("cli-assurance.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "status": "full",
+                "assurance": "full",
+                "evidence": {
+                    "probe_attempted": true,
+                    "binding_intact": true,
+                    "checks": {}
+                },
+                "reasons": [],
+                "unverified_readme_lines": [
+                    "README.md:10",
+                    "README.md:12",
+                    "README.md:14",
+                    "README.md:20"
+                ],
+                "run_key": run_key
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let lines = crate::completion_metadata::cli::unverified_readme_lines_for_config(
+            &config,
+            "python-cli",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "README.md:10".to_string(),
+                "README.md:12".to_string(),
+                "README.md:14".to_string(),
+                "README.md:20".to_string()
+            ]
+        );
+        let mut identity = identity(PackSelection::None);
+        identity.workspace = dir.path().to_string_lossy().to_string();
+        let locator = PackLocator::new(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let sheet = "# Acceptance sheet\n\nverdict: full".to_string();
+        let terminal =
+            TerminalPresentation::new(identity.card_hash().unwrap(), sheet.clone(), true, None)
+                .unwrap();
+        let without_config = render_gate_three(&identity, &terminal).unwrap();
+        assert!(
+            !without_config.contains("README lines not verified:"),
+            "{without_config}"
+        );
+        let rendered =
+            render_gate_three_with_locator_and_unverified(&identity, &terminal, &locator, &lines)
+                .unwrap();
+        assert!(
+            rendered.contains(
+                "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"
+            ),
+            "{rendered}"
+        );
+
+        let failed_sheet = "# Acceptance sheet\n\nverdict: partial".to_string();
+        let terminal = TerminalPresentation::new(
+            identity.card_hash().unwrap(),
+            failed_sheet,
+            false,
+            Some("partial".to_string()),
+        )
+        .unwrap();
+        let actions = [(NextAction::Close, true, "records no further action")];
+        let without_config = render_gate_four(&identity, &terminal, &actions).unwrap();
+        assert!(!without_config.contains("README.md:10"), "{without_config}");
+        let ja = render_gate_four_with_locator_and_locale_and_unverified(
+            &identity,
+            &terminal,
+            &actions,
+            &locator,
+            GateOneLocale::Ja,
+            &lines,
+        )
+        .unwrap();
+        assert!(
+            ja.contains(
+                "README のうち、確かめていない行：4 行（先頭 3 件：README.md:10, README.md:12, README.md:14）"
+            ),
+            "{ja}"
+        );
+        let en = render_gate_four_with_locator_and_locale_and_unverified(
+            &identity,
+            &terminal,
+            &actions,
+            &locator,
+            GateOneLocale::En,
+            &lines,
+        )
+        .unwrap();
+        assert!(
+            en.contains(
+                "README lines not verified: 4 (first 3: README.md:10, README.md:12, README.md:14)"
+            ),
+            "{en}"
+        );
     }
 
     #[test]
@@ -1487,6 +1800,117 @@ inject:
             "{en}"
         );
         assert!(!en.contains("修正前"), "{en}");
+    }
+
+    #[test]
+    fn model_chosen_profile_guidance_appears_in_full_and_compact_cards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut identity = identity(PackSelection::None);
+        identity
+            .route_bases
+            .push("model.profile=python-cli".to_string());
+        for (locale, expected) in [
+            (
+                GateOneLocale::En,
+                "- Note: The model chose this profile. If it is wrong, change it with /profile <name> or --profile <name>, or rephrase the request.",
+            ),
+            (
+                GateOneLocale::Ja,
+                "- 注: この profile は model が選びました。違う場合は、/profile <名> か --profile <名> で変えるか、依頼を言い直してください。",
+            ),
+        ] {
+            let full = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
+            assert!(full.contains(expected), "{locale:?}: {full}");
+            assert!(!full.contains("/profile python-cli"), "{locale:?}: {full}");
+            assert!(!full.contains("--profile python-cli"), "{locale:?}: {full}");
+            let compact =
+                crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                    &identity, &locator, None, locale,
+                )
+                .unwrap();
+            assert!(compact.contains(expected), "{locale:?}: {compact}");
+            assert!(
+                !compact.contains("/profile python-cli"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                !compact.contains("--profile python-cli"),
+                "{locale:?}: {compact}"
+            );
+            assert!(
+                compact.lines().count() <= 15,
+                "{locale:?}: {} lines: {compact}",
+                compact.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn request_profile_mismatch_line_appears_in_full_compact_and_gui_cards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut identity = identity(PackSelection::None);
+        identity.profile = "nextjs".to_string();
+        identity.route_bases = vec![
+            "request.profile.cli=python-cli".to_string(),
+            "explicit.profile=nextjs".to_string(),
+        ];
+        let en_line =
+            "- Note: The request words (cli) point to python-cli; the chosen profile is nextjs.";
+        let ja_line = "- 注: 依頼の語（cli）は python-cli を示していますが、選ばれたプロファイルは nextjs です。";
+        let en = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+        assert!(en.contains(en_line), "{en}");
+        let ja = render_gate_one_with_locale(&identity, &locator, GateOneLocale::Ja).unwrap();
+        assert!(ja.contains(ja_line), "{ja}");
+        let gui = render_gate_one_for_gui(&identity, &locator).unwrap();
+        assert!(gui.contains(ja_line), "{gui}");
+        for locale in [GateOneLocale::En, GateOneLocale::Ja] {
+            let compact =
+                crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                    &identity, &locator, None, locale,
+                )
+                .unwrap();
+            let expected = if locale == GateOneLocale::En {
+                en_line
+            } else {
+                ja_line
+            };
+            assert!(compact.contains(expected), "{locale:?}: {compact}");
+            assert!(
+                compact.lines().count() <= 15,
+                "{locale:?}: {} lines:\n{compact}",
+                compact.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn csv_request_mismatch_line_uses_the_read_word_not_the_rule_name() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut identity = identity(PackSelection::None);
+        identity.request = "Create a csv export button".to_string();
+        identity.profile = "nextjs".to_string();
+        identity.route_bases = vec![
+            "request.profile.data=data".to_string(),
+            "explicit.profile=nextjs".to_string(),
+        ];
+        let en = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+        assert!(
+            en.contains(
+                "- Note: The request words (csv) point to data; the chosen profile is nextjs."
+            ),
+            "{en}"
+        );
+        assert!(!en.contains("(data)"), "{en}");
+        let ja = render_gate_one_with_locale(&identity, &locator, GateOneLocale::Ja).unwrap();
+        assert!(
+            ja.contains(
+                "- 注: 依頼の語（csv）は data を示していますが、選ばれたプロファイルは nextjs です。"
+            ),
+            "{ja}"
+        );
     }
 
     /// Issue #1455 fix3: the note-taking entry with `None` is byte-identical to

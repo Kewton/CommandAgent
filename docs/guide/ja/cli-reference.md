@@ -23,7 +23,7 @@
 [排他関係と組み合わせ](#排他関係と組み合わせ)を参照してください。
 
 Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリケーション固有の
-73 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
+74 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
@@ -136,11 +136,12 @@ full にはなりません。
 
 | フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
 | --- | --- | --- | --- | --- |
-| `--yes` | なし | オフ | 全ツールを許可し、再開確認を省略します。認識された Bash 書き込みは引き続き workspace 内に制限されます。使用中ポートの所有プロセスを自動終了することはありません。信頼できるワークスペースでのみ使ってください。 | [使用中ポート](troubleshooting.md#preflight-port-n-is-busy) |
+| `--yes` | なし | オフ | 全ツールを許可し、再開確認を省略します。認識された Bash 書き込みは引き続き workspace 内に制限されます。使用中ポートの所有プロセスを自動終了することはありません。初回セットアップの質問を表示しません。`--yes` を付けないターミナルでの最初の素の起動では、これまでどおり尋ねます。信頼できるワークスペースでのみ使ってください。 | [使用中ポート](troubleshooting.md#preflight-port-n-is-busy) |
 | `--allow` | `<read\|write\|bash:verify>` | 従来の read 許可と変更ごとの承認 | 選択したツールクラスだけを許可します。read、write、bash:verify は反復指定またはカンマ区切りにできます。選択した変更は自動承認され、省略したクラスは拒否されます。 | [セキュリティモデル](../../../SECURITY.md) |
 | `--resume` | `<RESUME>` | なし | 直接 `--prompt` 実行で、指定した保存済み minimal-loop セッションを読み込みます。 | [セッションオプション](#排他関係と組み合わせ) |
 | `--offline` | なし | オフ | runtime の依存関係セットアップと、npm/pnpm/yarn/cargo install、curl、wget を含む Bash コマンドを、字句検査で常に拒否します。`--sandbox` が OS の backend を適用するときは、サンドボックス内のコマンドの外向きのネットワーク接続も OS が拒否します（macOS は loopback（TCP と UDP）と unix socket だけを許可します。Linux は Landlock ABI4（kernel 6.7）以上が要り、そのとき dev server の port への TCP だけを許可して UDP は制限しません。ABI4 未満では backend が適用されてもネットワークは閉じず、字句検査だけが働きます）。backend が使えないときも字句検査だけが働きます。provider/API 要求と `--offline` でない run には影響しません。 | [OS 書き込み・読み取り・ネットワークサンドボックス](#os-書き込み読み取りネットワークサンドボックス) |
 | `--sandbox` | `<auto\|required\|off>` | `auto` | モデルの Bash ツール・検証・受け入れコマンド・依存関係セットアップに対する OS レベルの書き込み・読み取り・（`--offline` のとき）ネットワークのサンドボックスを選びます。`auto` は backend が使えれば適用し、使えなければ字句検査だけで続けます。`required` は backend が使えないときに対象コマンドを失敗させます。`off` は今までの挙動を保ちます。 | [OS 書き込み・読み取り・ネットワークサンドボックス](#os-書き込み読み取りネットワークサンドボックス) |
+| `--workspace-scope` | `<container>` | workspace の検査 | 使い捨て container 用に Bash・Read・Write・Edit の workspace のパス検査を緩めます。相対パスの起点は `--cwd` のまま、`..` と workspace の外の絶対パスを許します。資格情報ファイル、`/proc` の環境パス、記録・状態、破壊的なコマンド、`--allow`、`--offline`、profile ツールの隔離は残ります。検証コマンドは OS サンドボックス適用時に書き込みの制限を保ちます。`--sandbox required`・`COMMANDAGENT_RUN_BUDGET`・workspace と同じか上の state dir とは併用できません。proxy と package-index の変数（`http_proxy`・`https_proxy`・`no_proxy`、その大文字の名前、`PIP_*`・`UV_*`）は子コマンドへ渡します。`--offline` の時は proxy の変数を渡しません。使い捨て container の中でだけ使ってください。 | [Container workspace scope](#container-workspace-scope) |
 | `--trace` | なし | オフ | active run の `trace/` directory に scrub 済み provider exchange を opt-in 保存します。 | [トラブルシューティング](troubleshooting.md) |
 | `--state-dir` | `<STATE_DIR>` パス | `$XDG_STATE_HOME/commandagent`、なければ `~/.local/state/commandagent` | 保存セッションと REPL 履歴の格納先を上書きします。既定 loader は旧 `anvilminimal` fallback を維持します。 | [パス](configuration.md#設定ファイルの探索パス) |
 | `--cwd` | `<CWD>` パス | 現在のディレクトリ | 設定探索と実行の前に、アクティブなワークスペースを設定して正規化します。 | [パス](configuration.md#設定ファイルの探索パス) |
@@ -174,6 +175,123 @@ full にはなりません。
 
 macOS の `mktemp` は `TMPDIR` を見ません。`mktemp -p "$TMPDIR"` か `$TMPDIR` 配下のテンプレートを使ってください。書き込みの適用の記録は `tests/corpus/apps/issue502-indirect-write/fixtures/macos-probe-results.md`、読み取りの適用の記録は `tests/corpus/apps/issue502-indirect-read/fixtures/macos-probe-results.md` にあります。
 
+## Container workspace scope
+
+`--workspace-scope container` は使い捨て container 用の opt-in スイッチです。
+Bash・Read・Write・Edit の workspace のパス検査を緩めます。相対パスの起点は
+`--cwd` のまま、`..` は正規化し、workspace の外の絶対パスを許します。資格情報
+ファイル（home の秘密の場所、`.env` の 3 つの規則、`/run/secrets`、
+`/var/run/secrets`）、`/proc/.../environ` などの `/proc` の環境・メモリ・fd・
+cwd・root・maps・auxv のパス、CommandAgent の記録・状態（`.commandagent`、`.anvil`、state dir、
+workspace の外の event/summary/trace/browser evidence、spill root、完了契約）、
+破壊的なコマンド、`--allow`、`--offline`、profile ツールの隔離は残ります。
+Read は symlink を実体に解決して
+その path を検査し、Write と Edit は最後の要素の symlink を断ります。3 つとも
+通常ファイル以外を断ります（Read は folder の中身を並べ、`.git/`・
+`node_modules/`・`target/` を隠します）。
+
+run は `run_start` の追加 field（`workspace_scope`・
+`workspace_scope_container_detected`）、画面・summary の 1 行、workspace の外の
+`changed_paths` を記録します。併用できないものは `--sandbox required`・
+`COMMANDAGENT_RUN_BUDGET`・state dir が workspace そのもの、その親 folder、または
+`/` の時です。
+`--sandbox off` は許し、字句検査だけになります。`--sandbox auto` では、
+緩めた Bash のコマンドだけが workspace の書き込み制限を外れます。ほかの Bash の
+コマンド、検証、依存関係のセットアップは制限を保ちます。macOS の Seatbelt は
+読み取り拒否と、記録・状態・home の秘密・workspace の資格情報ファイルの書き込み拒否を保ち、run の一時
+ディレクトリだけを最後に許し直します。Linux の Landlock は読み取りの権利と
+ABI2 以上で `/` の `AccessFs::Refer` だけを扱います（ほかの書き込み権利は扱いません）。
+ABI1 では folder をまたぐ移動と hard link は失敗し、読めない場所から読める場所への
+移動は kernel が拒否します。この選択を付けると、`bash_sandbox_status` の `reason` には、
+緩めたコマンドが書き込み制限を外れることと、kernel の限界も入ります。
+
+`--workspace-scope container` では、最後まで読み取れたコマンドだけ Bash の制限を緩めます。読み取れるのは、`&&`・`||`・`;`・`|`・改行でつないだ単純なコマンド（`|` の先は、受け取ったものを文字や書庫として扱うプログラムだけ）、そのまま書いた語（引用符があってもよい）、行き先をそのまま書いた `cd`、そのまま書いたファイルへの出力のリダイレクト、読むだけの一部のコマンドに渡す `*`・`?`・`[..]` です。空白や、`|`・`;`・`&`・`$`・`(` などの文字を含む引用文は、表示する文、検索する文、文字として照合する文としてだけ読み取ります。緩める例: `make install`、`cp app /usr/local/bin/app`、`cd /tmp && mkdir b`。緩めない例: `cp "$f" /tmp/`、`bash -c 'make install'`。`su`・`ssh`・`watch`・`parallel` などのプログラムは、まったく読み取りません。最後まで読み取れないコマンドには、Bash のふつうの検査と OS の隔離がそのまま掛かり、この選択はさらに次の検査を足します。`/run/secrets` と `/var/run/secrets` の読み取りを断ること、`xargs` による削除・移動と、`xargs` が shell や変数で名前を決めたプログラムを動かすことを断ること、workspace の一番上のフォルダそのものの削除・移動・権限の変更を断ること、守る場所を指す語を断りうることです。結果に 1 行の注記が付くことがあります。`python3 -c`・`node -e`・`perl -e` に渡す文と `git commit -m` の文も、守る場所と照合します。表示するだけの、空白を含む引用文（`echo`・`printf`・`git commit -m` の文）では、`.env` のように `/` のない名前は照合しません。
+
+| 形 | 読み取り |
+|---|---|
+| `'ab'`・`"ab"` | できる |
+| `echo`・`printf`・`git commit -m`・`python3 -c`・`node -e`・`perl -e` に渡す、`grep` の検索する文にする、または `sed`・`awk`・`jq` のプログラムにする `'a b'`・`"a b"` | できる。ほかの場所ではできない |
+| `sed` の文。アドレスと `g`・`p`・`i`・`I`・数字の印だけが付いた 1 つの `s/a/b/`、またはアドレス付きの `p`・`d`・`q`・`=` の並び（`1,20p;30p`） | できる。ほかの文はできない |
+| `system`・`getline`・`ARGV`・`@`・1 つだけの `\|` か、名前が文字で始まらない `print >`（`print > $1`）を含む `awk` の文 | できない |
+| `*`・`?`・`[`・`{a,b}` を含む path がある、`python3 -c`・`node -e`・`perl -e` の文 | できない |
+| 守る場所の名前だけの語（`echo .env`） | 断る |
+| `\` で終わり、次の行へ続く行 | できる |
+| `echo`・`printf` に渡す `$?`・`"$?"` | できる。ほかの場所ではできない |
+| ほかの `$`、バッククォート、`$'..'`、`$((..))` | できない |
+| 中が読み取れ、`echo`・`printf` で表示する、引用符のない `$(..)` | できる。ほかの場所ではできない |
+| `ls cat head tail wc file stat du grep` に渡す `*`・`?`・`[..]` | できる。ほかではできない |
+| `> f`・`>> f`・`2> f`・`2>> f`・`2>/dev/null`・`2>&1`・`>&2` | できる |
+| `&> f`、`< f`、heredoc、`( )`、`{ }`、`&`、ループ、関数、`A=b cmd` | できない |
+| 文字や書庫を読むプログラム（`grep`・`sort`・`tee`・`tar` など）への `\| program` | できる |
+| pipe の先のほかのプログラム | できない |
+| `cp mv install tar unzip sed awk jq grep find make ninja git ls du sort wc xz gpg` のオプション。よく使うものを省略せずに書いた形（`-r`、`-xzf`、`-j4`、`--exclude=x`） | できる。ほかのオプションと、短く縮めた綴りはできない |
+| ほかのプログラムのオプションの `--name=value` と `-F:`。`-I/path` | できる。`-I/path` はできない |
+| `-j4`・`-la` のように、短いオプションにつなげた文字や値。その一部が守る場所の名前になる時（`/proc/1` での `-fenviron`） | できる。守る場所の名前になる時はできない |
+| `..` を含むか、リンクを通るフォルダを渡す `-C`。短いオプションにつなげた値と一緒に使う `-C`（`-C sub -fx`） | できない |
+| `env A=b cmd`。オプション付きの `env` | できる。オプション付きの `env` はできない |
+| ほかのプログラムの、プログラムを動かすオプションや、ファイル名やオプションをほかから受け取るオプション（`rg --pre`、`rsync -e`、`curl --config`） | できない |
+| script かプログラムの文を渡した `python3`・`node`・`perl`・`ruby`・`php`。どちらも渡さない形と `-` | できる。渡さない形と `-` はできない |
+| `python3 -m` に `pip venv pytest unittest build json.tool http.server ensurepip compileall py_compile` を渡す形 | できる。ほかの module はできない |
+| `sudo`・`doas`・`gosu`・`su-exec`・`strace`・`ltrace`（オプションがあってもなくても） | できない |
+| どこかにある shell、`chdir`、`eval`、`source`、`export`、`time`、`ln`、`xargs` | できない |
+| `command -v name`。`command name` | できる。`command name` はできない |
+| `su`・`ssh`・`watch`・`parallel` など。`docker exec`・`flock -c` に渡す引用文 | できない |
+| 名前で探す `find`（名前どうしの `-o` や `-not -path` が付いてもよい） | できる |
+| `-exec`・`-delete`・`-fprint`・`-fls` 付きの `find` | できない |
+
+緩めるコマンドに書かれたすべての語、リダイレクト先、`cd` の行き先を、守る場所（資格情報のファイル、`/run/secrets`、`/var/run/secrets`、`/proc` のプロセスの項目、CommandAgent の記録・状態）と照合します。プログラムが組み立てる path は見えません。workspace の外にある、守る場所の親フォルダは、名前を並べること、新しいファイルの置き場所にすること、`cd` で移ることだけができます。中まで読むこと、そこへの展開（`/tmp` を除く）、削除、移動、権限の変更は断ります。`find / -name pmars` のような名前での検索の結果には、守る場所の中の名前が出ることがあります。`ls /tmp/*` や `ls /*` のように、守る場所に一致しうる pattern は断ります。
+
+`xargs` による削除・移動、`xargs` が動かす shell、`xargs` が変数から決めるプログラムは、この選択では断ります。`find` の後でも、コマンドの残りが読み取れない時でも、引用符の中の shell の文でも同じです。対象が文字から決められないためです。
+
+文字の検査は事故を減らすもので、境界は使い捨ての container と OS サンドボックスです。守るのは上に挙げた場所だけで、`/usr` や `/etc` のような system のフォルダを消すことは断りません。
+
+文字の検査には、次のものは見えません。
+
+- プログラムが自分で開くファイルと、プログラムが組み立てたり pattern で選んだりする path（`python3 -c "open('/opt/' + 'data')"`）
+- ファイルに書かれたプログラムの文（`awk -f x.awk`）。前のコマンドが書いたものも同じです（`echo '..' > run.sh && ./run.sh`）
+- よく使う検索と書庫の道具のほかの、今いるフォルダを自分でたどるプログラム
+- 写す時に一緒に入るもの。`cp -r . /opt/app` は `.env` と記録も写します
+
+Linux では、緩めたコマンドについて、OS は次のものを守りません。
+
+- 記録・状態。Bash から起動したプログラムは記録・状態ファイルを書き換えられます
+- workspace の中の記録と `.env`
+- ホームの資格情報への書き込みと削除
+- 守るフォルダの中の名前。並べることはできますが、中身は読めません
+
+`--sandbox off` の時や backend が使えない時は、文字の検査だけになります。
+
+緩めなかったコマンドが path の検査で断られた時や、OS の隔離の下で失敗した時は、そのコマンド（または分けて動かした各部分）を緩めずに扱ったことを伝える短い 1 行が結果に出ることがあります。原因は書きません。そのまま書いた語だけの単純なコマンドは、緩められやすくなります。
+
+`--workspace-scope container` の限界:
+
+- この選択を付けても、壊すコマンドの検査はそのまま働きます。`rm -rf` に絶対パスを続けた形は断ります。2 つのフラグを分けて書いてください。
+- 内部エラー（panic）で終わった時の summary には、この行は出ません。その時は `events.jsonl` の `run_start` で分かります。
+- この選択を使う時は、provider の鍵を含む CommandAgent の process の環境変数を、Bash から起動した command が読めるものとして扱ってください。文字の検査は、見える `/proc/<pid>/environ` を断りますが、program が自分で開く場合や、`ps eww`・`ps auxe` のように path を書かないコマンドは止められません。取り消せる鍵を使い、使い捨て container の中だけで使ってください。
+- Linux では、同じコマンドの中で、読み取り許可の展開が再帰した folder（`$HOME` など）の直下に
+  作った file は、そのコマンドの中では読めません（次のコマンドでは読めます）。
+  `/tmp` と workspace・キャッシュの直下に作った file は同じコマンドで読めます。
+- 資格情報や記録の inode を無害な名前で指す hard link、検証コマンド
+  （`/usr/local/bin/...`）や共有ライブラリを置き換えて検証を偽ることは、書き込める
+  container では完全には防げません。
+- Bash では、リダイレクト先か引数として `/dev/stdin`・`/dev/stdout`・`/dev/stderr` の
+  3 つだけを許します。Read・Write・Edit は `/dev/std*` と `/dev/fd` を断ります。
+- proxy・package-index の変数: 子コマンド（Bash・検証・依存関係のセットアップ・
+  ブラウザの検査）へ、`http_proxy`・`https_proxy`・`no_proxy` と、その大文字の名前、
+  `PIP_` か `UV_` で始まる名前を、CommandAgent の process の値のまま渡します。
+  `ALL_PROXY`、provider の鍵、`--api-key-env` で指定した変数、そのほかの名前は渡しません。
+  profile ツールと artifact-contract の adapter には、どれも渡しません。
+  `--offline` の時は、proxy の 6 つの名前と、`PROXY` を含む `PIP_`・`UV_` の名前を渡しません。
+- これらの変数の中の password と token は、出力と記録の中で伏せます。URL に書いたままの形、
+  `%xx` を戻した形、`user:password` の base64 の形が対象です。次のものは伏せません。
+  8 文字より短い password か token（run の最初に警告を出します）、ふつうの password と
+  並ぶユーザー名、URL の path か query の中の token、`*_USERNAME` の変数の中の token、
+  コマンドが自分でファイルに書いた中身です。
+- 変数を渡さないという警告が出た時は、URL の中のユーザー名と password の特別な文字を
+  `%xx` で書き、8 文字以上で、ふつうの単語ではない password を使ってください。
+- `no_proxy` に `localhost,127.0.0.1` を入れてください。手元の server の検査にも proxy の
+  変数が見えるためです。`apt` が読むのは小文字の名前だけです。
+
 ## 対話型 REPL の操作
 
 1 回の TUI セッション内で、`/model <id>` と `/provider <name>` は executor の
@@ -184,10 +302,33 @@ identity を維持します。実行時の使用法と例は、グループ化�
 先に表示し、`/last` は直近の結果を再表示し、`/clear` は端末画面を消去します。
 
 `/confirm` は、最新の確認待ち Gate 1 カードに表示された完全な hash を常に受け付けます。
-既定では `/confirm sha256:77cd5e23` のように、8 桁以上の 16 進数を持つ canonical な
-`sha256:` 前方一致も受け付けます。CommandAgent の起動前に
-`COMMANDAGENT_STRICT_CONFIRM=1` を設定すると完全 hash を必須にできます。前方一致は、
-confirmation を保存する前に固定済みの完全 hash へ展開されます。
+対話プロンプトでは、概要カードの `[y]` キー（`y`）でも同じ確認待ちカードを確認でき、
+`n` や `/cancel` はカードを破棄します。既定では `/confirm sha256:77cd5e23` のように、
+8 桁以上の 16 進数を持つ canonical な `sha256:` 前方一致も受け付けます。
+CommandAgent の起動前に `COMMANDAGENT_STRICT_CONFIRM=1` を設定すると完全 hash を
+必須にできます。前方一致は、confirmation を保存する前に固定済みの完全 hash へ展開
+されます。Gate 1 カードを確認すると、GUI と同じツール許可範囲
+（`read,write,bash:verify`。より狭い `--allow` とは交差）がその確認済み実行に限り
+付与されます。カードに表示される自動復旧の試行は、同じ確認と同じ許可範囲の中で実行
+されます。次の実行と `/directive` の継続はそれぞれの確認に従います。その他の
+コマンドは引き続き拒否され、`--yes` はすべてを許可し、ヘッドレス実行は `--yes` も
+`--allow` も無ければ従来どおり拒否します。GUI と一致するのは許可範囲だけです: GUI は
+OS サンドボックスを必須にしますが、REPL の既定 `--sandbox auto` はサンドボックスの
+backend が使えないとき字句検査だけで続けます。検証コマンドはこの workspace 内の
+コードを実行します。許可された範囲外のツールが拒否されたときは、次の一手が
+`elevated_model` ではなく `approval_required` になります。
+
+同じ REPL セッションで run が終わったあとの新しいプレーンテキストの依頼は、それ自体の確認が必要な
+新しい Gate 1 カードになります。前のカードの確認や confirmed-run のツールスコープは引き継がれ
+ません。新しいカードを `n` でキャンセルすると終了した run の操作へ戻ります（終了した run が
+なければ Collecting）。現在の stream に `route_confirmed` がある場合、次の依頼は既定の
+`.commandagent/runs/<new id>/events.jsonl` に回転し（`UnmeasuredComplete` のあとも、
+`COMMANDAGENT_EVAL_EVENTS` 設定時も含む）、確認前に新しいパスの 1 行通知を表示します。run の
+直後の `y` / `n` は通常の依頼です。`/pack` の run が stream を共有する点は既知の制限です。
+回転・保護された run の summary の変更ファイルは runner が記録したパスのみで、記録がなければ
+`not recorded`（未記録）となり、run/evidence ディレクトリは含みません。終了済み run を
+`COMMANDAGENT_EVAL_EVENTS` で開き直す既存の起動時 `run_start`・summary 書き換えは制限として残り、
+セッション終了時に開いたままの区間を閉じます。
 
 `/provider` が切り替えられるのは組み込みの 5 名 `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`
 だけです。汎用 `openai-compatible` は base URL やキー変数を含めて起動前に
@@ -266,6 +407,17 @@ preset の `model` を案内します。詳細は
   上書きで生じた役割の衝突では、エラーが `--no-preset` を案内します。
 - `--allow` は `read`、`write`、`bash:verify` を反復またはカンマ区切りで受け付けます。
   指定した場合、省略したツールクラスは拒否されます。`--yes` は後方互換の全ツール許可です。
+  確認した REPL の Gate 1 カードは `read,write,bash:verify` をその実行に限り付与し、
+  明示 `--allow` とは交差します（広げません）。
+- CommandAgent 自身の workspace 変更も同じ `--allow` の範囲に従います。`write` が無いと、
+  scaffold、manifest/config の修復、entrypoint の chmod、依存関係セットアップと
+  manifest 書き込み、hook の復元、compile rollback、Recovery の source 同期を拒否し、
+  パスと trigger ごとに 1 回 `host_write_suppressed` イベントを記録します。必要なファイルは
+  欠けたままか無効のままなので、実行は正直に non-full で終わります。必要なファイルと
+  依存関係が既に揃っている workspace は `full` に到達できます。
+  `.commandagent/`・`.anvil/`・state ディレクトリは書き込み可能なままで、検証コマンドや
+  probe が残すファイルは対象外です。`--allow` も `--yes` も無いヘッドレス実行は従来どおり
+  host 書き込みを許可します（既知の制限）。
 - `--yes` と `--allow` は、workspace の資格情報ファイル（`.env`、`.envrc`、`.npmrc`、
   `.pypirc`、`.netrc`、`.git-credentials`、`.ssh` 配下、`.aws/credentials`、
   `.docker/config.json`、`.config/gcloud/application_default_credentials.json`、

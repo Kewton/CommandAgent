@@ -8,11 +8,13 @@ use anyhow::{Context, bail};
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
 use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
 use crate::tools::spill_history::{SpillDelivery, SpillStream, UnsavedStream};
+use crate::tools::workspace_scope::bash_decision::BashAnswer;
 
 pub(crate) mod argument_roles;
 mod expansion_abs_path;
 pub(crate) mod path_tokens;
 mod read_guard;
+
 mod search_path;
 mod spill_read_form;
 
@@ -95,42 +97,32 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
-    let outcome = run_structured_cancel_and_force(
+    run_with_answer(
         command,
         root,
         offline,
-        DEFAULT_TIMEOUT,
         is_cancelled,
         is_force_cancelled,
-    )?;
-    if outcome.kind == BashOutcomeKind::Blocked {
-        return Err(blocked_outcome_error(&outcome));
-    }
-    if outcome.kind == BashOutcomeKind::Timeout {
-        bail!("command_timeout: {command}\n{}", format_outcome(&outcome));
-    }
-    if outcome.kind == BashOutcomeKind::Cancelled {
-        bail!(
-            "command_aborted_by_user: interrupted by user: {command}\n{}",
-            format_outcome(&outcome)
-        );
-    }
-    Ok(format_outcome(&outcome))
+        None,
+        &BashAnswer::UNDECIDED,
+    )
 }
 
-pub fn run_with_cancel_and_force_with_spill<F, G>(
+/// Run a command under the container answer that was made for its exact text.
+pub(crate) fn run_with_answer<F, G>(
     command: &str,
     root: &Path,
     offline: bool,
     is_cancelled: F,
     is_force_cancelled: G,
-    spill: &SpillStore,
+    spill: Option<&SpillStore>,
+    answer: &BashAnswer,
 ) -> anyhow::Result<String>
 where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
-    let outcome = run_structured_cancel_and_force_with_spill(
+    let outcome = run_structured_cancel_and_force_inner(
         command,
         root,
         offline,
@@ -138,6 +130,7 @@ where
         is_cancelled,
         is_force_cancelled,
         spill,
+        answer,
     )?;
     if outcome.kind == BashOutcomeKind::Blocked {
         return Err(blocked_outcome_error(&outcome));
@@ -233,6 +226,7 @@ where
         is_cancelled,
         is_force_cancelled,
         None,
+        &BashAnswer::UNDECIDED,
     )
 }
 
@@ -261,6 +255,7 @@ where
         is_cancelled,
         is_force_cancelled,
         Some(spill),
+        &BashAnswer::UNDECIDED,
     )
 }
 
@@ -276,6 +271,7 @@ fn run_structured_cancel_and_force_inner<F, G>(
     is_cancelled: F,
     is_force_cancelled: G,
     spill: Option<&SpillStore>,
+    answer: &BashAnswer,
 ) -> anyhow::Result<BashOutcome>
 where
     F: Fn() -> bool,
@@ -298,7 +294,11 @@ where
             summary: rejection.message,
         });
     }
-    let command = strip_workspace_root_cd_prefix(command, root)
+    // A relaxed command runs exactly as it was judged; no rewrite applies.
+    let relaxed = answer.is_relaxed();
+    let command = (!relaxed)
+        .then(|| strip_workspace_root_cd_prefix(command, root))
+        .flatten()
         .map(|normalization| normalization.normalized_command)
         .unwrap_or_else(|| command.to_string());
     // Inspect the caller-supplied command before our own bounded rewrite, so a
@@ -313,7 +313,9 @@ where
             summary: reason,
         });
     }
-    let command = normalize_inspect_command(&command, root)
+    let command = (!relaxed)
+        .then(|| normalize_inspect_command(&command, root))
+        .flatten()
         .map(|normalization| normalization.normalized)
         .unwrap_or(command);
     if let Some(reason) = structural_blocked_reason(&command, offline) {
@@ -326,31 +328,43 @@ where
             summary: reason,
         });
     }
-    let confinement = match spill {
-        Some(spill) => {
-            let allowed_read_dirs = spill.allowed_read_dirs();
-            let mut session_dirs = spill_session_dirs_from_dirs(&spill.annotation_dirs());
-            for session in spill_session_dirs_from_dirs(&allowed_read_dirs) {
-                push_unique_path(&mut session_dirs, session);
-            }
-            path_confinement_rejection_inner(&command, root, &allowed_read_dirs, &session_dirs)
-        }
-        None => path_confinement_rejection(&command, root),
-    };
-    if let Some(rejection) = confinement {
+    if let BashAnswer::Refused(refusal) = answer {
         return Ok(BashOutcome {
             kind: BashOutcomeKind::Blocked,
             status: None,
             stdout: String::new(),
             stderr: String::new(),
             elapsed_ms: started.elapsed().as_millis(),
-            summary: rejection.message,
+            summary: refusal.message.clone(),
         });
+    }
+    if !relaxed {
+        let confinement = match spill {
+            Some(spill) => {
+                let allowed_read_dirs = spill.allowed_read_dirs();
+                let mut session_dirs = spill_session_dirs_from_dirs(&spill.annotation_dirs());
+                for session in spill_session_dirs_from_dirs(&allowed_read_dirs) {
+                    push_unique_path(&mut session_dirs, session);
+                }
+                path_confinement_rejection_inner(&command, root, &allowed_read_dirs, &session_dirs)
+            }
+            None => path_confinement_rejection(&command, root),
+        };
+        if let Some(rejection) = confinement {
+            return Ok(BashOutcome {
+                kind: BashOutcomeKind::Blocked,
+                status: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                elapsed_ms: started.elapsed().as_millis(),
+                summary: rejection.message,
+            });
+        }
     }
 
     let mut process = Command::new("sh");
     process.arg("-c").arg(&command).current_dir(root);
-    let mut process = match super::os_sandbox::wrap_command(process) {
+    let mut process = match super::os_sandbox::wrap_command_for(process, answer) {
         Ok(process) => process,
         Err(refusal) => {
             return Ok(BashOutcome {
@@ -381,19 +395,21 @@ where
         .map(|context| context.marker().to_string())
         .unwrap_or_else(crate::sensitive_data::active_marker);
     let annotation_dirs = spill.map(SpillStore::annotation_dirs).unwrap_or_default();
-    let (stdout, stdout_seam_line) = prepare_stream(
+    let (stdout, stdout_seam_line) = prepare_stream_with_container(
         &mut output.stdout,
         stdout_seam.as_ref(),
         root,
         active_scope.as_ref(),
         &annotation_dirs,
+        relaxed,
     );
-    let (stderr, stderr_seam_line) = prepare_stream(
+    let (stderr, stderr_seam_line) = prepare_stream_with_container(
         &mut output.stderr,
         stderr_seam.as_ref(),
         root,
         active_scope.as_ref(),
         &annotation_dirs,
+        relaxed,
     );
     let stdout_original_len = stdout.len();
     let stderr_original_len = stderr.len();
@@ -1776,12 +1792,13 @@ fn record_stream_delivery(
     });
 }
 
-fn prepare_stream(
+fn prepare_stream_with_container(
     raw: &mut Vec<u8>,
     seam: Option<&bounded_process::BoundedProcessSeam>,
     root: &Path,
     scope: Option<&crate::sensitive_data::RedactionContext>,
     annotation_dirs: &[PathBuf],
+    relaxed: bool,
 ) -> (String, Option<String>) {
     let seam_line = seam.and_then(|seam| {
         raw.get(seam.line.clone())
@@ -1794,8 +1811,23 @@ fn prepare_stream(
         None => lossy.into_owned(),
     };
     let text = redact_engine_private_output(&text, root);
-    let text = annotate_outside_workspace_output_with_allowed_dirs(&text, root, annotation_dirs);
+    let text = if relaxed {
+        text
+    } else {
+        annotate_outside_workspace_output_with_allowed_dirs(&text, root, annotation_dirs)
+    };
     (scrub_stream_with_scope(text, scope), seam_line)
+}
+
+#[cfg(test)]
+fn prepare_stream(
+    raw: &mut Vec<u8>,
+    seam: Option<&bounded_process::BoundedProcessSeam>,
+    root: &Path,
+    scope: Option<&crate::sensitive_data::RedactionContext>,
+    annotation_dirs: &[PathBuf],
+) -> (String, Option<String>) {
+    prepare_stream_with_container(raw, seam, root, scope, annotation_dirs, false)
 }
 
 fn scrub_stream_with_scope(

@@ -7,14 +7,18 @@ pub mod directive;
 pub mod directive_regression;
 pub mod directive_session;
 pub mod family_catalog;
+pub mod gate_one_route;
 pub mod generic_route;
 pub mod interactive_confirm;
 pub mod locale;
+pub mod next_request;
 pub mod pack_catalog;
 pub mod pin_check;
 pub mod presentation;
 pub mod recovery_run;
+pub mod restore;
 pub mod route;
+pub mod route_refusal;
 pub mod sheet;
 pub mod transcript;
 pub mod unmeasured_route;
@@ -25,6 +29,7 @@ use anyhow::{Context, bail};
 use serde_json::json;
 
 use crate::planner::pack::catalog::PackLocator;
+use crate::planner::required_checks::ContractRequirement;
 
 use self::acceptance::{NextAction, TerminalPresentation};
 use self::ambiguity::RouteProposal;
@@ -37,6 +42,12 @@ pub struct GateOneOptions<'a> {
     pub recovery_plan_auto_runs: u8,
 }
 
+#[derive(Debug, Clone)]
+pub struct GateOneContractContext {
+    pub requirement: ContractRequirement,
+    pub goal: String,
+}
+
 /// Declaration fields carried alongside `GateOneOptions`; kept separate so
 /// existing out-of-scope GUI `GateOneOptions` literals stay unchanged.
 #[derive(Debug, Clone)]
@@ -44,6 +55,7 @@ pub struct GateOneDeclarationOptions<'a> {
     pub options: GateOneOptions<'a>,
     pub declared_verify: Vec<String>,
     pub profile_inference_suppressed: String,
+    pub contract_context: Option<GateOneContractContext>,
 }
 
 impl<'a> GateOneDeclarationOptions<'a> {
@@ -56,7 +68,20 @@ impl<'a> GateOneDeclarationOptions<'a> {
             options,
             declared_verify,
             profile_inference_suppressed,
+            contract_context: None,
         }
+    }
+
+    pub fn with_contract_context(
+        mut self,
+        requirement: ContractRequirement,
+        goal: impl Into<String>,
+    ) -> Self {
+        self.contract_context = Some(GateOneContractContext {
+            requirement,
+            goal: goal.into(),
+        });
+        self
     }
 }
 
@@ -92,6 +117,7 @@ pub enum BoundaryState {
     Closed,
 }
 
+#[derive(Clone)]
 pub struct BoundaryShell {
     state: BoundaryState,
     confirmation_root: PathBuf,
@@ -327,19 +353,14 @@ impl BoundaryShell {
             options,
             declared_verify,
             profile_inference_suppressed,
+            contract_context,
         } = declaration_options;
-        if !matches!(
-            self.state,
-            BoundaryState::Collecting
-                | BoundaryState::AwaitingConfirmation { .. }
-                | BoundaryState::NeedsGateOne(_)
-                | BoundaryState::UnmeasuredComplete(_)
-        ) {
-            bail!("boundary shell cannot start Gate 1 from {:?}", self.state);
+        if let Some(refusal) = next_request::shared_gate_one_refusal(&self.state) {
+            return Err(anyhow::Error::new(refusal));
         }
         let selected = proposal
             .selected
-            .context("typed unknown route requires human correction before Gate 1")?;
+            .ok_or_else(|| anyhow::Error::new(next_request::GateOneStartRefusal::TypedUnknown))?;
         let generic = generic_route::is_generic_candidate(&selected);
         let mut identity = if let Some(profile) =
             crate::planner::extension_profiles::find(selected.profile.as_str())
@@ -367,6 +388,7 @@ impl BoundaryShell {
         identity.recovery_plan_auto_runs = options.recovery_plan_auto_runs;
         identity.declared_verify = declared_verify;
         identity.profile_inference_suppressed = profile_inference_suppressed;
+        identity.apply_card_contract_context(contract_context.as_ref());
         if !identity.declared_verify.is_empty() {
             identity.full_meaning = generic_route::DECLARED_FULL_MEANING.to_string();
         }
@@ -379,6 +401,8 @@ impl BoundaryShell {
         }
         self.active_profile = Some(identity.profile.clone());
         let card_hash = identity.card_hash()?;
+        let (classifier_parse_reason, classifier_length_retry) =
+            ambiguity::strip_length_retry_flag(&proposal.classifier.parse_reason);
         let mut route_proposed = json!({
             "event": "route_proposed",
             "profile": identity.profile,
@@ -387,8 +411,11 @@ impl BoundaryShell {
             "card_hash": card_hash,
             "confirmation_required": true,
             "classifier_used": proposal.classifier.used,
-            "classifier_parse_reason": proposal.classifier.parse_reason,
+            "classifier_parse_reason": classifier_parse_reason,
         });
+        if classifier_length_retry {
+            route_proposed["classifier_length_retry"] = json!(true);
+        }
         if !identity.declared_verify.is_empty() {
             route_proposed["declared_verify_commands"] = json!(identity.declared_verify);
         }

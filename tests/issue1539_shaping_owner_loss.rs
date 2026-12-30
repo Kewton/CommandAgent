@@ -76,7 +76,7 @@ if __name__ == "__main__":
 "#;
 
 const USAGE_README: &str =
-    "# Line filter\n\n```console\n$ python3 src/app/main.py --pattern ell\nfiltered:hello\n```\n";
+    "# Line filter\n\n```console\n$ python3 src/app/main.py --pattern ell\nfiltered:\n```\n";
 
 fn corpus_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -101,6 +101,9 @@ fn python_cli_config(root: PathBuf) -> Config {
     let state_dir = root.join("state");
     let eval_events_path = root.join(".commandagent/runs/issue1539/events.jsonl");
     std::fs::create_dir_all(eval_events_path.parent().unwrap()).unwrap();
+    if !eval_events_path.exists() {
+        std::fs::write(&eval_events_path, "{\"event\":\"run_start\"}\n").unwrap();
+    }
     Config {
         workspace_root: root,
         state_dir,

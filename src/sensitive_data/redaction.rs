@@ -170,12 +170,59 @@ fn use_automaton(value_count: usize, text_len: usize) -> bool {
     scan >= build.saturating_add(build / 4)
 }
 
+fn spans_for_values(values: &[String], text: &str) -> Vec<(usize, usize)> {
+    if use_automaton(values.len(), text.len()) {
+        occurrence_spans_automaton(values, text)
+    } else {
+        occurrence_spans_scan(values, text)
+    }
+}
+
 fn collect_spans(catalog: &SecretCatalog, text: &str) -> Vec<(usize, usize)> {
     if use_automaton(catalog.len(), text.len()) {
         occurrence_spans_automaton(catalog.values(), text)
     } else {
         occurrence_spans_scan(catalog.values(), text)
     }
+}
+
+fn marker_for_values(values: &[String]) -> String {
+    for candidate in super::MARKER_CANDIDATES {
+        if !values
+            .iter()
+            .any(|value| candidate.contains(value.as_str()))
+        {
+            return candidate.to_string();
+        }
+    }
+    if !values.iter().any(|value| value.contains('\u{fffd}')) {
+        return "\u{fffd}".to_string();
+    }
+    for code in 1u32..=0x10ffff {
+        if (0xd800..=0xdfff).contains(&code) {
+            continue;
+        }
+        if let Some(character) = char::from_u32(code) {
+            let candidate = character.to_string();
+            if !values.iter().any(|value| value.contains(&candidate)) {
+                return candidate;
+            }
+        }
+    }
+    "\u{fffd}\u{fffe}".to_string()
+}
+
+/// Replace every value in one combined pass over the whole text.
+///
+/// All values are scanned together, their overlapping spans are merged, and one
+/// marker that contains none of the values is inserted once.
+pub(super) fn scrub_values_once(values: &[String], text: &str) -> String {
+    if text.is_empty() || values.is_empty() {
+        return text.to_string();
+    }
+    let marker = marker_for_values(values);
+    let spans = spans_for_values(values, text);
+    splice_marker(&marker, text, spans)
 }
 
 /// Replace every registered value with the marker.

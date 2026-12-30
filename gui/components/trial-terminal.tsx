@@ -553,11 +553,14 @@ function verdictSummary(verdict: string | null): string {
 }
 
 function reasonSummary(session: PolledSession): string {
+  const unverifiedReadme = unverifiedReadmeLine(session);
   if (session.gate === "gate_3") {
-    return "独立検証を含む必須チェックがすべて合格しました。";
+    const base = "独立検証を含む必須チェックがすべて合格しました。";
+    return unverifiedReadme === null ? base : `${base} ${unverifiedReadme}`;
   }
   const assurance = assuranceSummary(session.assurance);
   const probeFailure = failedProfileBehaviorProbe(session.failure_diagnostics);
+  const probePartial = partialProfileBehaviorProbe(session.failure_diagnostics);
   const translatedReason = translateAssuranceReason(session.assurance_reason);
   const assuranceReason =
     probeFailure !== null
@@ -567,14 +570,32 @@ function reasonSummary(session: PolledSession): string {
         translatedReason === null
         ? profileBehaviorProbeFailureReason(probeFailure)
         : `${profileBehaviorProbeFailureReason(probeFailure)} ${translatedReason}`
-      : translatedReason;
+      : probePartial !== null
+        ? [translatedReason, profileBehaviorProbeRecordedReason(probePartial)]
+            .filter((reason): reason is string => reason !== null && reason.trim() !== "")
+            .join(" ")
+        : translatedReason;
   const stopReason = translateStopReason(session.stop_reason);
-  if (stopReason !== null && assuranceReason !== null) {
-    return `${stopReason} ${assurance} ${assuranceReason}`;
-  }
-  if (stopReason !== null) return `${stopReason} ${assurance}`;
-  if (assuranceReason !== null) return `${assurance} ${assuranceReason}`;
-  return `${assurance} 原因は記録されていません。`;
+  const base =
+    stopReason !== null && assuranceReason !== null
+      ? `${stopReason} ${assurance} ${assuranceReason}`
+      : stopReason !== null
+        ? `${stopReason} ${assurance}`
+        : assuranceReason !== null
+          ? `${assurance} ${assuranceReason}`
+          : `${assurance} 原因は記録されていません。`;
+  return unverifiedReadme === null ? base : `${base} ${unverifiedReadme}`;
+}
+
+function unverifiedReadmeLine(session: PolledSession): string | null {
+  const reason = (session.failure_diagnostics?.probe_findings ?? [])
+    .flatMap((finding) => finding.reasons)
+    .map((value) => value.trim())
+    .find((value) => value.startsWith("README lines not verified:"));
+  if (reason === undefined) return null;
+  const match = /^README lines not verified: (\d+) \(first 3: (.*)\)$/.exec(reason);
+  if (match === null) return reason;
+  return `README のうち、確かめていない行：${match[1]} 行（先頭 3 件：${match[2]}）`;
 }
 
 type ProbeFinding = FailureDiagnostics["probe_findings"][number];
@@ -587,12 +608,67 @@ function failedProfileBehaviorProbe(
   ) ?? null;
 }
 
+function partialProfileBehaviorProbe(
+  diagnostics: FailureDiagnostics | null | undefined,
+): ProbeFinding | null {
+  return diagnostics?.probe_findings.find(
+    (finding) =>
+      finding.name === "profile_behavior_probe" &&
+      ["partial", "static"].includes((finding.status ?? "").trim().toLowerCase()) &&
+      finding.reasons.length > 0,
+  ) ?? null;
+}
+
 function isFailedProbeStatus(status: string | null): boolean {
   return status !== null && status.trim().toLowerCase() === "failed";
 }
 
+function profileBehaviorProbeRecordedReason(finding: ProbeFinding): string {
+  const reasons = finding.reasons
+    .map((reason) => translateProbeReason(reason.trim()))
+    .filter((reason) => reason !== "");
+  const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
+  return `動作プローブの記録: ${why}`;
+}
+
+
+function translateProbeReason(reason: string): string {
+  if (reason === "") return reason;
+  if (reason.startsWith("README lines not verified:")) return "";
+  if (reason.startsWith("required_check_not_run:")) {
+    return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。README の出力例は新しい run で修正してください（同じ run 内の編集は cli_case_binding_changed で失敗します）。`;
+  }
+  if (reason.startsWith("unverified examples:")) {
+    return `${reason}（未検証の使用例があります。README の出力例は新しい run で修正してください。同じ run 内の編集は cli_case_binding_changed で失敗します）`;
+  }
+  if (reason.startsWith("unverified line:")) {
+    return `${reason}（確かめていない行）`;
+  }
+  if (reason.startsWith("read as a command:")) {
+    return `${reason}（コマンドとして読んだ行があります。README の出力例は新しい run で修正してください。同じ run 内の編集は cli_case_binding_changed で失敗します）`;
+  }
+  if (reason.includes(" fence did not match; write the output under the usage example, or put unrelated fences before the usage example")) {
+    return `${reason}（このフェンスは使用例の出力と一致しません。使用例の直下に出力を書くか、無関係なフェンスを使用例より前に置くと full にできます。README の修正は新しい run で行ってください。同じ run 内の編集は cli_case_binding_changed で失敗します）`;
+  }
+  if (reason.includes(" cannot be read; ")) {
+    return `${reason}（この README 行は読み取れません。理由を確認し、実行コマンドを \`$ \` 付きの独立したフェンスに書くなどして新しい run で直してください）`;
+  }
+  if (reason.startsWith("lines read as headings:")) {
+    return `${reason}（見出しとして読んだ行があります）`;
+  }
+  if (reason.startsWith("cli_case_binding_changed:")) {
+    return `${reason}（同一実行内では README の出力例を修正できません。新しい run を開始してください）`;
+  }
+  if (reason.startsWith("failing line ")) {
+    return `${reason}（失敗した行を確認し、新しい run で修正してください）`;
+  }
+  return reason;
+}
+
 function profileBehaviorProbeFailureReason(finding: ProbeFinding): string {
-  const reasons = finding.reasons.map((reason) => reason.trim()).filter((reason) => reason !== "");
+  const reasons = finding.reasons
+    .map((reason) => translateProbeReason(reason.trim()))
+    .filter((reason) => reason !== "");
   const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
   const evidence = finding.evidence_path?.trim();
   return `独立した動作プローブは実行され、失敗しました。理由: ${why}${evidence ? `（証跡: ${evidence}）` : ""}`;
@@ -625,6 +701,12 @@ function translateAssuranceReason(reason: string | null | undefined): string | n
     case "generic profile — no capability contract, no behavioral verification":
       return "汎用プロファイルには能力契約と動作検証がありません。";
     default:
+      if (reason.startsWith("required_check_not_run:")) {
+        return `必須チェック ${reason.slice("required_check_not_run:".length)} が未実行または未検証です。README の出力例は新しい run で修正してください（同じ run 内の編集は cli_case_binding_changed で失敗します）。`;
+      }
+      if (reason.startsWith("unverified examples:") || reason.startsWith("unverified line:") || reason.startsWith("read as a command:") || reason.startsWith("lines read as headings:") || reason.startsWith("cli_case_binding_changed:") || reason.startsWith("failing line ") || reason.includes(" cannot be read; ") || reason.includes(" fence did not match; ")) {
+        return translateProbeReason(reason);
+      }
       if (reason.startsWith("missing_required_evidence:")) {
         return `必須証跡が不足しています（${reason.slice("missing_required_evidence:".length)}）。`;
       }

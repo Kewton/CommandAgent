@@ -4,6 +4,7 @@
 //! locale-independent; only the reader-facing card text is selected here.
 
 use crate::planner::pack::catalog::PackSource;
+use crate::tools::allow_policy::{AllowTarget, ConfirmedScope};
 
 use super::generic_route;
 
@@ -56,6 +57,7 @@ pub enum FullMeaningKey {
     DataCreate,
     IngestCreate,
     NextjsCreate,
+    NextjsStaticPage,
     Fix,
     Investigate,
 }
@@ -369,6 +371,55 @@ impl GateOneLocale {
         }
     }
 
+    /// The granted scope of one confirmed run, from the shared effective-scope
+    /// function, as a short phrase cards can embed.
+    pub fn granted_scope_summary(self, scope: &ConfirmedScope) -> String {
+        match scope {
+            ConfirmedScope::All => match self {
+                Self::En => "all tools (--yes)".to_string(),
+                Self::Ja => "すべてのツール（--yes）".to_string(),
+            },
+            ConfirmedScope::Targets(targets) => {
+                if targets.is_empty() {
+                    return match self {
+                        Self::En => "no tools; other commands are refused".to_string(),
+                        Self::Ja => "なし。その他のコマンドは拒否されます".to_string(),
+                    };
+                }
+                let names = [
+                    AllowTarget::Read,
+                    AllowTarget::Write,
+                    AllowTarget::BashVerify,
+                ]
+                .into_iter()
+                .filter(|target| targets.contains(target))
+                .map(|target| match target {
+                    AllowTarget::Read => "read".to_string(),
+                    AllowTarget::Write => "write".to_string(),
+                    AllowTarget::BashVerify => match self {
+                        Self::En => "verification commands (bash:verify)".to_string(),
+                        Self::Ja => "検証コマンド（bash:verify）".to_string(),
+                    },
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+                match self {
+                    Self::En => format!("{names}; other commands are refused"),
+                    Self::Ja => format!("{names}。その他のコマンドは拒否されます"),
+                }
+            }
+        }
+    }
+
+    /// The one-line granted-scope statement for a confirmation card.
+    pub fn granted_scope_line(self, scope: &ConfirmedScope) -> String {
+        let heading = match self {
+            Self::En => "- Granted scope (this confirmed run only): ",
+            Self::Ja => "- 許可される範囲（この確認済み実行のみ）: ",
+        };
+        format!("{heading}{}", self.granted_scope_summary(scope))
+    }
+
     pub fn passed_runs_line(self, denominator: u16, full: u16, rate: &str) -> String {
         let copy = self.copy();
         match self {
@@ -654,8 +705,8 @@ impl GateOneLocale {
                 "Reproducibility: rerunning ingest produces the same result",
             ),
             CheckKind::NextjsBuild => (
-                "ビルド: アプリケーションが正常にコンパイルできる",
-                "Build: the application compiles successfully",
+                "ビルド: アプリケーションが正常にコンパイルできる（/plan-run は最後にもう一度ビルドを実行し、最大約2分かかります）",
+                "Build: the application compiles successfully (/plan-run runs the build once more at the end, up to about 2 minutes)",
             ),
             CheckKind::NextjsBrowserRoute => (
                 "ブラウザ表示: 必須ページが実ブラウザで表示される",
@@ -704,8 +755,12 @@ impl GateOneLocale {
                 "All five checks above pass, including values tied to the input source and a complete candidate accounting",
             ),
             FullMeaningKey::NextjsCreate => (
-                "ビルド、実ブラウザ表示、操作、状態変化、記述の各チェックがすべて合格すること",
-                "Build, real-browser display, interaction, state change, and description checks all pass",
+                "ビルド、実ブラウザ表示、操作状態変化、記述の各チェックがすべて合格すること（/plan-run は最後にもう一度ビルドを実行し、最大約2分かかります）",
+                "Build, real-browser route display, interaction state change, and description checks all pass; /plan-run runs the build once more at the end (up to about 2 minutes)",
+            ),
+            FullMeaningKey::NextjsStaticPage => (
+                "ビルド、実ブラウザ表示、記述の各チェックがすべて合格すること（この静的な依頼では操作状態チェックは不要。開いた画面に操作要素があれば partial のまま。通信が終わらないため確かめていない場合も partial のまま。/plan-run は最後にもう一度ビルドを実行し、最大約2分かかります）",
+                "Build, real-browser display, and description checks all pass; interaction state is not required for this static request (an opened screen with interactive elements stays partial; not verified because network activity did not finish stays partial); /plan-run runs the build once more at the end (up to about 2 minutes)",
             ),
             FullMeaningKey::Fix => (
                 "修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと",
@@ -744,6 +799,24 @@ impl GateOneLocale {
         match self {
             Self::En => "the declared command passed on the final tree",
             Self::Ja => "宣言したコマンドが最終ツリーで合格していること",
+        }
+    }
+
+    pub fn contract_added_check_reason(self) -> &'static str {
+        match self {
+            Self::En => "check added by the contract's requirements",
+            Self::Ja => "契約の求めで増えた確かめ",
+        }
+    }
+
+    pub fn static_interaction_omitted_line(self) -> &'static str {
+        match self {
+            Self::En => {
+                "interaction_state omitted: the request is exactly one of the final closed static shapes; an opened screen with any interactive element keeps it required (partial)"
+            }
+            Self::Ja => {
+                "interaction_state を省略: 依頼が最終的な閉じた静的形のいずれかと完全一致しています。開いた画面に操作要素があれば interaction_state は必須のまま（partial）です"
+            }
         }
     }
 

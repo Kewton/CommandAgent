@@ -68,8 +68,9 @@ implements it:
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   The Run does not start before `/confirm`; the card fixes the request, write
-   boundary, models, and required checks. The
+   The Run does not start before `/confirm` (or `y` on the interactive card);
+   the card fixes the request, write boundary, models, required checks, and the
+   granted scope (`read,write,bash:verify` for that run only). The
    [CLI getting started guide](docs/user/getting-started-cli.md) walks through
    the same loop.
 2. **OS sandbox and readiness.** `commandagent --doctor` shows the sandbox
@@ -118,23 +119,36 @@ maps every Japanese label to its meaning.
 ## Demo
 
 Both recordings below are real screens captured from this repository's build
-(`commandagent 0.1.0`, commit `15b7e362`, 2026-08-20) running against a local
-Ollama model. Nothing is staged or edited: the REPL output, the Gate 1 card,
-the phase progress, and the final verdict are what the binary produced. Only
-the pacing is changed — idle gaps are shortened and the running phases are
-played as a time-lapse.
+running against a local Ollama model. Nothing is staged or edited: the REPL
+output, the Gate 1 card, the phase progress, and the final verdict are what
+the binary produced. Only the pacing is changed. A run with a local model does
+not always end `full`.
 
-**CLI — a request in the REPL, the Gate 1 card, `/confirm`, and the run**
+**CLI — a request in the REPL, the Gate 1 card, `y`, and the run**
 
 <p align="center">
-  <img src="docs/assets/demo/cli-demo.gif" alt="Real terminal recording of the CommandAgent REPL: a request, the Gate 1 confirmation card, /confirm, and the phased run" width="900">
+  <img src="docs/assets/demo/cli-demo.gif" alt="Real terminal recording of the CommandAgent REPL: a request, the Gate 1 confirmation card answered with y, and the phased run" width="900">
 </p>
+
+- Build, date, model: `commandagent 0.1.28` (commit `a5a7ccf5`), 2026-12-30, `qwen3.6:27b-coding-nvfp4` on a local Ollama.
+- Start: default scope, no `--yes`, Gate 1 card confirmed with `y`; a separate state folder and the addresses of the local model servers were given (the full command is in the notes and metadata).
+- Result: `full_success`, `Assurance: full`, release gate `pass`.
+- Attempts: attempt 3 of 3; 1 (`cbf3ad8e`, full, 113 s): not used, wrong cross on a success line (#1651); 2 (`a5a7ccf5`, partial, 122 s): no README output example, so C3 did not run.
+- Pace: waiting times are shortened, the run plays at 6×, the result appears line by line with three pauses of 3 seconds; 110 s became about 44 s.
+- The other values are in the [recording notes](docs/assets/ux-demo.md).
 
 **GUI — one delegated Run from the management GUI**
 
 <p align="center">
-  <img src="docs/assets/demo/gui-demo.gif" alt="Real screen recording of the CommandAgent management GUI: sample goal, Gate 1 card, running phases, and the result" width="900">
+  <img src="docs/assets/demo/gui-demo.gif" alt="Real screen recording of the CommandAgent management GUI: sample goal, Gate 1 card, running phases, and the full_success result" width="900">
 </p>
+
+- Build, date, model: `commandagent 0.1.28` (commit `a5a7ccf5`), 2026-12-30, `qwen3.6:27b-coding-nvfp4` on a local Ollama.
+- Start: sample goal, both model fields filled in, one confirmation.
+- Result: `full_success`, `Assurance: full`, release gate `pass`.
+- Attempts: attempt 3 of 3; 1 (`a5a7ccf5`, failed, 151 s): README examples kept C1 from running; 2 (`a5a7ccf5`, partial, 81 s): no README output example, so C3 had nothing to check.
+- Pace: a series of still screens, each held for about 1 to 5 seconds; 91 s became about 35 s.
+- The other values are in the [recording notes](docs/assets/ux-demo.md).
 
 The GUI **Overview** is the product landing page: **Goal -> pre-execution
 confirmation -> plan/implement -> verify/repair -> verified result or honest
@@ -212,15 +226,24 @@ provider, and the default install path does not need a Rust toolchain.
    ```
 
    CommandAgent shows a Gate 1 card but does not execute yet. Review the request,
-   write boundary, models, and required checks. Then copy the card's exact hash
+   write boundary, granted scope, models, and required checks. Then confirm the
+   card with its `[y]` key (`y` at the prompt) or copy the card's exact hash
    into the command it shows:
 
    ```text
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   Replace `<card-hash>` with the value on your card. `/confirm` persists that
-   exact confirmation and starts the run.
+   Replace `<card-hash>` with the value on your card. `/confirm` (or `y`)
+   persists that exact confirmation and starts the run. Confirming grants the
+   same tool scope as the GUI for this run only: reading and writing inside the
+   workspace, and verification commands (`read,write,bash:verify`). Other
+   commands are still refused, a narrower `--allow` is never widened, and
+   `--yes` still allows everything. Headless runs without `--yes` or `--allow`
+   keep the refusal. Only the permission scope matches the GUI: the GUI
+   requires the OS sandbox, while the REPL's default `--sandbox auto` continues
+   with lexical checks only when no sandbox backend is available. Verification
+   commands run code in this workspace.
 
 `<your-model>` is a placeholder, not a literal model ID. Replace it with a
 model that actually exists in your local `ollama list` output.
@@ -417,9 +440,11 @@ commandagent --provider anthropic --model "<claude-model>" \
 ```
 
 Inside the REPL, a Run always goes through Pre-flight Approval (Gate 1): type
-the request as plain text, review the Gate 1 card, and enter `/confirm <hash>`
-with the printed hash. These commands work directly in the REPL to inspect
-state or control the TUI session:
+the request as plain text, review the Gate 1 card, and confirm it with its
+`[y]` key (`y` at the prompt) or enter `/confirm <hash>` with the printed hash.
+Confirming grants `read,write,bash:verify` for that run only, as described in
+the Quickstart; a narrower `--allow` is never widened. These commands work
+directly in the REPL to inspect state or control the TUI session:
 
 | Command | Purpose |
 | --- | --- |

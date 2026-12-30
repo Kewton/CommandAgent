@@ -3840,8 +3840,18 @@ def discover_cli_records() -> tuple[list[CliRunRecord], list[str]]:
     return records, scanned_sets
 
 
+def cli_evidence_dirs(record: CliRunRecord) -> tuple[Path, ...]:
+    return (
+        record.evidence_dir,
+        record.evidence_dir.parent / ".commandagent" / "evidence",
+    )
+
+
 def cli_evidence_attested(record: CliRunRecord, reached_in_set: int) -> bool:
-    if all(record.evidence_dir.joinpath(name).is_file() for name in CLI_EVIDENCE_FILES):
+    if any(
+        all(directory.joinpath(name).is_file() for name in CLI_EVIDENCE_FILES)
+        for directory in cli_evidence_dirs(record)
+    ):
         return True
     if record.evidence_report is None:
         return False

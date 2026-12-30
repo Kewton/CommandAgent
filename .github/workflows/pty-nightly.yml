@@ -1,8 +1,9 @@
 name: pty-nightly
 
-# The ten #[ignore]d cases of tests/tui_pty.rs are not part of ci.yml. This workflow runs
-# exactly those ten by name once a night, and on demand, through scripts/ci-pty.sh. The
-# script fails on a missing TTY, a case count other than ten, a timeout, or a failed case.
+# The #[ignore]d cases of tests/tui_pty.rs are not part of ci.yml. This workflow runs
+# those cases by name once a night, and on demand, through scripts/ci-pty.sh. The
+# script fails on a missing TTY, a case count or name mismatch, a timeout, or a failed
+# case.
 
 on:
   schedule:
@@ -33,5 +34,5 @@ jobs:
           # The cases open their pseudo-terminal through script(1) from util-linux.
           command -v script
           uname -sr
-      - name: PTY cases (10, by name)
+      - name: PTY cases by name
         run: bash scripts/ci-pty.sh

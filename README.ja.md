@@ -73,8 +73,9 @@ UltraPlan で大きなゴールをフェーズに分割して途中の失敗を�
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   `/confirm` の前に Run は始まりません。カードは依頼、書き込み範囲、モデル、
-   必須チェックを固定します。同じ流れは
+   `/confirm`（または対話カードでの `y`）の前に Run は始まりません。カードは依頼、
+   書き込み範囲、モデル、必須チェック、許可される範囲（その実行に限り
+   `read,write,bash:verify`）を固定します。同じ流れは
    [CLI 入門](docs/user/getting-started-cli.md)で順に説明しています。
 2. **OS サンドボックスと準備状態。** ファイルを変更する Run の前に
    `commandagent --doctor` でサンドボックスのバックエンドとプロバイダー
@@ -121,23 +122,36 @@ CLI の実行前承認（Pre-flight Approval、Gate 1）確認カードは既定
 
 ## デモ
 
-以下の 2 本は、このリポジトリのビルド（`commandagent 0.1.0`、コミット `15b7e362`、
-2026-08-20）をローカルの Ollama モデルで動かして撮影した実際の画面です。演出や
-編集はありません。REPL の出力、Gate 1 カード、phase の進捗、最終判定はすべて
-バイナリが実際に出力したものです。変えているのは再生速度だけで、待ち時間を
-詰め、実行中の phase は早回しにしています。
+以下の 2 本は、このリポジトリのビルドをローカルの Ollama モデルで動かして撮影した
+実際の画面です。演出や編集はありません。REPL の出力、Gate 1 カード、phase の進捗、
+最終判定はすべてバイナリが実際に出力したものです。変えているのは再生速度だけです。
+ローカルモデルの実行は常に `full` で終わるとは限りません。
 
-**CLI — REPL への依頼、Gate 1 カード、`/confirm`、そして実行**
+**CLI — REPL への依頼、Gate 1 カード、`y`、そして実行**
 
 <p align="center">
-  <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、Gate 1 確認カード、/confirm、phase 分割された実行" width="900">
+  <img src="docs/assets/demo/cli-demo.gif" alt="CommandAgent REPL の実録: 依頼、y で確認した Gate 1 確認カード、phase 分割された実行" width="900">
 </p>
+
+- ビルド・日付・モデル: `commandagent 0.1.28`（コミット `a5a7ccf5`）、2026-12-30、ローカルの Ollama の `qwen3.6:27b-coding-nvfp4`。
+- 開始: 既定のスコープ、`--yes` なし、Gate 1 カードを `y` で確認。別の state フォルダーとローカルモデルサーバーのアドレスを指定した（完全なコマンドは録画メモと metadata にある）。
+- 結果: `full_success`、`Assurance: full`、リリースゲート `pass`。
+- 試行: 3 回中 3 回目。1 回目（`cbf3ad8e`、full、113 秒）は成功行に誤った✗が表示されたため使用せず（#1651）、2 回目（`a5a7ccf5`、partial、122 秒）は生成 README に出力例が無く C3 が実行されず。
+- 再生: 待ち時間を詰め、実行は 6 倍速、結果は 1 行ずつ表示し 3 秒の停止を 3 回入れる。110 秒が約 44 秒になった。
+- その他の値は[録画メモ](docs/assets/ux-demo.md)にあります。
 
 **GUI — 管理 GUI から Run を 1 本委譲する**
 
 <p align="center">
-  <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、結果" width="900">
+  <img src="docs/assets/demo/gui-demo.gif" alt="CommandAgent 管理 GUI の実録: サンプル目標、Gate 1 カード、実行中の phase、full_success の結果" width="900">
 </p>
+
+- ビルド・日付・モデル: `commandagent 0.1.28`（コミット `a5a7ccf5`）、2026-12-30、ローカルの Ollama の `qwen3.6:27b-coding-nvfp4`。
+- 開始: サンプル目標、両方のモデル欄を入力、1 回の確認。
+- 結果: `full_success`、`Assurance: full`、リリースゲート `pass`。
+- 試行: 3 回中 3 回目。1 回目（`a5a7ccf5`、failed、151 秒）は生成 README の例で C1 が実行されず、2 回目（`a5a7ccf5`、partial、81 秒）は生成 README に出力例が無く C3 が確認する対象なし。
+- 再生: 静止画面を順に表示し、各画面を約 1～5 秒表示する。91 秒が約 35 秒になった。
+- その他の値は[録画メモ](docs/assets/ux-demo.md)にあります。
 
 GUI の **概要** は製品のランディングページです。**Goal → 実行前確認 →
 計画・実装 → 検証・修復 → 検証済み結果または正直な失敗**の流れを示し、
@@ -213,15 +227,22 @@ evidence を読みます。能力マップ／band と repository run 一覧は�
    ```
 
    CommandAgent は Gate 1 カードを表示しますが、まだ実行しません。依頼、書き込み
-   範囲、モデル、必須チェックを確認し、カードに表示された正確なハッシュを次の
-   コマンドへコピーします。
+   範囲、許可される範囲、モデル、必須チェックを確認し、カードの `[y]` キー
+   （プロンプトで `y`）またはカードに表示された正確なハッシュで確認します。
 
    ```text
    commandagent> /confirm sha256:<card-hash>
    ```
 
-   `<card-hash>` はカード上の値に置き換えてください。`/confirm` がその内容を正確に
-   確認済みとして保存し、実行を開始します。
+   `<card-hash>` はカード上の値に置き換えてください。`/confirm`（または `y`）が
+   その内容を正確に確認済みとして保存し、実行を開始します。確認すると、GUI と同じ
+   ツール許可範囲がこの実行に限り付与されます: workspace 内の読み取りと書き込み、
+   および検証コマンド（`read,write,bash:verify`）。その他のコマンドは引き続き拒否
+   され、狭い `--allow` が広がることはなく、`--yes` は従来どおりすべてを許可します。
+   ヘッドレス実行は `--yes` も `--allow` も無ければ従来どおり拒否します。GUI と
+   一致するのは許可範囲だけです: GUI は OS サンドボックスを必須にしますが、REPL の
+   既定 `--sandbox auto` はサンドボックスの backend が使えないとき字句検査だけで
+   続けます。検証コマンドはこの workspace 内のコードを実行します。
 
 `<your-model>` はプレースホルダーであり、実際のモデル ID ではありません。
 手元の `ollama list` に実在するモデルへ必ず置き換えてください。
@@ -412,9 +433,11 @@ commandagent --provider anthropic --model "<claude-model>" \
 ```
 
 REPL では、Run は必ず実行前承認（Pre-flight Approval、Gate 1）を通ります。依頼を
-スラッシュなしの平文で入力し、Gate 1 カードを確認して、表示された hash とともに
-`/confirm <hash>` を入力します。
-次のコマンドは REPL でそのまま動作し、状態の確認や TUI の操作を行うものです。
+スラッシュなしの平文で入力し、Gate 1 カードを確認して、カードの `[y]` キー
+（プロンプトで `y`）または表示された hash とともに `/confirm <hash>` を入力します。
+確認すると、Quickstart で説明したとおり `read,write,bash:verify` がその実行に限り
+付与され、狭い `--allow` が広がることはありません。次のコマンドは REPL でそのまま
+動作し、状態の確認や TUI の操作を行うものです。
 
 | コマンド | 用途 |
 | --- | --- |

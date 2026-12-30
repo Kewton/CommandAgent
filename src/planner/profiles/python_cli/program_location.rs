@@ -258,7 +258,7 @@ fn package_from_python_path(token: &str) -> Option<String> {
         && dirs.len() >= 2
     {
         dirs[1].as_str()
-    } else if stem.eq_ignore_ascii_case("main") {
+    } else if stem.eq_ignore_ascii_case("main") || stem.eq_ignore_ascii_case("__main__") {
         let parent = dirs.last()?;
         (!parent.eq_ignore_ascii_case("src")).then_some(parent.as_str())?
     } else {
@@ -302,8 +302,15 @@ pub fn resolve(root: &Path, request: &str) -> Result<ProgramLocation, Correction
             _ => return Err(multiple_entries_message(&existing)),
         },
     };
+    let entrypoint = if root.join(format!("src/{package}/main.py")).is_file()
+        || !root.join(format!("src/{package}/__main__.py")).is_file()
+    {
+        format!("src/{package}/main.py")
+    } else {
+        format!("src/{package}/__main__.py")
+    };
     Ok(ProgramLocation {
-        entrypoint: format!("src/{package}/main.py"),
+        entrypoint,
         package,
     })
 }
@@ -316,7 +323,9 @@ pub fn existing_src_packages(root: &Path) -> Vec<String> {
     };
     let mut packages = entries
         .flatten()
-        .filter(|entry| entry.path().join("main.py").is_file())
+        .filter(|entry| {
+            entry.path().join("main.py").is_file() || entry.path().join("__main__.py").is_file()
+        })
         .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
         .collect::<Vec<_>>();
     packages.sort();

@@ -29,6 +29,11 @@ pub(super) fn render(
     push_status_fields(&mut lines, projection, &stop_reason);
     push_profile_assurance(&mut lines, projection);
     super::completion_render_declared::push_declared_verify(&mut lines, projection);
+    if !projection.unverified_readme_lines.is_empty() {
+        lines.push(super::readme_lines_not_verified_text(
+            &projection.unverified_readme_lines,
+        ));
+    }
     push_unverified(&mut lines, projection);
     push_probe_notices(&mut lines, projection);
     push_plan_and_recovery(&mut lines, projection);
@@ -285,6 +290,7 @@ fn push_probe_notices(lines: &mut Vec<String>, projection: &CompletionProjection
             host_env_contamination.join(", ")
         ));
     }
+    lines.extend(crate::tools::workspace_scope::summary_line());
 }
 
 fn push_plan_and_recovery(lines: &mut Vec<String>, projection: &CompletionProjection) {

@@ -451,6 +451,20 @@ pub fn render_activity_line(event: &Value) -> Option<String> {
     let name = event.get("event").and_then(Value::as_str)?;
     match name {
         "bash_sandbox_status" => crate::tui::sandbox_status::render_line(event),
+        "run_start" => {
+            let scope = text(event, "workspace_scope")?;
+            if scope != "container" {
+                return None;
+            }
+            let detected = event
+                .get("workspace_scope_container_detected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(crate::tools::workspace_scope::screen_line_for(
+                detected,
+                crate::tools::workspace_scope::locale(),
+            ))
+        }
         "ultra_phase_start" => {
             let index = event
                 .get("phase_index")
@@ -594,8 +608,8 @@ pub fn render_activity_line(event: &Value) -> Option<String> {
         "ultra_final_acceptance" => {
             let status =
                 text(event, "final_acceptance_status").unwrap_or_else(|| "unknown".to_string());
-            if status == "pass" {
-                Some("✓ final acceptance pass".to_string())
+            if status == "pass" || status == "full_success" {
+                Some(format!("✓ final acceptance {status}"))
             } else {
                 Some(format!(
                     "✗ final acceptance {}",
@@ -1446,6 +1460,32 @@ mod tests {
                 "ok empty response recovered after 2 retries",
                 "~ plan quality retry 1: missing verification",
             ]
+        );
+    }
+
+    #[test]
+    fn activity_final_acceptance_shows_a_tick_only_for_a_passed_run() {
+        for status in ["full_success", "pass"] {
+            assert_eq!(
+                render_activity_line(&json!({
+                    "event": "ultra_final_acceptance",
+                    "final_acceptance_status": status
+                })),
+                Some(format!("✓ final acceptance {status}"))
+            );
+        }
+        for status in ["partial", "failed", "incomplete", "not_checked", "success"] {
+            assert_eq!(
+                render_activity_line(&json!({
+                    "event": "ultra_final_acceptance",
+                    "final_acceptance_status": status
+                })),
+                Some(format!("✗ final acceptance {status}"))
+            );
+        }
+        assert_eq!(
+            render_activity_line(&json!({"event": "ultra_final_acceptance"})),
+            Some("✗ final acceptance unknown".to_string())
         );
     }
 

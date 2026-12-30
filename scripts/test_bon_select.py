@@ -270,6 +270,52 @@ class BonSelectionTests(unittest.TestCase):
             {"underdispersed_below": 0.5, "overdispersed_above": 1.5},
         )
 
+    def test_score_vector_reads_commandagent_evidence_location_and_legacy_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "legacy"
+            (legacy / "evidence").mkdir(parents=True)
+            (legacy / "evidence" / "cli-assurance.json").write_text(
+                json.dumps(
+                    {
+                        "evidence": {
+                            "checks": {
+                                atom: "pass" for atom in bon_select.REGISTERED_ATOMS
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            current = root / "current"
+            (current / ".commandagent" / "evidence").mkdir(parents=True)
+            (current / ".commandagent" / "evidence" / "cli-assurance.json").write_text(
+                json.dumps(
+                    {
+                        "evidence": {
+                            "checks": {
+                                atom: "failed" for atom in bon_select.REGISTERED_ATOMS
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            legacy_vector = bon_select.score_vector(legacy)
+            current_vector = bon_select.score_vector(current)
+
+            self.assertTrue(
+                all(atom["state"] == "pass" for atom in legacy_vector["atoms"])
+            )
+            self.assertTrue(
+                all(atom["state"] == "violation" for atom in current_vector["atoms"])
+            )
+            self.assertGreater(legacy_vector["score"], 0)
+            self.assertGreater(legacy_vector["score"], current_vector["score"])
+
     def test_cross_campaign_binomial_dispersion_rejects_duplicate_campaign(
         self,
     ) -> None:

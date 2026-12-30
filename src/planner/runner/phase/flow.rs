@@ -51,8 +51,8 @@ use super::{
     render_ultra_plan, resolve_plan_file_path, restart_hook_attachment_guidance,
 };
 use crate::planner::runner::final_acceptance::final_acceptance_recovery_failure_evidence_for_plan;
+use crate::planner::runner::final_acceptance::host_write_rollback::restore_regeneration_target;
 use crate::planner::ultra_plan::follow_up_continuation;
-
 #[path = "flow_generate.rs"]
 mod flow_generate;
 pub use flow_generate::generate_ultra_plan;
@@ -860,7 +860,7 @@ pub fn run_ultra_plan_with_ui(
                 let regeneration = match regeneration {
                     Ok(regeneration) => regeneration,
                     Err(err) => {
-                        let _ = std::fs::write(&target_abs, &before_content);
+                        restore_regeneration_target(config, &target_abs, &before_content);
                         emit_evidence_regeneration_event(
                             config,
                             true,
@@ -881,6 +881,7 @@ pub fn run_ultra_plan_with_ui(
                     }
                 };
                 clear_final_acceptance_browser_probe_evidence(config);
+                super::final_repair_step(plan, config, &acceptance_report);
                 let (regenerated_report, regenerated_deterministic_remedies) =
                     ultra_final_acceptance_report_with_deterministic_remedies(
                         plan,
@@ -933,7 +934,7 @@ pub fn run_ultra_plan_with_ui(
                     }
                     continue;
                 }
-                let _ = std::fs::write(&target_abs, &before_content);
+                restore_regeneration_target(config, &target_abs, &before_content);
                 exhausted_reason = "evidence_repair_no_source_change".to_string();
                 break;
             }
@@ -1294,6 +1295,7 @@ pub fn run_ultra_plan_with_ui(
                             &mut ultra_context.truncated,
                         );
                         clear_final_acceptance_browser_probe_evidence(config);
+                        super::final_repair_step(plan, config, &acceptance_report);
                         (acceptance_report, deterministic_remedies_applied) =
                             ultra_final_acceptance_report_with_deterministic_remedies(
                                 plan,
@@ -1373,6 +1375,7 @@ pub fn run_ultra_plan_with_ui(
             }
             evidence_no_source_change_count = 0;
             clear_final_acceptance_browser_probe_evidence(config);
+            super::final_repair_step(plan, config, &acceptance_report);
             (acceptance_report, deterministic_remedies_applied) =
                 ultra_final_acceptance_report_with_deterministic_remedies(
                     plan,

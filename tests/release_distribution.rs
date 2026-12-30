@@ -408,6 +408,8 @@ fn release_workflow_preserves_the_distribution_contract() {
         // unset, so the release test job prepares the runner and says what it must answer.
         "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
         "COMMANDAGENT_TEST_LINUX_STRICT: available",
+        "needs: [test, pty]",
+        "bash scripts/ci-pty.sh",
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
         "runner: macos-15-intel",

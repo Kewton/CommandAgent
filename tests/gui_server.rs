@@ -17,6 +17,10 @@ mod exec_fixture;
 #[path = "support/gui_wait.rs"]
 mod gui_wait;
 
+#[cfg(unix)]
+#[path = "support/issue1607_gui_reopen.rs"]
+mod issue1607_gui_reopen;
+
 // Issue #541 group 3, "GUI session / file polling": the 17 `gui_server`
 // functions below held a raw 3-5s polling bound in 30 places. J (Issue #621)
 // converted the 3 stop functions (7 places), the shared
@@ -7252,6 +7256,168 @@ fn gate_one_admits_only_the_supported_unmeasured_pairs_and_explains_rejections()
             "{profile} × {intent} / {goal}: {message}"
         );
     }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_explicit_profile_among_two_profile_evidences_proceeds_in_gui() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("explicit-among-two-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let accepted = serde_json::json!({
+        "goal": "Create a csv export button",
+        "profile": "nextjs",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&accepted));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let proposal = response.json();
+    assert_eq!(proposal["identity"]["profile"], "nextjs");
+    assert_eq!(proposal["identity"]["intent"], "create");
+    assert_eq!(proposal["identity"]["task_family"], "unknown");
+
+    let contradicted = serde_json::json!({
+        "goal": "Create a csv export button",
+        "profile": "data",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&contradicted));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let message = response.json()["error"].as_str().unwrap().to_string();
+    assert!(message.contains("work folder"), "{message}");
+
+    let unrelated = serde_json::json!({
+        "goal": "Create a csv export button",
+        "profile": "ingest",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&unrelated));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let message = response.json()["error"].as_str().unwrap().to_string();
+    assert!(message.contains("work folder"), "{message}");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_request_profile_mismatch_note_appears_in_gui_card() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("mismatch-note-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let accepted = serde_json::json!({
+        "goal": "Create a Python CLI that converts temperatures between Celsius and Fahrenheit",
+        "profile": "nextjs",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&accepted));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let proposal = response.json();
+    assert_eq!(proposal["identity"]["profile"], "nextjs");
+    let card = proposal["card_markdown"].as_str().unwrap();
+    assert!(
+        card.contains(
+            "依頼の語（cli）は python-cli を示していますが、選ばれたプロファイルは nextjs です。"
+        ),
+        "{card}"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_shared_entry_keeps_gui_refusal_text_and_unmeasured_family() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("shared-entry-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let refused = serde_json::json!({
+        "goal": "Create a Quiz and Breakout game",
+        "profile": "nextjs",
+        "intent": "create",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&refused));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains("Gate 1 requires one deterministic registered route; candidates:"),
+        "{message}"
+    );
+    assert!(message.contains("nextjs × create × Quiz"), "{message}");
+    assert!(message.contains("nextjs × create × Breakout"), "{message}");
+    assert!(
+        message.contains("keep one family term or remove the family wording, then retry"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Route remains typed unknown"),
+        "{message}"
+    );
+
+    let accepted = serde_json::json!({
+        "goal": "家計簿アプリを作ってください",
+        "profile": "nextjs",
+        "intent": "create",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&accepted));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let proposal = response.json();
+    assert_eq!(proposal["identity"]["profile"], "nextjs");
+    assert_eq!(proposal["identity"]["intent"], "create");
+    assert_eq!(proposal["identity"]["task_family"], "unknown");
+    assert_eq!(
+        proposal["identity"]["contract_ref"],
+        "docs/nextjs-profile-contract.md"
+    );
     server.stop();
 }
 

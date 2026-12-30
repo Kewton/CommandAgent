@@ -4,6 +4,28 @@ use anyhow::bail;
 
 mod anchor_salvage;
 
+pub(crate) fn run_container(
+    root: &Path,
+    prepared: &crate::tools::workspace_scope::paths::PreparedWrite,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> anyhow::Result<String> {
+    let _ = root;
+    let parent = super::dir_fd::open_parent_absolute(
+        &prepared.real_parent,
+        &prepared.leaf,
+        &prepared.resolved,
+        false,
+    )?;
+    let leaf = parent.open_existing_leaf()?;
+    if !leaf.metadata()?.is_file() {
+        bail!("not a regular file: {}", prepared.resolved.display());
+    }
+    drop(leaf);
+    run_with_parent(&parent, &prepared.resolved, old, new, replace_all)
+}
+
 pub fn run(
     root: &Path,
     path: &Path,
