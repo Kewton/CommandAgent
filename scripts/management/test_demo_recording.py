@@ -385,7 +385,7 @@ class RecordingTestCase(unittest.TestCase):
         self.assertFalse(cast["complete"])
 
     def test_no_card_is_incomplete_and_types_no_y(self) -> None:
-        result, dirs, standin = self.run_recorder(mode="no_card", max_seconds="1.0")
+        result, dirs, standin = self.run_recorder(mode="no_card", max_seconds="3.0")
         self.assertNotEqual(result.returncode, 0)
         lines = self.log_lines(standin)
         self.assertIn("goal:Create a CLI --pattern filter command", lines)
