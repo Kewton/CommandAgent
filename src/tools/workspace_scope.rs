@@ -21,6 +21,7 @@ pub(crate) mod bash_decision;
 mod bash_grammar;
 mod bash_targets;
 mod bash_xargs;
+pub(crate) mod env;
 pub(crate) mod paths;
 pub(crate) mod patterns;
 pub(crate) mod proc;
@@ -60,6 +61,7 @@ struct State {
     snapshot: Option<Arc<RecordSnapshot>>,
     run_tmp_dir: Option<PathBuf>,
     run_tmp_dir_real: Option<PathBuf>,
+    passed_env: Option<Arc<env::Decision>>,
 }
 
 thread_local! {
@@ -96,6 +98,10 @@ pub(crate) fn locale() -> GateOneLocale {
 
 pub(crate) fn snapshot() -> Option<Arc<RecordSnapshot>> {
     STATE.with(|state| state.borrow().snapshot.clone())
+}
+
+fn passed_env() -> Option<Arc<env::Decision>> {
+    STATE.with(|state| state.borrow().passed_env.clone())
 }
 
 pub(crate) fn run_tmp_dir() -> Option<PathBuf> {
@@ -184,7 +190,10 @@ fn build_snapshot(
                 if let Some(parent) = events.parent() {
                     push_path_variants(&mut protected_event_paths, &parent.join("summary.md"));
                     push_path_variants(&mut protected_event_paths, &parent.join("trace"));
-                    for name in crate::minimal_loop::evidence::browser_evidence_names() {
+                    let names = crate::minimal_loop::evidence::browser_evidence_names().iter();
+                    let interaction =
+                        crate::minimal_loop::evidence::browser_interaction_evidence_names();
+                    for name in names.chain(interaction).chain(&["browser-screen.json"]) {
                         push_path_variants(&mut protected_event_paths, &parent.join(name));
                     }
                 }
@@ -249,6 +258,7 @@ pub(crate) fn install_for_run(
         )
     });
     let detected = container && container_detection::detect_current();
+    let passed_env = container.then(|| env::decide(config));
     STATE.with(|state| {
         let next = State {
             container,
@@ -257,6 +267,7 @@ pub(crate) fn install_for_run(
             snapshot,
             run_tmp_dir: None,
             run_tmp_dir_real: None,
+            passed_env,
         };
         let previous = std::mem::replace(&mut *state.borrow_mut(), next);
         ScopeGuard { previous }
@@ -276,6 +287,7 @@ pub(crate) fn install_scope_only(scope: Option<WorkspaceScopeArg>) -> ScopeGuard
             snapshot: None,
             run_tmp_dir: None,
             run_tmp_dir_real: None,
+            passed_env: None,
         };
         let previous = std::mem::replace(&mut *state.borrow_mut(), next);
         ScopeGuard { previous }
@@ -312,6 +324,7 @@ pub fn install_for_test(
             snapshot,
             run_tmp_dir: None,
             run_tmp_dir_real: None,
+            passed_env: None,
         };
         let previous = std::mem::replace(&mut *state.borrow_mut(), next);
         ScopeGuard { previous }
@@ -490,6 +503,7 @@ pub(crate) fn install_summary_scope(scope: SummaryScope) -> ScopeGuard {
             snapshot: None,
             run_tmp_dir: None,
             run_tmp_dir_real: None,
+            passed_env: None,
         };
         let previous = std::mem::replace(&mut *state.borrow_mut(), next);
         ScopeGuard { previous }

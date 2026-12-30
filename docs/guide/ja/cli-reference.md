@@ -141,7 +141,7 @@ full にはなりません。
 | `--resume` | `<RESUME>` | なし | 直接 `--prompt` 実行で、指定した保存済み minimal-loop セッションを読み込みます。 | [セッションオプション](#排他関係と組み合わせ) |
 | `--offline` | なし | オフ | runtime の依存関係セットアップと、npm/pnpm/yarn/cargo install、curl、wget を含む Bash コマンドを、字句検査で常に拒否します。`--sandbox` が OS の backend を適用するときは、サンドボックス内のコマンドの外向きのネットワーク接続も OS が拒否します（macOS は loopback（TCP と UDP）と unix socket だけを許可します。Linux は Landlock ABI4（kernel 6.7）以上が要り、そのとき dev server の port への TCP だけを許可して UDP は制限しません。ABI4 未満では backend が適用されてもネットワークは閉じず、字句検査だけが働きます）。backend が使えないときも字句検査だけが働きます。provider/API 要求と `--offline` でない run には影響しません。 | [OS 書き込み・読み取り・ネットワークサンドボックス](#os-書き込み読み取りネットワークサンドボックス) |
 | `--sandbox` | `<auto\|required\|off>` | `auto` | モデルの Bash ツール・検証・受け入れコマンド・依存関係セットアップに対する OS レベルの書き込み・読み取り・（`--offline` のとき）ネットワークのサンドボックスを選びます。`auto` は backend が使えれば適用し、使えなければ字句検査だけで続けます。`required` は backend が使えないときに対象コマンドを失敗させます。`off` は今までの挙動を保ちます。 | [OS 書き込み・読み取り・ネットワークサンドボックス](#os-書き込み読み取りネットワークサンドボックス) |
-| `--workspace-scope` | `<container>` | workspace の検査 | 使い捨て container 用に Bash・Read・Write・Edit の workspace のパス検査を緩めます。相対パスの起点は `--cwd` のまま、`..` と workspace の外の絶対パスを許します。資格情報ファイル、`/proc` の環境パス、記録・状態、破壊的なコマンド、`--allow`、`--offline`、profile ツールの隔離は残ります。検証コマンドは OS サンドボックス適用時に書き込みの制限を保ちます。`--sandbox required`・`COMMANDAGENT_RUN_BUDGET`・workspace と同じか上の state dir とは併用できません。proxy と package-index の変数はまだ子コマンドへ渡しません。使い捨て container の中でだけ使ってください。 | [Container workspace scope](#container-workspace-scope) |
+| `--workspace-scope` | `<container>` | workspace の検査 | 使い捨て container 用に Bash・Read・Write・Edit の workspace のパス検査を緩めます。相対パスの起点は `--cwd` のまま、`..` と workspace の外の絶対パスを許します。資格情報ファイル、`/proc` の環境パス、記録・状態、破壊的なコマンド、`--allow`、`--offline`、profile ツールの隔離は残ります。検証コマンドは OS サンドボックス適用時に書き込みの制限を保ちます。`--sandbox required`・`COMMANDAGENT_RUN_BUDGET`・workspace と同じか上の state dir とは併用できません。proxy と package-index の変数（`http_proxy`・`https_proxy`・`no_proxy`、その大文字の名前、`PIP_*`・`UV_*`）は子コマンドへ渡します。`--offline` の時は proxy の変数を渡しません。使い捨て container の中でだけ使ってください。 | [Container workspace scope](#container-workspace-scope) |
 | `--trace` | なし | オフ | active run の `trace/` directory に scrub 済み provider exchange を opt-in 保存します。 | [トラブルシューティング](troubleshooting.md) |
 | `--state-dir` | `<STATE_DIR>` パス | `$XDG_STATE_HOME/commandagent`、なければ `~/.local/state/commandagent` | 保存セッションと REPL 履歴の格納先を上書きします。既定 loader は旧 `anvilminimal` fallback を維持します。 | [パス](configuration.md#設定ファイルの探索パス) |
 | `--cwd` | `<CWD>` パス | 現在のディレクトリ | 設定探索と実行の前に、アクティブなワークスペースを設定して正規化します。 | [パス](configuration.md#設定ファイルの探索パス) |
@@ -276,8 +276,21 @@ Linux では、緩めたコマンドについて、OS は次のものを守り�
   container では完全には防げません。
 - Bash では、リダイレクト先か引数として `/dev/stdin`・`/dev/stdout`・`/dev/stderr` の
   3 つだけを許します。Read・Write・Edit は `/dev/std*` と `/dev/fd` を断ります。
-- proxy・package-index の変数（`http_proxy`・`https_proxy`・`no_proxy`・`PIP_*`・
-  `UV_*`）はまだ子コマンドへ渡しません。
+- proxy・package-index の変数: 子コマンド（Bash・検証・依存関係のセットアップ・
+  ブラウザの検査）へ、`http_proxy`・`https_proxy`・`no_proxy` と、その大文字の名前、
+  `PIP_` か `UV_` で始まる名前を、CommandAgent の process の値のまま渡します。
+  `ALL_PROXY`、provider の鍵、`--api-key-env` で指定した変数、そのほかの名前は渡しません。
+  profile ツールと artifact-contract の adapter には、どれも渡しません。
+  `--offline` の時は、proxy の 6 つの名前と、`PROXY` を含む `PIP_`・`UV_` の名前を渡しません。
+- これらの変数の中の password と token は、出力と記録の中で伏せます。URL に書いたままの形、
+  `%xx` を戻した形、`user:password` の base64 の形が対象です。次のものは伏せません。
+  8 文字より短い password か token（run の最初に警告を出します）、ふつうの password と
+  並ぶユーザー名、URL の path か query の中の token、`*_USERNAME` の変数の中の token、
+  コマンドが自分でファイルに書いた中身です。
+- 変数を渡さないという警告が出た時は、URL の中のユーザー名と password の特別な文字を
+  `%xx` で書き、8 文字以上で、ふつうの単語ではない password を使ってください。
+- `no_proxy` に `localhost,127.0.0.1` を入れてください。手元の server の検査にも proxy の
+  変数が見えるためです。`apt` が読むのは小文字の名前だけです。
 
 ## 対話型 REPL の操作
 

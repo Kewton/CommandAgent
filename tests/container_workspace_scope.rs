@@ -500,6 +500,7 @@ fn container_scope_reader_sites_are_the_documented_stage_one_set() {
         ("src/minimal_loop/prompt.rs".to_string(), 1),
         ("src/tools/os_sandbox.rs".to_string(), 1),
         ("src/tools/registry.rs".to_string(), 4),
+        ("src/tools/workspace_scope/env.rs".to_string(), 1),
     ]);
     assert_eq!(counts, expected);
     let headless = std::fs::read_to_string(src.join("headless_summary.rs")).unwrap();
@@ -757,7 +758,44 @@ fn stage_one_entrances_do_not_enable_container_scope() {
 }
 
 #[test]
-fn stage_one_docs_cover_required_limits_and_drop_proxy_variable_support() {
+fn container_tools_refuse_browser_evidence_beside_events_outside_the_workspace() {
+    let fixture = fixture();
+    let folder = fixture.root.parent().unwrap().join("evidence");
+    std::fs::create_dir_all(&folder).unwrap();
+    let _guard = workspace_scope::install_for_test(
+        true,
+        &fixture.root,
+        &fixture.home,
+        &fixture.state,
+        Some(&folder.join("events.jsonl")),
+        &fixture.spill,
+    );
+    let context = context(&fixture.root);
+    let registry = ToolRegistry::default();
+    for (name, refused) in [
+        ("browser-readiness.json", true),
+        ("browser.json", true),
+        ("browser-readiness-evidence.json", true),
+        ("browser-interaction.json", true),
+        ("interaction-evidence.json", true),
+        ("interaction.json", true),
+        ("browser-screen.json", true),
+        ("other.json", false),
+    ] {
+        let path = folder.join(name);
+        std::fs::write(&path, "{}").unwrap();
+        for (tool, arguments) in [
+            ("Read", json!({"path": path})),
+            ("Write", json!({"path": path, "content": "x"})),
+        ] {
+            let answer = registry.execute(tool, &arguments, &context);
+            assert_eq!(answer.is_err(), refused, "{tool} {name}");
+        }
+    }
+}
+
+#[test]
+fn docs_cover_the_required_limits_and_the_passed_variables() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let security = squash(&std::fs::read_to_string(root.join("SECURITY.md")).unwrap());
@@ -766,7 +804,18 @@ fn stage_one_docs_cover_required_limits_and_drop_proxy_variable_support() {
     for (label, text) in [("SECURITY.md", &security), ("en", &en), ("ja", &ja)] {
         assert!(text.contains("--workspace-scope container"), "{label}");
         assert!(text.contains("/proc"), "{label}");
-        assert!(text.contains("proxy"), "{label}");
+        for name in [
+            "`http_proxy`",
+            "`https_proxy`",
+            "`no_proxy`",
+            "`PIP_`",
+            "`UV_`",
+        ] {
+            assert!(text.contains(name), "{label}: {name}");
+        }
+        for word in ["`ALL_PROXY`", "`%xx`", "`localhost,127.0.0.1`", "`apt`"] {
+            assert!(text.contains(word), "{label}: {word}");
+        }
     }
     assert!(security.contains("`ps eww`"));
     assert!(security.contains("`ps auxe`"));

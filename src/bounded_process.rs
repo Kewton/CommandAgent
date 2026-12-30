@@ -145,6 +145,7 @@ fn child_env_allowed(key: &std::ffi::OsStr, source: EnvSource) -> bool {
         || (source == EnvSource::Parent && matches!(key, "RUSTUP_HOME" | "CARGO_HOME"))
         || key.starts_with("LC_")
         || key.starts_with("npm_config_")
+        || (source == EnvSource::Parent && crate::tools::workspace_scope::env::passes(key))
         || (source == EnvSource::Explicit
             && (matches!(
                 key,
