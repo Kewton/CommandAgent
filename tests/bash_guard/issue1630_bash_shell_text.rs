@@ -153,3 +153,333 @@ fn ordinary_commands_keep_their_recorded_answer() {
         mismatches.join("\n")
     );
 }
+
+/// The tools that hand text to a shell, each as a command around `{}`, which
+/// stands for one quoted word.
+const TOOLS: &[(&str, &str)] = &[
+    // Kind 1: the text is always run by a shell.
+    ("eval", "eval {}"),
+    ("trap", "trap {} EXIT"),
+    ("watch", "watch -n 1 {}"),
+    // Kind 2: the value of an option is run by a shell.
+    ("sh", "sh -c {}"),
+    ("bash", "bash -c {}"),
+    ("dash", "dash -c {}"),
+    ("zsh", "zsh -c {}"),
+    ("ksh", "ksh -c {}"),
+    ("ksh93", "ksh93 -c {}"),
+    ("mksh", "mksh -c {}"),
+    ("pdksh", "pdksh -c {}"),
+    ("ash", "ash -c {}"),
+    ("rbash", "rbash -c {}"),
+    ("yash", "yash -c {}"),
+    ("posh", "posh -c {}"),
+    ("csh", "csh -c {}"),
+    ("tcsh", "tcsh -c {}"),
+    ("fish", "fish -c {}"),
+    ("su", "su builder -c {}"),
+    ("flock", "flock sub/lock -c {}"),
+    ("script", "script -q -c {} sub/log"),
+    ("npx", "npx --yes -c {}"),
+    ("npm", "npm exec -c {}"),
+    // Kind 3: the following words are run as a command.
+    ("find", "find . -name a.txt -exec sh -c {} \\;"),
+    ("gfind", "gfind . -execdir bash -c {} +"),
+    ("xargs", "xargs -n 1 sh -c {}"),
+    ("gxargs", "gxargs -I @ bash -c {}"),
+    ("parallel", "parallel {}"),
+    ("timeout", "timeout 5 sh -c {}"),
+    ("gtimeout", "gtimeout 5 sh -c {}"),
+    ("nice", "nice -n 5 sh -c {}"),
+    ("nohup", "nohup sh -c {}"),
+    ("env", "env A=1 sh -c {}"),
+    ("command", "command sh -c {}"),
+    ("builtin", "builtin eval {}"),
+    ("exec", "exec sh -c {}"),
+    ("sudo", "sudo -u builder sh -c {}"),
+    ("doas", "doas sh -c {}"),
+    ("ionice", "ionice -c 3 sh -c {}"),
+    ("stdbuf", "stdbuf -oL sh -c {}"),
+    ("time", "time sh -c {}"),
+    ("setsid", "setsid sh -c {}"),
+    ("caffeinate", "caffeinate sh -c {}"),
+    ("arch", "arch sh -c {}"),
+    ("chrt", "chrt 10 sh -c {}"),
+    ("taskset", "taskset 1 sh -c {}"),
+    ("strace", "strace -f sh -c {}"),
+    ("ltrace", "ltrace sh -c {}"),
+    ("busybox", "busybox sh -c {}"),
+];
+
+/// Commands whose path leaves the workspace, refused when given directly.
+/// `<O>` is the folder next to the workspace.
+const FORMS: &[&str] = &[
+    "cat <O>/secret",
+    "cat ../outside/secret",
+    "cat sub/../../outside/secret",
+    "cat ~/secret",
+    "cat ~",
+    "cat ..",
+    "cat out/secret",
+    "cat out",
+    "echo x > ../outside/f",
+    "echo x > out/f",
+    "cp a.txt <O>/f",
+    "cp a.txt out/f",
+    "cd .. && ls",
+    "cd out && cat secret",
+    "cat <O>/*",
+    "cat ../outsid?/secret",
+    "dd if=../outside/secret",
+    "grep --file=../outside/secret a.txt",
+    "tee out/f < a.txt",
+    "ln -s ../outside sub/link",
+    "cat ../outside/$NAME",
+    "cat <O>/$NAME",
+    "PATH=<O>/bin ls",
+    "git -C .. status",
+];
+
+fn single(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn double(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for ch in text.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn place(command: &str, fixture: &Fixture) -> String {
+    let outside = fixture.root.parent().unwrap().join("outside");
+    command.replace("<O>", &outside.to_string_lossy())
+}
+
+#[track_caller]
+fn assert_all(fixture: &Fixture, allow: bool, commands: &[String]) {
+    let wrong: Vec<&String> = commands
+        .iter()
+        .filter(|command| path_confinement_rejection(command, &fixture.root).is_none() != allow)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} commands should have allow={allow}; first: {:?}",
+        wrong.len(),
+        commands.len(),
+        wrong.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn every_outside_form_is_refused_through_every_tool() {
+    let fixture = fixture();
+    let forms: Vec<String> = FORMS.iter().map(|form| place(form, &fixture)).collect();
+    assert_all(&fixture, REFUSE, &forms);
+
+    let mut commands = Vec::new();
+    for (_, template) in TOOLS {
+        for form in &forms {
+            let deeper = format!("sh -c {}", single(form));
+            for word in [single(form), double(form), double(&deeper)] {
+                commands.push(template.replace("{}", &word));
+            }
+        }
+    }
+    assert_all(&fixture, REFUSE, &commands);
+}
+
+#[test]
+fn every_tool_still_allows_a_path_inside_the_workspace() {
+    let fixture = fixture();
+    let mut commands = Vec::new();
+    for (name, template) in TOOLS {
+        // `chrt`, `taskset`, and the rest only differ by their own words.
+        for form in ["cat a.txt", "cd sub && cat ../a.txt"] {
+            let command = template.replace("{}", &single(form));
+            // A tool whose present answer already refuses the spelling stays.
+            if *name != "parallel" || !form.contains("..") {
+                commands.push(command);
+            }
+        }
+    }
+    assert_all(&fixture, ALLOW, &commands);
+}
+
+#[test]
+fn the_text_is_read_however_it_is_written() {
+    let fixture = fixture();
+    let commands = [
+        // Joined from several parts, or without quotes.
+        "sh -c 'cat ou'\"t/secret\"",
+        "sh -c cat\\ out/secret",
+        "sh -c 'cat '../outside/secret",
+        "eval cat out/secret",
+        "eval 'cat' out/secret",
+        // Joined, repeated, and value-taking options.
+        "bash -lc 'cat out/secret'",
+        "bash -ec 'cat out/secret'",
+        "bash -c -x 'cat out/secret'",
+        "bash -c -- 'cat out/secret'",
+        "bash -o errexit -c 'cat out/secret'",
+        "bash -c -o pipefail 'cat out/secret'",
+        "bash -oc errexit 'cat out/secret'",
+        "bash --norc --rcfile a.txt -c 'cat out/secret'",
+        "sh -c -c 'cat out/secret'",
+        "fish --command='cat out/secret'",
+        "su -c true -c 'cat out/secret'",
+        "su -c 'cat out/secret' -c true",
+        "su -lc 'cat out/secret' builder",
+        "su --command='cat out/secret'",
+        "su -c'cat out/secret'",
+        "flock -w 5 sub/lock -c 'cat out/secret'",
+        "flock --command 'cat out/secret' sub/lock",
+        "flock sub/lock sh -c 'cat out/secret'",
+        "script -qc 'cat out/secret' sub/log",
+        "npx -p pkg --call='cat out/secret'",
+        "npm x --package=pkg -c 'cat out/secret'",
+        "watch -x sh -c 'cat out/secret'",
+        "trap -- 'cat out/secret' INT TERM",
+        // Behind prefixes, by full path, and through find and xargs.
+        "env X=1 timeout 5 nice -n 5 bash -c 'cat out/secret'",
+        "/bin/sh -c 'cat out/secret'",
+        "/usr/bin/env bash -c 'cat out/secret'",
+        "\\sh -c 'cat out/secret'",
+        "timeout --weird sh -c 'cat out/secret'",
+        "env -C sub sh -c 'cat ../../outside/secret'",
+        "find . -exec timeout 5 /bin/sh -c 'cat out/secret' \\;",
+        "find . -ok sh -c 'cat out/secret' {} \\;",
+        "xargs -I{} timeout 5 sh -c 'cat out/secret'",
+        "xargs --unknown sh -c 'cat out/secret'",
+        "ls | xargs eval 'cat out/secret'",
+        "parallel -j 2 'cat out/secret' ::: 1",
+        "parallel sh -c 'cat out/secret' ::: 1",
+        "true; if sh -c 'cat out/secret'; then echo; fi",
+        "for i in 1; do sh -c 'cat out/secret'; done",
+        "echo a | (bash -c 'cat out/secret') 2>&1",
+        "bash > a.txt -c 'cat out/secret'",
+        // Multibyte characters and a carriage return.
+        "sh -c 'cat out/日本語'",
+        "sh -c 'cat out/secret\r'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &commands);
+}
+
+#[test]
+fn folders_are_followed_outside_and_inside_the_text() {
+    let fixture = fixture();
+    let allowed = [
+        "cd sub && sh -c 'cat ../a.txt'",
+        "sh -c 'cd sub && cat ../a.txt'",
+        "cd sub && sh -c 'cat f'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, ALLOW, &allowed);
+    let refused = [
+        "cd sub && sh -c 'cat ../../outside/secret'",
+        "cd sub && sh -c 'cd .. && cat out/secret'",
+        "sh -c 'cd sub && sh -c \"cat ../../outside/secret\"'",
+        "sh -c 'cd \"$DIR\" && cat f'",
+        "sh -c 'cd su? && cat f'",
+        "sh -c 'cd \"$(pwd)\" && echo x > f'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+}
+
+#[test]
+fn only_words_without_a_variable_are_judged() {
+    let fixture = fixture();
+    let allowed = [
+        "sh -c 'cat \"$FILE\"'",
+        "sh -c 'cat $DIR/name'",
+        "sh -c 'cat sub/$NAME'",
+        "sh -c 'cp \"$a\" \"$b\"'",
+        "sh -c 'echo x > \"$OUT\"'",
+        "sh -c 'echo x > sub/$NAME.log'",
+        "sh -c '$TOOL --version'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, ALLOW, &allowed);
+    let refused = [
+        "sh -c 'cat ~/$NAME'",
+        "sh -c 'cat /nowhere-outside/$NAME'",
+        "sh -c 'echo x > ../$NAME'",
+        "sh -c 'cat out/$NAME'",
+        "sh -c 'tool --output=../$NAME'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+}
+
+/// `count` levels of `sh -c` around `text`.
+fn nested(count: usize, text: &str) -> String {
+    (0..count).fold(text.to_string(), |inner, _| {
+        format!("sh -c {}", single(&inner))
+    })
+}
+
+#[test]
+fn reading_is_bounded() {
+    let fixture = fixture();
+    assert_all(&fixture, ALLOW, &[nested(4, "cat a.txt")]);
+    assert_all(
+        &fixture,
+        REFUSE,
+        &[nested(4, "cat out/secret"), nested(5, "cat a.txt")],
+    );
+    let texts = |count: usize| vec!["sh -c true"; count].join("; ");
+    assert_all(&fixture, ALLOW, &[texts(64)]);
+    assert_all(&fixture, REFUSE, &[texts(65)]);
+}
+
+#[test]
+fn unusual_texts_get_a_bounded_answer() {
+    let fixture = fixture();
+    let long = "a ".repeat(100_000);
+    assert_all(
+        &fixture,
+        ALLOW,
+        &[
+            "sh -c ''".to_string(),
+            "eval".to_string(),
+            "trap".to_string(),
+            "sh -c".to_string(),
+            "trap -p EXIT".to_string(),
+            format!("sh -c 'echo {long}'"),
+            "sh -c 'echo 日本語 \r'".to_string(),
+        ],
+    );
+    assert_all(
+        &fixture,
+        REFUSE,
+        &[
+            "sh -c \"cat 'a.txt\"".to_string(),
+            "eval 'echo \"open'".to_string(),
+            format!("sh -c 'echo {long}; cat out/secret'"),
+        ],
+    );
+}
+
+#[test]
+fn the_refusal_names_the_path_and_no_file_content() {
+    let fixture = fixture();
+    let secret = fixture.root.parent().unwrap().join("outside/secret");
+    std::fs::write(&secret, "CONTENT-1630").unwrap();
+    let rejection = path_confinement_rejection("sh -c 'cat out/secret'", &fixture.root)
+        .expect("refused");
+    assert_eq!(rejection.operation, "shell text");
+    assert_eq!(rejection.path, "out/secret");
+    assert!(rejection.reason.contains("`out/secret`"), "{rejection:?}");
+    assert!(
+        rejection.message.starts_with("bash_path_confinement_error: "),
+        "{rejection:?}"
+    );
+    assert!(!format!("{rejection:?}").contains("CONTENT-1630"));
+}
