@@ -240,6 +240,7 @@ mod tests {
     use crate::planner::verify::normalize_runtime_bash_command_for_boundary;
 
     fn run_split(command: &str, limit: CallLimit) -> anyhow::Result<String> {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         let plan = normalize_runtime_bash_command_for_boundary(command, root.path()).unwrap();
         assert!(plan.segments.len() > 1, "{plan:?}");
