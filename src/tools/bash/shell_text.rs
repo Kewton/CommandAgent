@@ -1502,31 +1502,35 @@ pub(super) fn rejection(
             overflow = true;
             break;
         }
-        // The text as written, and as a shell reads it when the expansions in
-        // front of its commands give nothing.
-        let bare = bash_write_guard::bare_reading(&text);
-        // The texts of the first reading; the second adds only others.
-        let mut given: Vec<String> = Vec::new();
-        for reading in std::iter::once(&text).chain(&bare) {
-            let folders = match judge.text(reading, &folders) {
+        // What stands behind an expansion in a program's place, as one more
+        // small text; a folder it reaches holds for the whole text.
+        let Some(behind) = bash_write_guard::commands_behind_expansions(&text) else {
+            return Some(refusal(Finding::Unreadable, root));
+        };
+        let mut folders = folders;
+        let again = behind.iter().flat_map(|behind| [behind, &text]);
+        for reading in std::iter::once(&text).chain(again) {
+            folders = match judge.text(reading, &folders) {
                 Ok(folders) => folders,
                 Err(finding) => return Some(refusal(finding, root)),
             };
+        }
+        let mut found: Vec<String> = Vec::new();
+        for reading in std::iter::once(&text).chain(&behind) {
             let Some(mut inner) = texts_in(reading, readings) else {
                 return Some(refusal(Finding::Unreadable, root));
             };
-            inner.found.retain(|text| !given.contains(text));
-            given.extend(inner.found.iter().cloned());
+            inner.found.retain(|text| !found.contains(text));
             readings = inner.readings;
             overflow |= inner.overflow;
-            count += inner.found.len();
-            pending.extend(
-                inner
-                    .found
-                    .into_iter()
-                    .map(|text| (text, level + 1, folders.clone())),
-            );
+            found.append(&mut inner.found);
         }
+        count += found.len();
+        pending.extend(
+            found
+                .into_iter()
+                .map(|text| (text, level + 1, folders.clone())),
+        );
     }
     overflow.then(|| {
         unread(

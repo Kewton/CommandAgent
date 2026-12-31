@@ -1041,7 +1041,7 @@ fn a_value_of_a_flag_and_the_short_spelling_of_exec_are_read_for_npm() {
 }
 
 #[test]
-fn a_hash_that_the_second_reading_uncovers_starts_no_comment() {
+fn a_hash_behind_an_expansion_starts_no_comment() {
     let fixture = fixture();
     assert_texts(
         &fixture,
@@ -1120,4 +1120,39 @@ fn a_hash_in_a_quoted_default_word_keeps_its_path() {
         REFUSE,
         &["${x:-cat 'o#t/secret'}", "${x:-cat \"o#t/secret\"}"],
     );
+}
+
+#[test]
+fn the_words_behind_an_expansion_keep_their_meaning() {
+    let fixture = fixture();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &[
+            "$() cat \"out\"/secret",
+            "$() cd \"$DIR\"; cat a.txt",
+            "$(echo \\') eval 'cd ..'",
+            "${x:-cat \"out/secret\"}",
+        ],
+    );
+    assert_texts(
+        &fixture,
+        ALLOW,
+        &[
+            "$() cat $DIR/a.txt",
+            "$() cat ${DIR}/a.txt",
+            "$() echo \"$DIR\" \"$(pwd)\"",
+            "$() echo '$(cat out/secret)' '# x' 'a; cd ..'",
+            "$(command -v git) commit -m 'Explain cd .. and `cat`'",
+            "${CC:-gcc} -o sub/a a.txt 2>/dev/null",
+            "$(command -v python3)/bin a.txt",
+        ],
+    );
+}
+
+#[test]
+fn more_prefix_words_than_are_followed_are_refused() {
+    let fixture = fixture();
+    let many = format!("env {}$() true", "-i ".repeat(70));
+    assert_texts(&fixture, REFUSE, &[&many]);
 }

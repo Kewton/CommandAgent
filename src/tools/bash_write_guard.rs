@@ -200,172 +200,161 @@ fn holds_broken_off_hash(region: &[char]) -> bool {
     false
 }
 
-/// `text` as a shell reads it when the expansions in front of its command words
-/// give nothing, or the default word they name; comments and line
-/// continuations are taken out first. `None` when no expansion stands there.
-pub(super) fn bare_reading(text: &str) -> Option<String> {
+/// The most words in front of a program that are followed.
+const MAX_HEAD_WORDS: usize = 64;
+
+/// The commands of `text` from the first one with an expansion where the program
+/// is named, without it and led by the default it names. Written from what was
+/// read, so that a variable stays one and nothing else gains a meaning; the
+/// redirections are left to the reading of `text`. `Some(None)` without such a
+/// command; `None` when `text` cannot be read.
+pub(super) fn commands_behind_expansions(text: &str) -> Option<Option<String>> {
+    const DELIMITERS: &str = " \t\n;&|()<>";
     let view = shell_lexical::write_guard_view(text)?;
-    let chars: Vec<char> = view.text.chars().collect();
-    let mut bare = String::new();
-    let changed = strip_leading_expansions(&chars, &mut bare, 0);
-    changed.then_some(bare)
-}
-
-/// The most words of prefixes in front of a command word that are followed.
-const MAX_PREFIX_WORDS: usize = 32;
-
-/// Whether the word behind `words` of one command names a command: there is
-/// none yet, or they are assignments and prefixes only.
-fn names_a_command(words: &[String]) -> bool {
-    const NEXT: &str = "\u{1}";
-    if words.len() > MAX_PREFIX_WORDS {
-        return false;
-    }
-    let words: Vec<&str> = words.iter().map(String::as_str).chain([NEXT]).collect();
-    matches!(
-        command_prefix::resolve(&words),
-        command_prefix::Resolution::Program { program, .. } if program == NEXT
-    )
-}
-
-/// The words of one command read so far.
-#[derive(Default)]
-struct Segment {
-    words: Vec<String>,
-    /// The next word is the target of a redirection.
-    redirect: bool,
-}
-
-impl Segment {
-    fn end_word(&mut self, word: &str) {
-        if word.is_empty() {
-            return;
-        }
-        if self.redirect {
-            self.redirect = false;
-        } else if self.words.len() <= MAX_PREFIX_WORDS
-            && !(self.words.is_empty() && is_environment_assignment(word))
-        {
-            self.words.push(word.replace(['\'', '"'], ""));
-        }
-    }
-}
-
-fn strip_leading_expansions(chars: &[char], out: &mut String, depth: usize) -> bool {
-    const MAX_NESTING: usize = 8;
-    let mut changed = false;
+    let chars: Vec<char> = view.text.chars().chain(['\n']).collect();
+    let mut out = String::new();
+    // The words of the present command, and where it and its last word begin.
+    let mut words: Vec<String> = Vec::new();
+    let (mut command_start, mut word_start, mut behind) = (0, 0, None);
+    // `named`: the program is known, so the later words are its arguments.
+    let (mut named, mut redirect, mut started, mut stripped) = (false, false, false, false);
     let mut quote = None;
-    let mut segment = Segment::default();
-    let mut word_start = out.len();
+    // Where the braces of the defaults being read close.
+    let mut closers = Vec::new();
     let mut index = 0;
     while index < chars.len() {
-        let ch = chars[index];
-        let at_command = quote.is_none()
-            && (matches!(ch, '\'' | '"') || opens_expansion(chars, index))
-            && out.len() == word_start
-            && !segment.redirect
-            && names_a_command(&segment.words);
-        if at_command && depth < MAX_NESTING {
-            // `$(x)` in front of a command word, or a quoted run of them.
-            let quoted = ch == '"';
-            let mut end = index + usize::from(quoted);
-            let mut expansions = Vec::new();
-            while end < chars.len()
-                && opens_expansion(chars, end)
-                && let Some(next) = expansion_end(chars, end)
-            {
-                expansions.push(&chars[end..next]);
-                end = next;
-                if !quoted {
-                    break;
-                }
-            }
-            let closed = !quoted || chars.get(end) == Some(&'"');
-            end += usize::from(quoted);
-            // A `#` behind them is part of a word, not a comment.
-            if !expansions.is_empty() && closed && !matches!(chars.get(end), Some('/' | '#')) {
-                for default in expansions.iter().filter_map(|e| default_word(e)) {
-                    let before = out.len();
-                    strip_leading_expansions(default, out, depth + 1);
-                    // What an expansion gives starts no comment.
-                    let given = out.split_off(before).replace('#', "\\#");
-                    out.push_str(&given);
-                    for word in out[word_start..].split_whitespace() {
-                        segment.end_word(word);
-                    }
-                    word_start = out.len();
-                }
-                index = end;
-                changed = true;
-                continue;
-            }
-            // An empty pair of quotes in front of a command word adds nothing.
-            if matches!(ch, '\'' | '"')
-                && chars.get(index + 1) == Some(&ch)
-                && chars.get(index + 2) != Some(&'#')
-            {
-                index += 2;
-                continue;
-            }
-        }
-        // Any other expansion is one piece: its blanks start no word.
-        if quote != Some('\'')
-            && opens_expansion(chars, index)
-            && let Some(end) = expansion_end(chars, index)
-        {
-            out.extend(&chars[index..end]);
-            index = end;
+        if closers.last() == Some(&index) {
+            closers.pop();
+            index += 1;
             continue;
         }
+        let ch = chars[index];
+        if quote != Some('\'') && opens_expansion(&chars, index) {
+            let end = expansion_end(&chars, index)?;
+            // A path that goes on behind it is a word with a variable.
+            let mut at_program =
+                !named && !redirect && out.len() == word_start && chars.get(end) != Some(&'/');
+            if at_program {
+                const NEXT: &str = "\u{1}";
+                let head: Vec<&str> = words
+                    .iter()
+                    .map(String::as_str)
+                    .skip_while(|word| is_environment_assignment(word))
+                    .chain([NEXT])
+                    .collect();
+                at_program = match command_prefix::resolve(&head) {
+                    command_prefix::Resolution::Program { program, .. } => {
+                        named = program != NEXT;
+                        !named
+                    }
+                    command_prefix::Resolution::Undecidable { .. } => return None,
+                    _ => false,
+                };
+                if !named && words.len() > MAX_HEAD_WORDS {
+                    return None;
+                }
+            }
+            if at_program {
+                behind.get_or_insert(command_start);
+                stripped = true;
+                match default_start(&chars[index..end]) {
+                    Some(start) => {
+                        closers.push(end - 1);
+                        index += start;
+                    }
+                    None => index = end,
+                }
+            } else {
+                out.push_str(if quote.is_some() { "\"$_\"" } else { "$_" });
+                index = end;
+            }
+            continue;
+        }
+        index += 1;
         match (quote, ch) {
             (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-            (Some('\''), _) => {}
+            (Some('\''), _) => push_literal(&mut out, ch),
             (_, '\\') => {
-                out.push(ch);
-                out.extend(chars.get(index + 1));
-                index += 2;
-                continue;
-            }
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(ch),
-            (None, ' ' | '\t' | ';' | '&' | '|' | '\n' | '(' | ')' | '<' | '>') => {
-                let word = &out[word_start..];
-                // `2>` names a descriptor, not a word of the command.
-                if !(matches!(ch, '<' | '>') && word.chars().all(|c| c.is_ascii_digit())) {
-                    segment.end_word(word);
-                }
-                out.push(ch);
+                let next = *chars.get(index)?;
                 index += 1;
-                if matches!(ch, '<' | '>') {
-                    segment.redirect = true;
-                    while let Some(next @ ('<' | '>' | '&' | '|')) = chars.get(index) {
-                        out.push(*next);
-                        index += 1;
-                    }
-                } else if !matches!(ch, ' ' | '\t') {
-                    segment = Segment::default();
+                if quote.is_some() && !"$`\"\\\n".contains(next) {
+                    push_literal(&mut out, '\\');
                 }
-                word_start = out.len();
-                continue;
+                if next != '\n' {
+                    push_literal(&mut out, next);
+                }
             }
-            (None, _) => {}
+            (_, '$') => {
+                // The name goes with it, so that quotes end behind the name.
+                let rest = chars[index..].iter();
+                let name: String = rest
+                    .take_while(|next| next.is_ascii_alphanumeric() || **next == '_')
+                    .collect();
+                index += name.len();
+                let marks = ["", "\""][usize::from(quote.is_some() && !name.is_empty())];
+                out.extend([marks, "$", &name, marks]);
+            }
+            (Some(_), _) => push_literal(&mut out, ch),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                started = true;
+            }
+            (None, _) if DELIMITERS.contains(ch) => {
+                // `2>` names a descriptor, not a word of the command.
+                let descriptor = matches!(ch, '<' | '>')
+                    && out[word_start..].chars().all(|c| c.is_ascii_digit());
+                if redirect || descriptor {
+                    // `>&` and `>|` go on to their target.
+                    redirect = out.len() == word_start || descriptor;
+                    out.truncate(word_start);
+                } else if out.len() > word_start {
+                    words.push(out[word_start..].to_string());
+                } else if started && !stripped && !words.is_empty() {
+                    out.push_str("''");
+                }
+                (started, stripped) = (false, false);
+                redirect |= matches!(ch, '<' | '>');
+                // Inside a default, and in a redirection, nothing parts commands.
+                let parts = !matches!(ch, ' ' | '\t' | '<' | '>')
+                    && !(redirect && matches!(ch, '&' | '|'))
+                    && closers.is_empty();
+                out.push(if parts { ch } else { ' ' });
+                word_start = out.len();
+                if parts {
+                    words.clear();
+                    (named, redirect, command_start) = (false, false, out.len());
+                }
+            }
+            (None, _) if ch.is_alphanumeric() || "*?[]{}~!".contains(ch) => out.push(ch),
+            (None, _) => push_literal(&mut out, ch),
         }
-        out.push(ch);
-        index += 1;
     }
-    changed
+    if quote.is_some() {
+        return None;
+    }
+    let rest = behind.map(|start: usize| out[start..].to_string());
+    Some(rest.filter(|rest| !rest.trim_matches(|c| DELIMITERS.contains(c)).is_empty()))
 }
 
-/// The word behind the operator of `${name:-word}` and its relatives.
-fn default_word(expansion: &[char]) -> Option<&[char]> {
-    let body = expansion.strip_prefix(&['$', '{'])?.strip_suffix(&['}'])?;
+/// Adds a character that stands for itself, so that it is read as such again.
+fn push_literal(out: &mut String, ch: char) {
+    match ch {
+        '\n' => out.push_str("'\n'"),
+        _ if ch.is_alphanumeric() || "_./=:,+-@%".contains(ch) => out.push(ch),
+        _ => out.extend(['\\', ch]),
+    }
+}
+
+/// Where the word behind the operator of `${name:-word}` and its relatives
+/// begins.
+fn default_start(expansion: &[char]) -> Option<usize> {
+    let body = expansion.strip_prefix(&['$', '{'])?;
     let name = body
         .iter()
         .take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
         .count();
-    let rest = &body[name..];
-    let rest = rest.strip_prefix(&[':']).unwrap_or(rest);
-    matches!(rest.first(), Some('-' | '=' | '+')).then(|| &rest[1..])
+    let colon = usize::from(body.get(name) == Some(&':'));
+    matches!(body.get(name + colon), Some('-' | '=' | '+')).then_some(name + colon + 3)
 }
 
 /// The index after the next backtick that is not escaped.
@@ -411,10 +400,12 @@ fn at_command_place(chars: &[char], open: usize, start: usize) -> bool {
         .rsplit(|ch: char| ch.is_whitespace() || ";&|(".contains(ch))
         .next()
         .unwrap_or_default();
+    let earlier = before.split_whitespace().rev().nth(1).unwrap_or_default();
     matches!(
         previous,
-        "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time"
-    )
+        "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time" | "coproc"
+    ) || (previous == "-p" && earlier.ends_with("time"))
+        || earlier.ends_with("coproc")
 }
 
 /// The index after the closer of the expansion opened at `open`, reading the
