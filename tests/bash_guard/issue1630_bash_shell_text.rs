@@ -243,6 +243,40 @@ const ORDINARY: &[(bool, &str)] = &[
     (ALLOW, r#"sh -c 'cd sub && ${PAGER:-ls} ..'"#),
     (ALLOW, r#"eval 'nice --zz cp a.txt ${X:-sub/g}'"#),
     (ALLOW, r#"sh -c 'nice --zz cp a.txt ${X:-sub/g}'"#),
+    // A command substitution that holds an escaped quote or bracket.
+    (
+        ALLOW,
+        r#"eval 'V=$(grep version package.json | cut -d\" -f4); echo $V'"#,
+    ),
+    (
+        ALLOW,
+        r#"sh -c 'V=$(grep version package.json | cut -d\" -f4); echo $V'"#,
+    ),
+    (ALLOW, r#"eval 'V=$(cat package.json | tr -d \"); echo $V'"#),
+    (
+        ALLOW,
+        r#"sh -c 'V=$(cat package.json | tr -d \"); echo $V'"#,
+    ),
+    (
+        ALLOW,
+        r#"eval 'V="$(grep version package.json | cut -d\" -f4)"; echo $V'"#,
+    ),
+    (
+        ALLOW,
+        r#"sh -c 'V="$(grep version package.json | cut -d\" -f4)"; echo $V'"#,
+    ),
+    (
+        ALLOW,
+        r#"eval 'V="$(cat package.json | tr -d \")"; echo $V'"#,
+    ),
+    (
+        ALLOW,
+        r#"sh -c 'V="$(cat package.json | tr -d \")"; echo $V'"#,
+    ),
+    (ALLOW, r#"eval '$(grep -o \"name\" package.json)'"#),
+    (ALLOW, r#"sh -c '$(grep -o \"name\" package.json)'"#),
+    (ALLOW, r#"eval '$(grep -c \( a.txt)'"#),
+    (ALLOW, r#"sh -c '$(grep -c \( a.txt)'"#),
 ];
 
 #[test]
@@ -1240,6 +1274,28 @@ fn the_folder_is_not_settled_beyond_what_a_substitution_allows() {
             "cd src && ls $(: # (\n); echo)\nls ..",
             "cd src && ls `echo a; echo b` $(date) ..",
             "cd src && ls $(cat <<E\n(\nE\n)\nls ..",
+        ],
+    );
+}
+
+#[test]
+fn a_substitution_with_an_escaped_quote_does_not_hide_what_stands_beside_it() {
+    let fixture = fixture();
+    assert_both_shells(
+        &fixture,
+        REFUSE,
+        &[
+            // Behind it: a read, a write, a folder change, and a tool.
+            r#"V=$(cat a.txt | tr -d \"); cat out/secret"#,
+            r#"V=$(cat a.txt | tr -d \"); echo x > out/secret"#,
+            r#"V=$(cat a.txt | tr -d \"); cd out && cat secret"#,
+            r#"V=$(cat a.txt | tr -d \"); sh -c 'cat out/secret'"#,
+            r#"V="$(cat a.txt | tr -d \")"; cat out/secret"#,
+            // The word it stands in keeps its place among the operands.
+            r#"grep $(cat a.txt | tr -d \") out/secret"#,
+            // Inside it: a write target and a folder change.
+            r#"V=$(tr -d \" < a.txt > out/secret); echo $V"#,
+            r#"V=$(cd out && cat secret | tr -d \"); echo $V"#,
         ],
     );
 }

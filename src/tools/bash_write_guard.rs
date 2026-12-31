@@ -110,6 +110,13 @@ pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<Stri
 /// where only one of the two takes it for a comment. A `${ }` inside double
 /// quotes that holds both kinds of quote counts as not.
 fn quotes_stay_paired(command: &str) -> bool {
+    paired_substitutions(command).is_some()
+}
+
+/// Where each outermost `$( )` of a command stands, as character positions;
+/// `None` when [`quotes_stay_paired`] does not hold.
+fn paired_substitutions(command: &str) -> Option<Vec<(usize, usize)>> {
+    let mut substitutions = Vec::new();
     let chars: Vec<char> = command.chars().collect();
     let mut quote = None;
     // Where a `#` starts a comment.
@@ -118,23 +125,19 @@ fn quotes_stay_paired(command: &str) -> bool {
     while index < chars.len() {
         let ch = chars[index];
         if quote != Some('\'') && opens_expansion(&chars, index) {
-            let Some(end) = expansion_end(&chars, index) else {
-                return false;
-            };
-            if chars.get(index + 1) == Some(&'(')
-                && !super::bash::ends_for_the_word_reader(&String::from_iter(&chars[index..end]))
-            {
-                return false;
-            }
+            let end = expansion_end(&chars, index)?;
             if flat_quote_after(quote, &chars[index..end]) != quote {
-                return false;
+                return None;
             }
             // Behind an expansion, and inside one that is not quoted, a `#`
             // does not start what the flat reading takes for a comment.
             if quote.is_none()
                 && (chars.get(end) == Some(&'#') || holds_broken_off_hash(&chars[index..end]))
             {
-                return false;
+                return None;
+            }
+            if chars.get(index + 1) == Some(&'(') {
+                substitutions.push((index, end));
             }
             at_word_start = false;
             index = end;
@@ -163,7 +166,25 @@ fn quotes_stay_paired(command: &str) -> bool {
         }
         index += 1;
     }
-    true
+    Some(substitutions)
+}
+
+/// `command` with each outermost `$( )` that `keeps` does not accept written as
+/// `$()`. A command that [`quotes_stay_paired`] does not hold for stays as it
+/// is.
+pub(crate) fn empty_substitutions(command: &str, keeps: impl Fn(&str) -> bool) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut text = String::new();
+    let mut copied = 0;
+    for (start, end) in paired_substitutions(command).unwrap_or_default() {
+        if !keeps(&String::from_iter(&chars[start..end])) {
+            text.extend(&chars[copied..start]);
+            text.push_str("$()");
+            copied = end;
+        }
+    }
+    text.extend(&chars[copied..]);
+    text
 }
 
 /// Whether `$(`, `${`, or a backtick stands at `index`.

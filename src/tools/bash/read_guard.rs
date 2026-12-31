@@ -109,10 +109,15 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
 /// The path words of a text that a tool hands to a shell (Issue #1630). Unlike
 /// [`inspect`], a word with a variable is not refused here; it is returned for
 /// the caller to judge by its fixed part. `unverifiable` is set only for a text
-/// that cannot be read.
+/// that cannot be read. A `$( )` that the word reader does not end where it
+/// ends is read as `$()`: the words inside it are not judged here.
 pub(super) fn inspect_shell_text(command: &str) -> ReadVerdict {
     let elided = super::super::shell_lexical::strip_comments_and_heredocs(command);
-    let text = elided.as_deref().unwrap_or(command);
+    let text = super::super::bash_write_guard::empty_substitutions(
+        elided.as_deref().unwrap_or(command),
+        super::ends_for_the_word_reader,
+    );
+    let text = text.as_str();
     let mut verdict = inspect_text(text, CrMode::Separator, true);
     if text.contains('\r') {
         merge(&mut verdict, inspect_text(text, CrMode::WordChar, true));

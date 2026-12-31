@@ -196,12 +196,14 @@ Remaining limits, by kind:
 - programs in another language (`python3 -c`, `node -e`, `awk`);
 - a shell that reads standard input or a here-document;
 - words with a variable or a command substitution, unless their fixed part
-  already leaves the workspace;
+  already leaves the workspace. Such words include a path that a command inside
+  a substitution reads;
 - a program named by a variable, and matching changed by shell options. A
   command whose first word is known only at run time (a variable, a default
   value or a command substitution before or in place of its name) is not looked
   up, so a text given to it is not read by this check; the present checks still
-  apply to it;
+  apply to it. A folder that such a command changes is not used when the later
+  commands are judged;
 - tools that are not in the table: they get the other checks only;
 - a tool that starts the text in another folder by itself (a login shell of
   `su`, `find -execdir`) is judged from the folder of the command;
