@@ -1355,7 +1355,13 @@ mod tests {
         assert!(first.contains("line 25"), "{first}");
         assert!(!first.contains("unchanged since"), "{first}");
         assert!(second.contains("unchanged since"), "{second}");
-        assert!(second.contains("completion candidate"), "{second}");
+        assert!(
+            second.contains("follows a successful write to this path"),
+            "{second}"
+        );
+        // Issue #1658: a repeated Read no longer tells the model to finish.
+        assert!(!second.contains("completion candidate"), "{second}");
+        assert!(!second.contains("finish"), "{second}");
         assert!(second.contains("line 20"), "{second}");
         assert!(!second.contains("line 21"), "{second}");
 
@@ -1408,7 +1414,10 @@ mod tests {
             .unwrap();
 
         assert!(repeated.contains("unchanged since"), "{repeated}");
-        assert!(!repeated.contains("completion candidate"), "{repeated}");
+        assert!(
+            !repeated.contains("follows a successful write"),
+            "{repeated}"
+        );
     }
 
     #[test]

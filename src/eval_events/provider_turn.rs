@@ -12,6 +12,7 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::append_writer::{Progress, copy_exact, record, spool_out, write_counted};
+use crate::minimal_loop::loop_run::cut_off_reply::{is_cut_off, reached_output_limit};
 use crate::providers::AssistantReply;
 
 thread_local! {
@@ -47,16 +48,23 @@ impl ExecutionTelemetry {
         }
     }
 
-    pub(crate) fn response(&mut self, reply: &AssistantReply, num_predict: usize) {
+    /// `output_limit_reached` is the token count alone. `reply_cut_off` is
+    /// present, and true, only for a cut-off reply, the provider's own mark
+    /// included.
+    pub(crate) fn response(
+        &mut self,
+        reply: &AssistantReply,
+        num_predict: usize,
+        provider_mark: bool,
+    ) {
         self.update(|event| {
             event["tool_calls_in_response"] = json!(reply.tool_calls.len());
             event["num_predict"] = json!(num_predict);
-            event["output_limit_reached"] = json!(
-                num_predict > 0
-                    && reply
-                        .completion_tokens
-                        .is_some_and(|count| count >= num_predict as u64)
-            );
+            event["output_limit_reached"] =
+                json!(reached_output_limit(reply.completion_tokens, num_predict).is_some());
+            if is_cut_off(provider_mark, reply.completion_tokens, num_predict) {
+                event["reply_cut_off"] = json!(true);
+            }
         });
     }
 
@@ -222,7 +230,7 @@ mod issue440_tests {
             prompt_tokens: None,
             completion_tokens: Some(8192),
         };
-        scope.response(&reply, 8192);
+        scope.response(&reply, 8192, false);
         emit(
             Some(&path),
             json!({"event":"tool_call_raw", "name":"Write"}),
@@ -436,5 +444,46 @@ mod issue440_tests {
                 assert_eq!(ids(&path), want, "case {index}, parent {parent_event}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cut_off_tests {
+    use super::*;
+    use crate::eval_events::emit;
+
+    #[test]
+    fn provider_turn_marks_a_cut_off_reply_and_keeps_the_limit_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        for (tokens, mark) in [(100, false), (20, true), (20, false)] {
+            let mut turn = ExecutionTelemetry::new(Some(&path));
+            emit(Some(&path), json!({"event": "provider_turn_duration"}));
+            let mut reply = AssistantReply::text("Plan.");
+            reply.completion_tokens = Some(tokens);
+            turn.response(&reply, 100, mark);
+        }
+        let events: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen: Vec<_> = events
+            .iter()
+            .map(|event| {
+                (
+                    event["output_limit_reached"].as_bool(),
+                    event.get("reply_cut_off").and_then(Value::as_bool),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some(true), Some(true)),
+                (Some(false), Some(true)),
+                (Some(false), None),
+            ]
+        );
     }
 }

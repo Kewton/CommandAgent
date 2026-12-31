@@ -250,12 +250,16 @@ pub trait ChatClient: Send {
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         None
     }
-    /// Classifier-only length-cutoff signal (Issue #1622). Providers that can
-    /// tell whether their last reply was cut by the output limit return true;
-    /// it is never added to existing provider events.
+    /// The provider's length-cutoff mark (Issues #1622, #1658). Providers that
+    /// can tell whether their last reply was cut by the output limit return
+    /// true; the classifier and the minimal loop read it.
     fn take_length_cutoff(&mut self) -> bool {
         false
     }
+    /// Issue #1658: while active, requests carry the configured lower reasoning
+    /// effort of the retry after a cut-off reply. Only a client of the
+    /// OpenAI-compatible executor has one; every other client ignores this.
+    fn use_retry_reasoning_effort(&mut self, _active: bool) {}
     /// The reasoning this client parsed from the reply of the call it just
     /// served, taken once (Issue #1103). A client that does not replay, or that
     /// has not completed such a call, returns `None`. The carry belongs to the
