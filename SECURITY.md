@@ -136,7 +136,9 @@ options of transfer tools); text for another machine or container; programs in
 another language; a shell that reads standard input or a here-document; words
 whose value is known only at run time; a program named by a variable; matching
 changed by shell options; and tools that are not listed above. A script file
-that a shell runs is not such a text.
+that a shell runs is not such a text. A tool that starts the text in another
+folder by itself (a login shell of `su`, `find -execdir`) is judged from the
+folder of the command.
 
 Remaining limits of this lexical check:
 
@@ -186,10 +188,10 @@ Remaining limits of this lexical check:
   same best-effort check. Use `--sandbox required` when you need to prevent
   writes and reads of home secrets.
 - The search-path checks leave these limits: in the code string passed to a
-  shell with `-c`, entries that hold a variable and refused forms that name no
-  path; code strings handed to `eval`, `trap`, `compgen -C`/`-W`,
-  `complete -C`, or `bind -x` when quoting, escaping, or expansion splits a
-  listed name; arithmetic and subscript integer values (creating an outward
+  shell with `-c`, to `eval`, or as the action of `trap`, entries that hold a
+  variable and refused forms that name no path; code strings handed to
+  `compgen -C`/`-W`, `complete -C`, or `bind -x` when quoting, escaping, or
+  expansion splits a listed name; arithmetic and subscript integer values (creating an outward
   symlink named by the resulting integer is still refused); and arguments that
   another program interprets in its own option form rather than as an
   assignment word.

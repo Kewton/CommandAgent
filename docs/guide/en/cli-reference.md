@@ -179,7 +179,9 @@ shell, and checks the static paths in it:
 
 - A path that leaves the workspace is refused. Relative paths are judged from
   every folder a `cd` before the tool or inside the text can lead to; after a
-  `cd` to an unknown folder they are refused.
+  `cd` to an unknown folder they are refused. There every operand is refused,
+  also one that is not a path, such as a target name of `make`, as when the
+  command is given directly.
 - At most 4 levels and 64 texts are read for one command. A command beyond that,
   or with a text that cannot be read, is refused.
 - The refusal names the path.
@@ -194,7 +196,9 @@ Remaining limits, by kind:
 - words with a variable or a command substitution, unless their fixed part
   already leaves the workspace;
 - a program named by a variable, and matching changed by shell options;
-- tools that are not in the table: they get the other checks only.
+- tools that are not in the table: they get the other checks only;
+- a tool that starts the text in another folder by itself (a login shell of
+  `su`, `find -execdir`) is judged from the folder of the command.
 
 A script file that a shell runs is not such a text. The lexical check is one
 layer and not a full sandbox. Under `--workspace-scope container`, a command

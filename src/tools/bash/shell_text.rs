@@ -1,8 +1,7 @@
 //! Command text that a tool hands to a shell (Issue #1630).
 //!
-//! `sh -c 'cat out/secret'` names its path inside one quoted word, which the
-//! checks of the command line read as that word and not as a command. This
-//! module lists the tools that hand text to a shell ([`TOOLS`]), takes such
+//! In `sh -c '...'` the quoted word is a command of its own. This module
+//! lists the tools that hand text to a shell ([`TOOLS`]), takes such
 //! texts out of a command, and judges the static paths of each one.
 //!
 //! It runs after the other checks of the path confinement and only adds
@@ -22,6 +21,8 @@ use super::{BashPathConfinementRejection, read_guard};
 const MAX_LEVELS: usize = 4;
 /// The most texts read for one command.
 const MAX_TEXTS: usize = 64;
+/// The most tool readings of one command, its texts included.
+const MAX_READINGS: usize = 1024;
 /// The most commands followed inside one command (`xargs timeout 5 xargs ...`).
 const MAX_COMMAND_DEPTH: usize = 32;
 /// The most working-directory candidates carried into a text.
@@ -50,6 +51,278 @@ enum Reader {
     Xargs,
     Parallel,
     Prefix,
+}
+
+/// The options of one tool. A short option is a letter; a long one is matched
+/// only when spelled in full.
+struct Options {
+    flags: &'static str,
+    valued: &'static str,
+    /// The value, if any, is attached to the letter.
+    attached: &'static str,
+    /// The value is a text.
+    command: &'static str,
+    long_flags: &'static [&'static str],
+    long_valued: &'static [&'static str],
+    long_command: &'static [&'static str],
+}
+
+const SU: Options = Options {
+    flags: "lmpfPhV",
+    valued: "sgGw",
+    attached: "",
+    command: "c",
+    long_flags: &[
+        "login",
+        "preserve-environment",
+        "fast",
+        "pty",
+        "no-pty",
+        "help",
+        "version",
+    ],
+    long_valued: &["shell", "group", "supp-group", "whitelist-environment"],
+    long_command: &["command", "session-command"],
+};
+
+const FLOCK: Options = Options {
+    flags: "sxnuoFhV",
+    valued: "wE",
+    attached: "",
+    command: "c",
+    long_flags: &[
+        "shared",
+        "exclusive",
+        "nonblock",
+        "nb",
+        "unlock",
+        "close",
+        "no-fork",
+        "verbose",
+        "help",
+        "version",
+    ],
+    long_valued: &["wait", "timeout", "conflict-exit-code"],
+    long_command: &["command"],
+};
+
+const SCRIPT: Options = Options {
+    flags: "aefqdkprhV",
+    valued: "EoIOBTm",
+    attached: "t",
+    command: "c",
+    long_flags: &[
+        "append", "return", "flush", "quiet", "force", "timing", "help", "version",
+    ],
+    long_valued: &[
+        "echo",
+        "log-in",
+        "log-out",
+        "log-io",
+        "log-timing",
+        "output-limit",
+        "logging-format",
+    ],
+    long_command: &["command"],
+};
+
+const NPX: Options = Options {
+    flags: "yqhv",
+    valued: "pw",
+    attached: "",
+    command: "c",
+    long_flags: &[
+        "yes",
+        "no",
+        "no-install",
+        "quiet",
+        "offline",
+        "prefer-offline",
+        "ignore-existing",
+        "help",
+        "version",
+    ],
+    long_valued: &[
+        "package",
+        "workspace",
+        "cache",
+        "registry",
+        "userconfig",
+        "node-arg",
+    ],
+    long_command: &["call"],
+};
+
+const NPM: Options = Options {
+    flags: "yqhsdv",
+    valued: "wpC",
+    attached: "",
+    command: "c",
+    long_flags: &[
+        "yes",
+        "no",
+        "offline",
+        "prefer-offline",
+        "quiet",
+        "silent",
+        "workspaces",
+        "include-workspace-root",
+        "help",
+        "version",
+    ],
+    long_valued: &[
+        "workspace",
+        "package",
+        "prefix",
+        "cache",
+        "registry",
+        "userconfig",
+        "loglevel",
+    ],
+    long_command: &["call"],
+};
+
+const FISH: Options = Options {
+    flags: "ilnNPvh",
+    valued: "dof",
+    attached: "",
+    command: "cC",
+    long_flags: &[
+        "interactive",
+        "login",
+        "no-config",
+        "no-execute",
+        "private",
+        "help",
+        "version",
+    ],
+    long_valued: &[
+        "debug",
+        "debug-output",
+        "features",
+        "profile",
+        "profile-startup",
+    ],
+    long_command: &["command", "init-command"],
+};
+
+const WATCH: Options = Options {
+    flags: "gtbecwprhvx",
+    valued: "nq",
+    attached: "d",
+    command: "",
+    long_flags: &[
+        "differences",
+        "chgexit",
+        "errexit",
+        "no-title",
+        "beep",
+        "color",
+        "no-color",
+        "precise",
+        "exec",
+        "no-wrap",
+        "no-linewrap",
+        "no-rerun",
+        "help",
+        "version",
+    ],
+    long_valued: &["interval", "equexit"],
+    long_command: &[],
+};
+
+const XARGS: Options = Options {
+    flags: "0rtpox",
+    valued: "adEIJLnPRsS",
+    attached: "eil",
+    command: "",
+    long_flags: &[
+        "null",
+        "no-run-if-empty",
+        "verbose",
+        "interactive",
+        "open-tty",
+        "exit",
+        "show-limits",
+        "eof",
+        "replace",
+        "max-lines",
+        "help",
+        "version",
+    ],
+    long_valued: &[
+        "arg-file",
+        "delimiter",
+        "max-args",
+        "max-procs",
+        "max-chars",
+        "process-slot-var",
+    ],
+    long_command: &[],
+};
+
+const PARALLEL: Options = Options {
+    flags: "kumXqr0",
+    valued: "jnNIaCdL",
+    attached: "",
+    command: "",
+    long_flags: &[
+        "keep-order",
+        "ungroup",
+        "line-buffer",
+        "tag",
+        "dry-run",
+        "bar",
+        "eta",
+        "progress",
+        "no-notice",
+        "will-cite",
+        "null",
+        "verbose",
+    ],
+    long_valued: &[
+        "jobs",
+        "max-args",
+        "arg-file",
+        "colsep",
+        "delimiter",
+        "halt",
+    ],
+    long_command: &[],
+};
+
+/// The long options of the shells; `--rcfile` and `--init-file` take a value.
+const SHELL_LONG_OPTIONS: [&str; 15] = [
+    "login",
+    "norc",
+    "noprofile",
+    "posix",
+    "rcfile",
+    "init-file",
+    "noediting",
+    "restricted",
+    "verbose",
+    "version",
+    "help",
+    "debugger",
+    "dump-strings",
+    "dump-po-strings",
+    "pretty-print",
+];
+
+/// How one option word was read.
+enum OptionWord {
+    /// The word is an operand.
+    Operand,
+    /// An option; reading goes on at this index.
+    Next(usize),
+    /// An option that is not listed: every later word has been read.
+    Unknown,
+}
+
+/// Whether a word can be more than one plain word when a shell reads it again.
+fn reads_as_shell_text(word: &str) -> bool {
+    word.contains(|ch: char| ch.is_whitespace() || ";|&<>()$`'\"\\".contains(ch))
 }
 
 /// The tools that hand text to a shell, by kind. This is the one table.
@@ -127,6 +400,8 @@ fn reader_of(word: &str) -> Option<Reader> {
 #[derive(Default)]
 struct Texts {
     found: Vec<String>,
+    /// Tool readings so far, those of the earlier texts included.
+    readings: usize,
     overflow: bool,
 }
 
@@ -150,7 +425,7 @@ impl Texts {
         let Some(first) = words.first() else {
             return;
         };
-        if depth >= MAX_COMMAND_DEPTH {
+        if self.overflow || depth >= MAX_COMMAND_DEPTH {
             self.overflow = true;
             return;
         }
@@ -193,30 +468,28 @@ impl Texts {
     }
 
     fn tool(&mut self, reader: Reader, arguments: &[String], depth: usize) {
+        self.readings += 1;
+        if self.overflow || self.readings > MAX_READINGS || depth >= MAX_COMMAND_DEPTH {
+            self.overflow = true;
+            return;
+        }
         match reader {
             Reader::Eval => {
                 let start = usize::from(arguments.first().is_some_and(|word| word == "--"));
                 self.join(&arguments[start..]);
             }
-            Reader::Trap => self.trap(arguments),
+            Reader::Trap => self.trap(arguments, depth),
             Reader::Watch => self.watch(arguments, depth),
-            Reader::Shell => {
-                if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(arguments) {
-                    self.push(arguments[index].clone());
-                }
+            Reader::Shell => self.shell(arguments, depth),
+            Reader::Fish => self.scan(&FISH, arguments, depth),
+            Reader::Su => self.scan(&SU, arguments, depth),
+            Reader::Flock => self.flock(&FLOCK, arguments, depth),
+            // `script FILE command ...`: the words after the file are one.
+            Reader::Script => self.flock(&SCRIPT, arguments, depth),
+            Reader::Npx => {
+                self.leading_options(&NPX, arguments, depth);
             }
-            Reader::Fish => self.fish(arguments),
-            Reader::Su => self.option_values(arguments, "sgGw", &["--session-command"]),
-            Reader::Flock => self.flock(arguments, depth),
-            Reader::Script => {
-                self.option_values(arguments, "EoIOBTtm", &[]);
-                // `script FILE command ...`
-                if let Some(file) = arguments.iter().position(|word| !word.starts_with('-')) {
-                    self.command(&arguments[file + 1..], depth + 1);
-                }
-            }
-            Reader::Npx => self.npx(arguments),
-            Reader::Npm => self.npm(arguments),
+            Reader::Npm => self.npm(arguments, depth),
             Reader::Find => self.find(arguments, depth),
             Reader::Xargs => self.xargs(arguments, depth),
             Reader::Parallel => self.parallel(arguments, depth),
@@ -224,36 +497,177 @@ impl Texts {
         }
     }
 
-    fn trap(&mut self, arguments: &[String]) {
+    /// Reads every word as a text and as the start of a command, for a tool
+    /// whose words cannot be told apart.
+    fn every_word(&mut self, words: &[String], depth: usize) {
+        for word in words {
+            if self.overflow {
+                return;
+            }
+            let value = match word.strip_prefix('-') {
+                Some(option) => match option.split_once('=') {
+                    Some((_, value)) => value,
+                    None => {
+                        let mut rest = option.chars();
+                        rest.next();
+                        rest.as_str()
+                    }
+                },
+                None => word,
+            };
+            if reads_as_shell_text(value) {
+                self.push(value);
+            }
+        }
+        self.any_later_tool(words, depth);
+    }
+
+    /// Reads the word at `index` as an option of the tool.
+    fn option(
+        &mut self,
+        options: &Options,
+        arguments: &[String],
+        index: usize,
+        depth: usize,
+    ) -> OptionWord {
+        let word = arguments[index].as_str();
+        let next = arguments.get(index + 1);
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let taken = index + 1 + usize::from(value.is_none());
+            if options.long_command.contains(&name) {
+                if let Some(text) = value.or(next.map(String::as_str)) {
+                    self.push(text);
+                }
+                return OptionWord::Next(taken);
+            }
+            if options.long_valued.contains(&name) {
+                return OptionWord::Next(taken);
+            }
+            if name.is_empty() || options.long_flags.contains(&name) {
+                return OptionWord::Next(index + 1);
+            }
+        } else {
+            let Some(cluster) = word.strip_prefix('-') else {
+                return OptionWord::Operand;
+            };
+            let mut letters = cluster.chars();
+            loop {
+                let Some(letter) = letters.next() else {
+                    return OptionWord::Next(index + 1);
+                };
+                let rest = letters.as_str();
+                let taken = index + 1 + usize::from(rest.is_empty());
+                if options.command.contains(letter) {
+                    let text = Some(rest)
+                        .filter(|rest| !rest.is_empty())
+                        .or(next.map(String::as_str));
+                    if let Some(text) = text {
+                        self.push(text);
+                    }
+                    return OptionWord::Next(taken);
+                }
+                if options.valued.contains(letter) {
+                    return OptionWord::Next(taken);
+                }
+                if options.attached.contains(letter) {
+                    return OptionWord::Next(index + 1);
+                }
+                if !options.flags.contains(letter) {
+                    break;
+                }
+            }
+        }
+        self.every_word(&arguments[index..], depth);
+        OptionWord::Unknown
+    }
+
+    /// Reads the options of a tool wherever they stand.
+    fn scan(&mut self, options: &Options, arguments: &[String], depth: usize) {
+        let mut index = 0;
+        while index < arguments.len() && !self.overflow {
+            index = match self.option(options, arguments, index, depth) {
+                OptionWord::Operand => index + 1,
+                OptionWord::Next(next) => next,
+                OptionWord::Unknown => return,
+            };
+        }
+    }
+
+    /// Reads the options in front of the first operand, and gives its index, or
+    /// the number of words without one. `None` after an option that is not
+    /// listed.
+    fn leading_options(
+        &mut self,
+        options: &Options,
+        arguments: &[String],
+        depth: usize,
+    ) -> Option<usize> {
+        let mut index = 0;
+        while index < arguments.len() && !self.overflow {
+            if arguments[index] == "--" {
+                return Some(index + 1);
+            }
+            index = match self.option(options, arguments, index, depth) {
+                OptionWord::Operand => return Some(index),
+                OptionWord::Next(next) => next,
+                OptionWord::Unknown => return None,
+            };
+        }
+        Some(arguments.len())
+    }
+
+    fn shell(&mut self, arguments: &[String], depth: usize) {
+        let mut index = 0;
+        while let Some(word) = arguments.get(index) {
+            index += 1;
+            if let Some(long) = word.strip_prefix("--") {
+                if long.is_empty() {
+                    break;
+                }
+                if !SHELL_LONG_OPTIONS.contains(&long) {
+                    self.every_word(&arguments[index - 1..], depth);
+                    break;
+                }
+                index += usize::from(matches!(long, "rcfile" | "init-file"));
+            } else if word.len() > 1 && word.starts_with(['-', '+']) {
+                index += word.chars().filter(|ch| matches!(ch, 'o' | 'O')).count();
+            } else {
+                break;
+            }
+        }
+        if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(arguments) {
+            self.push(arguments[index].clone());
+        }
+    }
+
+    fn trap(&mut self, arguments: &[String], depth: usize) {
         let start = usize::from(arguments.first().is_some_and(|word| word == "--"));
+        let Some(action) = arguments.get(start) else {
+            return;
+        };
         // `trap -p` and `trap -l` print; `trap - SIG` and `trap SIG` reset.
-        if let [action, _, ..] = &arguments[start..]
-            && !action.starts_with('-')
-            && !action.is_empty()
-        {
+        if action.starts_with('-') && action.len() > 1 && start == 0 {
+            if !action[1..].chars().all(|ch| matches!(ch, 'l' | 'p')) {
+                self.every_word(arguments, depth);
+            }
+        } else if arguments.len() > start + 1 && action != "-" && !action.is_empty() {
             self.push(action.clone());
         }
     }
 
     fn watch(&mut self, arguments: &[String], depth: usize) {
-        let mut index = 0;
-        let mut as_words = false;
-        while let Some(word) = arguments.get(index) {
-            match word.as_str() {
-                "--" => {
-                    index += 1;
-                    break;
-                }
-                "-n" | "--interval" | "-q" | "--equexit" => index += 2,
-                "-x" | "--exec" => {
-                    as_words = true;
-                    index += 1;
-                }
-                word if word.starts_with('-') => index += 1,
-                _ => break,
-            }
-        }
-        let rest = arguments.get(index..).unwrap_or_default();
+        let Some(start) = self.leading_options(&WATCH, arguments, depth) else {
+            return;
+        };
+        let as_words = arguments[..start].iter().any(|word| {
+            word == "--exec"
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('x'))
+        });
+        let rest = arguments.get(start..).unwrap_or_default();
         if as_words {
             self.command(rest, depth + 1);
         } else {
@@ -261,160 +675,39 @@ impl Texts {
         }
     }
 
-    fn fish(&mut self, arguments: &[String]) {
-        if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(arguments) {
-            self.push(arguments[index].clone());
-        }
-        for (index, word) in arguments.iter().enumerate() {
-            if let Some(value) = word
-                .strip_prefix("--command=")
-                .or_else(|| word.strip_prefix("--init-command="))
-            {
-                self.push(value);
-            } else if matches!(word.as_str(), "--command" | "--init-command" | "-C")
-                && let Some(value) = arguments.get(index + 1)
-            {
-                self.push(value.clone());
-            }
-        }
-    }
-
-    /// The value of the command option at `index`: `-c V`, `-cV`, a cluster
-    /// such as `-lc V`, `--command V`, `--command=V`, or `--call`. Every
-    /// occurrence is read, so the one the tool uses is among them. `valued` are
-    /// the short options whose value takes the rest of a cluster.
-    fn option_value(
-        &mut self,
-        arguments: &[String],
-        index: usize,
-        valued: &str,
-        long: &[&str],
-    ) -> bool {
-        let word = arguments[index].as_str();
-        let attached = if word.starts_with("--") {
-            let (name, value) = match word.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (word, None),
-            };
-            if !matches!(name, "--command" | "--call") && !long.contains(&name) {
-                return false;
-            }
-            value
-        } else {
-            let Some(cluster) = word.strip_prefix('-') else {
-                return false;
-            };
-            let Some(at) = cluster.find('c') else {
-                return false;
-            };
-            if cluster[..at].chars().any(|ch| valued.contains(ch)) {
-                return false;
-            }
-            Some(&cluster[at + 1..]).filter(|value| !value.is_empty())
-        };
-        match attached {
-            Some(value) => self.push(value),
-            None => {
-                if let Some(value) = arguments.get(index + 1) {
-                    self.push(value.clone());
-                }
-            }
-        }
-        true
-    }
-
-    fn option_values(&mut self, arguments: &[String], valued: &str, long: &[&str]) {
-        for index in 0..arguments.len() {
-            if self.overflow {
-                return;
-            }
-            self.option_value(arguments, index, valued, long);
-        }
-    }
-
-    fn flock(&mut self, arguments: &[String], depth: usize) {
+    /// `flock` and `script`: options, one file, then a command.
+    fn flock(&mut self, options: &Options, arguments: &[String], depth: usize) {
         let mut index = 0;
         let mut has_file = false;
-        while let Some(word) = arguments.get(index) {
-            if matches!(
-                word.as_str(),
-                "-w" | "-E" | "--timeout" | "--conflict-exit-code"
-            ) {
-                index += 2;
-            } else if self.option_value(arguments, index, "wE", &[]) || word.starts_with('-') {
-                index += 1;
-            } else if !has_file {
-                has_file = true;
-                index += 1;
-            } else {
-                // The words after the lock file are the command. A command
-                // string after `-c` was taken above.
-                if !arguments[index - 1].starts_with('-') {
+        while index < arguments.len() && !self.overflow {
+            index = match self.option(options, arguments, index, depth) {
+                OptionWord::Operand if has_file => {
                     self.command(&arguments[index..], depth + 1);
                     return;
                 }
-                index += 1;
-            }
+                OptionWord::Operand => {
+                    has_file = true;
+                    index + 1
+                }
+                OptionWord::Next(next) => next,
+                OptionWord::Unknown => return,
+            };
         }
     }
 
-    /// `npx` reads its own options only before the package.
-    fn npx(&mut self, arguments: &[String]) {
-        const FLAGS: [&str; 9] = [
-            "-y",
-            "--yes",
-            "--no",
-            "--no-install",
-            "-q",
-            "--quiet",
-            "--offline",
-            "--prefer-offline",
-            "--ignore-existing",
-        ];
-        let mut index = 0;
-        let mut may_take_value = false;
-        while let Some(word) = arguments.get(index) {
-            let word = word.as_str();
-            if word == "--" {
-                return;
-            }
-            if self.option_value(arguments, index, "pw", &[]) {
-                let separate = word == "--call" || (!word.starts_with("--") && word.ends_with('c'));
-                index += if separate { 2 } else { 1 };
-                may_take_value = false;
-            } else if matches!(
-                word,
-                "-p" | "--package" | "-w" | "--workspace" | "--cache" | "--registry"
-            ) {
-                index += 2;
-                may_take_value = false;
-            } else if word.starts_with('-') {
-                may_take_value = !FLAGS.contains(&word) && !word.contains('=');
-                index += 1;
-            } else if may_take_value {
-                // The value of an option that is not listed, or the package:
-                // read on, so an option after it is not missed.
-                may_take_value = false;
-                index += 1;
-            } else {
-                return;
-            }
-        }
-    }
-
-    fn npm(&mut self, arguments: &[String]) {
-        let Some(subcommand) = arguments
+    /// `npm` reads its options on both sides of `exec`, up to `--`.
+    fn npm(&mut self, arguments: &[String], depth: usize) {
+        if !arguments
             .iter()
-            .position(|word| matches!(word.as_str(), "exec" | "x"))
-        else {
+            .any(|word| matches!(word.as_str(), "exec" | "x"))
+        {
             return;
-        };
-        let options = &arguments[subcommand + 1..];
-        let end = options
+        }
+        let end = arguments
             .iter()
             .position(|word| word == "--")
-            .unwrap_or(options.len());
-        self.option_values(&options[..end], "pw", &[]);
+            .unwrap_or(arguments.len());
+        self.scan(&NPM, &arguments[..end], depth);
     }
 
     fn find(&mut self, arguments: &[String], depth: usize) {
@@ -436,89 +729,63 @@ impl Texts {
     }
 
     fn xargs(&mut self, arguments: &[String], depth: usize) {
-        let mut index = 0;
-        while let Some(word) = arguments.get(index) {
-            let word = word.as_str();
-            match word {
-                "--" => {
-                    index += 1;
-                    break;
-                }
-                "-a" | "-d" | "-E" | "-I" | "-J" | "-L" | "-n" | "-P" | "-R" | "-s" | "-S"
-                | "--arg-file" | "--delimiter" | "--max-args" | "--max-procs" | "--max-chars"
-                | "--process-slot-var" => index += 2,
-                "-0" | "-r" | "-t" | "-p" | "-o" | "-x" | "--null" | "--no-run-if-empty"
-                | "--verbose" | "--interactive" | "--open-tty" | "--exit" => index += 1,
-                _ if word.starts_with("--") && word.contains('=') => index += 1,
-                // A short option with its value attached.
-                _ if word.len() > 2
-                    && word.starts_with('-')
-                    && "adEeIiJLlnPRsS".contains(&word[1..2]) =>
-                {
-                    index += 1;
-                }
-                _ if word.starts_with('-') && word.len() > 1 => {
-                    self.any_later_tool(&arguments[index + 1..], depth);
-                    return;
-                }
-                _ => break,
-            }
+        if let Some(start) = self.leading_options(&XARGS, arguments, depth) {
+            self.command(arguments.get(start..).unwrap_or_default(), depth + 1);
         }
-        self.command(arguments.get(index..).unwrap_or_default(), depth + 1);
     }
 
+    /// `parallel` joins its command words and hands them to a shell.
     fn parallel(&mut self, arguments: &[String], depth: usize) {
-        let inputs = arguments;
         let end = arguments
             .iter()
             .position(|word| word.starts_with(":::"))
             .unwrap_or(arguments.len());
-        let arguments = &arguments[..end];
-        let mut index = 0;
-        while let Some(word) = arguments.get(index) {
-            match word.as_str() {
-                "--" => {
-                    index += 1;
-                    break;
-                }
-                "-j" | "--jobs" | "-n" | "-N" | "-I" | "-a" | "--arg-file" | "--colsep" => {
-                    index += 2;
-                }
-                word if word.starts_with('-') && word.len() > 1 => {
-                    self.any_later_tool(&arguments[index + 1..], depth);
-                    index += 1;
-                }
-                _ => break,
-            }
+        let Some(start) = self.leading_options(&PARALLEL, &arguments[..end], depth) else {
+            // An option that is not listed: the inputs are read as well.
+            self.every_word(&arguments[end..], depth);
+            return;
+        };
+        let words = arguments[..end].get(start..).unwrap_or_default();
+        let before = self.found.len();
+        if words.len() > 1 {
+            self.command(words, depth + 1);
         }
-        // `parallel` hands its command to a shell, so one word is a text.
-        match arguments.get(index..).unwrap_or_default() {
-            [text] => self.push(text.clone()),
-            // Without a command, each input is one.
-            [] => {
-                for input in inputs.iter().skip_while(|word| *word != ":::").skip(1) {
-                    if self.overflow {
-                        return;
-                    }
-                    self.push(input.clone());
-                }
+        self.join(words);
+        // An input is the text when nothing else is, or when it fills one.
+        let joined = words.join(" ");
+        if words.is_empty()
+            || joined.starts_with("{}")
+            || self.found[before..].iter().any(|text| text == "{}")
+            || joined.contains("eval {}")
+        {
+            self.inputs(&arguments[end..]);
+        }
+    }
+
+    fn inputs(&mut self, inputs: &[String]) {
+        for input in inputs.iter().filter(|word| !word.starts_with(":::")) {
+            if self.overflow {
+                return;
             }
-            words => self.command(words, depth + 1),
+            self.push(input.clone());
         }
     }
 }
 
 /// The texts that the commands of `command` hand to a shell; `None` when
 /// `command` cannot be read.
-fn texts_in(command: &str) -> Option<Texts> {
+fn texts_in(command: &str, readings: usize) -> Option<Texts> {
     let view = shell_lexical::write_guard_view(command)?;
     let mut modes = vec![CrMode::Separator];
     if view.text.contains('\r') {
         modes.push(CrMode::WordChar);
     }
-    let mut texts = Texts::default();
+    let mut texts = Texts {
+        readings,
+        ..Texts::default()
+    };
     for mode in modes {
-        let tokens = bash_write_guard::shell_tokens(&view.text, mode)?;
+        let tokens = bash_write_guard::shell_tokens_keeping_backslashes(&view.text, mode)?;
         for segment in tokens.split(|token| *token == bash_write_guard::ShellToken::SegmentEnd) {
             let words: Vec<String> = bash_write_guard::command_word_tokens(segment)
                 .into_iter()
@@ -537,14 +804,18 @@ struct Folders {
     bases: Vec<String>,
     /// A `cd` leads to a folder that cannot be known.
     unknown: bool,
+    /// `CDPATH` is set by a command line around the text.
+    search_folder_set: bool,
     /// The one folder the text runs in, when a leading `cd` settles it.
     certain: Option<String>,
 }
 
 impl Folders {
     fn outer(inspection: &Inspection, command: &str, root: &Path) -> Self {
+        let search_folder_set = sets_search_folder(command);
         Folders {
-            certain: certain_folder(command, root, ""),
+            search_folder_set,
+            certain: certain_folder(command, root, "").filter(|_| !search_folder_set),
             bases: inspection.bases.clone(),
             unknown: inspection.glob_destination
                 || (inspection.undecidable && inspection.has_working_directory()),
@@ -566,6 +837,7 @@ impl Folders {
             .map(|(path, _)| path.as_str())
             .collect();
         let mut unknown = self.unknown
+            || (self.search_folder_set && destinations.iter().any(|path| !path.starts_with('/')))
             || (!destinations.is_empty()
                 && (inner.undecidable
                     || inner.glob_destination
@@ -586,21 +858,77 @@ impl Folders {
             .iter()
             .flat_map(|target| self.bases.iter().map(move |base| join(base, target)))
             .collect();
+        let search_folder_set = self.search_folder_set || sets_search_folder(text);
         let start = self.certain.as_deref();
-        let certain = certain_folder(text, root, start.unwrap_or_default()).or_else(|| {
-            start
-                .filter(|_| destinations.is_empty())
-                .map(str::to_string)
-        });
+        let certain = certain_folder(text, root, start.unwrap_or_default())
+            .filter(|_| !search_folder_set)
+            .or_else(|| {
+                start
+                    .filter(|_| destinations.is_empty())
+                    .map(str::to_string)
+            });
         (
             Folders {
                 bases,
                 unknown,
+                search_folder_set,
                 certain,
             },
             targets,
         )
     }
+}
+
+/// Whether a command line gives `CDPATH` a value or binds it. A line that only
+/// names the variable does not.
+fn sets_search_folder(command: &str) -> bool {
+    let tokens = shell_lexical::write_guard_view(command).and_then(|view| {
+        bash_write_guard::shell_tokens_keeping_backslashes(&view.text, CrMode::WordChar)
+    });
+    let Some(tokens) = tokens else {
+        return false;
+    };
+    let assigns = |word: &str| {
+        word.strip_prefix("CDPATH=")
+            .or_else(|| word.strip_prefix("CDPATH+="))
+            .is_some_and(|value| !value.is_empty())
+    };
+    tokens
+        .split(|token| *token == bash_write_guard::ShellToken::SegmentEnd)
+        .any(|segment| {
+            let mut words = segment
+                .iter()
+                .filter_map(|token| match token {
+                    bash_write_guard::ShellToken::Word(word) => Some(word.text.as_str()),
+                    _ => None,
+                })
+                .skip_while(|word| {
+                    matches!(
+                        *word,
+                        "do" | "then" | "else" | "{" | "!" | "command" | "builtin"
+                    )
+                });
+            let mut program = words.next();
+            while let Some(word) = program
+                && word.contains('=')
+            {
+                if assigns(word) {
+                    return true;
+                }
+                program = words.next();
+            }
+            match program.map(base_name) {
+                Some("export" | "declare" | "typeset" | "readonly" | "local" | "env") => {
+                    words.any(assigns)
+                }
+                Some("read" | "mapfile" | "readarray" | "getopts" | "for") => {
+                    words.any(|word| word == "CDPATH")
+                }
+                // `printf` binds a name only with `-v`.
+                Some("printf") => words.next() == Some("-v") && words.next() == Some("CDPATH"),
+                _ => false,
+            }
+        })
 }
 
 /// The folder a command surely runs in after it starts in `start`: it begins
@@ -740,7 +1068,9 @@ impl Judge<'_> {
         if read.unverifiable.is_some() {
             return Err(Finding::Unreadable);
         }
-        let writes = bash_write_guard::named_write_targets(text);
+        let Some(writes) = bash_write_guard::named_write_targets(text) else {
+            return Err(Finding::Unreadable);
+        };
         let (folders, destinations) = outer.inside(text, self.root, &writes);
         for destination in destinations {
             if !has_variable(&destination) && folders.certain.is_none() {
@@ -927,7 +1257,8 @@ pub(super) fn rejection(
         allowed_read_dirs,
     };
     // A command line that cannot be read is refused by the checks before this.
-    let first = texts_in(command)?;
+    let first = texts_in(command, 0)?;
+    let mut readings = first.readings;
     let mut overflow = first.overflow;
     let outer = Folders::outer(inspection, command, root);
     let mut pending: std::collections::VecDeque<(String, usize, Folders)> = first
@@ -945,9 +1276,10 @@ pub(super) fn rejection(
             Ok(folders) => folders,
             Err(finding) => return Some(refusal(finding, root)),
         };
-        let Some(inner) = texts_in(&text) else {
+        let Some(inner) = texts_in(&text, readings) else {
             return Some(refusal(Finding::Unreadable, root));
         };
+        readings = inner.readings;
         overflow |= inner.overflow;
         count += inner.found.len();
         pending.extend(
@@ -961,7 +1293,7 @@ pub(super) fn rejection(
         unread(
             root,
             format!(
-                "shell text passes the limit of {MAX_LEVELS} levels or {MAX_TEXTS} texts for one command, so it cannot be proven to remain in the workspace"
+                "shell text passes the limit of {MAX_LEVELS} levels, {MAX_TEXTS} texts, or {MAX_READINGS} tool readings for one command, so it cannot be proven to remain in the workspace"
             ),
         )
     })
@@ -977,7 +1309,7 @@ fn refusal(finding: Finding, root: &Path) -> BashPathConfinementRejection {
         Finding::Unreadable => {
             return unread(
                 root,
-                "shell text cannot be read (for example an unterminated quote), so it cannot be proven to remain in the workspace".to_string(),
+                "shell text cannot be read (for example an unterminated quote, ANSI-C quoting, or `env -S`), so it cannot be proven to remain in the workspace".to_string(),
             );
         }
     };

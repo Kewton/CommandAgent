@@ -105,23 +105,32 @@ pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<Stri
     }
 }
 
-/// The paths a command names as write targets, as `(path, operation)`, without
-/// the markers that refuse a spelling rather than a path (Issue #1630).
-pub(super) fn named_write_targets(command: &str) -> Vec<(String, String)> {
-    write_targets(command)
-        .into_iter()
-        .filter(|target| {
-            !matches!(
-                target.operation.as_str(),
-                ansi_c_quoting::OPERATION
-                    | command_prefix::UNRESOLVED_OPERATION
-                    | command_prefix::UNVERIFIABLE_SPLIT_STRING_OPERATION
-                    | shell_lexical::UNREADABLE_OPERATION
-                    | shell_lexical::backticks::UNVERIFIABLE_OPERATION
-            )
-        })
-        .map(|target| (target.path, target.operation))
-        .collect()
+/// The paths a command names as write targets, as `(path, operation)`; `None`
+/// when a spelling in it cannot be read: ANSI-C or locale quoting, the string
+/// option of `env`, an unterminated quote, or an ambiguous expansion in double
+/// quotes that made a part be taken for a comment or a here-document
+/// (Issue #1630). The marks for a backtick and an unresolved prefix are left
+/// out.
+pub(super) fn named_write_targets(command: &str) -> Option<Vec<(String, String)>> {
+    let view = shell_lexical::write_guard_view(command)?;
+    if (view.ambiguous_expansion && view.text != command)
+        || lex_shell(&view.text, CrMode::WordChar).is_none()
+    {
+        return None;
+    }
+    let mut named = Vec::new();
+    for target in write_targets(command) {
+        match target.operation.as_str() {
+            ansi_c_quoting::OPERATION | command_prefix::UNVERIFIABLE_SPLIT_STRING_OPERATION => {
+                return None;
+            }
+            command_prefix::UNRESOLVED_OPERATION
+            | shell_lexical::UNREADABLE_OPERATION
+            | shell_lexical::backticks::UNVERIFIABLE_OPERATION => {}
+            _ => named.push((target.path, target.operation)),
+        }
+    }
+    Some(named)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -821,6 +830,20 @@ pub(super) fn shell_tokens(command: &str, cr_mode: CrMode) -> Option<Vec<ShellTo
 /// (the historical reading) or is an ordinary word character, as Bash reads it
 /// (Issue #613).
 fn lex_shell(command: &str, cr_mode: CrMode) -> Option<LexedShell> {
+    lex_shell_with(command, cr_mode, false)
+}
+
+/// [`shell_tokens`] with the backslash rule of a shell inside double quotes: it
+/// is removed only before `$`, a backtick, `"`, a backslash, or a newline
+/// (Issue #1630 takes a text that a shell reads again).
+pub(super) fn shell_tokens_keeping_backslashes(
+    command: &str,
+    cr_mode: CrMode,
+) -> Option<Vec<ShellToken>> {
+    lex_shell_with(command, cr_mode, true).map(|lexed| lexed.tokens)
+}
+
+fn lex_shell_with(command: &str, cr_mode: CrMode, keep_backslashes: bool) -> Option<LexedShell> {
     let mut tokens = Vec::new();
     let mut ambiguous_words = Vec::new();
     let mut current = ShellWord::default();
@@ -848,6 +871,13 @@ fn lex_shell(command: &str, cr_mode: CrMode) -> Option<LexedShell> {
                     let next = chars.next()?;
                     if is_glob_brace_metacharacter(next) {
                         current.quoted_glob = true;
+                    }
+                    if keep_backslashes {
+                        match next {
+                            '\n' => continue,
+                            '$' | '`' | '"' | '\\' => {}
+                            _ => current.text.push('\\'),
+                        }
                     }
                     current.text.push(next);
                 }

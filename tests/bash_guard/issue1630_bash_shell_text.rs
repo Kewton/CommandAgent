@@ -140,6 +140,49 @@ const ORDINARY: &[(bool, &str)] = &[
     (ALLOW, "bash run.sh"),
     (ALLOW, "bash -x run.sh -c config"),
     (ALLOW, "./scripts/run.sh --all"),
+    // Loops and expansions in double quotes inside the text.
+    (
+        ALLOW,
+        r#"bash -c 'for f in src/*; do echo "file: $f"; done'"#,
+    ),
+    (
+        ALLOW,
+        r#"bash -c 'for f in src/*; do echo "$(basename "$f")"; done'"#,
+    ),
+    (
+        ALLOW,
+        r#"bash -c 'for f in src/*; do echo "${f##*/}"; done'"#,
+    ),
+    (
+        ALLOW,
+        r#"bash -c 'for f in a b; do echo "name=${f%.txt} n=$((1+2))"; done'"#,
+    ),
+    (ALLOW, r#"bash -c 'echo "today: $(date +%F)"'"#),
+    (ALLOW, r#"bash -c 'echo "$(date "+%F")"'"#),
+    (ALLOW, r#"bash -c 'x="${HOME:-none}"; echo "$x"'"#),
+    (ALLOW, r#"bash -c 'echo "count: $(ls src | wc -l)"'"#),
+    (ALLOW, r#"bash -c 'echo "`date`"'"#),
+    (
+        ALLOW,
+        r#"bash -c 'if [ "$1" = "a" ]; then echo "${2:-b}"; fi'"#,
+    ),
+    (
+        ALLOW,
+        r#"bash -c 'while read -r line; do printf "%s\n" "$line"; done < a.txt'"#,
+    ),
+    (
+        ALLOW,
+        r#"sh -c 'for i in 1 2; do echo "step $i of $#"; done'"#,
+    ),
+    (ALLOW, r#"sh -c 'echo "${PATH}" | tr ":" "\n"'"#),
+    (ALLOW, r#"bash -c 'echo "$(echo "a b" | wc -w)"'"#),
+    (ALLOW, r#"bash -c 'echo "arr ${list[@]}"'"#),
+    (ALLOW, r#"bash -c "echo \"\$(date +%F)\"""#),
+    (
+        ALLOW,
+        r#"bash -c 'n=$(grep -c "x" a.txt); echo "found $n"'"#,
+    ),
+    (ALLOW, r#"sh -c 'v="a'\''b"; echo "$v"'"#),
 ];
 
 #[test]
@@ -507,4 +550,173 @@ fn every_tool_of_the_table_has_a_row() {
     rows.sort_unstable();
     table.sort_unstable();
     assert_eq!(rows, table);
+}
+
+/// Forms of the options of a tool of the table, each with the tool it belongs
+/// to. Each command names a path outside the workspace in the text.
+const OPTION_FORMS: &[(&str, &str)] = &[
+    ("parallel", "parallel --delay 1 'cat out/secret'"),
+    ("parallel", "parallel --tagstring x 'cat out/secret'"),
+    ("parallel", "parallel -S remote 'cat out/secret'"),
+    ("parallel", "parallel cat 'out/secret;' true"),
+    ("parallel", "parallel 'cat' 'x;cat' out/secret"),
+    ("parallel", "parallel {} ::: 'cat out/secret'"),
+    ("parallel", "parallel sh -c {} ::: 'cat out/secret'"),
+    ("parallel", "parallel eval {} ::: 'cat out/secret'"),
+    ("flock", "flock -nw 5 sub/lock sh -c 'cat out/secret'"),
+    ("flock", "flock --wait 5 sub/lock sh -c 'cat out/secret'"),
+    ("flock", "flock -xnE 3 sub/lock sh -c 'cat out/secret'"),
+    ("flock", "flock -nc 'cat out/secret' sub/lock"),
+    ("flock", "flock --comm 'cat out/secret' sub/lock"),
+    ("flock", "flock --unknown 5 sub/lock sh -c 'cat out/secret'"),
+    ("fish", "fish -c true -c 'cat out/secret'"),
+    ("fish", "fish -c'cat out/secret'"),
+    ("fish", "fish -C'cat out/secret'"),
+    ("fish", "fish --comm='cat out/secret'"),
+    ("npm", "npm -c 'cat out/secret' exec"),
+    ("npm", "npm --call='cat out/secret' x"),
+    ("npm", "npm exec --cal 'cat out/secret'"),
+    ("npm", "npm exec --unknown v -c 'cat out/secret'"),
+    ("npx", "npx --cal='cat out/secret'"),
+    ("npx", "npx --unknown v -c 'cat out/secret'"),
+    ("su", "su --comm='cat out/secret'"),
+    ("su", "su --session-comm 'cat out/secret'"),
+    ("su", "su --unknown -c 'cat out/secret'"),
+    ("script", "script --comm 'cat out/secret' sub/log"),
+    ("script", "script --unknown v -c 'cat out/secret'"),
+    ("watch", "watch --unknown 5 'cat out/secret'"),
+    ("xargs", "xargs --unknown 5 sh -c 'cat out/secret'"),
+    ("xargs", "xargs -0rn1 sh -c 'cat out/secret'"),
+    ("zsh", "zsh --emulate sh -c 'cat out/secret'"),
+    ("bash", "bash --unknown value -c 'cat out/secret'"),
+];
+
+#[test]
+fn every_form_of_option_reads_the_text() {
+    let fixture = fixture();
+    let tools: Vec<&str> = TOOLS.iter().map(|(name, _)| *name).collect();
+    for (tool, command) in OPTION_FORMS {
+        assert!(tools.contains(tool), "{tool}");
+        assert!(command.starts_with(tool), "{command}");
+    }
+    let commands: Vec<String> = OPTION_FORMS
+        .iter()
+        .map(|(_, command)| (*command).to_string())
+        .collect();
+    assert_all(&fixture, REFUSE, &commands);
+}
+
+#[test]
+fn readings_of_one_command_are_bounded() {
+    let fixture = fixture();
+    let start = std::time::Instant::now();
+    let commands: Vec<String> = ["xargs -z", "parallel -z", "flock -z", "watch -z"]
+        .iter()
+        .map(|word| format!("{}; true", vec![*word; 40].join(" ")))
+        .chain([vec!["xargs"; 40].join(" -z ")])
+        .collect();
+    assert_all(&fixture, REFUSE, &commands);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn a_multibyte_option_gets_an_answer() {
+    let fixture = fixture();
+    for (_, template) in TOOLS {
+        let tool = template.split(' ').next().unwrap();
+        for command in [
+            format!("{tool} -日 true"),
+            format!("{tool} -x日 true"),
+            format!("{tool} --日=本 -c true"),
+        ] {
+            let _ = path_confinement_rejection(&command, &fixture.root);
+        }
+    }
+}
+
+/// Double quotes with a backslash only where a shell would otherwise read the
+/// next character differently.
+fn double_minimal(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let special = matches!(chars.peek(), None | Some('"' | '\\' | '$' | '`' | '\n'));
+        if matches!(ch, '"' | '$' | '`') || (ch == '\\' && special) {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[test]
+fn a_backslash_in_double_quotes_is_read_as_a_shell_reads_it() {
+    let fixture = fixture();
+    for (allow, text) in [
+        (ALLOW, r"echo it\'s; cat a.txt"),
+        (ALLOW, r"echo \'; cat a.txt"),
+        (ALLOW, r#"echo "a\"b"; cat a.txt"#),
+        (ALLOW, r#"printf "a\n"; cat a.txt"#),
+        (REFUSE, r"echo it\'s; cat out/secret"),
+        (REFUSE, r#"echo "a\"b"; cat out/secret"#),
+    ] {
+        assert_all(
+            &fixture,
+            allow,
+            &[
+                format!("eval {}", single(text)),
+                format!("eval {}", double_minimal(text)),
+            ],
+        );
+    }
+}
+
+#[test]
+fn spellings_refused_directly_are_refused_in_a_text() {
+    let fixture = fixture();
+    for form in [
+        r#"printf $'a\tb' > a.txt"#,
+        "env -S 'cat a.txt'",
+        r#"echo "${X:-'}" a.txt # ' tee b"#,
+    ] {
+        assert!(
+            path_confinement_rejection(form, &fixture.root).is_some(),
+            "given directly: {form}"
+        );
+        assert_all(&fixture, REFUSE, &[format!("eval {}", single(form))]);
+    }
+}
+
+#[test]
+fn a_search_folder_set_outside_makes_a_cd_in_a_text_unknown() {
+    let fixture = fixture();
+    let refused = [
+        "CDPATH=other sh -c 'cd sub && cat f'",
+        "export CDPATH=other; sh -c 'cd sub && cat f'",
+        "export CDPATH=other; eval 'cd sub && cat f'",
+        "env CDPATH=other sh -c 'cd sub && cat f'",
+        "CDPATH=other sh -c 'sh -c \"cd sub && cat f\"'",
+        "sh -c 'export CDPATH=other; sh -c \"cd sub && cat f\"'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+    let allowed = [
+        "echo CDPATH; sh -c 'cd sub && cat f'",
+        "grep CDPATH a.txt; sh -c 'cd sub && cat f'",
+        "CDPATH= sh -c 'cd sub && cat f'",
+        "printf '%s' CDPATH; sh -c 'cd sub && cat f'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, ALLOW, &allowed);
+}
+
+#[test]
+fn a_word_after_an_unknown_folder_is_refused_also_as_a_target_name() {
+    let fixture = fixture();
+    assert_all(
+        &fixture,
+        REFUSE,
+        &["sh -c 'cd \"$DIR\" && make install'".to_string()],
+    );
 }
