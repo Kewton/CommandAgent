@@ -112,7 +112,9 @@ Two rows were recorded once more, when the feedback that was waiting came to
 be sent again after a cut-off reply: the request after that reply now holds the
 feedback of the cut-off request before the sentence. In `fresh-session-retry`
 that is the second empty-response nudge, in `reasoning-malformed-values` the
-stalled-creation feedback for `notes.md`. The values before this were:
+stalled-creation feedback for `notes.md`. The
+`caller_scope` of that turn went from `executor` to `repair`, which is the
+reason for the new `event_digest`. The values before this were:
 
 - `fresh-session-retry`: `request_digests[3]` `46cb73cf8d9e2bc3`,
   `event_digest` `2ac77deb82d1ca72`
