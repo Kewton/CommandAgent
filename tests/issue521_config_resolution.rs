@@ -17,7 +17,10 @@ use commandagent::config::{Config, ProviderCliOptions, ProviderRole};
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const FAKE_ENV_NAME: &str = "COMMANDAGENT_TEST_FAKE_BASE";
-const SCRUBBED_ENV: [&str; 4] = [
+const BASH_TIMEOUT_ENV: &str = "COMMANDAGENT_BASH_TIMEOUT_SECS";
+const SCRUBBED_ENV: [&str; 6] = [
+    BASH_TIMEOUT_ENV,
+    "ANVIL_BASH_TIMEOUT_SECS",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "LM_STUDIO_API_TOKEN",
@@ -2118,5 +2121,76 @@ fn unselected_preset_with_unknown_key_is_still_an_error() {
     assert!(
         !actual.contains("COMMANDAGENT_TEST_UNSET_ENV_782"),
         "{actual}"
+    );
+}
+
+const BASH_TIMEOUT_PRESET: &str =
+    "[preset.base]\nbash_timeout_secs = 7\n\n[preset.t]\nextends = \"base\"\n";
+
+fn bash_timeout_line(args: &'static [&'static str]) -> String {
+    let outcome = run_case(&Case {
+        name: "bash timeout order",
+        files: &[("ws:.commandagent/config.toml", BASH_TIMEOUT_PRESET)],
+        args,
+        options: no_options(),
+        fake_env: None,
+        forbid: &[],
+        expect: "",
+    });
+    assert!(outcome.starts_with("OK\n"), "{outcome}");
+    let resolved = commandagent::config::bash_timeout::installed();
+    format!("{} {}", resolved.secs(), resolved.source())
+}
+
+#[test]
+fn bash_timeout_flag_over_preset_over_default() {
+    assert_eq!(bash_timeout_line(&[]), "180 default");
+    assert_eq!(bash_timeout_line(&["--preset", "t"]), "7 preset:t");
+    assert_eq!(
+        bash_timeout_line(&["--preset", "t", "--bash-timeout-secs", "9"]),
+        "9 flag"
+    );
+}
+
+/// The environment layer is read in a child of this test binary, so that no
+/// test here changes the variable of the shared process.
+#[test]
+fn bash_timeout_environment_is_between_flag_and_preset() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::create_dir_all(workspace.path().join(".commandagent")).unwrap();
+    fs::write(
+        workspace.path().join(".commandagent/config.toml"),
+        BASH_TIMEOUT_PRESET,
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "bash_timeout_environment_child", "--ignored"])
+        .arg("--nocapture")
+        .env(BASH_TIMEOUT_ENV, "8")
+        .env("HOME", workspace.path())
+        .env("BASH_TIMEOUT_CHILD_ROOT", workspace.path())
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{shown}");
+    assert!(shown.contains("resolved: 8 env; 9 flag"), "{shown}");
+}
+
+#[test]
+#[ignore = "runs only as the child of bash_timeout_environment_is_between_flag_and_preset"]
+fn bash_timeout_environment_child() {
+    let root = std::env::var("BASH_TIMEOUT_CHILD_ROOT").expect("started by the parent test");
+    let resolve = |extra: &[&str]| {
+        let mut argv = vec!["commandagent", "--cwd", &root, "--preset", "t"];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).unwrap();
+        Config::from_cli_with_provider_options(cli, no_options()).unwrap();
+        let resolved = commandagent::config::bash_timeout::installed();
+        format!("{} {}", resolved.secs(), resolved.source())
+    };
+    println!(
+        "resolved: {}; {}",
+        resolve(&[]),
+        resolve(&["--bash-timeout-secs", "9"])
     );
 }

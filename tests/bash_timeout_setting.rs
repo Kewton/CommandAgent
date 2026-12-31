@@ -1,0 +1,258 @@
+//! Issue #1661: the configurable time limit of a Bash command.
+//!
+//! Every run of the binary is a child process with its own environment, a
+//! throwaway `HOME` and workspace, and local fake addresses only.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const FLAG: &str = "--bash-timeout-secs";
+const ENV: &str = "COMMANDAGENT_BASH_TIMEOUT_SECS";
+const KEY: &str = "bash_timeout_secs";
+const CLOSED: &str = "http://127.0.0.1:9";
+
+fn command(root: &Path, base_url: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .current_dir(root)
+        .arg("--cwd")
+        .arg(root)
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args(["--provider", "openai-compatible", "--model", "fake"])
+        .args(["--base-url", base_url])
+        .args(["--ollama-host", CLOSED, "--lm-studio-host", CLOSED]);
+    command
+}
+
+fn workspace(preset_value: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("workspace");
+    std::fs::create_dir_all(dir.path().join(".commandagent")).expect("config dir");
+    if let Some(value) = preset_value {
+        std::fs::write(
+            dir.path().join(".commandagent/config.toml"),
+            format!("[preset.base]\n{KEY} = {value}\n\n[preset.t]\nextends = \"base\"\n"),
+        )
+        .expect("config");
+    }
+    dir
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn doctor(flag: Option<&str>, env: Option<&str>, preset: Option<&str>) -> Output {
+    let dir = workspace(preset);
+    let mut command = command(dir.path(), CLOSED);
+    command.arg("--doctor");
+    if let Some(value) = flag {
+        command.arg(format!("{FLAG}={value}"));
+    }
+    if let Some(value) = env {
+        command.env(ENV, value);
+    }
+    if preset.is_some() {
+        command.args(["--preset", "t"]);
+    }
+    command.output().expect("run doctor")
+}
+
+#[test]
+fn doctor_shows_the_value_and_source_in_order() {
+    for (flag, env, preset, expected) in [
+        (None, None, None, "180 s (source=default)"),
+        (None, None, Some("7"), "7 s (source=preset:t)"),
+        (None, Some("8"), Some("7"), "8 s (source=env)"),
+        (Some("9"), Some("8"), Some("7"), "9 s (source=flag)"),
+    ] {
+        let shown = text(&doctor(flag, env, preset));
+        let line = format!("Bash command time limit: {expected}");
+        assert!(shown.contains(&line), "missing `{line}` in:\n{shown}");
+    }
+}
+
+#[test]
+fn a_wrong_flag_value_is_an_error() {
+    for value in ["0", "-1", "abc", "1.5"] {
+        let output = doctor(Some(value), None, None);
+        let shown = text(&output);
+        assert!(!output.status.success(), "{value}: {shown}");
+        assert!(
+            shown.contains("invalid value") && shown.contains(FLAG),
+            "{value}: {shown}"
+        );
+    }
+}
+
+#[test]
+fn a_wrong_environment_value_is_an_error_also_when_the_flag_wins() {
+    for value in ["0", "-1", "abc", ""] {
+        for flag in [None, Some("5")] {
+            let output = doctor(flag, Some(value), None);
+            let shown = text(&output);
+            assert!(!output.status.success(), "{value:?} {flag:?}: {shown}");
+            assert!(
+                shown.contains(&format!("{ENV} must be a positive integer")),
+                "{value:?} {flag:?}: {shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wrong_preset_value_is_an_error_also_when_another_source_wins() {
+    for value in ["0", "-1", "\"abc\""] {
+        for (flag, env) in [(None, None), (Some("5"), None), (None, Some("5"))] {
+            let output = doctor(flag, env, Some(value));
+            let shown = text(&output);
+            assert!(!output.status.success(), "{value} {flag:?}: {shown}");
+            assert!(
+                shown.contains(&format!("preset.base.{KEY}")) && !shown.contains("unknown"),
+                "{value} {flag:?}: {shown}"
+            );
+        }
+    }
+}
+
+/// A fake provider whose first chat reply calls Bash and whose later replies
+/// end the turn. It records every request.
+struct FakeProvider {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FakeProvider {
+    fn calling_bash(command: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let arguments = serde_json::json!({ "command": command }).to_string();
+        let (seen, done) = (requests.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut chats = 0;
+            while !done.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                let request = read_request(&mut stream);
+                let (status, body) = if request.starts_with("POST /v1/chat/completions ") {
+                    chats += 1;
+                    let message = if chats == 1 {
+                        serde_json::json!({"content": null, "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "Bash", "arguments": arguments}}]})
+                    } else {
+                        serde_json::json!({"content": "done"})
+                    };
+                    let body = serde_json::json!({"model": "fake",
+                        "choices": [{"message": message}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}});
+                    ("200 OK", body.to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                seen.lock().expect("requests").push(request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self {
+            url,
+            requests,
+            stop,
+        }
+    }
+}
+
+impl Drop for FakeProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let read = stream.read(&mut buffer).unwrap_or(0);
+        data.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if body.len() >= length {
+                return text;
+            }
+        }
+        if read == 0 {
+            return text;
+        }
+    }
+}
+
+/// Everything a run printed, sent to the provider and wrote below its root.
+fn run_record(bash: &str, extra: &[&str]) -> String {
+    let dir = workspace(None);
+    let provider = FakeProvider::calling_bash(bash);
+    let output = command(dir.path(), &provider.url)
+        .args(["--yes", "--max-iterations", "3"])
+        .args(extra)
+        .args(["--prompt", "Run the command."])
+        .output()
+        .expect("run the binary");
+    let mut record = text(&output);
+    record.push_str(&provider.requests.lock().expect("requests").join("\n"));
+    append_files(dir.path(), &mut record);
+    record
+}
+
+fn append_files(directory: &Path, record: &mut String) {
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            append_files(&path, record);
+        } else if let Ok(content) = std::fs::read_to_string(&path) {
+            record.push_str(&content);
+        }
+    }
+}
+
+#[test]
+fn a_model_bash_call_uses_the_configured_limit() {
+    let record = run_record("sleep 3", &[FLAG, "1"]);
+    assert!(
+        record.contains("command timed out after 1000 ms (configured limit)"),
+        "{record}"
+    );
+}
+
+#[test]
+fn a_model_bash_call_stops_at_the_time_left_for_the_step() {
+    let record = run_record("sleep 8", &[FLAG, "60", "--step-wall-clock-cap-secs", "3"]);
+    assert!(record.contains("(time left for the step)"), "{record}");
+}
