@@ -13,6 +13,7 @@ use crate::planner::intent::detect_intent;
 use crate::planner::profile::{ProfileInference, resolve_profile_runtime};
 use crate::tools::workspace_scope::env as workspace_env;
 
+pub mod bash_timeout;
 pub mod cold_start;
 pub mod commandinfer;
 pub(crate) mod compatible_classifier_thinking;
@@ -895,6 +896,7 @@ impl Config {
             || planner_provider.value.provider() == Provider::Ollama
             || classifier_provider.value.provider() == Provider::Ollama;
         let ollama_host = ollama_host::resolve(&cli, &preset, any_ollama_role)?;
+        bash_timeout::install(&cli, &workspace_root)?;
         let field_sources = ConfigFieldSources {
             model: model.source.clone(),
             provider: provider.source.clone(),

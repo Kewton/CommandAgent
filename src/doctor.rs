@@ -98,6 +98,12 @@ pub struct StepWallClockReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BashTimeoutReport {
+    pub secs: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoctorReport {
     pub schema_version: &'static str,
     pub status: CheckStatus,
@@ -109,6 +115,12 @@ pub struct DoctorReport {
     /// The default cap and source, shown in the human report only.
     #[serde(skip)]
     pub step_wall_clock_default: Option<StepWallClockReport>,
+    /// Shown in JSON only when a source declares the limit, as the cap is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_timeout: Option<BashTimeoutReport>,
+    /// The default limit and source, shown in the human report only.
+    #[serde(skip)]
+    pub bash_timeout_default: Option<BashTimeoutReport>,
 }
 
 impl DoctorReport {
@@ -126,6 +138,8 @@ impl DoctorReport {
             checks,
             step_wall_clock: None,
             step_wall_clock_default: None,
+            bash_timeout: None,
+            bash_timeout_default: None,
         }
     }
 
@@ -166,6 +180,16 @@ impl DoctorReport {
             lines.push(format!(
                 "Step wall-clock cap: {} ms per structured stage (source={})",
                 line.cap_ms, line.source
+            ));
+        }
+        if let Some(line) = self
+            .bash_timeout
+            .as_ref()
+            .or(self.bash_timeout_default.as_ref())
+        {
+            lines.push(format!(
+                "Bash command time limit: {} s (source={})",
+                line.secs, line.source
             ));
         }
         lines.join("\n")
@@ -372,6 +396,18 @@ fn collect_report(
             report.step_wall_clock_default = Some(cap);
         } else {
             report.step_wall_clock = Some(cap);
+        }
+    }
+    if resolved.is_some() {
+        let installed = crate::config::bash_timeout::installed();
+        let limit = BashTimeoutReport {
+            secs: installed.secs(),
+            source: installed.source().to_string(),
+        };
+        if limit.source == "default" {
+            report.bash_timeout_default = Some(limit);
+        } else {
+            report.bash_timeout = Some(limit);
         }
     }
     report

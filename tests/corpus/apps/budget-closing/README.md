@@ -168,3 +168,10 @@ The notice and the guard add no call, budget, time, or retry. A
 `final_accepted` event means only that the ledger had no unresolved entry;
 it is not verification, acceptance, or execution evidence, and a successful
 Bash result means only that the command exited successfully.
+
+## Issue #1661
+
+The Bash tool description now ends with the time limit of a command, so
+the `request_digests` of the row `fresh-retry-xml` were recorded again. Nothing else in `fixtures/events.jsonl`
+changed. The sha256 of the file before this was
+`26ede7f4456a3ea1af3b5268ddd542e66e9e0b813a0452838f0644085360bf8a`.

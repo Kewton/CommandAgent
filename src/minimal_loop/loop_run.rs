@@ -1843,6 +1843,7 @@ fn run_session_planned(
                             options.dependency_setup_authority,
                             context.offline,
                             config.eval_events_path.as_deref(),
+                            step_wall_clock.remaining(Instant::now()),
                             || ui.interrupted(),
                             || ui.force_interrupted(),
                         )
@@ -1850,7 +1851,8 @@ fn run_session_planned(
                 } else {
                     let registry = registry
                         .for_call(config, chat_outcome.response, call_index)
-                        .with_bash_access(bash_access.as_ref());
+                        .with_bash_access(bash_access.as_ref())
+                        .with_step_remaining(step_wall_clock.remaining(Instant::now()));
                     registry.execute_with_cancel(
                         &call.name,
                         &call.arguments,

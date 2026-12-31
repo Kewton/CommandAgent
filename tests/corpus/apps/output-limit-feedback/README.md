@@ -213,3 +213,10 @@ behave as before.
 base runs without it): the request that leaves three calls follows the
 reply at the limit, and carries the #957 notice and the sentence in that
 order, each once, with one event from each.
+
+## Issue #1661
+
+The Bash tool description now ends with the time limit of a command, so
+the `request_digests` of every row were recorded again. Nothing else in `fixtures/events.jsonl`
+changed. The sha256 of the file before this was
+`5b2a8eccc4ef43d5616d540b8ce1872a0ee92b55aa295e5679a32e06c94e1d5a`.
