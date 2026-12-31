@@ -2338,19 +2338,21 @@ fn run_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Two runs of a command that is not readable, one with the option, are equal.
+/// Two runs of a command that is not readable, or of a script call, one with
+/// the option, are equal.
 #[test]
 fn two_runs_of_a_not_readable_command_are_equal() {
     let _turn = run_lock();
-    for command in [
-        "sh -c 'cat a.txt'",
-        "bash script.sh",
-        "eval 'ls'",
-        "export FOO=bar",
-        "FOO=bar ls",
-        "cat \"$D/file\"",
-        "ln -s a.txt b",
-        "echo $((1+2))",
+    for (command, expected) in [
+        ("sh -c 'cat a.txt'", NOT_RELAXED),
+        ("bash -e script.sh", NOT_RELAXED),
+        ("bash script.sh", RELAXED),
+        ("eval 'ls'", NOT_RELAXED),
+        ("export FOO=bar", NOT_RELAXED),
+        ("FOO=bar ls", NOT_RELAXED),
+        ("cat \"$D/file\"", NOT_RELAXED),
+        ("ln -s a.txt b", NOT_RELAXED),
+        ("echo $((1+2))", NOT_RELAXED),
     ] {
         let run = |container: bool| {
             let temp = scratch_tempdir();
@@ -2367,7 +2369,7 @@ fn two_runs_of_a_not_readable_command_are_equal() {
                 Path::new("/tmp/commandagent-scope-canary"),
             );
             let result = if container {
-                assert_eq!(answer(&root, command), NOT_RELAXED, "{command}");
+                assert_eq!(answer(&root, command), expected, "{command}");
                 workspace_scope::bash_run_for_test(command, &root)
             } else {
                 commandagent::tools::bash::run(command, &root, false)
@@ -2412,9 +2414,15 @@ fn applied_sandbox_confines_only_the_command_that_is_not_readable() {
         SandboxPolicy::with_home(&root, &run_tmp, root.parent().unwrap().join("home")),
         SandboxAvailability::Available,
     );
-    let by_path = workspace_scope::bash_run_for_test("sh ./write.sh", &root);
-    let confined = workspace_scope::bash_run_for_test("sh write.sh", &root);
+    let by_path = workspace_scope::bash_run_for_test("sh -e ./write.sh", &root);
+    let confined = workspace_scope::bash_run_for_test("sh -e write.sh", &root);
     let confined_wrote = outside.exists();
+    // The script calls without an option are relaxed, as the direct call is.
+    for command in ["sh ./write.sh", "sh write.sh"] {
+        let text = workspace_scope::bash_run_for_test(command, &root).unwrap();
+        assert!(text.contains("outcome: Success"), "{command}: {text}");
+        std::fs::remove_file(&outside).unwrap();
+    }
     let relaxed = workspace_scope::bash_run_for_test("./write.sh", &root);
     os_sandbox::reset_for_test();
     assert!(!stable(by_path).is_ok_and(|text| text.contains("outcome: Success")));

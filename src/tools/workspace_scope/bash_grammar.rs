@@ -667,7 +667,7 @@ fn wrapper(name: &str) -> Option<(&'static [&'static str], &'static [&'static st
 }
 
 /// The first word after shell keywords and assignments.
-fn first_program(words: &[Word]) -> Option<usize> {
+pub(super) fn first_program(words: &[Word]) -> Option<usize> {
     const KEYWORDS: &[&str] = &[
         "!", "{", "if", "then", "else", "elif", "while", "until", "do", "time", "command",
         "builtin", "exec",
@@ -760,7 +760,7 @@ pub(super) fn split_string(word: &Word) -> Option<String> {
 /// Whether every token and program form of the command is in the readable
 /// grammar.
 pub(super) fn is_readable(script: &Script) -> bool {
-    if !script.tokens_readable || !script.bodies.is_empty() {
+    if !tokens_are_readable(script) {
         return false;
     }
     let mut needs_command = true;
@@ -800,6 +800,25 @@ pub(super) fn is_readable(script: &Script) -> bool {
     !needs_command
 }
 
+/// Whether a stage of a pipe reads it as text or as an archive.
+pub(super) fn reads_as_stage(simple: &Simple) -> bool {
+    simple_is_readable(simple) && reads_pipe(simple)
+}
+
+/// Whether only tokens of the readable grammar were used, and no heredoc.
+pub(super) fn tokens_are_readable(script: &Script) -> bool {
+    script.tokens_readable && script.bodies.is_empty()
+}
+
+/// A readable word whose text is what the program gets.
+pub(super) fn is_literal(word: &Word) -> bool {
+    word_is_readable(word)
+        && word.subs.is_empty()
+        && !word.dynamic
+        && !word.is_pattern()
+        && !word.is_quoted_text()
+}
+
 fn reads_pipe(simple: &Simple) -> bool {
     invocation(&simple.words).is_some_and(|command| {
         let program = command.program.text();
@@ -807,7 +826,7 @@ fn reads_pipe(simple: &Simple) -> bool {
     })
 }
 
-fn simple_is_readable(simple: &Simple) -> bool {
+pub(super) fn simple_is_readable(simple: &Simple) -> bool {
     let words = &simple.words;
     if simple
         .redirects

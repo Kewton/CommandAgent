@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 use super::argument_roles;
 use super::path_tokens::{self, CrMode, Word};
 
+/// The word of a refusal that is about the shell text as a whole.
+pub(crate) const UNREADABLE_WORD: &str = "<shell text>";
+
 /// The reason recorded for a read word whose expanded value cannot be proven to
 /// remain in the workspace.
 pub(super) const UNVERIFIABLE_REASON: &str =
@@ -100,7 +103,7 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
     if verdict.unverifiable.is_none()
         && super::expansion_abs_path::input_command_refused(elided.as_deref())
     {
-        verdict.unverifiable = Some("<shell text>".to_string());
+        verdict.unverifiable = Some(UNREADABLE_WORD.to_string());
         verdict.case_c = true;
     }
     verdict
@@ -129,7 +132,7 @@ pub(super) fn inspect_shell_text(command: &str) -> ReadVerdict {
 fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
     let Some(segments) = path_tokens::read_segments(text, cr_mode) else {
         return ReadVerdict {
-            unverifiable: Some("<shell text>".to_string()),
+            unverifiable: Some(UNREADABLE_WORD.to_string()),
             candidates: Vec::new(),
             relative_words: Vec::new(),
             program_writes: Vec::new(),

@@ -276,11 +276,24 @@ ABI1 では folder をまたぐ移動と hard link は失敗し、読めない�
 | script かプログラムの文を渡した `python3`・`node`・`perl`・`ruby`・`php`。どちらも渡さない形と `-` | できる。渡さない形と `-` はできない |
 | `python3 -m` に `pip venv pytest unittest build json.tool http.server ensurepip compileall py_compile` を渡す形 | できる。ほかの module はできない |
 | `sudo`・`doas`・`gosu`・`su-exec`・`strace`・`ltrace`（オプションがあってもなくても） | できない |
-| どこかにある shell、`chdir`、`eval`、`source`、`export`、`time`、`ln`、`xargs` | できない |
+| workspace の script を呼ぶ `bash FILE [ARGS]`・`sh FILE [ARGS]`。前に `cd DIR &&` が 1 つあるものも（下を参照） | できる |
+| 同じ呼び出しで、FILE の前に option があるもの（`bash -e x.sh`、`bash -c ..`）、前後に `;`・`&&`・`\|\|` があるもの、`./bash`・`/bin/bash`・`env bash`・`A=b bash`・`timeout 60 bash` | できない |
+| ほかの場所にある shell、`chdir`、`eval`、`source`、`export`、`time`、`ln`、`xargs` | できない |
 | `command -v name`。`command name` | できる。`command name` はできない |
 | `su`・`ssh`・`watch`・`parallel` など。`docker exec`・`flock -c` に渡す引用文 | できない |
 | 名前で探す `find`（名前どうしの `-o` や `-not -path` が付いてもよい） | できる |
 | `-exec`・`-delete`・`-fprint`・`-fls` 付きの `find` | できない |
+
+workspace の shell script は、次の 1 つの形で呼べます: `[cd DIR &&] bash|sh FILE [ARGS]`。`cd`・`bash`・`sh` はそのまま書き、`cd` は 1 つまでです。
+
+- FILE は workspace の中にある通常の file で、保護する場所ではないものです。DIR は workspace の中の folder で、そこまでの道に link がないものです。どちらも `..` を含みません。
+- DIR・FILE・引数は文字どおりの語です。空白や shell の記号を含む quote した語と、引数に書いた shell の名前（`bash gen.sh sh`）も緩和しません。後ろに続けられるのは、file への出力、`2>&1`、読むだけの program への pipe だけです。
+- workspace の外へ出る link と、`.commandagent` の下の file は断ります。folder、FIFO、存在しない file は緩和しません。
+- コマンドには、直接の呼び出し `./FILE` と同じ OS sandbox と環境変数を使い、`BASH_ENV` と `ENV` は渡しません。FILE に実行権は要りません。1 行目で program は選ばれません。
+- `/` を含まない `bash gen.sh` は、これまで通常の閉じ込めで動いていましたが、緩和して動くようになります。
+- FILE の中身は検査しません。
+
+既知の限界: FILE と DIR はコマンドを始める前に調べます。その後の差し替えは `./FILE` と同じように見えません。前の呼び出しが残した process、container の別の process、そして同じ呼び出しの中では、file を書く pipe の program や FILE を指す出力の redirect が差し替えられます。これらは shell と同時に始まるためです。
 
 緩めるコマンドに書かれたすべての語、リダイレクト先、`cd` の行き先を、守る場所（資格情報のファイル、`/run/secrets`、`/var/run/secrets`、`/proc` のプロセスの項目、CommandAgent の記録・状態）と照合します。プログラムが組み立てる path は見えません。workspace の外にある、守る場所の親フォルダは、名前を並べること、新しいファイルの置き場所にすること、`cd` で移ることだけができます。中まで読むこと、そこへの展開（`/tmp` を除く）、削除、移動、権限の変更は断ります。`find / -name pmars` のような名前での検索の結果には、守る場所の中の名前が出ることがあります。`ls /tmp/*` や `ls /*` のように、守る場所に一致しうる pattern は断ります。
 

@@ -5,6 +5,7 @@ use super::dangerous_command_limit;
 use crate::planner::verify::VerifyCommandViolationKind;
 use crate::tools::bash_write_guard::verifier_mutation;
 use crate::tools::workspace_scope::bash_decision::{self, BashAnswer};
+use crate::tools::workspace_scope::script_call;
 
 #[allow(
     dead_code,
@@ -99,8 +100,26 @@ pub(super) fn apply_with_allowed_read_dirs(
         return decision;
     }
     match decision.bash_access.as_ref().map(|access| &access.answer) {
-        Some(BashAnswer::Refused(refusal)) => {
-            let (reason, violation_kind) = (refusal.reason().to_string(), refusal.violation_kind);
+        // A script call with a display placeholder goes on to the path check,
+        // which gives it the class and the record it had before.
+        Some(BashAnswer::Refused(refusal))
+            if !(refusal.of_script_call && crate::tools::placeholder_path::detected(command)) =>
+        {
+            let (mut reason, violation_kind) =
+                (refusal.reason().to_string(), refusal.violation_kind);
+            if refusal.of_script_call {
+                let rejection =
+                    crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
+                        command,
+                        root,
+                        allowed_read_dirs,
+                    );
+                reason = script_call::refused_call(
+                    command,
+                    &reason,
+                    rejection.as_ref().map(|found| found.reason.as_str()),
+                );
+            }
             decision.verifier_policy_ok = !decision.verifier_policy_checked;
             decision.deterministic_verifier_evidence = false;
             decision.blocked = true;
@@ -114,7 +133,7 @@ pub(super) fn apply_with_allowed_read_dirs(
             return decision;
         }
         Some(BashAnswer::Relaxed) => return reject_verifier_mutation(decision, command),
-        Some(BashAnswer::NotReadable { .. }) | None => {}
+        Some(BashAnswer::Refused(_) | BashAnswer::NotReadable { .. }) | None => {}
     }
     let Some(rejection) = crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
         command,
@@ -137,7 +156,11 @@ pub(super) fn apply_with_allowed_read_dirs(
     } else {
         "workspace_write_outside_root"
     };
-    decision.reason = rejection.reason;
+    // The same value as the container answer is made with.
+    let relaxation_possible = !decision.verifier_policy_checked;
+    decision.reason =
+        script_call::refusal_of(command, &rejection, relaxation_possible, &rejection.reason)
+            .unwrap_or(rejection.reason);
     if crate::tools::placeholder_path::detected(command)
         && crate::tools::placeholder_path::record_rejection(root, command).is_err()
     {
@@ -1429,6 +1452,27 @@ mod tests {
         }
     }
 
+    /// Issue #1660: a Verify or Report step relaxes no shell call, so it is
+    /// told only what its own checks admit.
+    #[test]
+    fn a_step_that_does_not_relax_is_told_to_run_the_file() {
+        let (_temp, root, _guard) = container_fixture();
+        std::fs::write(root.join("gen.sh"), "echo ran\n").unwrap();
+        for step in [RunSessionStepKind::Verify, RunSessionStepKind::Report] {
+            let refused = container_decide(step, "bash ./gen.sh", &root);
+            assert!(refused.blocked, "{step:?}");
+            for part in [
+                "this step does not relax shell calls",
+                "directly as `./FILE`",
+            ] {
+                assert!(refused.reason.contains(part), "{}", refused.reason);
+            }
+            assert!(!refused.reason.contains("bash FILE"), "{}", refused.reason);
+            let advised = container_decide(step, "./gen.sh", &root);
+            assert!(!advised.blocked, "{step:?}: {}", advised.reason);
+        }
+    }
+
     #[test]
     fn container_pretool_table_matches_the_execution_table() {
         use crate::tools::workspace_scope::bash_decision::answer_in_tool;
@@ -1811,17 +1855,17 @@ mod notice_tests {
             sandbox: true,
             ..PLAIN
         };
-        let failed = one(&sandboxed, "sh denied.sh");
+        let failed = one(&sandboxed, "sh -e denied.sh");
         assert!(failed.contains("Permission denied"), "{failed}");
         assert_eq!(failed.ends_with(NOT_READ), applied, "{failed}");
 
         for (setup, command) in [
-            (&sandboxed, "sh compile.sh"),
-            (&PLAIN, "sh denied.sh"),
+            (&sandboxed, "sh -e compile.sh"),
+            (&PLAIN, "sh -e denied.sh"),
             (&PLAIN, "cat /proc/1/environ"),
             // The output of a successful command decides nothing.
-            (&PLAIN, "sh prints.sh"),
-            (&sandboxed, "sh prints.sh"),
+            (&PLAIN, "sh -e prints.sh"),
+            (&sandboxed, "sh -e prints.sh"),
         ] {
             let text = one(setup, command);
             assert!(!text.contains("note: "), "{command}: {text}");

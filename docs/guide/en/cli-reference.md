@@ -361,11 +361,24 @@ Under `--workspace-scope container`, Bash is relaxed only for commands that can 
 | `python3`, `node`, `perl`, `ruby`, `php` with a script or a program text; without one, or with `-` | yes; no |
 | `python3 -m` with `pip venv pytest unittest build json.tool http.server ensurepip compileall py_compile` | yes; another module no |
 | `sudo`, `doas`, `gosu`, `su-exec`, `strace`, `ltrace`, with or without an option | no |
-| a shell anywhere, `chdir`, `eval`, `source`, `export`, `time`, `ln`, `xargs` | no |
+| `bash FILE [ARGS]` or `sh FILE [ARGS]` for a script of the workspace, also after one `cd DIR &&` (see below) | yes |
+| the same with an option before FILE (`bash -e x.sh`, `bash -c ..`), with `;`, `&&` or `\|\|` around it, or as `./bash`, `/bin/bash`, `env bash`, `A=b bash`, `timeout 60 bash` | no |
+| a shell anywhere else, `chdir`, `eval`, `source`, `export`, `time`, `ln`, `xargs` | no |
 | `command -v name`; `command name` | yes; no |
 | `su`, `ssh`, `watch`, `parallel` and similar; quoted text for `docker exec` or `flock -c` | no |
 | `find` by name, also with `-o` between names or with `-not -path` | yes |
 | `find` with `-exec`, `-delete`, `-fprint`, `-fls` | no |
+
+A shell script of the workspace can be called in one form: `[cd DIR &&] bash|sh FILE [ARGS]`, with `cd`, `bash` and `sh` written plainly and one `cd` at most.
+
+- FILE is an existing regular file in the workspace, outside the protected places. DIR is a folder in the workspace with no link on the way to it. Neither holds `..`.
+- DIR, FILE and the arguments are literal words. Quoted words that hold a space or a shell character, and a shell name as an argument (`bash gen.sh sh`), are not relaxed either. After them only output to a file, `2>&1`, and a pipe into the reading programs may follow.
+- A link that leads out of the workspace, or a file below `.commandagent`, is refused. A folder, a FIFO, or a missing file is not relaxed.
+- The command gets the OS sandbox and the environment of the direct call `./FILE`, without `BASH_ENV` and `ENV`. FILE needs no execute bit, and its first line does not choose the program.
+- `bash gen.sh` without a `/`, which ran under the ordinary confinement before, is now relaxed.
+- The content of FILE is not checked.
+
+Known limit: FILE and DIR are looked at before the command starts, and a later replacement is not seen, as for `./FILE`. It can come from a process that an earlier call left, from another process of the container, or, in the same call, from a program of the pipe that writes files or an output redirect that names FILE, because they start together with the shell.
 
 Every word written in a relaxed command, every redirect target, and every `cd` folder is compared with the protected places: credential files, `/run/secrets`, `/var/run/secrets`, `/proc` process entries, and CommandAgent records and state. A path that a program builds is not seen. A parent folder of a protected place outside the workspace may be listed by name, be the destination of a new file, or be entered with `cd`; reading it recursively, unpacking into it (except `/tmp`), deleting it, moving it, or changing its rights is refused. A name inside a protected place can appear in the output of a search by name such as `find / -name pmars`. A pattern that can match a protected place, such as `ls /tmp/*` or `ls /*`, is refused.
 
