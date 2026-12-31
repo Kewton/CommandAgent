@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::cli::Cli;
 
-use super::{PresetConfig, declared_verify, parse_u64_value, sourced};
+use super::{PresetConfig, bash_timeout, declared_verify, parse_u64_value, sourced};
 
 /// The cap assumed when no flag, environment value, or preset declares one.
 pub const DEFAULT_STEP_WALL_CLOCK_CAP_SECS: u64 = 15 * 60;
@@ -123,6 +123,11 @@ pub(super) fn parse_step_cap(
         )?);
         return Ok(true);
     }
+    // Checked here; `bash_timeout` reads the value again to follow `extends`.
+    if key.ends_with(".bash_timeout_secs") {
+        bash_timeout::parse_preset_value(path, line_no, key, value)?;
+        return Ok(true);
+    }
     if !key.ends_with(".step_wall_clock_cap_secs") {
         return Ok(false);
     }
@@ -148,6 +153,7 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "classifier_provider",
     "context_budget",
     "chat_timeout_secs",
+    "bash_timeout_secs",
     "cold_start_timeout_secs",
     "step_wall_clock_cap_secs",
     "num_predict",

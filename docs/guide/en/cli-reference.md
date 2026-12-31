@@ -29,7 +29,11 @@ internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
 `step_wall_clock_cap_secs` and `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` set the same
-value. The hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
+value. The hidden `--bash-timeout-secs <SECONDS>` sets the time limit of one Bash
+command of the model (default 180; also `COMMANDAGENT_BASH_TIMEOUT_SECS` and the
+preset `bash_timeout_secs`, in that order after the flag). Unlike the step cap, a
+zero, negative, or non-numeric value is an error in each of the three; see
+[Configuration](configuration.md#environment-variables). The hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
 <SECS>` bound a streamed turn only (see [Streamed turn deadlines](#streamed-turn-deadlines));
 they are real flags, also settable from a preset, but are kept out of the counted
 public set.

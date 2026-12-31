@@ -1070,6 +1070,69 @@ mod tests {
         ]
     }
 
+    /// The split path is pinned here: `runtime_bash_effects.rs` holds no tests.
+    fn run_split_call(root: &Path, command: &str, limit_secs: u64) -> String {
+        run_split_call_in_step(root, command, limit_secs, Duration::MAX)
+    }
+
+    fn run_split_call_in_step(
+        root: &Path,
+        command: &str,
+        limit_secs: u64,
+        step_remaining: Duration,
+    ) -> String {
+        use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
+        use crate::planner::verify::normalize_runtime_bash_command_for_boundary;
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let plan = normalize_runtime_bash_command_for_boundary(command, root).unwrap();
+        assert!(plan.segments.len() > 1, "{plan:?}");
+        crate::config::bash_timeout::install_for_test(limit_secs);
+        let result = super::super::runtime_bash_effects::execute_split_runtime_bash(
+            &plan.segments,
+            root,
+            "generic",
+            NodeDependencySetupAuthority::None,
+            true,
+            None,
+            step_remaining,
+            || false,
+            || false,
+        );
+        crate::config::bash_timeout::install_for_test(180);
+        result.expect_err("the call passes its limit").to_string()
+    }
+
+    #[test]
+    fn all_parts_of_one_split_call_share_one_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        // Each part alone is within the limit of 3 s; together they are not.
+        let message = run_split_call(root.path(), "sleep 2 && sleep 2", 3);
+        assert!(
+            message.contains("command timed out after 3000 ms (configured limit)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_split_call_stops_at_the_time_left_for_the_step() {
+        let root = tempfile::tempdir().unwrap();
+        let second = Duration::from_secs(1);
+        let message = run_split_call_in_step(root.path(), "sleep 5 && sleep 5", 60, second);
+        assert!(
+            message.contains("command timed out after 1000 ms (time left for the step)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn no_part_of_a_split_call_starts_after_the_deadline() {
+        // Starting a process in a directory that is not there fails, so a
+        // timeout here means that none was started.
+        let root = tempfile::tempdir().unwrap();
+        let message = run_split_call(&root.path().join("gone"), "true && true", 0);
+        assert!(message.starts_with("command_timeout: true\n"), "{message}");
+    }
+
     /// With no stage, the one cap measured from the start is today's behavior,
     /// and the event gets no new field.
     #[test]

@@ -13,7 +13,7 @@
   "root": "<root>",
   "registry_tools": [
     {
-      "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.",
+      "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.",
       "name": "Bash",
       "parameters": {
         "properties": {
@@ -133,11 +133,11 @@
   "systems": [
     {
       "id": "builder-native-plain",
-      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files."
+      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files."
     },
     {
       "id": "builder-native-guided",
-      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nProfile guidance:\nKeep each created file small and list the files you changed.\n\nRequest guidance:\nWrite the requested file before you summarize it."
+      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nProfile guidance:\nKeep each created file small and list the files you changed.\n\nRequest guidance:\nWrite the requested file before you summarize it."
     },
     {
       "id": "builder-native-empty-tools",
@@ -149,11 +149,11 @@
     },
     {
       "id": "builder-xml-plain",
-      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nNative tool calls are unavailable for this provider turn. Use XML fallback tool calls exactly like:\n<anvil_tool_call name=\"Read\">{\"path\":\"src/main.rs\"}</anvil_tool_call>\nThe XML body must be one JSON object matching the tool schema."
+      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nNative tool calls are unavailable for this provider turn. Use XML fallback tool calls exactly like:\n<anvil_tool_call name=\"Read\">{\"path\":\"src/main.rs\"}</anvil_tool_call>\nThe XML body must be one JSON object matching the tool schema."
     },
     {
       "id": "builder-xml-guided",
-      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nProfile guidance:\nKeep each created file small and list the files you changed.\n\nRequest guidance:\nWrite the requested file before you summarize it.\n\nNative tool calls are unavailable for this provider turn. Use XML fallback tool calls exactly like:\n<anvil_tool_call name=\"Read\">{\"path\":\"src/main.rs\"}</anvil_tool_call>\nThe XML body must be one JSON object matching the tool schema."
+      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nProfile guidance:\nKeep each created file small and list the files you changed.\n\nRequest guidance:\nWrite the requested file before you summarize it.\n\nNative tool calls are unavailable for this provider turn. Use XML fallback tool calls exactly like:\n<anvil_tool_call name=\"Read\">{\"path\":\"src/main.rs\"}</anvil_tool_call>\nThe XML body must be one JSON object matching the tool schema."
     },
     {
       "id": "builder-xml-empty-tools",
@@ -165,22 +165,22 @@
     },
     {
       "id": "loop-native",
-      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files."
+      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files."
     },
     {
       "id": "loop-xml",
-      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nNative tool calls are unavailable for this provider turn. Use XML fallback tool calls exactly like:\n<anvil_tool_call name=\"Read\">{\"path\":\"src/main.rs\"}</anvil_tool_call>\nThe XML body must be one JSON object matching the tool schema."
+      "system": "You are commandagent, a local coding agent. Work only inside workspace `<root>`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.\nTools:\n- Bash: Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.\n- Read: Read a workspace-relative file path.\n- Write: Write a workspace-relative file path. Parent directories are created automatically.\n- Edit: Replace an exact string in a workspace-relative file path.\n- Glob: List files matching a workspace-relative glob pattern.\n- Grep: Search text in workspace files.\n\nNative tool calls are unavailable for this provider turn. Use XML fallback tool calls exactly like:\n<anvil_tool_call name=\"Read\">{\"path\":\"src/main.rs\"}</anvil_tool_call>\nThe XML body must be one JSON object matching the tool schema."
     }
   ],
   "telemetry": [
     {
-      "estimated_prompt_tokens_sent": 778,
+      "estimated_prompt_tokens_sent": 820,
       "id": "native",
       "native_tools_enabled": true,
       "tools": 6
     },
     {
-      "estimated_prompt_tokens_sent": 410,
+      "estimated_prompt_tokens_sent": 431,
       "id": "xml",
       "native_tools_enabled": false,
       "tools": 0
@@ -189,39 +189,39 @@
   "wire_formats": [
     {
       "id": "lm-studio-chat-completions",
-      "tools_sha256": "1eaf068828005b11f85b64ad01eea8de54fa7d4f497ae2d42d3e1271516586e9"
+      "tools_sha256": "45a14ff7c9c0c36deea587758d192c39e1db0cc09db70da9c609dc06f5627d9c"
     },
     {
       "id": "lm-studio-responses",
-      "tools_sha256": "f3bcd1e95a1f2839ce31a558085d633135aa14d244b25cc10466ad935c9da4a9"
+      "tools_sha256": "098ae76b3b987d258c451d081801258fb609d3a7d2bf6d1eda854435097fb286"
     },
     {
       "id": "openai-compatible-chat-completions",
-      "tools_sha256": "1eaf068828005b11f85b64ad01eea8de54fa7d4f497ae2d42d3e1271516586e9"
+      "tools_sha256": "45a14ff7c9c0c36deea587758d192c39e1db0cc09db70da9c609dc06f5627d9c"
     },
     {
       "id": "openai-compatible-responses",
-      "tools_sha256": "f3bcd1e95a1f2839ce31a558085d633135aa14d244b25cc10466ad935c9da4a9"
+      "tools_sha256": "098ae76b3b987d258c451d081801258fb609d3a7d2bf6d1eda854435097fb286"
     },
     {
       "id": "ollama-chat",
-      "tools_sha256": "1eaf068828005b11f85b64ad01eea8de54fa7d4f497ae2d42d3e1271516586e9"
+      "tools_sha256": "45a14ff7c9c0c36deea587758d192c39e1db0cc09db70da9c609dc06f5627d9c"
     },
     {
       "id": "ollama-chat-stream",
-      "tools_sha256": "1eaf068828005b11f85b64ad01eea8de54fa7d4f497ae2d42d3e1271516586e9"
+      "tools_sha256": "45a14ff7c9c0c36deea587758d192c39e1db0cc09db70da9c609dc06f5627d9c"
     },
     {
       "id": "gemini-interactions",
-      "tools_sha256": "f3bcd1e95a1f2839ce31a558085d633135aa14d244b25cc10466ad935c9da4a9"
+      "tools_sha256": "098ae76b3b987d258c451d081801258fb609d3a7d2bf6d1eda854435097fb286"
     },
     {
       "id": "gemini-interactions-previous",
-      "tools_sha256": "f3bcd1e95a1f2839ce31a558085d633135aa14d244b25cc10466ad935c9da4a9"
+      "tools_sha256": "098ae76b3b987d258c451d081801258fb609d3a7d2bf6d1eda854435097fb286"
     },
     {
       "id": "gemini-stream-generate-content",
-      "tools_sha256": "900c5f9feb4e49a19f9671c2218cc48391daf312d11baebfda58a7ee2ae02af7"
+      "tools_sha256": "c481c5cfa1648393f541abcb616b98197a2369f0fd2579d3c352a70f672b0891"
     }
   ]
 }

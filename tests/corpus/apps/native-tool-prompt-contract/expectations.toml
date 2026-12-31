@@ -49,8 +49,8 @@ fixtures/cases.json = [
   "\"id\": \"gemini-interactions\"",
   "\"id\": \"gemini-interactions-previous\"",
   "\"id\": \"gemini-stream-generate-content\"",
-  "\"estimated_prompt_tokens_sent\": 778",
-  "\"estimated_prompt_tokens_sent\": 410"
+  "\"estimated_prompt_tokens_sent\": 820",
+  "\"estimated_prompt_tokens_sent\": 431"
 ]
 
 [fixture_ordered]

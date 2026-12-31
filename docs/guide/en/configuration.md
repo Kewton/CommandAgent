@@ -26,6 +26,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict`, `stream_idle_timeout_secs`, `stream_total_timeout_secs` | CLI > preset > built-in/provider-dependent default |
 | `cold_start_timeout_secs` | preset only; off by default, auto-enabled at `120` for declared CommandInfer; disabled by `--chat-retries 0` |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
+| `bash_timeout_secs` | `--bash-timeout-secs` > `COMMANDAGENT_BASH_TIMEOUT_SECS` > preset > `180` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`; used only by `ollama` roles |
 | `api` | `--api` > preset > `chat_completions` (OpenAI and LM Studio) |
@@ -124,6 +125,7 @@ integers.
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
 | `cold_start_timeout_secs` | positive 64-bit integer; bounded cold-start wait ceiling in seconds for on-demand `openai-compatible` / CommandInfer endpoints; no CLI flag; `--chat-retries 0` disables cold-start waiting | unset: off, except declared CommandInfer which uses `120` |
 | `step_wall_clock_cap_secs` | non-negative 64-bit integer, applied per structured stage | `900` (15 minutes); a run without structured stages keeps one cap for the whole step |
+| `bash_timeout_secs` | positive 64-bit integer; the time limit in seconds of one Bash command of the model; zero, a negative, or a non-integer is a configuration error | `180` |
 | `num_predict` | positive integer (`${ENV}` expansion allowed); zero, a negative, or a non-integer is a configuration error | `8192` |
 | `profile` | profile string | inferred, then `"generic"` |
 | `narration` | `"normal"` or `"quiet"` | `"normal"` |
@@ -457,6 +459,7 @@ variables also affect normal user-visible behavior:
 | `HOME` | Supplies user config paths and the fallback state-directory home. |
 | `LC_ALL`, then `LANG` | Determines whether the spinner uses UTF-8 frames. |
 | `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | Sets the operational per-stage wall-clock cap in milliseconds. Precedence is `--step-wall-clock-cap-secs` > this environment value > the preset `step_wall_clock_cap_secs` > the 15-minute default. The value is trimmed and parsed as a `u64`; an unset or unparsable value falls through, and `0` is accepted by the parser. A run with structured stages applies the cap per stage and bounds the whole run by the cap times the stage count; a run without structured stages keeps one cap for the whole step. |
+| `COMMANDAGENT_BASH_TIMEOUT_SECS` / `ANVIL_BASH_TIMEOUT_SECS` | Sets the time limit of one Bash command of the model in seconds. Precedence is `--bash-timeout-secs` > this environment value > the preset `bash_timeout_secs` > 180 seconds. Unlike the step time limit above, where an unparsable value falls through and `0` is accepted, zero, a negative, or a non-numeric value is a configuration error in each of the three sources, also when another source wins. A command never runs past the time left for the step: the smaller of the two applies, and the timeout message says which one (`configured limit` or `time left for the step`). The Bash tool description shows the configured value. All parts of one split call share one limit. Stopping the processes of the command's process group takes a short grace time, which can exceed the time left slightly. Dependency installation and verification commands keep their own limits. The time that dependency setup takes inside one call also counts against the limit of that call, so a later part of the same call has less time left, or does not start. |
 | `COMMANDAGENT_PACK_DIRECTORY` | Internal handoff for the selected pack directory. Configure it with `--pack` or a preset instead of setting it by hand. |
 | `COMMANDAGENT_PACK_ID` | Internal handoff for the selected pack ID. Configure it with `--pack` or a preset instead of setting it by hand. |
 | `COMMANDAGENT_PACK_VERSION` | Internal handoff for the selected pack version. Configure it with `--pack` or a preset instead of setting it by hand. |
