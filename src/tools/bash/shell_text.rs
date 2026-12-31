@@ -1164,7 +1164,7 @@ fn segment_sets_search_folder(mut words: &[&str]) -> bool {
 /// The folder a command surely runs in after it starts in `start`: it begins
 /// with `cd <literal folder> &&`, holds no other folder change, and joins its
 /// parts only with `&&` and, after that, `|`, so no part can run when the `cd`
-/// fails.
+/// fails. A `$( )` behind the `cd` is stepped over.
 fn certain_folder(command: &str, root: &Path, start: &str) -> Option<String> {
     if !joined_only_by_and_or_pipe(command) {
         return None;
@@ -1209,13 +1209,14 @@ fn certain_folder(command: &str, root: &Path, start: &str) -> Option<String> {
 }
 
 fn joined_only_by_and_or_pipe(command: &str) -> bool {
+    let all: Vec<char> = command.chars().collect();
     let mut quote = None;
-    let mut chars = command.chars().peekable();
+    let mut chars = all.iter().copied().enumerate().peekable();
     let mut previous = ' ';
     // The `cd` itself must be followed by `&&`: in a pipeline it would change
     // the folder of a subshell only.
     let mut after_and = false;
-    while let Some(ch) = chars.next() {
+    while let Some((index, ch)) = chars.next() {
         match (quote, ch) {
             (Some(open), _) if ch == open => quote = None,
             (Some('"'), '\\') | (None, '\\') => {
@@ -1223,13 +1224,25 @@ fn joined_only_by_and_or_pipe(command: &str) -> bool {
             }
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(ch),
+            // A command substitution behind the `cd` runs in a subshell, so
+            // what it holds does not join or move the outer parts.
+            (None, '$') if after_and && all.get(index + 1) == Some(&'(') => {
+                let Some(end) = bash_write_guard::expansion_end(&all, index) else {
+                    return false;
+                };
+                while chars.next_if(|(next, _)| *next < end).is_some() {}
+                previous = ')';
+                continue;
+            }
             (None, ';' | '\n' | '(' | ')') => return false,
-            (None, '|') if chars.peek() == Some(&'|') || !after_and => return false,
-            (None, '&') if chars.peek() == Some(&'&') => {
+            (None, '|') if chars.peek().is_some_and(|c| c.1 == '|') || !after_and => return false,
+            (None, '&') if chars.peek().is_some_and(|c| c.1 == '&') => {
                 chars.next();
                 after_and = true;
             }
-            (None, '&') if previous != '>' && chars.peek() != Some(&'>') => return false,
+            (None, '&') if previous != '>' && chars.peek().is_none_or(|c| c.1 != '>') => {
+                return false;
+            }
             _ => {}
         }
         previous = ch;

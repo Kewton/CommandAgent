@@ -1191,3 +1191,55 @@ fn known_limits_keep_their_present_answer() {
     assert_eq!(KNOWN_LIMITS.len(), 25);
     assert_texts(&fixture, ALLOW, KNOWN_LIMITS);
 }
+
+#[track_caller]
+fn assert_both_shells(fixture: &Fixture, allow: bool, texts: &[&str]) {
+    for text in texts {
+        let forms = ["eval", "sh -c"].map(|tool| format!("{tool} {}", single(text)));
+        assert_all(fixture, allow, &forms);
+    }
+}
+
+#[test]
+fn a_substitution_behind_a_leading_cd_keeps_the_folder_settled() {
+    let fixture = fixture();
+    assert_both_shells(
+        &fixture,
+        ALLOW,
+        &[
+            "cd src && $(command -v ls) ..",
+            "cd src && ls $(date) ..",
+            "cd src && cmake .. -DCMAKE_INSTALL_PREFIX=$(pwd)",
+            "cd src && ls $(echo `echo a`) ..",
+        ],
+    );
+}
+
+#[test]
+fn the_folder_is_not_settled_beyond_what_a_substitution_allows() {
+    let fixture = fixture();
+    assert_both_shells(
+        &fixture,
+        REFUSE,
+        &[
+            // A folder change or an outward path inside the substitution.
+            "cd src && echo $(cd .. && cat out/secret)",
+            "cd src && echo $(cat /etc/hosts)",
+            // Behind it.
+            "cd src && echo $(date) && cd ../.. && ls",
+            "cd src && ls $(date) ../..",
+            // The parts are not joined as required, or the folder is unknown.
+            "cd src; ls $(date) ..",
+            "cd \"$DIR\" && ls $(date) ..",
+            "cd src && ls $(date) || ls ..",
+            // A subshell of its own, and a substitution in the `cd` part.
+            "cd src && (echo a) && ls ..",
+            "cd src $(false) && ls ..",
+            // The end is not found, or not certain.
+            "cd src && ls $(case a in a) echo;; esac) ..",
+            "cd src && ls $(: # (\n); echo)\nls ..",
+            "cd src && ls `echo a; echo b` $(date) ..",
+            "cd src && ls $(cat <<E\n(\nE\n)\nls ..",
+        ],
+    );
+}

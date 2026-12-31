@@ -176,7 +176,7 @@ fn opens_expansion(chars: &[char], index: usize) -> bool {
 }
 
 /// The index after the expansion that opens at `index`.
-fn expansion_end(chars: &[char], index: usize) -> Option<usize> {
+pub(crate) fn expansion_end(chars: &[char], index: usize) -> Option<usize> {
     if chars[index] == '`' {
         closing_backtick(chars, index)
     } else {
