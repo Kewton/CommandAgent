@@ -1163,6 +1163,56 @@ mod cut_off_replies {
         assert_eq!(turn["reply_cut_off"], true, "{turn}");
     }
 
+    /// Issue #1659's repeated-read hint and the sentence of a cut-off reply
+    /// both happen in one run, never in one request. The cut-off reply is not a
+    /// read turn: it gives no hint and does not end the series.
+    #[test]
+    fn a_cut_off_reply_and_the_repeated_read_hint_never_share_a_request() {
+        const HINT: &str = "Finish with a final answer if all work is done, otherwise go on.";
+        let trace = run(&scenario(vec![
+            tool("Write", json!({"path": "notes.md", "content": "notes\n"})),
+            read(),
+            cut("Now I'll check it."),
+            read(),
+            done(),
+        ]));
+        assert_not_a_final(&trace, 5);
+        let seen: Vec<(bool, bool)> = (0..5)
+            .map(|index| {
+                let last = last_message(&trace, index);
+                (
+                    last.contains(HINT),
+                    last.contains("before any tool call arrived"),
+                )
+            })
+            .collect();
+        let none = (false, false);
+        assert_eq!(seen, [none, none, none, (false, true), (true, false)]);
+    }
+
+    /// A cut-off reply counts only as cut off: it neither raises nor clears the
+    /// count of empty replies.
+    #[test]
+    fn a_cut_off_reply_leaves_the_empty_reply_count_alone() {
+        let empty = json!({"content": "", "completion": 8});
+        for cut_off in [cut(""), cut("Plan.")] {
+            let trace = run(&scenario(vec![
+                empty.clone(),
+                cut_off,
+                empty.clone(),
+                done(),
+            ]));
+            assert_not_a_final(&trace, 4);
+            let stages: Vec<&str> = trace
+                .events
+                .iter()
+                .filter(|event| event["event"] == "empty_response_escalation")
+                .map(|event| event["stage"].as_str().unwrap())
+                .collect();
+            assert_eq!(stages, ["nudge_1", "nudge_2"], "{}", trace.outcome);
+        }
+    }
+
     #[test]
     fn the_step_time_limit_applies_during_the_retry() {
         let mut late = read();
