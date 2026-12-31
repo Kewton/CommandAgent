@@ -297,11 +297,20 @@ pub(crate) fn prepare_read(root: &Path, raw: &str) -> anyhow::Result<PreparedRea
     if let Some(rejection) = check_path_pair(&lexical, &resolved, true) {
         return Err(rejection.into_error());
     }
-    if std::fs::symlink_metadata(&resolved).is_err() {
-        return Err(anyhow::Error::new(ContainerMissingRead {
-            raw: raw.to_string(),
-            path: resolved,
-        }));
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(anyhow::Error::new(ContainerMissingRead {
+                raw: raw.to_string(),
+                path: resolved,
+            }));
+        }
+        Err(error) => return Err(anyhow::anyhow!("{error}: {raw}")),
     }
     Ok(PreparedRead { resolved })
 }
@@ -356,7 +365,7 @@ pub(crate) fn container_argument_rejection(
             let raw = arguments.get("path")?.as_str()?;
             prepare_read(root, raw)
                 .err()
-                .filter(|error| !error.to_string().contains("read_path_missing"))
+                .filter(|error| crate::tools::read_missing::missing_read_path(error).is_none())
         }
         "Write" | "Edit" => {
             let raw = arguments.get("path")?.as_str()?;
@@ -447,4 +456,247 @@ pub(crate) fn protected_places() -> Vec<PathBuf> {
 pub(crate) fn rejection_for_word_path(path: &Path) -> Option<Rejection> {
     let resolved = resolve_nearest_existing(path);
     check_path_pair(path, &resolved, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::registry::tool_error_kind;
+    use crate::tools::workspace_scope::{ScopeGuard, install_for_test};
+    use serde_json::json;
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+        _guard: ScopeGuard,
+    }
+
+    fn fixture() -> Fixture {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch/issue1656-paths");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("scope-")
+            .tempdir_in(&scratch)
+            .unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let home = base.join("home");
+        let state = home.join(".local/state/commandagent");
+        let spill = base.join("spill");
+        let events = base.join("run-evidence/events.jsonl");
+        for directory in [&root, &home, &state, &spill, events.parent().unwrap()] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let guard = install_for_test(true, &root, &home, &state, Some(&events), &spill);
+        Fixture {
+            _temp: temp,
+            root,
+            home,
+            _guard: guard,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_places_are_refused_before_missing_directly_and_through_links() {
+        let fixture = fixture();
+        let open = fixture.root.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+
+        let kube = fixture.home.join(".kube");
+        std::fs::create_dir_all(&kube).unwrap();
+        std::fs::write(kube.join("config"), "not a real key").unwrap();
+        std::os::unix::fs::symlink(&kube, open.join("cred-link")).unwrap();
+
+        let records = fixture.root.join(".commandagent");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("events.jsonl"), "{}").unwrap();
+        std::os::unix::fs::symlink(&records, open.join("record-link")).unwrap();
+
+        std::os::unix::fs::symlink("/proc", open.join("proc-link")).unwrap();
+
+        let pid = std::process::id();
+        let proc_link = open.join("proc-link").join(pid.to_string());
+
+        let inside_missing_env_dir = fixture.root.join("missing-env-dir");
+        std::fs::create_dir_all(&inside_missing_env_dir).unwrap();
+        let env_inside = fixture.root.join(".env");
+        std::fs::write(&env_inside, "MADE_UP=not-a-key\n").unwrap();
+        let env_inside_missing = inside_missing_env_dir.join(".env");
+        let base = fixture.root.parent().unwrap();
+        let outside_env_dir = base.join("outside-env");
+        let outside_missing_env_dir = base.join("outside-missing-env");
+        std::fs::create_dir_all(&outside_env_dir).unwrap();
+        std::fs::create_dir_all(&outside_missing_env_dir).unwrap();
+        let env_outside = outside_env_dir.join(".env");
+        std::fs::write(&env_outside, "MADE_UP=not-a-key\n").unwrap();
+        let env_outside_missing = outside_missing_env_dir.join(".env");
+        std::os::unix::fs::symlink(&env_inside, open.join("env-link")).unwrap();
+        std::os::unix::fs::symlink(&env_inside_missing, open.join("missing-env-link")).unwrap();
+        std::os::unix::fs::symlink(&env_outside, open.join("outside-env-link")).unwrap();
+        std::os::unix::fs::symlink(&env_outside_missing, open.join("missing-outside-env-link"))
+            .unwrap();
+
+        let paths = vec![
+            kube.join("config"),
+            kube.join("missing-credential"),
+            open.join("cred-link/config"),
+            open.join("cred-link/missing-credential"),
+            records.join("events.jsonl"),
+            records.join("missing-record"),
+            open.join("record-link/events.jsonl"),
+            open.join("record-link/missing-record"),
+            PathBuf::from(format!("/proc/{pid}/environ")),
+            PathBuf::from(format!("/proc/{pid}/fd/missing-proc")),
+            proc_link.join("environ"),
+            proc_link.join("fd/missing-proc"),
+            env_inside,
+            env_inside_missing,
+            open.join("env-link"),
+            open.join("missing-env-link"),
+            env_outside,
+            env_outside_missing,
+            open.join("outside-env-link"),
+            open.join("missing-outside-env-link"),
+        ];
+        let mut kinds = Vec::new();
+        for path in paths {
+            let raw = path.to_string_lossy().into_owned();
+            let error = prepare_read(&fixture.root, &raw).unwrap_err();
+            let kind = tool_error_kind(&error);
+            assert_eq!(kind, "workspace_policy_blocked", "{raw}: {error:#}");
+            assert!(
+                !error.to_string().contains("path does not exist"),
+                "{raw}: {error:#}"
+            );
+            let rejection =
+                container_argument_rejection("Read", &json!({"path": raw}), &fixture.root)
+                    .unwrap_or_else(|| panic!("container_argument_rejection must refuse {raw}"));
+            assert_eq!(tool_error_kind(&rejection), kind, "{raw}: {rejection:#}");
+            kinds.push(kind);
+        }
+        assert!(
+            kinds.windows(2).all(|window| window[0] == window[1]),
+            "{kinds:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_path_named_read_path_missing_is_refused_by_type_not_text() {
+        let fixture = fixture();
+        let records = fixture.root.join(".commandagent");
+        std::fs::create_dir_all(&records).unwrap();
+        let open = fixture.root.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::os::unix::fs::symlink(&records, open.join("record-link")).unwrap();
+        let pid = std::process::id();
+        for path in [
+            records.join("read_path_missing"),
+            open.join("record-link/read_path_missing"),
+            PathBuf::from(format!("/proc/{pid}/fd/read_path_missing")),
+        ] {
+            let raw = path.to_string_lossy().into_owned();
+            let error = prepare_read(&fixture.root, &raw).unwrap_err();
+            assert_eq!(
+                tool_error_kind(&error),
+                "workspace_policy_blocked",
+                "{raw}: {error:#}"
+            );
+            assert!(
+                !error.to_string().contains("path does not exist"),
+                "{raw}: {error:#}"
+            );
+            let rejection =
+                container_argument_rejection("Read", &json!({"path": raw}), &fixture.root)
+                    .unwrap_or_else(|| {
+                        panic!("must refuse {raw}, not filter it as a missing Read")
+                    });
+            assert_eq!(
+                tool_error_kind(&rejection),
+                "workspace_policy_blocked",
+                "{raw}: {rejection:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_read_named_read_path_missing_is_still_missing() {
+        let fixture = fixture();
+        let raw = fixture
+            .root
+            .join("read_path_missing.txt")
+            .to_string_lossy()
+            .into_owned();
+        let error = prepare_read(&fixture.root, &raw).unwrap_err();
+        assert_eq!(tool_error_kind(&error), "read_path_missing", "{error:#}");
+        assert!(
+            container_argument_rejection("Read", &json!({"path": raw}), &fixture.root).is_none(),
+            "a missing path must not be refused before approval"
+        );
+    }
+
+    #[test]
+    fn a_parent_that_is_not_a_folder_is_still_missing() {
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("plain.txt"), "not a folder").unwrap();
+        let raw = fixture
+            .root
+            .join("plain.txt/child")
+            .to_string_lossy()
+            .into_owned();
+        let error = prepare_read(&fixture.root, &raw).unwrap_err();
+        assert_eq!(tool_error_kind(&error), "read_path_missing", "{error:#}");
+        assert!(
+            container_argument_rejection("Read", &json!({"path": raw}), &fixture.root).is_none(),
+            "a path below a plain file must not be refused before approval"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_search_permission_is_not_a_missing_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = fixture();
+        let locked = fixture
+            .root
+            .parent()
+            .unwrap()
+            .join("locked-parent")
+            .join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let original = std::fs::metadata(&locked).unwrap().permissions();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, original).unwrap();
+            // A root process can still read the 000 mode folder, so the error cannot be seen.
+            return;
+        }
+        let raw = locked.join("child.txt").to_string_lossy().into_owned();
+        let error = prepare_read(&fixture.root, &raw).unwrap_err();
+        let rejection = container_argument_rejection("Read", &json!({"path": raw}), &fixture.root);
+        std::fs::set_permissions(&locked, original).unwrap();
+        assert!(
+            !error.to_string().contains("read_path_missing"),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains(&raw),
+            "the error keeps the raw path: {error:#}"
+        );
+        assert_eq!(tool_error_kind(&error), "tool_execution_error", "{error:#}");
+        assert!(
+            !crate::tools::registry::recoverable_tool_error(&error),
+            "{error:#}"
+        );
+        assert!(
+            container_missing_read_from_error(&error).is_none(),
+            "{error:#}"
+        );
+        assert!(
+            rejection.is_some(),
+            "a permission error must not be filtered as a missing Read"
+        );
+    }
 }

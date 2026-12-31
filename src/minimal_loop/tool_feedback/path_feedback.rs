@@ -1,5 +1,5 @@
 pub(super) fn missing_read(name: &str, error: &anyhow::Error) -> Option<String> {
-    crate::tools::read_missing::from_error(error)?;
+    crate::tools::read_missing::missing_read_path(error)?;
     Some(format!(
         "Tool call `{name}` failed: {error}. Treat this path as absent and continue diagnosis using existing files. Do not repeat an unchanged missing Read. Create the file with Write only if the original task requires it and the current step permits writing; a read-only inspection must only report the absence. The original required paths and registered verification checks remain mandatory."
     ))

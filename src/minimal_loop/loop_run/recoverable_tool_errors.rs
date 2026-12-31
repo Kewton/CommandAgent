@@ -28,15 +28,8 @@ pub(super) struct RecoverableToolErrorState {
 
 impl RecoverableToolErrorState {
     pub(super) fn record(&mut self, tool_name: &str, err: &anyhow::Error) -> usize {
-        if let Some(missing) =
-            crate::tools::workspace_scope::paths::container_missing_read_from_error(err)
-        {
-            let count = self.missing_reads.entry(missing.path.clone()).or_default();
-            *count += 1;
-            return *count;
-        }
-        if let Some(missing) = crate::tools::read_missing::from_error(err) {
-            let count = self.missing_reads.entry(missing.path.clone()).or_default();
+        if let Some(path) = crate::tools::read_missing::missing_read_path(err) {
+            let count = self.missing_reads.entry(path.to_path_buf()).or_default();
             *count += 1;
             return *count;
         }
