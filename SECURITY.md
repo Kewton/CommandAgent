@@ -250,8 +250,10 @@ lexical checks only.
   regular file with one hard link that lies, after symlinks are resolved,
   inside that session's `bash` or `kev` folder; the folders are not listed.
   The whole result of a call, with the path and the note, is at most 24,000
-  bytes and holds at most 400 lines of the file; it says how to go on. Write and Edit refuse it. A refused record path or `/proc` Read goes back
-  to the model and counts toward the run's limit of five path refusals.
+  bytes and holds at most 400 lines of the file; when a line is left out, it
+  says how to go on. Write and Edit refuse it. A refused record path or `/proc`
+  Read goes back to the model and counts toward the run's limit of five path
+  refusals.
 - **Sandbox split:** with `--sandbox auto`, only a relaxed Bash command drops the
   workspace write confinement; every other Bash command, verification, and
   dependency setup keep it. macOS Seatbelt keeps the read denials and the
