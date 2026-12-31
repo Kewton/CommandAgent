@@ -1070,8 +1070,6 @@ mod tests {
         ]
     }
 
-    /// With no stage, the one cap measured from the start is today's behavior,
-    /// and the event gets no new field.
     /// The split path is pinned here: `runtime_bash_effects.rs` holds no tests.
     fn run_split_call(root: &Path, command: &str, limit_secs: u64) -> String {
         use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
@@ -1114,6 +1112,8 @@ mod tests {
         assert!(message.starts_with("command_timeout: true\n"), "{message}");
     }
 
+    /// With no stage, the one cap measured from the start is today's behavior,
+    /// and the event gets no new field.
     #[test]
     fn without_a_stage_the_single_cap_and_the_event_are_unchanged() {
         let start = Instant::now();
