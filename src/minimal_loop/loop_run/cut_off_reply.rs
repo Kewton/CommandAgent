@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use super::max_length_guard::MaxLengthGuard;
+use crate::minimal_loop::post_write_completion::REPEATED_READ_HINT;
 use crate::providers::AssistantReply;
 
 /// The completion count, when it reached `num_predict` (`num_predict > 0`).
@@ -55,6 +56,13 @@ pub(super) fn decide(
     } else {
         CutOffDecision::AskAgain
     }
+}
+
+/// The feedback to send again with the sentence: what the cut-off request
+/// carried, since the model never acted on it. The Issue #1659 repeated-Read
+/// hint is not sent again: it never shares a request with the sentence.
+pub(super) fn feedback_to_send_again(carried: Option<String>) -> Option<String> {
+    carried.filter(|feedback| feedback != REPEATED_READ_HINT)
 }
 
 #[cfg(test)]

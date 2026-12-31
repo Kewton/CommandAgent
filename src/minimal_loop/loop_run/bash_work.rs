@@ -168,9 +168,11 @@ fn is_reading_part(words: &[String]) -> bool {
         }),
         "rg" => !args.iter().any(|arg| arg.starts_with("--pre")),
         "tree" => !has(&["-o"]),
-        "sort" => !args
-            .iter()
-            .any(|arg| arg.starts_with("-o") || arg.starts_with("--output")),
+        // `-o` also inside bundled short options such as `-uo`.
+        "sort" => !args.iter().any(|arg| {
+            arg.starts_with("--output")
+                || arg.starts_with('-') && !arg.starts_with("--") && arg.contains('o')
+        }),
         "uniq" => operands() <= 1,
         "date" => !args
             .iter()

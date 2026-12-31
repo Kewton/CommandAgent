@@ -1314,11 +1314,10 @@ mod cut_off_replies {
     fn a_satisfied_contract_does_not_end_the_run_right_after_a_cut_off_reply() {
         let mut cut_off = cut("Now I'll write the notes.");
         cut_off["creates"] = json!("notes.md");
-        let trace = run(&contract_scenario(
-            "notes.md",
-            "test -f notes.md",
-            vec![cut_off, done()],
-        ));
+        let mut row = contract_scenario("notes.md", "test -f notes.md", vec![cut_off, done()]);
+        // Not an action prompt, so the final reply needs no write first.
+        row["prompt"] = scenario(Vec::new())["prompt"].clone();
+        let trace = run(&row);
         assert_eq!(trace.requests.len(), 2, "{}", trace.outcome);
         let after = last_message(&trace, 1);
         assert!(after.contains(SENTENCE_PART), "{after}");

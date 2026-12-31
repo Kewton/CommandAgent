@@ -209,6 +209,12 @@ impl OutputLimitFeedback {
         lock(&self.call).length_cutoff
     }
 
+    /// Whether the sentence still waits for a request. The run must not end
+    /// before the model has been asked with it.
+    pub(super) fn sentence_waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The required files the next sentence about a cut-off reply names.
     pub(super) fn note_missing_paths(&mut self, missing_paths: &[String]) {
         if let Some(observation) = &mut self.pending {

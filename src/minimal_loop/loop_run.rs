@@ -649,7 +649,8 @@ fn run_session_planned(
 
     for iteration in 0..iteration_limit {
         step_wall_clock.stop_structured(config, &options, &time_sinks)?;
-        let short_circuit = if iteration > 0 && pending_feedback.is_none() {
+        let waiting = pending_feedback.is_some() || output_limit.sentence_waiting();
+        let short_circuit = if iteration > 0 && !waiting {
             step_wall_clock.short_circuit_step(
                 config,
                 &options,
@@ -933,6 +934,9 @@ fn run_session_planned(
             );
             provider_turn_timeouts = 0;
         }
+        let carried_feedback = pending_feedback
+            .clone()
+            .filter(|_| !empty_fresh_retry_active);
         let mut reply = match chat_result {
             Ok(reply) => {
                 pending_feedback = None;
@@ -1110,6 +1114,7 @@ fn run_session_planned(
             if asked_again {
                 session.messages.pop();
                 output_limit.note_missing_paths(&missing);
+                pending_feedback = cut_off_reply::feedback_to_send_again(carried_feedback);
                 last_blocking_reason = Some("reply cut off".to_string());
                 continue;
             }
