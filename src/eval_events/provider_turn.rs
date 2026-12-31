@@ -12,6 +12,7 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::append_writer::{Progress, copy_exact, record, spool_out, write_counted};
+use crate::minimal_loop::loop_run::cut_off_reply::reached_output_limit;
 use crate::providers::AssistantReply;
 
 thread_local! {
@@ -51,13 +52,21 @@ impl ExecutionTelemetry {
         self.update(|event| {
             event["tool_calls_in_response"] = json!(reply.tool_calls.len());
             event["num_predict"] = json!(num_predict);
-            event["output_limit_reached"] = json!(
-                num_predict > 0
-                    && reply
-                        .completion_tokens
-                        .is_some_and(|count| count >= num_predict as u64)
-            );
+            let reached = reached_output_limit(reply.completion_tokens, num_predict).is_some();
+            event["output_limit_reached"] = json!(reached);
+            if reached {
+                event["reply_cut_off"] = json!(true);
+            }
         });
+    }
+
+    /// Adds the provider's own cut-off mark. `reply_cut_off` is present, and
+    /// true, only for a cut-off reply; `output_limit_reached` stays the token
+    /// count alone.
+    pub(crate) fn provider_cut_off(&mut self, provider_mark: bool) {
+        if provider_mark {
+            self.update(|event| event["reply_cut_off"] = json!(true));
+        }
     }
 
     pub(crate) fn write_or_edit_succeeded(&mut self) {
@@ -436,5 +445,47 @@ mod issue440_tests {
                 assert_eq!(ids(&path), want, "case {index}, parent {parent_event}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cut_off_tests {
+    use super::*;
+    use crate::eval_events::emit;
+
+    #[test]
+    fn provider_turn_marks_a_cut_off_reply_and_keeps_the_limit_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        for (tokens, mark) in [(100, false), (20, true), (20, false)] {
+            let mut turn = ExecutionTelemetry::new(Some(&path));
+            emit(Some(&path), json!({"event": "provider_turn_duration"}));
+            let mut reply = AssistantReply::text("Plan.");
+            reply.completion_tokens = Some(tokens);
+            turn.response(&reply, 100);
+            turn.provider_cut_off(mark);
+        }
+        let events: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen: Vec<_> = events
+            .iter()
+            .map(|event| {
+                (
+                    event["output_limit_reached"].as_bool(),
+                    event.get("reply_cut_off").and_then(Value::as_bool),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some(true), Some(true)),
+                (Some(false), Some(true)),
+                (Some(false), None),
+            ]
+        );
     }
 }

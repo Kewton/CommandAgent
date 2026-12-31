@@ -51,16 +51,18 @@ const NORMALIZED_NUMBER_FIELDS: [&str; 2] = [
     "estimated_stable_prefix_chars",
 ];
 
-/// The fixed sentence (prompt version 2) for a kind and an output limit.
+/// The fixed sentence (prompt version 3) for a kind and an output limit that
+/// the reply reached.
 fn sentence(kind: &str, num_predict: u64) -> String {
-    let what = match kind {
-        "no_tool_call_at_output_limit" => "before any tool call arrived",
-        "tool_arguments_truncated_at_output_limit" => "and its tool call arguments were cut off",
+    match kind {
+        "no_tool_call_at_output_limit" => format!(
+            "Your previous response reached the output limit ({num_predict} tokens) before any tool call arrived, so it is not a final answer. Keep your reasoning short. Make the next tool call now, with one small part of the work. Give a short final report only if all requested work is already done."
+        ),
+        "tool_arguments_truncated_at_output_limit" => format!(
+            "Your previous response reached the output limit ({num_predict} tokens) and its tool call arguments were cut off. Keep your reasoning short. Make one smaller tool call now, and do the rest over several turns."
+        ),
         other => panic!("unknown kind {other}"),
-    };
-    format!(
-        "Your previous response reached the output limit ({num_predict} tokens) {what}. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns."
-    )
+    }
 }
 
 fn rows() -> Vec<Value> {
@@ -431,6 +433,13 @@ impl Trace {
                     // reported; the synthesized `finish_reason` is untouched.
                     object.remove(PROVIDER_FINISH_REASON_FIELD);
                     object.remove(PROVIDER_NATIVE_FINISH_REASON_FIELD);
+                    // Issue #1658: additive, only for a cut-off reply.
+                    object.remove("reply_cut_off");
+                }
+                if event["event"] == "loop_stop" {
+                    let object = event.as_object_mut().unwrap();
+                    object.remove("max_length_no_tool_call_session_count");
+                    object.remove("max_length_no_tool_call_session_limit");
                 }
                 event
             })
@@ -571,9 +580,8 @@ fn check(id: &str) {
         if wanted.is_some() {
             let messages = trace.requests[index]["messages"].as_array().unwrap();
             let last = messages.last().unwrap()["content"].as_str().unwrap();
-            assert!(last.ends_with(
-                "one small part now, in a single tool call, instead of the whole file, and add the rest over several turns."
-            ));
+            let kind = wanted.unwrap()["kind"].as_str().unwrap();
+            assert!(last.ends_with(&sentence(kind, num_predict)));
         }
     }
     // The request the loop sends after switching to XML fallback carries no
@@ -616,7 +624,7 @@ fn check(id: &str) {
             "attempt": entry["attempt"],
             "num_predict": num_predict,
             "completion_tokens": entry["completion_tokens"],
-            "prompt_version": 2,
+            "prompt_version": 3,
             "schema_version": "1",
         });
         if let Some(reasoning) = entry.get(REASONING_FIELD) {

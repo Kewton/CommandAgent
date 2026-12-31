@@ -56,6 +56,16 @@ request, and every existing event stay as they were. The `expect` entries
 are written from the Issue's rules, not from the new implementation's
 output.
 
+## Issue #1658
+
+`guard-default-stop` alone was re-recorded in part: its stop text now says
+"since the last work" and carries the session count and limit, which changes
+`outcome` and `event_digest`. Its request digests and event names are the
+recorded ones. The test also removes the additive `reply_cut_off` field of a
+cut-off reply and the two session fields of `loop_stop` before comparing. The
+scenarios of the new rule are inline in the test, not rows here: they have no
+base.
+
 Cases that need crate-internal options (a configured max-length guard
 limit, a client without XML fallback, the last iteration) run in the leaf
 tests in `src/minimal_loop/loop_run/output_limit_feedback/tests.rs`.
@@ -81,14 +91,16 @@ sentence and reached the client:
 | `kind` | `no_tool_call_at_output_limit` or `tool_arguments_truncated_at_output_limit` |
 | `attempt` | requests of that kind sent so far in the run |
 | `num_predict` | the configured output limit |
-| `completion_tokens` | the reported completion count of the turn that hit the limit |
-| `prompt_version` | `2` |
+| `completion_tokens` | the reported completion count of the cut-off turn; absent when the provider reported none |
+| `prompt_version` | `3` |
 | `provider_reasoning_tokens` | only when that same turn reported a kept value |
 
 It holds no prompt, model text, tool arguments, or path.
 
-- `no_tool_call_at_output_limit`: a reply without tool calls with
-  `completion_tokens >= num_predict` and `num_predict > 0`.
+- `no_tool_call_at_output_limit`: a cut-off reply without tool calls: the
+  provider marked it as cut off, or `completion_tokens >= num_predict` with
+  `num_predict > 0` (Issue #1658). The sentence names `num_predict` only in
+  the second case.
 - `tool_arguments_truncated_at_output_limit`: a native tool-call parse error
   after which the loop sends another request (a native retry, or the switch
   to XML fallback once the native retries are spent), whose typed context

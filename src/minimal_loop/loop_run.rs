@@ -55,10 +55,12 @@ use super::repair_progress::{RepairProgressVerdict, VerificationSignature};
 use super::requirement_plan::RequirementPlan;
 
 mod after_tool_completion;
+mod bash_work;
 mod budget_exhaustion_observation;
 #[path = "loop_run/context.rs"]
 mod context;
 mod contract_outcome;
+pub(crate) mod cut_off_reply;
 #[path = "loop_run/dangerous_command_limit.rs"]
 mod dangerous_command_limit;
 pub(crate) use dangerous_command_limit::{

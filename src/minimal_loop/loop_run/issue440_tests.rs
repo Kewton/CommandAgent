@@ -249,6 +249,34 @@ mod issue440 {
             .to_string();
         assert!(error.contains("total_duration_ms=18000"), "{error}");
     }
+    /// Issue #1658: work between the replies never lifts the session's limit.
+    #[test]
+    fn alternating_writes_stop_at_the_fifth_cut_off_reply() {
+        let (_dir, cfg) = setup();
+        let mut replies = Vec::new();
+        for index in 0..4 {
+            replies.push(capped());
+            let mut write = capped();
+            write.tool_calls = vec![ToolCall::new(
+                "Write",
+                json!({"path": format!("part{index}.txt"), "content": "x"}),
+            )];
+            replies.push(write);
+        }
+        replies.push(capped());
+        let mut long = cfg.clone();
+        long.max_iterations = 20;
+        let error = run(&long, replies, RunSessionOptions::default());
+        let events = event_values(long.eval_events_path.as_ref().unwrap());
+        let stop = events
+            .iter()
+            .find(|event| event["event"] == "loop_stop")
+            .unwrap();
+        assert_eq!(stop["max_length_no_tool_call_count"], 1, "{error}");
+        assert_eq!(stop["max_length_no_tool_call_session_count"], 5);
+        assert_eq!(stop["max_length_no_tool_call_session_limit"], 5);
+    }
+
     #[test]
     fn long_normalized_text_write_is_allowed_and_counted() {
         let (_dir, mut cfg) = setup();

@@ -449,6 +449,7 @@ OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプ
 | `COMMANDAGENT_UX_DEMO_FAST` / `ANVIL_UX_DEMO_FAST` | 開発・デモ用に `--ux-demo` の待機を短くします。値の真偽ではなく変数の存在を判定します。 |
 | `COMMANDAGENT_SYSTEM_GUIDANCE` | direct の `--prompt` の run で、provider へのすべての request の system prompt に共通の案内文を 1 つ足します。未設定・空文字なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` | OpenAI 互換の transport（`openai-compatible` と `lm-studio`）を使う role に推論の強さを宣言します。未設定・空文字なら何も送りません。下を参照してください。 |
+| `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` | 打ち切られた返答の直後の 1 回の再試行で使う推論の強さです。OpenAI 互換の transport を使う executor だけに効きます。未設定・空文字なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | 実験用です。`once` で、generic の編集 run が最初の通常の最終回答の前に依頼の義務を一度だけ見直します。`once_fresh` ならその見直しを独立した新しい session で行います。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_ADAPTER_CONFIG_ROOT` | operator root。ワークスペースの外にある絶対パスのディレクトリで、`profile-tools/<id>.json` と `run-budgets/<id>.json` を置きます。[operator root・profile tools・run budget](profile-tools.md) を参照してください。 |
 | `COMMANDAGENT_RUN_BUDGET` | ID で run budget を選びます。宣言は `<operator root>/run-budgets/<id>.json` から読みます。未設定なら off です。[run budget](profile-tools.md#run-budget) を参照してください。 |
@@ -696,6 +697,27 @@ COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low commandagent \
 
 executor は `reasoning_effort: "low"` を送ります。Ollama の planner は自分の `--think` の設定のままで、
 effort の field を受け取りません。planner も `--planner-provider openai-compatible` なら、同じ `low` を送ります。
+
+### 打ち切られた返答の後の再試行を弱い推論にする
+
+provider が打ち切りの印を付けた返答（`finish_reason=length` やそれに当たるもの）と、`--num-predict` に
+達した返答を「打ち切られた」とします。thinking model はその上限をすべて推論に使うことがあり、同じ
+request ではまた同じことが起きがちです。`COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` は、tool call の
+ない打ち切られた返答の直後の request に使う、より弱い推論の強さを指定します。その request の再送は
+同じ値のままで、返答が 1 つ届いた後の request は通常の強さに戻ります。
+
+- 値：`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` と同じ語を、同じ読み方で読みます（プロセス環境のみ）。
+  未設定・空文字・空白だけならどの request も変わりません。不正な値は、互換 executor を最初の request の
+  前に止めます。
+- **値は先に 1 回試してください。** 受け付ける値は model ごとに違い、`low` を受け付けて `medium` には
+  HTTP 400 を返す model があります。その応答は run を終わらせますが、ここでは run の途中の最初の
+  再試行で初めて返ってきます。
+- 送るのは OpenAI 互換の transport を使う executor だけです。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=none`
+  で thinking を切っているときと、effort を照合する run budget の下では送りません。
+- `--doctor` は `config.compatible_reasoning_effort` にこの値を示し、どの request にも使われないときは
+  警告します。
+- 終了理由も token 数も返さない server では、打ち切りを見分ける手がかりがありません。そのような返答は
+  完了した返答として扱います。
 
 ## 実効設定の確認
 

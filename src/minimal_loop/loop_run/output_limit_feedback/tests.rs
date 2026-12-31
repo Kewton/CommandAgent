@@ -30,8 +30,8 @@ use crate::tools::registry::ToolSpec;
 use crate::tui::NOOP_UI;
 
 const LIMIT: usize = 100;
-const NO_TOOL_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.";
-const TRUNCATED_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) and its tool call arguments were cut off. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.";
+const NO_TOOL_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived, so it is not a final answer. Keep your reasoning short. Make the next tool call now, with one small part of the work. Give a short final report only if all requested work is already done.";
+const TRUNCATED_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) and its tool call arguments were cut off. Keep your reasoning short. Make one smaller tool call now, and do the rest over several turns.";
 const EOF_MESSAGE: &str = "OpenAI chat tool_call arguments are not valid JSON: EOF while parsing a string at line 1 column 30";
 
 fn reply(completion: Option<u64>, tool_calls: Vec<ToolCall>) -> AssistantReply {
@@ -266,8 +266,9 @@ fn the_sentence_matches_the_copies_in_the_integration_tests() {
     let observation = |kind| super::Observation {
         kind,
         num_predict: LIMIT,
-        completion_tokens: 100,
+        completion_tokens: Some(100),
         reasoning_tokens: None,
+        missing_paths: Vec::new(),
     };
     assert_eq!(
         super::guidance(&observation(super::Kind::NoToolCall)),
@@ -281,16 +282,41 @@ fn the_sentence_matches_the_copies_in_the_integration_tests() {
     // its own limit of 100 as one exact literal.
     let budget = include_str!("../../../../tests/budget_exhaustion_observation.rs");
     assert!(budget.contains(&format!("\"{NO_TOOL_SENTENCE}\"")));
-    // `tests/output_limit_feedback.rs` builds it from the limit and one
-    // clause per kind around the same fixed text.
+    // `tests/output_limit_feedback.rs` builds both from the limit.
     let public = include_str!("../../../../tests/output_limit_feedback.rs");
-    for clause in [
-        "\"before any tool call arrived\"",
-        "\"and its tool call arguments were cut off\"",
-        "\"Your previous response reached the output limit ({num_predict} tokens) {what}. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.\"",
-    ] {
-        assert!(public.contains(clause), "{clause}");
+    for sentence in [NO_TOOL_SENTENCE, TRUNCATED_SENTENCE] {
+        let template = sentence.replace("(100 tokens)", "({num_predict} tokens)");
+        assert!(public.contains(&format!("\"{template}\"")), "{template}");
     }
+}
+
+/// Issue #1658: a reply cut off below `num_predict` does not name it, and the
+/// missing required files are listed.
+#[test]
+fn the_guidance_below_the_limit_names_no_number_and_lists_missing_paths() {
+    let mut observation = super::Observation {
+        kind: super::Kind::NoToolCall,
+        num_predict: LIMIT,
+        completion_tokens: Some(20),
+        reasoning_tokens: None,
+        missing_paths: Vec::new(),
+    };
+    for tokens in [Some(20), None] {
+        observation.completion_tokens = tokens;
+        let text = super::guidance(&observation);
+        assert!(
+            text.starts_with("Your previous response was cut off by an output limit before"),
+            "{text}"
+        );
+        assert!(!text.contains("100"), "{text}");
+        assert!(!text.contains("still missing"), "{text}");
+    }
+    observation.missing_paths = vec!["a.py".to_string(), "b.py".to_string()];
+    let text = super::guidance(&observation);
+    assert!(
+        text.contains(" Required files still missing: a.py, b.py."),
+        "{text}"
+    );
 }
 
 #[test]
@@ -457,7 +483,7 @@ fn the_event_is_written_only_for_a_request_that_reached_the_client() {
             "attempt": 1,
             "num_predict": 100,
             "completion_tokens": 100,
-            "prompt_version": 2,
+            "prompt_version": 3,
             "provider_reasoning_tokens": 40,
             "schema_version": "1",
         })
@@ -1461,4 +1487,49 @@ fn a_long_reply_with_a_tool_call_gets_no_sentence() {
         assert_eq!(run.sentences_in(index, NO_TOOL_SENTENCE), 0);
     }
     assert!(run.feedback().is_empty());
+}
+
+/// Issue #1658: the watch keeps the provider's cut-off mark of its call, also
+/// for an outer wrapper that never asks it, and a marked reply below the limit
+/// arms the sentence.
+#[test]
+fn a_marked_reply_below_the_limit_arms_the_sentence_and_the_mark_is_kept() {
+    #[derive(Clone)]
+    struct Marked;
+
+    impl ChatClient for Marked {
+        fn label(&self) -> &str {
+            "marked"
+        }
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+        fn take_length_cutoff(&mut self) -> bool {
+            true
+        }
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            Ok(AssistantReply::text("Plan."))
+        }
+    }
+
+    let mut leaf = OutputLimitFeedback::new(None);
+    let mut watch = leaf.watch(Box::new(Marked));
+    let answer = watch.chat("m", &[], &[], true).unwrap();
+    assert!(leaf.provider_cut_off());
+    assert!(watch.take_length_cutoff());
+    assert!(!watch.take_length_cutoff(), "taken once");
+    leaf.observe_reply(&answer, LIMIT);
+    assert!(leaf.retry_effort);
+    let text = composed(&mut leaf, None).unwrap();
+    assert!(text.contains("cut off by an output limit"), "{text}");
+    // The next reply ends the retry effort, unless it is cut off itself.
+    leaf.watch(Box::new(Marked));
+    leaf.observe_reply(&reply(Some(1), Vec::new()), 0);
+    assert!(!leaf.retry_effort);
 }
