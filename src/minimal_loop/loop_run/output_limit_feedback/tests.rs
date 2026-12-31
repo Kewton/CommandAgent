@@ -1518,12 +1518,19 @@ fn a_marked_reply_below_the_limit_arms_the_sentence_and_the_mark_is_kept() {
         }
     }
 
+    let dir = tempfile::tempdir().unwrap();
     let mut leaf = OutputLimitFeedback::new(None);
-    let mut watch = leaf.watch(Box::new(Marked));
-    let answer = watch.chat("m", &[], &[], true).unwrap();
+    let messages = [ConversationMessage::user("hello")];
+    let outcome = crate::provider_call::chat_with_cancel_and_stream(
+        &mut leaf.watch(Box::new(Marked)),
+        &call_config(dir.path(), 30),
+        request(&messages),
+        || false,
+        &mut |_| Ok(()),
+    );
+    let answer = outcome.result.unwrap();
+    assert!(outcome.length_cutoff, "the call's outcome carries the mark");
     assert!(leaf.provider_cut_off());
-    assert!(watch.take_length_cutoff());
-    assert!(!watch.take_length_cutoff(), "taken once");
     leaf.observe_reply(&answer, LIMIT);
     assert!(leaf.retry_effort);
     // A resend before the next reply asks for it again.
