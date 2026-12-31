@@ -257,9 +257,10 @@ in force. Read resolves symlinks and checks the resolved path; Write and Edit re
 Read also opens the saved output of its own session: a regular file with one
 hard link that lies, after symlinks are resolved, inside that session's `bash`
 or `kev` folder; the folders are not listed. One call returns whole lines, at
-most 400 lines and 24,000 bytes. When a line of the asked range is left out, the
-result names the next `start_line`; for one line longer than the bound it points
-to `sed` and `cut`. Write and Edit refuse saved output. A refused record path or
+most 400 of them, and the whole result, with the path and the note, is at most
+24,000 bytes. When a line of the asked range is left out, the result names the
+next `start_line`; for a line that does not fit in one result it points to `sed`
+and `cut`. Write and Edit refuse saved output. A refused record path or
 `/proc` Read, including these, goes back to the model and counts toward the
 run's limit of five path refusals; the sixth ends the run, and repeating the
 same refusal ends it earlier.

@@ -249,8 +249,8 @@ lexical checks only.
   and `target/`). Read also opens the saved output of its own session: a
   regular file with one hard link that lies, after symlinks are resolved,
   inside that session's `bash` or `kev` folder; the folders are not listed.
-  A call returns at most 400 lines and 24,000 bytes of it and says how to go
-  on. Write and Edit refuse it. A refused record path or `/proc` Read goes back
+  The whole result of a call, with the path and the note, is at most 24,000
+  bytes and holds at most 400 lines of the file; it says how to go on. Write and Edit refuse it. A refused record path or `/proc` Read goes back
   to the model and counts toward the run's limit of five path refusals.
 - **Sandbox split:** with `--sandbox auto`, only a relaxed Bash command drops the
   workspace write confinement; every other Bash command, verification, and

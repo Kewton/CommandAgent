@@ -423,8 +423,8 @@ fn the_byte_bound_cuts_between_lines() {
     let output = session.read(&saved).unwrap();
     let (text, note) = body(&output).rsplit_once('\n').unwrap();
     assert!(text.len() <= BOUND_BYTES, "{}", text.len());
-    assert_eq!(text, vec![line.as_str(); 24].join("\n"));
-    assert!(note.contains("start_line=25"), "{note}");
+    assert_eq!(text, vec![line.as_str(); 23].join("\n"));
+    assert!(note.contains("start_line=24"), "{note}");
 }
 
 #[test]
