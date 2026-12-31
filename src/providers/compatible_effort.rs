@@ -203,3 +203,33 @@ pub(crate) fn declaration(config: &Config, setting: CompatibleEffortSetting) -> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn compatible_effort_retry_value_is_read_for_the_executor_only() {
+        let parse = |raw: &str| CompatibleEffortSetting::parse(Some(OsStr::new(raw)));
+        for (role, raw, expected) in [
+            (ProviderRole::Executor, "low", Some("low")),
+            (ProviderRole::Executor, "  ", None),
+            (ProviderRole::Planner, "low", None),
+            (ProviderRole::Classifier, "Turbo", None),
+        ] {
+            assert_eq!(
+                retry_effort_for_client(role, parse(raw)).unwrap(),
+                expected,
+                "{role:?} {raw}"
+            );
+        }
+        let error = retry_effort_for_client(ProviderRole::Executor, parse("Turbo-1658"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(COMPATIBLE_RETRY_REASONING_EFFORT_ENV),
+            "{error}"
+        );
+        assert!(!error.contains("Turbo-1658"), "{error}");
+    }
+}

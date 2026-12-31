@@ -1526,6 +1526,10 @@ fn a_marked_reply_below_the_limit_arms_the_sentence_and_the_mark_is_kept() {
     assert!(!watch.take_length_cutoff(), "taken once");
     leaf.observe_reply(&answer, LIMIT);
     assert!(leaf.retry_effort);
+    // A resend before the next reply asks for it again.
+    for _ in 0..2 {
+        assert!(leaf.watch(Box::new(Marked)).retry_effort);
+    }
     let text = composed(&mut leaf, None).unwrap();
     assert!(text.contains("cut off by an output limit"), "{text}");
     // The next reply ends the retry effort, unless it is cut off itself.

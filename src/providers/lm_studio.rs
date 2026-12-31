@@ -2529,6 +2529,7 @@ mod run_budget_tests {
     use crate::config::{Config, ProviderRole};
     use crate::planner::structured_stages::receipt::sha256_hex;
     use crate::provider_call::{self, ProviderCallOutcome, ProviderCallScope, ProviderChatRequest};
+    use crate::providers::ChatClient;
     use crate::providers::streaming::{CancelToken, HttpCall, http_client};
     use crate::state::ConversationMessage;
     use crate::structured_budget::clock::BudgetClock;
@@ -3694,6 +3695,29 @@ mod run_budget_tests {
             .find(|event| event["event"] == "provider_request")
             .expect("a provider_request event");
         assert_eq!(request["classifier_thinking_disabled"], json!(true));
+    }
+
+    /// Issue #1658: a run budget compares the effort, so its runs send no retry value.
+    #[test]
+    fn lm_studio_under_a_run_budget_sends_no_retry_effort() {
+        let world = World::new();
+        let mut client = LmStudioClient::new_openai_compatible(
+            "http://127.0.0.1:9/v1".to_string(),
+            None,
+            None,
+            1,
+            100,
+            0,
+            crate::config::OpenAiApi::ChatCompletions,
+            None,
+        )
+        .unwrap()
+        .with_reasoning_effort(Some("high"), ProviderRole::Executor)
+        .with_retry_reasoning_effort(Some("low"));
+        client.use_retry_reasoning_effort(true);
+        assert_eq!(client.request_effort(), Some("low"));
+        client.run_budget = Some(world.handle.clone());
+        assert_eq!(client.request_effort(), Some("high"));
     }
 
     /// The issue's negative half: every other role, and the default off value, send the
