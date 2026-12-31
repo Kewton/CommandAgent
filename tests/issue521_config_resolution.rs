@@ -2145,7 +2145,7 @@ fn bash_timeout_line(args: &'static [&'static str]) -> String {
 #[test]
 fn bash_timeout_flag_over_preset_over_default() {
     assert_eq!(bash_timeout_line(&[]), "180 default");
-    assert_eq!(bash_timeout_line(&["--preset", "t"]), "7 preset:t");
+    assert_eq!(bash_timeout_line(&["--preset", "t"]), "7 preset:base");
     assert_eq!(
         bash_timeout_line(&["--preset", "t", "--bash-timeout-secs", "9"]),
         "9 flag"
@@ -2164,7 +2164,7 @@ fn bash_timeout_environment_is_between_flag_and_preset() {
     )
     .unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "bash_timeout_environment_child", "--ignored"])
+        .args(["--exact", "bash_timeout_environment_child"])
         .arg("--nocapture")
         .env(BASH_TIMEOUT_ENV, "8")
         .env("HOME", workspace.path())
@@ -2176,10 +2176,12 @@ fn bash_timeout_environment_is_between_flag_and_preset() {
     assert!(shown.contains("resolved: 8 env; 9 flag"), "{shown}");
 }
 
+/// Does nothing unless the parent test above started it.
 #[test]
-#[ignore = "runs only as the child of bash_timeout_environment_is_between_flag_and_preset"]
 fn bash_timeout_environment_child() {
-    let root = std::env::var("BASH_TIMEOUT_CHILD_ROOT").expect("started by the parent test");
+    let Ok(root) = std::env::var("BASH_TIMEOUT_CHILD_ROOT") else {
+        return;
+    };
     let resolve = |extra: &[&str]| {
         let mut argv = vec!["commandagent", "--cwd", &root, "--preset", "t"];
         argv.extend_from_slice(extra);

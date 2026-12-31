@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
+use crate::config::bash_timeout::{self, CallLimit};
 use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
 use crate::tools::spill_history::{SpillDelivery, SpillStream, UnsavedStream};
 use crate::tools::workspace_scope::bash_decision::BashAnswer;
@@ -20,7 +21,8 @@ mod spill_read_form;
 
 pub(crate) mod seam_secret;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
+/// The limit of a caller that passes none. A model's call gets a [`CallLimit`].
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(bash_timeout::DEFAULT_SECS);
 const MAX_STREAM_BYTES: usize = 24_000;
 /// Issue #1415: of the 24,000-byte stream cap, keep 8,000 at the head and
 /// 16,000 at the tail; failures usually sit at the end of the output.
@@ -122,15 +124,51 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
+    let terms = CallTerms {
+        spill,
+        answer,
+        limit: CallLimit::default(),
+    };
+    run_with_terms(
+        command,
+        root,
+        offline,
+        is_cancelled,
+        is_force_cancelled,
+        terms,
+    )
+}
+
+/// What one model call runs under, besides the command itself.
+pub(crate) struct CallTerms<'a> {
+    pub(crate) spill: Option<&'a SpillStore>,
+    pub(crate) answer: &'a BashAnswer,
+    pub(crate) limit: CallLimit,
+}
+
+/// [`run_with_answer`] under the limit of this call.
+pub(crate) fn run_with_terms<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    terms: CallTerms<'_>,
+) -> anyhow::Result<String>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
     let outcome = run_structured_cancel_and_force_inner(
         command,
         root,
         offline,
-        DEFAULT_TIMEOUT,
+        terms.limit.limit(),
         is_cancelled,
         is_force_cancelled,
-        spill,
-        answer,
+        terms.spill,
+        terms.answer,
+        Some(terms.limit),
     )?;
     if outcome.kind == BashOutcomeKind::Blocked {
         return Err(blocked_outcome_error(&outcome));
@@ -145,6 +183,62 @@ where
         );
     }
     Ok(format_outcome(&outcome))
+}
+
+/// A model call under `limit`, without a session's spill store.
+pub fn run_with_limit<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    limit: CallLimit,
+    is_cancelled: F,
+    is_force_cancelled: G,
+) -> anyhow::Result<String>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    let terms = CallTerms {
+        spill: None,
+        answer: &BashAnswer::UNDECIDED,
+        limit,
+    };
+    run_with_terms(
+        command,
+        root,
+        offline,
+        is_cancelled,
+        is_force_cancelled,
+        terms,
+    )
+}
+
+/// One part of a call whose parts share one deadline: the part runs for what
+/// is left of `limit` since `started`.
+pub(crate) fn run_structured_part<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    limit: CallLimit,
+    started: Instant,
+    is_cancelled: F,
+    is_force_cancelled: G,
+) -> anyhow::Result<BashOutcome>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    run_structured_cancel_and_force_inner(
+        command,
+        root,
+        offline,
+        limit.limit().saturating_sub(started.elapsed()),
+        is_cancelled,
+        is_force_cancelled,
+        None,
+        &BashAnswer::UNDECIDED,
+        Some(limit),
+    )
 }
 
 fn run_with_timeout(
@@ -227,6 +321,7 @@ where
         is_force_cancelled,
         None,
         &BashAnswer::UNDECIDED,
+        None,
     )
 }
 
@@ -256,6 +351,7 @@ where
         is_force_cancelled,
         Some(spill),
         &BashAnswer::UNDECIDED,
+        None,
     )
 }
 
@@ -272,6 +368,7 @@ fn run_structured_cancel_and_force_inner<F, G>(
     is_force_cancelled: G,
     spill: Option<&SpillStore>,
     answer: &BashAnswer,
+    call_limit: Option<CallLimit>,
 ) -> anyhow::Result<BashOutcome>
 where
     F: Fn() -> bool,
@@ -377,6 +474,19 @@ where
             });
         }
     };
+    // Nothing is started for a call whose time is already used up.
+    if let Some(limit) = call_limit
+        && timeout.is_zero()
+    {
+        return Ok(BashOutcome {
+            kind: BashOutcomeKind::Timeout,
+            status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: started.elapsed().as_millis(),
+            summary: limit.timeout_summary(),
+        });
+    }
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
     remove_shell_cdpath(&mut process);
     let mut output = bounded_process::run_with_timeout_cancel_and_force(
@@ -473,9 +583,14 @@ where
             stdout: stdout_final,
             stderr: stderr_final,
             elapsed_ms: output.elapsed.as_millis(),
-            summary: format!(
-                "command_timeout: command timed out after {} ms",
-                timeout.as_millis()
+            summary: call_limit.map_or_else(
+                || {
+                    format!(
+                        "command_timeout: command timed out after {} ms",
+                        timeout.as_millis()
+                    )
+                },
+                |limit| limit.timeout_summary(),
             ),
         },
     };

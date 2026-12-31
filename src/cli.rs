@@ -549,6 +549,15 @@ pub struct Cli {
     #[arg(
         hide_short_help = true,
         long,
+        hide = true,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help_heading = "Models and Providers",
+        help = "Set the time limit in seconds of one Bash command of the model (default 180; never longer than the time left for the step)."
+    )]
+    pub bash_timeout_secs: Option<u64>,
+    #[arg(
+        hide_short_help = true,
+        long,
         default_value_t = 1,
         help_heading = "Models and Providers",
         help = "Set retries after the initial provider attempt."

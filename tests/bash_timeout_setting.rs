@@ -9,7 +9,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use commandagent::config::bash_timeout::CallLimit;
+use commandagent::tools::bash::run_with_limit;
 
 const FLAG: &str = "--bash-timeout-secs";
 const ENV: &str = "COMMANDAGENT_BASH_TIMEOUT_SECS";
@@ -74,7 +77,7 @@ fn doctor(flag: Option<&str>, env: Option<&str>, preset: Option<&str>) -> Output
 fn doctor_shows_the_value_and_source_in_order() {
     for (flag, env, preset, expected) in [
         (None, None, None, "180 s (source=default)"),
-        (None, None, Some("7"), "7 s (source=preset:t)"),
+        (None, None, Some("7"), "7 s (source=preset:base)"),
         (None, Some("8"), Some("7"), "8 s (source=env)"),
         (Some("9"), Some("8"), Some("7"), "9 s (source=flag)"),
     ] {
@@ -251,8 +254,89 @@ fn a_model_bash_call_uses_the_configured_limit() {
     );
 }
 
+/// The step ends with the call, so no later request carries the result: the
+/// run record shows that the command was cut at the step's end.
 #[test]
 fn a_model_bash_call_stops_at_the_time_left_for_the_step() {
+    let started = Instant::now();
     let record = run_record("sleep 8", &[FLAG, "60", "--step-wall-clock-cap-secs", "3"]);
-    assert!(record.contains("(time left for the step)"), "{record}");
+    let elapsed = started.elapsed();
+    assert!(record.contains("step_wall_clock_exhausted"), "{record}");
+    assert!(elapsed < Duration::from_secs(7), "{elapsed:?}\n{record}");
+}
+
+fn run_limited(
+    bash: &str,
+    root: &Path,
+    limit: CallLimit,
+    is_cancelled: impl Fn() -> bool,
+) -> (String, Duration) {
+    let started = Instant::now();
+    let error = run_with_limit(bash, root, true, limit, is_cancelled, || false)
+        .expect_err("the command is stopped");
+    (error.to_string(), started.elapsed())
+}
+
+#[test]
+fn a_timeout_names_the_limit_that_applied() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let one = Duration::from_secs(1);
+    let two = Duration::from_secs(2);
+    for (limit, expected) in [
+        (CallLimit::configured(one), "1000 ms (configured limit)"),
+        (
+            CallLimit::within_step(one, two),
+            "1000 ms (configured limit)",
+        ),
+        (
+            CallLimit::within_step(two, one),
+            "1000 ms (time left for the step)",
+        ),
+    ] {
+        let (message, elapsed) = run_limited("sleep 30", dir.path(), limit, || false);
+        assert!(
+            message.starts_with("command_timeout: sleep 30\n"),
+            "{message}"
+        );
+        assert!(message.contains(expected), "{message}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+}
+
+#[test]
+fn a_timed_out_command_leaves_no_process_of_its_group() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let limit = CallLimit::configured(Duration::from_secs(1));
+    std::fs::write(
+        dir.path().join("child.sh"),
+        "sleep 30 &\necho $! > child.pid\nwait\n",
+    )
+    .expect("script");
+    let (message, _) = run_limited("sh child.sh", dir.path(), limit, || false);
+    assert!(message.starts_with("command_timeout: "), "{message}");
+    let pid = std::fs::read_to_string(dir.path().join("child.pid")).expect("child pid");
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .expect("probe the child")
+            .status
+            .success()
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(), "process {pid} is still there");
+}
+
+#[test]
+fn interrupting_works_at_once_under_a_long_limit() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let limit = CallLimit::configured(Duration::from_secs(600));
+    let started = Instant::now();
+    let interrupted = move || started.elapsed() >= Duration::from_millis(200);
+    let (message, elapsed) = run_limited("sleep 30", dir.path(), limit, interrupted);
+    assert!(message.starts_with("command_aborted_by_user"), "{message}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
