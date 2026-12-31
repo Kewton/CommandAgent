@@ -44,7 +44,7 @@ use super::edit_anchor_recovery::{
 use super::evidence::{RuntimeAcceptanceReport, verify_runtime_acceptance};
 use super::execution_progress::{ExecutionProgress, ExecutionProgressTracker};
 use super::import_scan::{format_missing_import_feedback, scan_relative_imports};
-use super::post_write_completion::PostWriteCompletionTracker;
+use super::post_write_completion::{self, PostWriteCompletionTracker};
 use super::prompt::{ToolPromptMode, build_guided_request_messages};
 use super::reachability::RepairReachability;
 use super::repair_pressure::{
@@ -1475,8 +1475,7 @@ fn run_session_planned(
         let mut batch_changed_paths = Vec::new();
         let mut batch_non_edit_tools = 0usize;
         let mut batch_all_read_only_tools = !tool_calls.is_empty();
-        let mut batch_all_read_tools = !tool_calls.is_empty();
-        let mut batch_read_paths = Vec::new();
+        let mut batch_read_turn = post_write_completion::ReadSeriesTurn::new();
         let mut batch_had_recoverable_tool_error = false;
         let mut batch_had_hidden_path_feedback = false;
         let mut batch_had_execution_progress = false;
@@ -1496,6 +1495,12 @@ fn run_session_planned(
             if ui.interrupted() {
                 bail!("interrupted by user");
             }
+            batch_read_turn.note_call(
+                &config.workspace_root,
+                &call.name,
+                registry.is_stage_tool(&call.name),
+                &call.arguments,
+            );
             let bash_command = recovered_bash_command(&call.name, &call.arguments);
             if let Some(reason) = crate::planner::recovery_inspection::tool_rejection(
                 config,
@@ -1592,17 +1597,6 @@ fn run_session_planned(
                 },
             );
             let call_is_edit = matches!(call.name.as_str(), "Write" | "Edit");
-            if call.name == "Read" {
-                if let Some(path) =
-                    normalized_tool_path_arg(&config.workspace_root, &call.arguments)
-                {
-                    batch_read_paths.push(path);
-                } else {
-                    batch_all_read_tools = false;
-                }
-            } else {
-                batch_all_read_tools = false;
-            }
             if !matches!(call.name.as_str(), "Read" | "Glob" | "Grep")
                 && !registry.is_stage_tool(&call.name)
             {
@@ -1895,6 +1889,7 @@ fn run_session_planned(
                             batch_changed_paths.push(path);
                         }
                     }
+                    batch_read_turn.note_read_success();
                     if matches!(call.name.as_str(), "Write" | "Edit") {
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
@@ -2265,52 +2260,13 @@ fn run_session_planned(
         }
         turn_events.finish()?;
         let missing_after_batch = missing_paths(&config.workspace_root, &required_paths);
-        if options.scope == RunSessionScope::MinimalLoop
+        let may_hint = options.scope == RunSessionScope::MinimalLoop
             && required_paths.is_empty()
             && combined_contract.is_none()
-            && !implementation_completion.stage_has_unmet_obligation()
-            && let Some(evidence) = post_write_completion_tracker.observe_batch(
-                batch_all_read_tools,
-                &batch_read_paths,
-                batch_had_recoverable_tool_error,
-            )
-        {
-            if let Some(feedback) = budget_closing
-                .before_post_write_read_completion(iterations_used, remaining_iterations)
-            {
-                last_blocking_reason =
-                    Some(super::budget_closing::DEFERRAL_BLOCKING_REASON.to_string());
-                pending_feedback = Some(feedback.to_string());
-                continue;
-            }
-            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
-            eval_events::emit(
-                config.eval_events_path.as_deref(),
-                json!({
-                    "event": "loop_stop",
-                    "reason": "post_write_read_confirmation_completed",
-                    "verification": "unverified",
-                    "confirmation_batches": evidence.confirmation_batches,
-                    "read_paths": evidence.read_paths,
-                    "changed_paths": changed_paths,
-                    "tool_calls": tool_call_count,
-                }),
-            );
-            return Ok(RunSessionOutcome {
-                final_text: "workspace changes confirmed by post-write reads (unverified)"
-                    .to_string(),
-                stop_reason: RunStopReason::AssistantFinal,
-                changed_paths,
-                iterations: iteration + 1,
-                tool_calls: tool_call_count,
-                missing_required_paths: Vec::new(),
-                missing_capabilities: Vec::new(),
-                missing_evidence: Vec::new(),
-                missing_obligations: Vec::new(),
-                verify_attempts,
-                last_blocking_reason,
-                last_provider_error,
-            });
+            && !implementation_completion.stage_has_unmet_obligation();
+        if batch_read_turn.observe(&mut post_write_completion_tracker, may_hint) {
+            pending_feedback = Some(post_write_completion::REPEATED_READ_HINT.to_string());
+            continue;
         }
         let batch_reduced_missing_paths = missing_after_batch.len() < missing_before_batch.len();
         if batch_reduced_missing_paths || batch_had_execution_progress {

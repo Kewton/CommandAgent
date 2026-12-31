@@ -44,6 +44,19 @@ new implementation's output.
 The workspace root is the canonicalized temporary directory and no row
 depends on wall-clock time, so macOS and Linux produce the same bytes.
 
+## Issue #1659 update
+
+Issue #1659 changed the post-write read completion rule: `Read` turns after a
+write no longer complete the run. A turn of Reads already seen since the last
+`Write`, `Edit`, or `Bash` call gets one hint per series, and a run that only
+repeats Reads now ends at the existing iteration limit instead of as
+completed. Only the rows that stated the old rule changed:
+`post-write-read-after-failed-write` now ends with
+`budget_exhausted:workspace_progress_recorded` after one repeated-read hint,
+and `post-write-read-accepted` now carries one hint and completes with the
+normal final answer `Done.`. Each row carries `rule_change` naming #1659.
+Every other row, request digest, event sequence, and count is unchanged.
+
 ## Issue #1264 update
 
 Issue #1264 changed, for `default-budget-tool-turns` and
@@ -69,7 +82,7 @@ contract, and only with `once`.
 | Phase | When | `guard_reason` |
 |---|---|---|
 | `notice` | the request sent with three calls left, counting itself, carried the notice and was handed to the client (also when the call was interrupted afterwards); 0 or 1 per run, never when the limit is 3 or less | `remaining_calls_reached` |
-| `final_deferred` | after the notice, a normal final passed every existing check, or the existing post-write read confirmation was about to end the run, while an unresolved failure remained; 0 or more | `unresolved_failure` |
+| `final_deferred` | after the notice, a normal final passed every existing check while an unresolved failure remained; 0 or more | `unresolved_failure` |
 | `final_accepted` | after the notice, the same with no unresolved failure; at most once, and the run ends with it | `no_unresolved_failure` |
 | `exhausted_after_notice` | after the notice, the run reached the existing iteration-budget exit; at most once | `iteration_budget_exhausted` |
 
@@ -105,9 +118,11 @@ command, path, content, model text, tool output, or secret is copied.
 - A Bash call the tool layer refused before running it (here an
   engine-private path) is counted in `policy_rejected_bash` and is not a
   failure (`hidden-path-bash-rejected`); a Bash that ran and failed is.
-- The existing post-write read confirmation does not end the run after the
-  notice while a failure remains (`post-write-read-after-failed-write`);
-  without one it completes as before (`post-write-read-accepted`).
+- The post-write read completion no longer exists (Issue #1659): a Read turn
+  never ends the run as a success. A repeated Read turn after a write gets one
+  hint (`post-write-read-accepted` completes with the next normal final;
+  `post-write-read-after-failed-write` ends at the existing budget exit with
+  the failure still unresolved).
 - A cancel before the notice request reaches the client records no notice
   (`cancel-before-notice-request`); the same script interrupted after the
   client received it records the notice and no terminal phase. The notice
