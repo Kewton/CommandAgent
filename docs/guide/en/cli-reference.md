@@ -372,7 +372,7 @@ Under `--workspace-scope container`, Bash is relaxed only for commands that can 
 A shell script of the workspace can be called in one form: `[cd DIR &&] bash|sh FILE [ARGS]`, with `cd`, `bash` and `sh` written plainly and one `cd` at most.
 
 - FILE is an existing regular file in the workspace, outside the protected places. DIR is a folder in the workspace with no link on the way to it. Neither holds `..`.
-- DIR, FILE and the arguments are literal words, without a quoted space. After them only output to a file, `2>&1`, and a pipe into the reading programs may follow.
+- DIR, FILE and the arguments are literal words. Quoted words that hold a space or a shell character, and a shell name as an argument (`bash gen.sh sh`), are not relaxed either. After them only output to a file, `2>&1`, and a pipe into the reading programs may follow.
 - A link that leads out of the workspace, or a file below `.commandagent`, is refused. A folder, a FIFO, or a missing file is not relaxed.
 - The command gets the OS sandbox and the environment of the direct call `./FILE`, without `BASH_ENV` and `ENV`. FILE needs no execute bit, and its first line does not choose the program.
 - `bash gen.sh` without a `/`, which ran under the ordinary confinement before, is now relaxed.

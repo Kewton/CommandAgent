@@ -287,7 +287,7 @@ ABI1 では folder をまたぐ移動と hard link は失敗し、読めない�
 workspace の shell script は、次の 1 つの形で呼べます: `[cd DIR &&] bash|sh FILE [ARGS]`。`cd`・`bash`・`sh` はそのまま書き、`cd` は 1 つまでです。
 
 - FILE は workspace の中にある通常の file で、保護する場所ではないものです。DIR は workspace の中の folder で、そこまでの道に link がないものです。どちらも `..` を含みません。
-- DIR・FILE・引数は文字どおりの語で、空白を含む quote は使えません。後ろに続けられるのは、file への出力、`2>&1`、読むだけの program への pipe だけです。
+- DIR・FILE・引数は文字どおりの語です。空白や shell の記号を含む quote した語と、引数に書いた shell の名前（`bash gen.sh sh`）も緩和しません。後ろに続けられるのは、file への出力、`2>&1`、読むだけの program への pipe だけです。
 - workspace の外へ出る link と、`.commandagent` の下の file は断ります。folder、FIFO、存在しない file は緩和しません。
 - コマンドには、直接の呼び出し `./FILE` と同じ OS sandbox と環境変数を使い、`BASH_ENV` と `ENV` は渡しません。FILE に実行権は要りません。1 行目で program は選ばれません。
 - `/` を含まない `bash gen.sh` は、これまで通常の閉じ込めで動いていましたが、緩和して動くようになります。

@@ -1816,12 +1816,12 @@ mod notice_tests {
         assert_eq!(failed.ends_with(NOT_READ), applied, "{failed}");
 
         for (setup, command) in [
-            (&sandboxed, "sh compile.sh"),
+            (&sandboxed, "sh -e compile.sh"),
             (&PLAIN, "sh -e denied.sh"),
             (&PLAIN, "cat /proc/1/environ"),
             // The output of a successful command decides nothing.
-            (&PLAIN, "sh prints.sh"),
-            (&sandboxed, "sh prints.sh"),
+            (&PLAIN, "sh -e prints.sh"),
+            (&sandboxed, "sh -e prints.sh"),
         ] {
             let text = one(setup, command);
             assert!(!text.contains("note: "), "{command}: {text}");
