@@ -1201,7 +1201,7 @@ const KNOWN_LIMITS: &[&str] = &[
     "true # a \\\n`` eval 'cd ..'",
     "true; \\\n `` eval 'cd ..'",
     "\"\\\n$()\"eval 'cd ..'",
-    "until `` eval 'cd ..'; do :; done",
+    "until `` eval 'cd ..'; do sleep 1; done",
     "time ${x:-}eval 'cd ..'",
     ">/dev/null ${x:-}eval 'cd ..'",
     "2>/dev/null `` eval 'cd ..'",
