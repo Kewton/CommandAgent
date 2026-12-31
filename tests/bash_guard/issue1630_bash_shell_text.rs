@@ -44,7 +44,10 @@ const ORDINARY: &[(bool, &str)] = &[
     (ALLOW, "git commit -m \"Read eval text and trap actions\""),
     (ALLOW, "git commit -m 'Handle ../ in relative imports'"),
     (ALLOW, "sh -c 'git commit -m \"Explain the .. operator\"'"),
-    (ALLOW, "bash -c 'git add src && git commit -m \"Update main\"'"),
+    (
+        ALLOW,
+        "bash -c 'git add src && git commit -m \"Update main\"'",
+    ),
     (ALLOW, "eval 'git commit -m \"Drop the ~ shortcut\"'"),
     // Search patterns.
     (ALLOW, "grep -rn 'bash -c' src"),
@@ -73,7 +76,10 @@ const ORDINARY: &[(bool, &str)] = &[
     // Inline Python and Node code.
     (ALLOW, "python3 -c 'print(\"../\" * 2)'"),
     (ALLOW, "python3 -c 'import os; print(os.getcwd())'"),
-    (ALLOW, "node -e 'console.log(require(\"./package.json\").name)'"),
+    (
+        ALLOW,
+        "node -e 'console.log(require(\"./package.json\").name)'",
+    ),
     (ALLOW, "node -e 'process.stdout.write(\"ok\")'"),
     (ALLOW, "sh -c \"python3 -c 'print(1)'\""),
     (ALLOW, "timeout 60 node -e 'console.log(1)'"),
@@ -92,8 +98,14 @@ const ORDINARY: &[(bool, &str)] = &[
     // Loops and other ordinary text in `bash -c`.
     (ALLOW, "bash -c 'for f in src/*.rs; do wc -l \"$f\"; done'"),
     (ALLOW, "bash -c 'for i in 1 2 3; do echo \"$i\"; done'"),
-    (ALLOW, "bash -c 'while read -r line; do echo \"$line\"; done < a.txt'"),
-    (ALLOW, "sh -c 'for d in src sub; do (cd \"$d\" && ls); done'"),
+    (
+        ALLOW,
+        "bash -c 'while read -r line; do echo \"$line\"; done < a.txt'",
+    ),
+    (
+        ALLOW,
+        "sh -c 'for d in src sub; do (cd \"$d\" && ls); done'",
+    ),
     (ALLOW, "bash -c 'x=$(date +%s); echo \"$x\"'"),
     (ALLOW, "bash -c 'if [ -f a.txt ]; then cat a.txt; fi'"),
     (ALLOW, "bash -c 'echo \"$HOME\"'"),
@@ -298,14 +310,9 @@ fn every_outside_form_is_refused_through_every_tool() {
 fn every_tool_still_allows_a_path_inside_the_workspace() {
     let fixture = fixture();
     let mut commands = Vec::new();
-    for (name, template) in TOOLS {
-        // `chrt`, `taskset`, and the rest only differ by their own words.
+    for (_, template) in TOOLS {
         for form in ["cat a.txt", "cd sub && cat ../a.txt"] {
-            let command = template.replace("{}", &single(form));
-            // A tool whose present answer already refuses the spelling stays.
-            if *name != "parallel" || !form.contains("..") {
-                commands.push(command);
-            }
+            commands.push(template.replace("{}", &single(form)));
         }
     }
     assert_all(&fixture, ALLOW, &commands);
@@ -366,6 +373,8 @@ fn the_text_is_read_however_it_is_written() {
         // Multibyte characters and a carriage return.
         "sh -c 'cat out/日本語'",
         "sh -c 'cat out/secret\r'",
+        "npx --call=true -c 'cat out/secret'",
+        "parallel ::: 'cat out/secret'",
     ]
     .map(str::to_string);
     assert_all(&fixture, REFUSE, &commands);
@@ -388,6 +397,11 @@ fn folders_are_followed_outside_and_inside_the_text() {
         "sh -c 'cd \"$DIR\" && cat f'",
         "sh -c 'cd su? && cat f'",
         "sh -c 'cd \"$(pwd)\" && echo x > f'",
+        // The leading `cd` does not settle the folder of what follows.
+        "sh -c 'cd sub | cat ../secret'",
+        "sh -c 'cd sub; cat ../a.txt'",
+        "sh -c 'cd sub && env -C .. cat ../a.txt'",
+        "sh -c \"cd sub && eval 'cd ..' && cat ../a.txt\"",
     ]
     .map(str::to_string);
     assert_all(&fixture, REFUSE, &refused);
@@ -472,14 +486,25 @@ fn the_refusal_names_the_path_and_no_file_content() {
     let fixture = fixture();
     let secret = fixture.root.parent().unwrap().join("outside/secret");
     std::fs::write(&secret, "CONTENT-1630").unwrap();
-    let rejection = path_confinement_rejection("sh -c 'cat out/secret'", &fixture.root)
-        .expect("refused");
+    let rejection =
+        path_confinement_rejection("sh -c 'cat out/secret'", &fixture.root).expect("refused");
     assert_eq!(rejection.operation, "shell text");
     assert_eq!(rejection.path, "out/secret");
     assert!(rejection.reason.contains("`out/secret`"), "{rejection:?}");
     assert!(
-        rejection.message.starts_with("bash_path_confinement_error: "),
+        rejection
+            .message
+            .starts_with("bash_path_confinement_error: "),
         "{rejection:?}"
     );
     assert!(!format!("{rejection:?}").contains("CONTENT-1630"));
+}
+
+#[test]
+fn every_tool_of_the_table_has_a_row() {
+    let mut rows: Vec<&str> = TOOLS.iter().map(|(name, _)| *name).collect();
+    let mut table: Vec<&str> = commandagent::tools::bash::shell_text::tool_names().collect();
+    rows.sort_unstable();
+    table.sort_unstable();
+    assert_eq!(rows, table);
 }

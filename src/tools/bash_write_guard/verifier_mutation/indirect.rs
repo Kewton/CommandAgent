@@ -38,6 +38,7 @@
 //! compiler hook, an interpreter outside the table (`ruby -e`), and a command
 //! the host declared in its own verify are not read here.
 
+use super::super::{ShellForm, shell_form};
 use super::command_prefix::{self, Resolution};
 use super::{CrMode, ShellToken, VerifierMutation, command_words, lex_shell, shell_lexical};
 
@@ -295,7 +296,7 @@ fn base_name(word: &str) -> &str {
 fn classify(program: &str, arguments: &[String], resolved: bool) -> Option<String> {
     if SHELLS.contains(&program) {
         return match shell_form(arguments) {
-            ShellForm::Command => Some(format!("{program} -c")),
+            ShellForm::Command(_) => Some(format!("{program} -c")),
             ShellForm::Stdin if resolved => Some(format!("{program} reading a script from stdin")),
             ShellForm::Stdin | ShellForm::Script => None,
         };
@@ -311,70 +312,6 @@ fn classify(program: &str, arguments: &[String], resolved: bool) -> Option<Strin
         name if is_perl(name) => perl_inline(arguments).then(|| format!("{name} -e")),
         _ => None,
     }
-}
-
-enum ShellForm {
-    /// `-c` (alone or in a cluster) before the script operand.
-    Command,
-    /// No script operand: the shell reads its program from stdin.
-    Stdin,
-    /// A script operand (or `--version`/`--help`).
-    Script,
-}
-
-fn shell_form(arguments: &[String]) -> ShellForm {
-    // `-s` reads the script from stdin, but a later `-c` still wins and the
-    // words after `-s` are positional parameters, not a script operand.
-    let mut reads_stdin = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        let argument = arguments[index].as_str();
-        index += 1;
-        if argument == "--" {
-            return if index < arguments.len() && !reads_stdin {
-                ShellForm::Script
-            } else {
-                ShellForm::Stdin
-            };
-        }
-        if let Some(long) = argument.strip_prefix("--") {
-            match long {
-                "version" | "help" => {
-                    return if reads_stdin {
-                        ShellForm::Stdin
-                    } else {
-                        ShellForm::Script
-                    };
-                }
-                "rcfile" | "init-file" => index += 1,
-                _ => {}
-            }
-            continue;
-        }
-        if argument == "-" {
-            return ShellForm::Stdin;
-        }
-        let mut chars = argument.chars();
-        let sign = chars.next();
-        if !matches!(sign, Some('-' | '+')) || argument.len() == 1 {
-            return if reads_stdin {
-                ShellForm::Stdin
-            } else {
-                ShellForm::Script
-            };
-        }
-        for ch in chars {
-            match ch {
-                'c' if sign == Some('-') => return ShellForm::Command,
-                's' if sign == Some('-') => reads_stdin = true,
-                // `-o name` and `-O name` take the next word.
-                // The cluster goes on after the value is taken: `-oc name` is `-c`.
-                'o' | 'O' => index += 1,
-                _ => {}
-            }
-        }
-    }
-    ShellForm::Stdin
 }
 
 fn find_update(arguments: &[String]) -> Option<&str> {

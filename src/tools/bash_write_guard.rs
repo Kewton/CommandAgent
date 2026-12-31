@@ -17,6 +17,113 @@ pub(super) fn inspect_working_directory(command: &str, root: &Path) -> Inspectio
     working_directory::inspect(command, Some(root))
 }
 
+/// How the words after a shell's name select its program (Issue #1630 shares
+/// this reader between the Verify rules and the text reader).
+pub(super) enum ShellForm {
+    /// `-c` (alone or in a cluster) before the script operand; the value is the
+    /// index of the command string, if there is one.
+    Command(Option<usize>),
+    /// No script operand: the shell reads its program from stdin.
+    Stdin,
+    /// A script operand (or `--version`/`--help`).
+    Script,
+}
+
+pub(super) fn shell_form(arguments: &[String]) -> ShellForm {
+    // `-s` reads the script from stdin, but a later `-c` still wins and the
+    // words after `-s` are positional parameters, not a script operand.
+    let mut reads_stdin = false;
+    let mut command = false;
+    let operand = |index: usize| ShellForm::Command((index < arguments.len()).then_some(index));
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].as_str();
+        index += 1;
+        if argument == "--" || (command && argument == "-") {
+            return if command {
+                operand(index)
+            } else if index < arguments.len() && !reads_stdin {
+                ShellForm::Script
+            } else {
+                ShellForm::Stdin
+            };
+        }
+        if let Some(long) = argument.strip_prefix("--") {
+            match long {
+                "version" | "help" if !command => {
+                    return if reads_stdin {
+                        ShellForm::Stdin
+                    } else {
+                        ShellForm::Script
+                    };
+                }
+                "rcfile" | "init-file" => index += 1,
+                _ => {}
+            }
+            continue;
+        }
+        if argument == "-" {
+            return ShellForm::Stdin;
+        }
+        let mut chars = argument.chars();
+        let sign = chars.next();
+        if !matches!(sign, Some('-' | '+')) || argument.len() == 1 {
+            return if command {
+                operand(index - 1)
+            } else if reads_stdin {
+                ShellForm::Stdin
+            } else {
+                ShellForm::Script
+            };
+        }
+        for ch in chars {
+            match ch {
+                'c' if sign == Some('-') => command = true,
+                's' if sign == Some('-') => reads_stdin = true,
+                // `-o name` and `-O name` take the next word.
+                // The cluster goes on after the value is taken: `-oc name` is `-c`.
+                'o' | 'O' => index += 1,
+                _ => {}
+            }
+        }
+    }
+    if command {
+        ShellForm::Command(None)
+    } else {
+        ShellForm::Stdin
+    }
+}
+
+/// The program that runs after the prefix words of one command (Issue #1630).
+/// `None` when the chain cannot be resolved or runs nothing.
+pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<String>)> {
+    match command_prefix::resolve(words) {
+        command_prefix::Resolution::Program {
+            program, arguments, ..
+        } => Some((program, arguments)),
+        _ => None,
+    }
+}
+
+/// The paths a command names as write targets, as `(path, operation)`, without
+/// the markers that refuse a spelling rather than a path (Issue #1630).
+pub(super) fn named_write_targets(command: &str) -> Vec<(String, String)> {
+    write_targets(command)
+        .into_iter()
+        .filter(|target| {
+            !matches!(
+                target.operation.as_str(),
+                ansi_c_quoting::OPERATION
+                    | command_prefix::UNRESOLVED_OPERATION
+                    | command_prefix::UNVERIFIABLE_SPLIT_STRING_OPERATION
+                    | shell_lexical::UNREADABLE_OPERATION
+                    | shell_lexical::backticks::UNVERIFIABLE_OPERATION
+            )
+        })
+        .map(|target| (target.path, target.operation))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BashWriteConfinementRejection {
     pub path: String,

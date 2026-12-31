@@ -16,6 +16,7 @@ pub(crate) mod path_tokens;
 mod read_guard;
 
 mod search_path;
+pub mod shell_text;
 mod spill_read_form;
 
 pub(crate) mod seam_secret;
@@ -1325,7 +1326,14 @@ fn path_confinement_rejection_inner(
             }
         }
     }
-    None
+    // Issue #1630: last, so the reasons of the refusals above stay.
+    shell_text::rejection(
+        command,
+        &root,
+        &raw_root,
+        &canonical_allowed_read_dirs,
+        &inspection,
+    )
 }
 
 pub fn workspace_relative_retry_guidance(nearest_relative: &str) -> String {
