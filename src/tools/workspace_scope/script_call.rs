@@ -18,11 +18,27 @@ use crate::tools::bash::BashPathConfinementRejection;
 /// every refusal that starts so as one.
 pub(crate) const SHELL_REFUSAL: &str = "shell form not relaxed";
 
+const KIND: &str = "bash_path_confinement_error: ";
+/// What stands between our words of a refusal and the text it had before. Our
+/// words hold the name of a shell of the fixed list and no other part of the
+/// command, so the first one of a refusal is this one.
+const EARLIER: &str = " Path check: ";
+
+/// The error that a refusal of [`refusal_of`] was before this Issue: the key of
+/// the second repeat count is made from it.
+pub(crate) fn earlier_error(error: &str) -> Option<String> {
+    if !is_refusal(error) {
+        return None;
+    }
+    let (_, earlier) = error.split_once(EARLIER)?;
+    Some(format!("{KIND}{earlier}"))
+}
+
 /// Whether an error is a refusal that [`refusal_of`] wrote: the mark stands at
 /// its start, not in a path that it names.
 pub(crate) fn is_refusal(error: &str) -> bool {
     error
-        .strip_prefix("bash_path_confinement_error: ")
+        .strip_prefix(KIND)
         .and_then(|reason| reason.strip_prefix(SHELL_REFUSAL))
         .is_some_and(|rest| rest.starts_with([' ', ':']))
 }
@@ -186,21 +202,26 @@ fn are_reading_stages(items: &[Item]) -> bool {
 /// the container scope: a command with a shell in it, or a refusal of the shell
 /// text as a whole. It holds the word where there is one, the kind of reason,
 /// how to go on, and then the refusal of the check. Of the command, only the
-/// name of the shell goes into it.
+/// name of the shell goes into it. `earlier` is the text that the caller showed
+/// before, without the kind in front.
 pub(crate) fn refusal_of(
     command: &str,
     rejection: &BashPathConfinementRejection,
     relaxation_possible: bool,
+    earlier: &str,
 ) -> Option<String> {
     super::snapshot()?;
     // A display placeholder has its own count and advice.
     if rejection.operation == "placeholder path" {
         return None;
     }
-    let reason = &rejection.reason;
+    let mut unnamed = false;
     let (word, kind, has_cd) = match shell_of(command) {
         Some(shell) => (format!(" (`{}`)", shell.name), shell.kind, shell.has_cd),
-        None if rejection.is_of_shell_text() => (String::new(), NOT_A_CALL, false),
+        None if rejection.is_of_shell_text() => {
+            unnamed = true;
+            (String::new(), NOT_A_CALL, false)
+        }
         None => return None,
     };
     let (kind, advice) = if relaxation_possible {
@@ -210,7 +231,7 @@ pub(crate) fn refusal_of(
             ""
         };
         let advice = if kind == ARGUMENT {
-            "Put the part with the shell name into a call of its own, with no `/` in it (`cd DIR && ..` first for a file of DIR).".to_string()
+            "Put the part with the shell name into a call of its own, with no `/` in it (for a file of a folder DIR of the workspace, `cd DIR && ..` first).".to_string()
         } else {
             format!(
                 "Call a script of the workspace as `bash FILE [ARGS]`, or run it directly as `./FILE` (it needs the execute bit).{after_cd}"
@@ -224,9 +245,28 @@ pub(crate) fn refusal_of(
                 .to_string(),
         )
     };
+    let one_at_a_time = if unnamed {
+        " Or run one command with literal words at a time."
+    } else {
+        ""
+    };
     Some(format!(
-        "{SHELL_REFUSAL}{word}: {kind}. {advice} Path check: {reason}"
+        "{SHELL_REFUSAL}{word}: {kind}. {advice}{one_at_a_time}{EARLIER}{earlier}"
     ))
+}
+
+/// The reason for a script call that the scope itself refuses, and that the
+/// path check answered before this Issue with `earlier`, when it refused it.
+pub(crate) fn refused_call(command: &str, reason: &str, earlier: Option<&str>) -> String {
+    let word = shell_of(command)
+        .map(|shell| format!(" (`{}`)", shell.name))
+        .unwrap_or_default();
+    // The reason names a file, which must not move where the earlier text starts.
+    let reason = reason.replace(EARLIER, " Path check ");
+    let earlier = earlier
+        .map(|earlier| format!("{EARLIER}{earlier}"))
+        .unwrap_or_default();
+    format!("{SHELL_REFUSAL}{word}: {reason}{earlier}")
 }
 
 /// The first shell of a command, and why that command is not the call form.

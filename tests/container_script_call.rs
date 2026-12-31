@@ -1094,6 +1094,7 @@ fn the_reason_fits_the_form() {
             "(`sh`)",
             "a shell name stands as an argument",
             "into a call of its own, with no `/` in it",
+            "a folder DIR of the workspace",
         ] {
             let found = text.contains(part) || part == "(`sh`)" && text.contains("(`bash`)");
             assert!(found, "{command}: {part}: {text}");
@@ -1109,6 +1110,7 @@ fn the_reason_fits_the_form() {
         "shell form not relaxed: the shell text cannot be read as a call of a script.",
         "`bash FILE [ARGS]`",
         "`./FILE`",
+        "Or run one command with literal words at a time.",
     ] {
         assert!(unnamed.contains(part), "{part}: {unnamed}");
     }
@@ -1179,4 +1181,44 @@ fn a_path_with_the_words_of_the_mark_keeps_its_advice() {
     let (_, results) = session(&fixture, &["cat '/shell form not relaxed/x'"]);
     let text = results.last().unwrap();
     assert!(text.ends_with("workspace相対で再実行せよ."), "{text}");
+}
+
+// ---- order 4: never a later stop than before this Issue ----
+
+/// Forms that had one text before this Issue stop at the third again, although
+/// only some of them have the mark.
+#[test]
+fn forms_with_one_earlier_text_stop_in_turn() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let mut wrong = Vec::new();
+    for series in [
+        [
+            "bash \"$D/gen.sh\"",
+            "source \"$D/gen.sh\"",
+            "\"$D/gen.sh\"",
+        ],
+        ["bash \"$f\"", "source \"$f\"", "bash \"$f\""],
+        ["source \"$f\"", "bash \"$f\"", "source \"$f\""],
+        [
+            "cd .. && bash gen.sh",
+            "cd .. && source gen.sh",
+            "cd .. && bash gen.sh",
+        ],
+        [
+            "cd .. && source gen.sh",
+            "cd .. && bash gen.sh",
+            "cd .. && source gen.sh",
+        ],
+    ] {
+        let (outcome, results) = session(&fixture, &series);
+        if !outcome.as_ref().is_err_and(|error| error.contains(STOPPED)) {
+            let seen: Vec<&str> = results
+                .iter()
+                .map(|text| &text[..text.len().min(150)])
+                .collect();
+            wrong.push(format!("{series:?}: {outcome:?} {seen:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

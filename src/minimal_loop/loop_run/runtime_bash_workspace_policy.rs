@@ -101,7 +101,25 @@ pub(super) fn apply_with_allowed_read_dirs(
     }
     match decision.bash_access.as_ref().map(|access| &access.answer) {
         Some(BashAnswer::Refused(refusal)) => {
-            let (reason, violation_kind) = (refusal.reason().to_string(), refusal.violation_kind);
+            let (mut reason, violation_kind) =
+                (refusal.reason().to_string(), refusal.violation_kind);
+            if refusal.of_script_call {
+                let rejection =
+                    crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
+                        command,
+                        root,
+                        allowed_read_dirs,
+                    );
+                reason = match rejection {
+                    // A display placeholder keeps its own text and count.
+                    Some(found) if found.operation == "placeholder path" => found.reason,
+                    found => script_call::refused_call(
+                        command,
+                        &reason,
+                        found.as_ref().map(|found| found.reason.as_str()),
+                    ),
+                };
+            }
             decision.verifier_policy_ok = !decision.verifier_policy_checked;
             decision.deterministic_verifier_evidence = false;
             decision.blocked = true;
@@ -140,8 +158,9 @@ pub(super) fn apply_with_allowed_read_dirs(
     };
     // The same value as the container answer is made with.
     let relaxation_possible = !decision.verifier_policy_checked;
-    decision.reason = script_call::refusal_of(command, &rejection, relaxation_possible)
-        .unwrap_or(rejection.reason);
+    decision.reason =
+        script_call::refusal_of(command, &rejection, relaxation_possible, &rejection.reason)
+            .unwrap_or(rejection.reason);
     if crate::tools::placeholder_path::detected(command)
         && crate::tools::placeholder_path::record_rejection(root, command).is_err()
     {

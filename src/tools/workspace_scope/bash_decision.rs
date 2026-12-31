@@ -36,6 +36,9 @@ impl BashAnswer {
 pub(crate) struct ContainerBashRefusal {
     pub(crate) message: String,
     pub(crate) violation_kind: &'static str,
+    /// A refusal of a script call that was not read before Issue #1660: the
+    /// path check answered then, and its text still counts the repeats.
+    pub(crate) of_script_call: bool,
 }
 
 impl ContainerBashRefusal {
@@ -64,6 +67,7 @@ impl ContainerBashRefusal {
                 root.display()
             ),
             violation_kind,
+            of_script_call: false,
         }
     }
 
@@ -211,17 +215,22 @@ fn answer(text: &str, context: &BashDecisionContext<'_>) -> BashAnswer {
         return not_readable;
     };
     let judge = Judge::new(context.root, snapshot, context.allowed_read_dirs);
-    let (script, leads_out) = match script_call::find(text, context.root) {
-        Some(call) => (call.script, call.leads_out),
-        None => match lex(text).ok().filter(is_readable) {
-            Some(script) => (script, None),
+    let read = || lex(text).ok().filter(is_readable);
+    let (script, leads_out, of_script_call) = match script_call::find(text, context.root) {
+        Some(call) => (call.script, call.leads_out, read().is_none()),
+        None => match read() {
+            Some(script) => (script, None, false),
             None => return not_readable,
         },
     };
+    let refused = |mut refusal: ContainerBashRefusal| {
+        refusal.of_script_call = of_script_call;
+        BashAnswer::Refused(refusal)
+    };
     match judge.may_relax(&script) {
-        Err(refusal) => BashAnswer::Refused(refusal),
+        Err(refusal) => refused(refusal),
         Ok(may_relax) => match leads_out {
-            Some(file) => BashAnswer::Refused(ContainerBashRefusal::leads_out(&file, context.root)),
+            Some(file) => refused(ContainerBashRefusal::leads_out(&file, context.root)),
             None if may_relax && !is_rewritten(text, context.root) => BashAnswer::Relaxed,
             None => not_readable,
         },

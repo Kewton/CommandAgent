@@ -489,16 +489,6 @@ where
             summary: reason,
         });
     }
-    if let BashAnswer::Refused(refusal) = answer {
-        return Ok(BashOutcome {
-            kind: BashOutcomeKind::Blocked,
-            status: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            elapsed_ms: started.elapsed().as_millis(),
-            summary: refusal.message.clone(),
-        });
-    }
     if !relaxed {
         let confinement = match spill {
             Some(spill) => {
@@ -511,6 +501,16 @@ where
             }
             None => path_confinement_rejection(&command, root),
         };
+        if let BashAnswer::Refused(refusal) = answer {
+            return Ok(BashOutcome {
+                kind: BashOutcomeKind::Blocked,
+                status: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                elapsed_ms: started.elapsed().as_millis(),
+                summary: container_refusal_summary(submitted, refusal, confinement.as_ref()),
+            });
+        }
         if let Some(rejection) = confinement {
             let summary = container_shell_summary(submitted, answer, &rejection);
             return Ok(BashOutcome {
@@ -1585,6 +1585,32 @@ pub fn workspace_relative_retry_guidance(nearest_relative: &str) -> String {
     format!("workspace相対で再実行せよ: {nearest_relative}")
 }
 
+/// What the model is told about a refusal of the container scope.
+fn container_refusal_summary(
+    command: &str,
+    refusal: &crate::tools::workspace_scope::bash_decision::ContainerBashRefusal,
+    rejection: Option<&BashPathConfinementRejection>,
+) -> String {
+    const KIND: &str = "bash_path_confinement_error: ";
+    let earlier = |message: &str| message.strip_prefix(KIND).unwrap_or(message).to_string();
+    if !refusal.of_script_call {
+        return refusal.message.clone();
+    }
+    // A display placeholder keeps its own text and count.
+    if let Some(found) = rejection
+        && found.operation == "placeholder path"
+    {
+        return found.message.clone();
+    }
+    let rejection = rejection.map(|found| earlier(&found.message));
+    let reason = crate::tools::workspace_scope::script_call::refused_call(
+        command,
+        &earlier(&refusal.message),
+        rejection.as_deref(),
+    );
+    format!("{KIND}{reason}")
+}
+
 /// What the model is told about a refusal of the path check.
 fn container_shell_summary(
     command: &str,
@@ -1597,11 +1623,19 @@ fn container_shell_summary(
             relaxation_possible: true
         }
     );
-    crate::tools::workspace_scope::script_call::refusal_of(command, rejection, relaxation_possible)
-        .map_or_else(
-            || rejection.message.clone(),
-            |reason| format!("bash_path_confinement_error: {reason}"),
-        )
+    let message = &rejection.message;
+    crate::tools::workspace_scope::script_call::refusal_of(
+        command,
+        rejection,
+        relaxation_possible,
+        message
+            .strip_prefix("bash_path_confinement_error: ")
+            .unwrap_or(message),
+    )
+    .map_or_else(
+        || message.clone(),
+        |reason| format!("bash_path_confinement_error: {reason}"),
+    )
 }
 
 /// Whether the write guard refused the *form* of the command rather than a path

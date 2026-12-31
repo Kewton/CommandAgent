@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::tools::registry::tool_error_kind;
-use crate::tools::workspace_scope::script_call::{SHELL_REFUSAL, is_refusal};
+use crate::tools::workspace_scope::script_call::{SHELL_REFUSAL, earlier_error, is_refusal};
 
 /// Issue #1236: refusals of a path outside the workspace are counted for the whole
 /// run, not just consecutively, because a model can reword the path to escape the
@@ -13,8 +13,11 @@ pub(super) const WORKSPACE_PATH_REJECTION_RUN_LIMIT: usize = 5;
 
 #[derive(Debug, Default)]
 pub(super) struct RecoverableToolErrorState {
-    key: Option<String>,
-    repeats: usize,
+    // Issue #1660: two streaks of equal keys, so that a run never stops later
+    // than by the second one, which is the rule of before. The first one counts
+    // the refused shell forms of the container scope as one.
+    streak: Streak,
+    earlier: Streak,
     // This state lives for one run_session, like the existing repeat limit.
     // Unrelated successes and different paths cannot erase unresolved misses.
     missing_reads: BTreeMap<PathBuf, usize>,
@@ -25,6 +28,39 @@ pub(super) struct RecoverableToolErrorState {
     // an offline refusal never stops the run, so nothing here is compared to a
     // limit. A success does not reset it, because the count is per run.
     offline_command_refusals: usize,
+}
+
+#[derive(Debug, Default)]
+struct Streak {
+    key: Option<String>,
+    repeats: usize,
+}
+
+impl Streak {
+    fn record(&mut self, key: String) -> usize {
+        if self.key.as_deref() == Some(key.as_str()) {
+            self.repeats += 1;
+        } else {
+            self.key = Some(key);
+            self.repeats = 1;
+        }
+        self.repeats
+    }
+}
+
+/// The key of an error by its own text.
+fn key_of(tool_name: &str, err: &anyhow::Error) -> String {
+    let kind = tool_error_kind(err);
+    if let Some(access) = crate::tools::hidden_path::access_from_error(err) {
+        format!("hidden_path:{}", access.path)
+    } else if kind == "command_timeout" {
+        format!(
+            "{tool_name}:{kind}:{}",
+            super::command_timeout_similarity_key(&err.to_string())
+        )
+    } else {
+        format!("{tool_name}:{kind}:{err}")
+    }
 }
 
 impl RecoverableToolErrorState {
@@ -42,27 +78,21 @@ impl RecoverableToolErrorState {
             // allowance, and the identical-message streak below still applies.
             self.workspace_path_rejections += 1;
         }
-        let kind = tool_error_kind(err);
-        let key = if let Some(access) = crate::tools::hidden_path::access_from_error(err) {
-            format!("hidden_path:{}", access.path)
-        } else if kind == "command_timeout" {
-            format!(
-                "{tool_name}:{kind}:{}",
-                super::command_timeout_similarity_key(&err.to_string())
+        let own = key_of(tool_name, err);
+        let message = err.to_string();
+        let (key, earlier) = if is_refusal(&message) {
+            // Neither the command, the word nor the reason.
+            let kind = tool_error_kind(err);
+            let earlier =
+                earlier_error(&message).map(|earlier| key_of(tool_name, &anyhow::anyhow!(earlier)));
+            (
+                format!("{tool_name}:{kind}:{SHELL_REFUSAL}"),
+                earlier.unwrap_or(own),
             )
-        } else if is_refusal(&err.to_string()) {
-            // Issue #1660: neither the command, the word nor the reason.
-            format!("{tool_name}:{kind}:{SHELL_REFUSAL}")
         } else {
-            format!("{tool_name}:{kind}:{err}")
+            (own.clone(), own)
         };
-        if self.key.as_deref() == Some(key.as_str()) {
-            self.repeats += 1;
-        } else {
-            self.key = Some(key);
-            self.repeats = 1;
-        }
-        self.repeats
+        self.streak.record(key).max(self.earlier.record(earlier))
     }
 
     /// Issue #1236: whether this error is a workspace-escape refusal the loop may
@@ -97,8 +127,8 @@ impl RecoverableToolErrorState {
     }
 
     pub(super) fn reset(&mut self) {
-        self.key = None;
-        self.repeats = 0;
+        self.streak = Streak::default();
+        self.earlier = Streak::default();
     }
 
     pub(super) fn note_success(&mut self, root: &Path, tool: &str, arguments: &Value) {
@@ -147,6 +177,7 @@ mod tests {
     use crate::tools::registry::{ToolContext, ToolRegistry};
     use crate::tools::workspace_policy::WorkspacePolicy;
     use serde_json::json;
+    use std::collections::BTreeSet;
 
     #[test]
     fn only_a_successful_read_of_the_missing_target_resolves_its_count() {
@@ -275,9 +306,44 @@ mod tests {
         assert_eq!(state.record("Bash", &before), 1);
         assert_eq!(state.record("Bash", &call), 2);
         assert_eq!(state.record("Bash", &before), 3);
-        // Other refusals are still told apart by their text.
-        assert_eq!(state.record("Bash", &error("a")), 1);
+        // Other refusals are still told apart by their text. The one that was
+        // the text of the last refusal before this Issue counts on from it.
+        assert_eq!(state.record("Bash", &error("a")), 2);
         assert_eq!(state.record("Bash", &error("b")), 1);
+    }
+
+    /// The files that the tables of the script call name.
+    fn workspace(root: &Path) {
+        let outside = root.parent().unwrap().join("outside");
+        for folder in ["ssl", "tools", "folder.sh", ".commandagent"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(&outside).unwrap();
+        for script in [
+            "gen.sh",
+            "ssl/gen.sh",
+            "tools/check.sh",
+            ".commandagent/x.sh",
+        ] {
+            std::fs::write(root.join(script), "echo ran\n").unwrap();
+        }
+        std::fs::write(outside.join("out.sh"), "echo outside\n").unwrap();
+        std::fs::write(root.join("a.txt"), "notes\n").unwrap();
+        std::fs::write(root.join(".env"), "KEY=fake\n").unwrap();
+        for (target, link) in [
+            (root.join("gen.sh"), "link-in.sh"),
+            (outside.join("out.sh"), "link-out.sh"),
+            (root.join(".commandagent/x.sh"), "link-record.sh"),
+            (root.join("ssl"), "dirlink"),
+            (outside.clone(), "dirlink-out"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let made = std::process::Command::new("mkfifo")
+            .args([root.join("fifo.sh"), root.join("ssl/fifo.sh")])
+            .status()
+            .unwrap();
+        assert!(made.success());
     }
 
     /// A workspace under the container scope, and the two texts that reach the
@@ -291,13 +357,16 @@ mod tests {
 
     impl Paths {
         fn new() -> Self {
+            Self::in_scope(true)
+        }
+
+        fn in_scope(container: bool) -> Self {
             let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
             let base = tempfile::tempdir().unwrap();
             let root = base.path().canonicalize().unwrap().join("workspace");
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join(".env"), "KEY=fake\n").unwrap();
+            workspace(&root);
             let _scope = crate::tools::workspace_scope::install_for_test(
-                true,
+                container,
                 &root,
                 &base.path().join("home"),
                 &base.path().join("home/state"),
@@ -379,6 +448,15 @@ mod tests {
             counts(&places.map(|(command, _)| paths.call(command))),
             [1, 2, 3]
         );
+        // The three have three texts, which did not add up on develop.
+        let mut develop = Develop::default();
+        let then = places.map(|(command, _)| {
+            let found = crate::tools::bash::path_confinement_rejection(command, &paths.root)
+                .expect(command);
+            let text = format!("bash_path_confinement_error: {}", found.reason);
+            develop.record("Bash", &anyhow::anyhow!(text))
+        });
+        assert_eq!(then, [1, 1, 1]);
     }
 
     /// A refusal without a shell and without a shell text keeps the text, and so
@@ -440,6 +518,10 @@ mod tests {
                 "bash_path_confinement_error: rejected relative path `$D/file` outside current workspace root `{root}`; use workspace-relative path `file`; workspace相対で再実行せよ: file",
             ),
             (
+                "cat ../missing",
+                "bash_path_confinement_error: rejected relative path `../missing` outside current workspace root `{root}`; use workspace-relative path `.`; workspace相対で再実行せよ: .",
+            ),
+            (
                 "cat .env",
                 "workspace_policy_blocked: `.env` is a protected credential path (bash_reference); CommandAgent does not read or write workspace credentials. Keep real secrets outside the agent workspace and edit templates; #502 tracks dynamic/indirect Bash exfiltration isolation",
             ),
@@ -447,12 +529,26 @@ mod tests {
         for (command, text) in call {
             assert_eq!(shown(paths.call(command)), text, "{command}");
         }
+        // The protected file is refused by the policy of a verify step.
+        let protected = paths.before_in(Verify, "cat .env");
+        assert_eq!(
+            protected.to_string(),
+            "verify_command_policy_error: verify command is blocked"
+        );
+        assert_eq!(
+            counts(&[
+                paths.before("bash -e ssl/gen.sh"),
+                protected,
+                paths.before("bash -e ssl/gen.sh"),
+            ]),
+            [1, 1, 1]
+        );
         // Three different ones do not add up, on either path.
         let checked = before.map(|(step, command, _)| paths.before_in(step, command));
         assert_eq!(counts(&checked), [1, 1, 1, 1, 1]);
         assert_eq!(
             counts(&call.map(|(command, _)| paths.call(command))),
-            [1, 1, 1, 1]
+            [1, 1, 1, 1, 1]
         );
         // Between two shell refusals each starts the count again, as before.
         for (command, _) in call {
@@ -463,6 +559,415 @@ mod tests {
             ];
             assert_eq!(counts(&series), [1, 1, 1], "{command}");
         }
+    }
+
+    #[test]
+    fn forms_with_one_earlier_text_stop_in_turn_on_each_path() {
+        let paths = Paths::new();
+        for series in [
+            [
+                "bash \"$D/gen.sh\"",
+                "source \"$D/gen.sh\"",
+                "\"$D/gen.sh\"",
+            ],
+            ["bash \"$f\"", "source \"$f\"", "bash \"$f\""],
+            ["source \"$f\"", "bash \"$f\"", "source \"$f\""],
+            [
+                "cd .. && bash gen.sh",
+                "cd .. && source gen.sh",
+                "cd .. && bash gen.sh",
+            ],
+        ] {
+            let before = series.map(|command| paths.before(command));
+            assert_eq!(counts(&before).last(), Some(&3), "{series:?}");
+            let call = series.map(|command| paths.call(command));
+            assert_eq!(counts(&call).last(), Some(&3), "{series:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_script_counts_with_the_text_of_before() {
+        let paths = Paths::new();
+        let answered = |command: &str| {
+            crate::tools::workspace_scope::bash_run_for_test(command, &paths.root)
+                .expect_err(command)
+        };
+        // Both had the text of the path check about `link-out.sh`.
+        let found = crate::tools::bash::path_confinement_rejection("bash link-out.sh", &paths.root)
+            .expect("the path check refuses it");
+        let message = found
+            .message
+            .trim_start_matches("bash_path_confinement_error: ");
+        for (error, then) in [
+            (paths.before("bash link-out.sh"), found.reason.as_str()),
+            (answered("bash link-out.sh"), message),
+        ] {
+            assert_eq!(
+                crate::tools::workspace_scope::script_call::earlier_error(&error.to_string()),
+                Some(format!("bash_path_confinement_error: {then}"))
+            );
+        }
+        let called = [
+            paths.call("cat link-out.sh"),
+            answered("bash link-out.sh"),
+            paths.call("cat link-out.sh"),
+        ];
+        assert_eq!(counts(&called), [1, 2, 3], "{called:?}");
+        // One key for the refused scripts, whatever their reason.
+        let refused = [
+            "bash link-out.sh",
+            "bash .commandagent/x.sh",
+            "bash link-record.sh",
+        ];
+        assert_eq!(
+            counts(&refused.map(|command| paths.before(command))),
+            [1, 2, 3]
+        );
+        assert_eq!(counts(&refused.map(answered)), [1, 2, 3]);
+    }
+
+    /// The count of develop 5100a737: the streak part of `record` and `reset` of
+    /// its `recoverable_tool_errors.rs`, copied.
+    #[derive(Default)]
+    struct Develop {
+        key: Option<String>,
+        repeats: usize,
+    }
+
+    impl Develop {
+        fn record(&mut self, tool_name: &str, err: &anyhow::Error) -> usize {
+            let kind = tool_error_kind(err);
+            let key = if let Some(access) = crate::tools::hidden_path::access_from_error(err) {
+                format!("hidden_path:{}", access.path)
+            } else if kind == "command_timeout" {
+                format!(
+                    "{tool_name}:{kind}:{}",
+                    super::super::command_timeout_similarity_key(&err.to_string())
+                )
+            } else {
+                format!("{tool_name}:{kind}:{err}")
+            };
+            if self.key.as_deref() == Some(key.as_str()) {
+                self.repeats += 1;
+            } else {
+                self.key = Some(key);
+                self.repeats = 1;
+            }
+            self.repeats
+        }
+
+        fn reset(&mut self) {
+            self.key = None;
+            self.repeats = 0;
+        }
+    }
+
+    /// The commands beside the tables, with the kind that each one stands for.
+    const BESIDE: &[(&str, &str)] = &[
+        ("variable path", "cat \"$D/file\""),
+        ("variable path", "bash \"$D/gen.sh\""),
+        ("variable path", "source \"$D/gen.sh\""),
+        ("variable path", "\"$D/gen.sh\""),
+        ("variable path", "bash \"$f\""),
+        ("variable path", "source \"$f\""),
+        ("cd ..", "cd .. && bash gen.sh"),
+        ("cd ..", "cd .. && source gen.sh"),
+        ("cd ..", "cd .. && ./gen.sh"),
+        ("source", "source ssl/gen.sh"),
+        ("source", "source tools/check.sh"),
+        (".", ". ssl/gen.sh"),
+        ("eval", "eval \"bash ssl/gen.sh\""),
+        ("alias", "alias r=bash; r ssl/gen.sh"),
+        ("ordinary read", "cat ../a"),
+        ("ordinary read", "cat ../b"),
+        ("ordinary read", "cat .env"),
+        ("ordinary read", "cat link-out.sh"),
+        ("script refused", "bash link-out.sh"),
+        ("script refused", "sh ./link-out.sh"),
+        ("script refused", "bash .commandagent/x.sh"),
+        ("script refused", "bash link-record.sh"),
+        ("ordinary write", "cp a.txt ../c"),
+        ("ordinary write", "echo x > ../d"),
+        ("unreadable, write guard", "tee 'unterminated"),
+        ("unreadable, shell text", "watch \"echo 'a\""),
+        ("unreadable, shell text", "eval \"echo 'a\""),
+    ];
+
+    /// The command words of the tables of `tests/container_script_call.rs`.
+    fn table_forms() -> Vec<String> {
+        let source = include_str!("../../../tests/container_script_call.rs");
+        let tables = &source[source.find("\nconst RELAXED_FORM").unwrap()
+            ..source.find("\nconst ENV_CHILD").unwrap()];
+        let mut forms = Vec::new();
+        for block in tables.split("&[Row] = &[").skip(1) {
+            let block = &block[..block.find("\n];").unwrap()];
+            let mut chars = block
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            let block = chars.by_ref().collect::<Vec<_>>().join("\n");
+            let mut chars = block.chars();
+            while let Some(ch) = chars.next() {
+                if ch != '"' {
+                    continue;
+                }
+                let mut form = String::new();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => break,
+                        '\\' => match chars.next().unwrap() {
+                            'n' => form.push('\n'),
+                            escaped @ ('"' | '\\') => form.push(escaped),
+                            other => panic!("escape \\{other} is not read"),
+                        },
+                        ch => form.push(ch),
+                    }
+                }
+                forms.push(form);
+            }
+        }
+        assert!(forms.len() > 200, "{}", forms.len());
+        forms
+    }
+
+    struct Sample {
+        kind: String,
+        /// The error that the count of this Issue gets.
+        now: anyhow::Error,
+        /// The error that develop gave for the same command on the same path.
+        then: anyhow::Error,
+    }
+
+    impl Sample {
+        fn marked(&self) -> bool {
+            is_refusal(&self.now.to_string())
+        }
+    }
+
+    /// Every refusal of the tables and of `BESIDE`, on both paths.
+    fn samples(paths: &Paths) -> Vec<Sample> {
+        let container = crate::tools::workspace_scope::snapshot().is_some();
+        let root = paths.root.to_string_lossy().to_string();
+        let base = paths.root.parent().unwrap();
+        let fill = |form: &str| {
+            form.replace("{ws}", &root)
+                .replace("{home}", &base.join("home").to_string_lossy())
+                .replace("{out}", &base.join("outside").to_string_lossy())
+        };
+        let mut commands: Vec<(Option<&str>, String)> = BESIDE
+            .iter()
+            .map(|(kind, command)| (Some(*kind), command.to_string()))
+            .collect();
+        for form in table_forms() {
+            for shell in ["bash", "sh"] {
+                commands.push((None, fill(&form.replace("{sh}", shell))));
+            }
+        }
+        commands.sort_by_key(|(kind, command)| (command.clone(), kind.is_none()));
+        commands.dedup_by(|later, first| later.1 == first.1);
+        let mut samples = Vec::new();
+        for (kind, command) in commands {
+            let rejection = crate::tools::bash::path_confinement_rejection(&command, &paths.root);
+            let mut errors = Vec::new();
+            for step in [RunSessionStepKind::Implement, RunSessionStepKind::Verify] {
+                let mut decision = RuntimeBashPolicyDecision::for_step(step, &command, &paths.root);
+                policy::attach_bash_access(&mut decision, &command, &paths.root, &[]);
+                let decision =
+                    policy::apply_with_allowed_read_dirs(decision, &command, &paths.root, &[]);
+                if decision.blocked {
+                    let now = format!("{}: {}", decision.policy_error_kind, decision.reason);
+                    let then = rejection
+                        .as_ref()
+                        .map(|found| format!("bash_path_confinement_error: {}", found.reason));
+                    errors.push((now, then));
+                    // The call with the answer of the check: blocked, so it
+                    // does not run.
+                    if matches!(step, RunSessionStepKind::Implement) && container {
+                        let now =
+                            crate::tools::workspace_scope::bash_run_for_test(&command, &paths.root)
+                                .map(|_| String::new())
+                                .unwrap_or_else(|error| error.to_string());
+                        if !now.is_empty() {
+                            let then = rejection.as_ref().map(|found| found.message.clone());
+                            errors.push((now, then));
+                        }
+                    }
+                }
+            }
+            // Only a command that the path check refuses, or that reads the
+            // protected file, is certain not to run.
+            if rejection.is_some() || command == "cat .env" {
+                let now = paths.call(&command).to_string();
+                errors.push((now, rejection.as_ref().map(|found| found.message.clone())));
+            }
+            assert!(
+                kind.is_none() || !container || !errors.is_empty(),
+                "{command} is not refused"
+            );
+            for (now, then) in errors {
+                // Only a marked refusal has a text of its own.
+                let then = match then {
+                    Some(then) if is_refusal(&now) => then,
+                    _ => now.clone(),
+                };
+                let kind = kind.map(str::to_string).unwrap_or_else(|| {
+                    let reason = now.split_once("): ").map_or("no shell", |(_, rest)| {
+                        rest.split_once('.').map_or(rest, |(reason, _)| reason)
+                    });
+                    format!(
+                        "table: {}",
+                        if is_refusal(&now) { reason } else { "unmarked" }
+                    )
+                });
+                samples.push(Sample {
+                    kind,
+                    now: anyhow::anyhow!(now),
+                    then: anyhow::anyhow!(then),
+                });
+            }
+        }
+        samples
+    }
+
+    /// A fixed sequence, so that a failure comes back.
+    struct Picks(u64);
+
+    impl Picks {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % bound
+        }
+    }
+
+    /// What the series of one scope showed.
+    #[derive(Default)]
+    struct Seen {
+        kinds: BTreeSet<String>,
+        successes: usize,
+        /// The kinds of the last three refusals where only this Issue stops.
+        earlier: BTreeSet<BTreeSet<String>>,
+    }
+
+    fn run_series(samples: &[Sample]) -> Seen {
+        let marked: Vec<&Sample> = samples.iter().filter(|sample| sample.marked()).collect();
+        let plain: Vec<&Sample> = samples.iter().filter(|sample| !sample.marked()).collect();
+        let beside: Vec<&Sample> = samples
+            .iter()
+            .filter(|sample| !sample.kind.starts_with("table: "))
+            .collect();
+        let all: Vec<&Sample> = samples.iter().collect();
+        let pools: Vec<Vec<&Sample>> = [all, marked, plain, beside]
+            .into_iter()
+            .filter(|pool| !pool.is_empty())
+            .collect();
+        let mut picks = Picks(1660);
+        let mut seen = Seen::default();
+        for series in 0..8_000 {
+            let pool = &pools[series % pools.len()];
+            // A few refusals in turn, so that equal texts come back.
+            let few: Vec<&Sample> = (0..1 + picks.below(4))
+                .map(|_| pool[picks.below(pool.len())])
+                .collect();
+            let mut state = RecoverableToolErrorState::default();
+            let mut develop = Develop::default();
+            let (mut run_of_marked, mut any_marked) = (0, false);
+            let mut last: Vec<String> = Vec::new();
+            for _ in 0..1 + picks.below(8) {
+                let (now, then, sample) = match picks.below(10) {
+                    0 => {
+                        state.reset();
+                        develop.reset();
+                        seen.successes += 1;
+                        run_of_marked = 0;
+                        last.clear();
+                        continue;
+                    }
+                    1 => {
+                        let other = anyhow::anyhow!("missing string argument `command`");
+                        (
+                            state.record("Bash", &other),
+                            develop.record("Bash", &other),
+                            None,
+                        )
+                    }
+                    _ => {
+                        let sample = few[picks.below(few.len())];
+                        assert_eq!(
+                            state.is_recoverable_workspace_path_rejection(&sample.now),
+                            state.is_recoverable_workspace_path_rejection(&sample.then),
+                            "{}",
+                            sample.now
+                        );
+                        (
+                            state.record("Bash", &sample.now),
+                            develop.record("Bash", &sample.then),
+                            Some(sample),
+                        )
+                    }
+                };
+                let marked = sample.is_some_and(Sample::marked);
+                any_marked |= marked;
+                run_of_marked = if marked { run_of_marked + 1 } else { 0 };
+                match sample {
+                    Some(sample) => {
+                        seen.kinds.insert(sample.kind.clone());
+                        last.push(sample.kind.clone());
+                    }
+                    None => last.clear(),
+                }
+                let text = sample.map(|sample| sample.now.to_string());
+                assert!(now >= then, "stops later than on develop: {text:?}");
+                assert!(now >= run_of_marked, "{run_of_marked} in a row: {text:?}");
+                if !any_marked {
+                    assert_eq!(now, then, "{text:?}");
+                }
+                if now >= 3 && then < 3 {
+                    let three = &last[last.len().saturating_sub(3)..];
+                    seen.earlier.insert(three.iter().cloned().collect());
+                }
+            }
+        }
+        seen
+    }
+
+    fn assert_every_kind(seen: &Seen) {
+        for (kind, _) in BESIDE {
+            assert!(seen.kinds.contains(*kind), "{kind} is in no series");
+        }
+        assert!(seen.successes > 1_000, "{}", seen.successes);
+    }
+
+    #[test]
+    fn no_series_stops_later_than_on_develop() {
+        let paths = Paths::new();
+        let samples = samples(&paths);
+        assert!(samples.iter().any(Sample::marked));
+        let seen = run_series(&samples);
+        assert_every_kind(&seen);
+        // Listed for the report: what now stops earlier than on develop.
+        let mut with: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for set in &seen.earlier {
+            for kind in set {
+                with.entry(kind)
+                    .or_default()
+                    .extend(set.iter().map(String::as_str));
+            }
+        }
+        for (kind, others) in &with {
+            println!("EARLIER [{kind}] with {others:?}");
+        }
+    }
+
+    #[test]
+    fn the_ordinary_scope_counts_as_develop_does() {
+        let paths = Paths::in_scope(false);
+        let samples = samples(&paths);
+        assert!(!samples.iter().any(Sample::marked));
+        let seen = run_series(&samples);
+        assert_every_kind(&seen);
+        assert!(seen.earlier.is_empty(), "{:?}", seen.earlier);
     }
 
     #[test]
