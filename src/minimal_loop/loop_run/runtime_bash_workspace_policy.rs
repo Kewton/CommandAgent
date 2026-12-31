@@ -138,12 +138,8 @@ pub(super) fn apply_with_allowed_read_dirs(
     } else {
         "workspace_write_outside_root"
     };
-    let relaxation_possible = matches!(
-        decision.bash_access.as_ref().map(|access| &access.answer),
-        Some(BashAnswer::NotReadable {
-            relaxation_possible: true
-        })
-    );
+    // The same value as the container answer is made with.
+    let relaxation_possible = !decision.verifier_policy_checked;
     decision.reason = script_call::refusal_of(command, &rejection, relaxation_possible)
         .unwrap_or(rejection.reason);
     if crate::tools::placeholder_path::detected(command)
@@ -1434,6 +1430,27 @@ mod tests {
                 reasons.iter().all(|reason| *reason == reasons[0]),
                 "{command}: {reasons:?}"
             );
+        }
+    }
+
+    /// Issue #1660: a Verify or Report step relaxes no shell call, so it is
+    /// told only what its own checks admit.
+    #[test]
+    fn a_step_that_does_not_relax_is_told_to_run_the_file() {
+        let (_temp, root, _guard) = container_fixture();
+        std::fs::write(root.join("gen.sh"), "echo ran\n").unwrap();
+        for step in [RunSessionStepKind::Verify, RunSessionStepKind::Report] {
+            let refused = container_decide(step, "bash ./gen.sh", &root);
+            assert!(refused.blocked, "{step:?}");
+            for part in [
+                "this step does not relax shell calls",
+                "directly as `./FILE`",
+            ] {
+                assert!(refused.reason.contains(part), "{}", refused.reason);
+            }
+            assert!(!refused.reason.contains("bash FILE"), "{}", refused.reason);
+            let advised = container_decide(step, "./gen.sh", &root);
+            assert!(!advised.blocked, "{step:?}: {}", advised.reason);
         }
     }
 
