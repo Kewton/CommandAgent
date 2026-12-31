@@ -41,13 +41,7 @@ struct Fixture {
 }
 
 fn fixture_with_spill(spill: Option<PathBuf>) -> Fixture {
-    let scratch =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch/container-saved-output-tests");
-    std::fs::create_dir_all(&scratch).unwrap();
-    let temp = tempfile::Builder::new()
-        .prefix("saved-")
-        .tempdir_in(&scratch)
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let root = base.join("workspace");
     let home = base.join("home");
@@ -507,7 +501,7 @@ impl ChatClient for FakeModel {
                     .expect("a tool result");
                 let path = result
                     .content
-                    .split_once("full output saved to ")
+                    .split_once(" saved to ")
                     .and_then(|(_, rest)| rest.split_once(';'))
                     .map(|(path, _)| path.trim_matches('\''))
                     .unwrap_or_else(|| panic!("no saved path: {}", result.content));
