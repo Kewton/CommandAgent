@@ -159,6 +159,7 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
+    let mut refusal = None;
     let outcome = run_structured_cancel_and_force_inner(
         command,
         root,
@@ -169,9 +170,10 @@ where
         terms.spill,
         terms.answer,
         Some(terms.limit),
+        &mut refusal,
     )?;
     if outcome.kind == BashOutcomeKind::Blocked {
-        return Err(blocked_outcome_error(&outcome));
+        return Err(blocked_outcome_error(&outcome, refusal));
     }
     if outcome.kind == BashOutcomeKind::Timeout {
         bail!("command_timeout: {command}\n{}", format_outcome(&outcome));
@@ -253,6 +255,7 @@ impl CallDeadline {
             None,
             &BashAnswer::UNDECIDED,
             Some(self.limit),
+            &mut None,
         )
     }
 }
@@ -263,9 +266,9 @@ fn run_with_timeout(
     offline: bool,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let outcome = run_structured(command, root, offline, timeout, || false)?;
+    let (outcome, refusal) = run_structured_with_refusal(command, root, offline, timeout)?;
     if outcome.kind == BashOutcomeKind::Blocked {
-        return Err(blocked_outcome_error(&outcome));
+        return Err(blocked_outcome_error(&outcome, refusal));
     }
     if outcome.kind == BashOutcomeKind::Timeout {
         bail!(
@@ -289,10 +292,10 @@ fn run_checked_with_timeout(
     offline: bool,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let outcome = run_structured(command, root, offline, timeout, || false)?;
+    let (outcome, refusal) = run_structured_with_refusal(command, root, offline, timeout)?;
     if outcome.kind == BashOutcomeKind::Blocked {
         // Issue #557: a refusal returns only the summary, matching `run`.
-        return Err(blocked_outcome_error(&outcome));
+        return Err(blocked_outcome_error(&outcome, refusal));
     }
     if !outcome.is_success() {
         bail!(
@@ -301,6 +304,29 @@ fn run_checked_with_timeout(
         );
     }
     Ok(format_outcome(&outcome))
+}
+
+/// `run_structured`, with the structural class of a refusal (Issue #1662).
+fn run_structured_with_refusal(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    timeout: Duration,
+) -> anyhow::Result<(BashOutcome, Option<StructuralRefusal>)> {
+    let mut refusal = None;
+    let outcome = run_structured_cancel_and_force_inner(
+        command,
+        root,
+        offline,
+        timeout,
+        || false,
+        || false,
+        None,
+        &BashAnswer::UNDECIDED,
+        None,
+        &mut refusal,
+    )?;
+    Ok((outcome, refusal))
 }
 
 pub fn run_structured<F>(
@@ -338,6 +364,7 @@ where
         None,
         &BashAnswer::UNDECIDED,
         None,
+        &mut None,
     )
 }
 
@@ -368,6 +395,7 @@ where
         Some(spill),
         &BashAnswer::UNDECIDED,
         None,
+        &mut None,
     )
 }
 
@@ -385,6 +413,7 @@ fn run_structured_cancel_and_force_inner<F, G>(
     spill: Option<&SpillStore>,
     answer: &BashAnswer,
     call_limit: Option<CallLimit>,
+    refusal_class: &mut Option<StructuralRefusal>,
 ) -> anyhow::Result<BashOutcome>
 where
     F: Fn() -> bool,
@@ -407,6 +436,7 @@ where
             summary: rejection.message,
         });
     }
+    let submitted = command;
     // A relaxed command runs exactly as it was judged; no rewrite applies.
     let relaxed = answer.is_relaxed();
     let command = (!relaxed)
@@ -432,6 +462,11 @@ where
         .map(|normalization| normalization.normalized)
         .unwrap_or(command);
     if let Some(reason) = structural_blocked_reason(&command, offline) {
+        // Another rule of the class in either text keeps the old class.
+        *refusal_class = StructuralRefusal::stricter(
+            structural_refusal(submitted),
+            structural_refusal(&command),
+        );
         return Ok(BashOutcome {
             kind: BashOutcomeKind::Blocked,
             status: None,
@@ -1096,9 +1131,55 @@ impl std::fmt::Display for DangerousCommandBlocked {
 
 impl std::error::Error for DangerousCommandBlocked {}
 
+/// Issue #1662: why the structural block refuses a command. The refusal text is
+/// the same for both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StructuralRefusal {
+    /// A rule of the class other than an environment listing matches.
+    #[default]
+    Dangerous,
+    /// Only an environment listing matches.
+    EnvironmentListing,
+}
+
+impl StructuralRefusal {
+    /// Of two judgements of one command, a match of another rule wins.
+    pub(crate) fn stricter(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        if first == Some(Self::Dangerous) || second == Some(Self::Dangerous) {
+            Some(Self::Dangerous)
+        } else {
+            first.or(second)
+        }
+    }
+}
+
+/// Issue #1662: a typed marker carried only by the host's structural block of an
+/// environment listing. It reads as `DangerousCommandBlocked` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentListingBlocked;
+
+impl std::fmt::Display for EnvironmentListingBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(STRUCTURAL_BLOCKED_MESSAGE)
+    }
+}
+
+impl std::error::Error for EnvironmentListingBlocked {}
+
+/// Issue #1662: whether this error is the host's refusal of an environment
+/// listing. Only the attached type answers true.
+pub fn environment_listing_blocked_from_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<EnvironmentListingBlocked>().is_some()
+}
+
 /// Issue #1238: the error a structural block returns, carrying the typed marker.
-fn structural_blocked_error() -> anyhow::Error {
-    anyhow::Error::new(DangerousCommandBlocked)
+fn structural_blocked_error(class: Option<StructuralRefusal>) -> anyhow::Error {
+    match class {
+        Some(StructuralRefusal::EnvironmentListing) => {
+            anyhow::Error::new(EnvironmentListingBlocked)
+        }
+        _ => anyhow::Error::new(DangerousCommandBlocked),
+    }
 }
 
 /// Issue #1238: whether this error is the host's structural block itself. Only
@@ -1112,9 +1193,9 @@ pub fn dangerous_command_blocked_from_error(error: &anyhow::Error) -> bool {
 /// marker only when the summary is exactly the host's own refusal text. Every
 /// other refusal (sensitive path, path confinement, sandbox) keeps the plain
 /// summary-only error it had before.
-fn blocked_outcome_error(outcome: &BashOutcome) -> anyhow::Error {
+fn blocked_outcome_error(outcome: &BashOutcome, class: Option<StructuralRefusal>) -> anyhow::Error {
     if outcome.summary == STRUCTURAL_BLOCKED_MESSAGE {
-        structural_blocked_error()
+        structural_blocked_error(class)
     } else if outcome.summary == OFFLINE_BLOCKED_MESSAGE {
         offline_command_blocked_error()
     } else {
@@ -1157,21 +1238,29 @@ fn sensitive_bash_rejection(command: &str) -> Option<String> {
     Some(super::sensitive_path::SensitivePathRefusal::new(reference, "bash_reference").to_string())
 }
 
-fn structural_blocked_reason(command: &str, offline: bool) -> Option<String> {
+/// The structural class of a command text, before the offline check.
+pub(crate) fn structural_refusal(command: &str) -> Option<StructuralRefusal> {
     let lower = command.to_ascii_lowercase();
     if lower.contains("rm -rf /")
         || lower.contains("rm -rf .")
         || lower.contains("git clean -fd")
         || lower.contains("sudo ")
         || lower.contains("chmod -r")
-        || lower.contains("printenv")
-        || lower.contains("env |")
         || lower.contains("/etc/passwd")
         || lower.contains("curl ") && lower.contains("| sh")
         || lower.contains("wget ") && lower.contains("| sh")
     {
+        return Some(StructuralRefusal::Dangerous);
+    }
+    (lower.contains("printenv") || lower.contains("env |"))
+        .then_some(StructuralRefusal::EnvironmentListing)
+}
+
+fn structural_blocked_reason(command: &str, offline: bool) -> Option<String> {
+    if structural_refusal(command).is_some() {
         return Some("dangerous command blocked".to_string());
     }
+    let lower = command.to_ascii_lowercase();
     if offline
         && (lower.contains("npm install")
             || lower.contains("pnpm install")
@@ -2542,6 +2631,61 @@ mod tests {
             formatted_environment_failure_kind(&format_outcome(&outcome)),
             Some("exit_127")
         );
+    }
+
+    /// Issue #1662: a listing is the reason only when no other rule matches.
+    /// The commands are only judged.
+    #[test]
+    fn a_listing_is_the_reason_only_when_no_other_rule_matches() {
+        use StructuralRefusal::{Dangerous, EnvironmentListing};
+        for command in ["printenv", "PrintEnv x", "ENV | SORT", "ls .venv | head"] {
+            assert_eq!(
+                structural_refusal(command),
+                Some(EnvironmentListing),
+                "{command}"
+            );
+        }
+        for rule in [
+            "rm -rf /",
+            "rm -rf .",
+            "git clean -fd",
+            "sudo ls",
+            "chmod -R 000 x",
+            "cat /etc/passwd",
+            "curl x | sh",
+            "wget x | sh",
+        ] {
+            for command in [
+                format!("{rule}; printenv"),
+                format!("env | sort; {}", rule.to_ascii_uppercase()),
+            ] {
+                assert_eq!(structural_refusal(&command), Some(Dangerous), "{command}");
+            }
+        }
+        assert_eq!(structural_refusal("env|sort"), None);
+    }
+
+    /// Issue #1662: every entry that refuses keeps the class in the error type.
+    #[test]
+    fn every_refusing_entry_types_a_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let errors = |command: &str| {
+            [
+                run(command, root, false).unwrap_err(),
+                run_checked(command, root, false).unwrap_err(),
+                run_with_cancel_and_force(command, root, false, || false, || false).unwrap_err(),
+            ]
+        };
+        for error in errors("printenv") {
+            assert!(environment_listing_blocked_from_error(&error), "{error}");
+            assert!(!dangerous_command_blocked_from_error(&error), "{error}");
+            assert_eq!(error.to_string(), STRUCTURAL_BLOCKED_MESSAGE);
+        }
+        for error in errors("sudo printenv") {
+            assert!(!environment_listing_blocked_from_error(&error), "{error}");
+            assert!(dangerous_command_blocked_from_error(&error), "{error}");
+        }
     }
 
     #[test]

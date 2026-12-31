@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::RuntimeBashPolicyDecision;
+use super::dangerous_command_limit;
 use crate::planner::verify::VerifyCommandViolationKind;
 use crate::tools::bash_write_guard::verifier_mutation;
 use crate::tools::workspace_scope::bash_decision::{self, BashAnswer};
@@ -53,13 +54,29 @@ pub(super) fn apply_with_allowed_read_dirs(
     let raw_structural =
         raw_refusal.as_deref() == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE);
     if !placeholder
-        && (decision.structural_dangerous || (decision.verifier_policy_checked && raw_structural))
+        && (decision.structural_dangerous.is_some()
+            || (decision.verifier_policy_checked && raw_structural))
     {
         decision.verifier_policy_ok = !decision.verifier_policy_checked;
         decision.deterministic_verifier_evidence = false;
         decision.blocked = true;
+        // Issue #1662: `policy_error_kind` routes the loop to the refusal
+        // counts; the class of the command is the violation kind.
+        let class = crate::tools::bash::StructuralRefusal::stricter(
+            raw_structural
+                .then(|| crate::tools::bash::structural_refusal(command))
+                .flatten(),
+            decision.structural_dangerous,
+        )
+        .unwrap_or_default();
+        decision.structural_dangerous = Some(class);
         decision.policy_error_kind = "dangerous_command";
-        decision.violation_kind = "dangerous_command";
+        decision.violation_kind = match class {
+            crate::tools::bash::StructuralRefusal::Dangerous => "dangerous_command",
+            crate::tools::bash::StructuralRefusal::EnvironmentListing => {
+                dangerous_command_limit::ENVIRONMENT_LISTING_KIND
+            }
+        };
         decision.reason = crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE.to_string();
         decision.normalized_command = None;
         decision.split_segments.clear();

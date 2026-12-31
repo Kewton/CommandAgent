@@ -166,7 +166,7 @@
     "limit": 2,
     "initial_commands": [
       "rm -rf .tmp_dupcheck",
-      "env | grep PATH",
+      "cat /etc/passwd",
       "sudo ls"
     ],
     "used": 0,

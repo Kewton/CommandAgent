@@ -23,3 +23,5 @@ does not establish a Next.js build result or model repair success.
 
 These are new deterministic fixtures, not edits or reclassifications of historical
 #452 evidence. Live-model efficacy is unmeasured.
+
+`dangerous_command_limit` uses `cat /etc/passwd` as its second refusal because an environment listing no longer counts toward that limit (Issue #1662).

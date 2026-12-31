@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commandagent::config::bash_timeout::CallLimit;
-use commandagent::tools::bash::run_with_limit;
+use commandagent::tools::bash::{
+    dangerous_command_blocked_from_error, environment_listing_blocked_from_error, run_with_limit,
+};
 
 const FLAG: &str = "--bash-timeout-secs";
 const ENV: &str = "COMMANDAGENT_BASH_TIMEOUT_SECS";
@@ -336,6 +338,34 @@ fn a_timeout_names_the_limit_that_applied() {
         assert!(message.contains(expected), "{message}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
+}
+
+/// A refused environment listing is judged before the time limit, so it is no
+/// timeout even with no time left; a timeout is no refusal of either class.
+#[test]
+fn a_refusal_and_a_timeout_stay_apart() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let run = |bash: &str, step_remaining: Duration| {
+        let limit = CallLimit::within_step(Duration::from_secs(60), step_remaining);
+        run_with_limit(bash, dir.path(), true, limit, || false, || false)
+            .expect_err("the command is stopped")
+    };
+    // Were it ever run, it would print nothing.
+    let refused = run("printenv COMMANDAGENT_NO_SUCH_VARIABLE", Duration::ZERO);
+    assert!(
+        environment_listing_blocked_from_error(&refused),
+        "{refused}"
+    );
+    let timeout = run("sleep 30", Duration::from_millis(100));
+    assert!(
+        timeout.to_string().starts_with("command_timeout: "),
+        "{timeout}"
+    );
+    assert!(
+        !environment_listing_blocked_from_error(&timeout),
+        "{timeout}"
+    );
+    assert!(!dangerous_command_blocked_from_error(&timeout), "{timeout}");
 }
 
 #[test]
