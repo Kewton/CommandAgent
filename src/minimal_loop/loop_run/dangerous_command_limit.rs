@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -33,26 +33,6 @@ thread_local! {
     /// their session options are built independently and cannot carry it. With no scope (a direct prompt, or a unit test) a session gets a
     /// fresh counter of its own.
     static PLAN_RUN_SCOPE: RefCell<Option<DangerousCommandRunLimit>> = const { RefCell::new(None) };
-
-    // Issue #1662: the class travels beside the calls the loop makes, which do
-    // not take it. Each is set immediately before it is read, on one thread:
-    // the verifier's judgement of a step command, the judgement of the decision
-    // the loop is about to record, and the class of the refusal just recorded.
-    static VERIFIER_CLASS: Cell<Option<StructuralRefusal>> = const { Cell::new(None) };
-    static PREJUDGED_CLASS: Cell<StructuralRefusal> =
-        const { Cell::new(StructuralRefusal::Dangerous) };
-    static RECORDED_CLASS: Cell<StructuralRefusal> =
-        const { Cell::new(StructuralRefusal::Dangerous) };
-}
-
-/// The verifier's judgement behind the last `verifier_refused_structurally`.
-pub(super) fn verifier_class() -> Option<StructuralRefusal> {
-    VERIFIER_CLASS.get()
-}
-
-/// The class of the step command the loop is about to record as refused.
-pub(super) fn note_prejudged_class(class: StructuralRefusal) {
-    PREJUDGED_CLASS.set(class);
 }
 
 /// Issue #1238: the counter this session must count against. Inside a plan-run
@@ -215,10 +195,8 @@ pub(super) fn record_refusal(
     events_path: Option<&Path>,
 ) -> bool {
     if crate::tools::bash::environment_listing_blocked_from_error(error) {
-        RECORDED_CLASS.set(StructuralRefusal::EnvironmentListing);
         return record_listing_refusal(run_limit, tool, events_path);
     }
-    RECORDED_CLASS.set(StructuralRefusal::Dangerous);
     let total = run_limit.record();
     // The identical-message streak is reused as before; the run total is what a
     // success cannot reset.
@@ -350,12 +328,13 @@ pub(super) fn record_prejudged_refusal(
     repeat_limit: usize,
     events_path: Option<&Path>,
     targets: RefusalTargets<'_>,
+    class: StructuralRefusal,
 ) -> anyhow::Result<()> {
     targets
         .post_write_completion
         .note_recoverable_tool_error(tool);
     targets.budget_closing.note_bash_rejected(tool);
-    let error = match PREJUDGED_CLASS.replace(StructuralRefusal::Dangerous) {
+    let error = match class {
         StructuralRefusal::Dangerous => {
             anyhow::Error::new(crate::tools::bash::DangerousCommandBlocked)
         }
@@ -371,7 +350,7 @@ pub(super) fn record_prejudged_refusal(
         repeat_limit,
         events_path,
     ) {
-        return Err(run_stop());
+        return Err(run_stop(&error));
     }
     targets
         .session
@@ -379,7 +358,7 @@ pub(super) fn record_prejudged_refusal(
         .push(crate::state::ConversationMessage::tool_result(
             tool,
             targets.tool_call_id,
-            refusal_feedback(tool),
+            refusal_feedback(tool, &error),
         ));
     Ok(())
 }
@@ -413,9 +392,18 @@ impl std::fmt::Display for DangerousCommandRunStop {
 
 impl std::error::Error for DangerousCommandRunStop {}
 
-/// The error both stop producers return.
-pub(super) fn run_stop() -> Error {
-    Error::new(DangerousCommandRunStop(RECORDED_CLASS.get()))
+/// The error both stop producers return, for the refusal that ended the run.
+pub(super) fn run_stop(refusal: &Error) -> Error {
+    Error::new(DangerousCommandRunStop(class_of(refusal)))
+}
+
+/// Issue #1662: the class of a refusal, from its attached type.
+fn class_of(refusal: &Error) -> StructuralRefusal {
+    if crate::tools::bash::environment_listing_blocked_from_error(refusal) {
+        StructuralRefusal::EnvironmentListing
+    } else {
+        StructuralRefusal::Dangerous
+    }
 }
 
 /// Issue #1238: whether this session error is the run's dangerous-command stop.
@@ -440,13 +428,13 @@ pub(crate) fn continue_unless_run_cap_stop(error: Error) -> anyhow::Result<()> {
 /// Issue #1238: whether the verifier refused a Verify or Report step's command
 /// for its structural dangerous policy: either the error from the site that
 /// judged a rewritten text says so, or its verdict on the whole command does.
-/// A command that references a credential keeps its own refusal. The class of
-/// the two judgements is kept for `verifier_class`.
+/// A command that references a credential keeps its own refusal. The answer is
+/// the class of the two judgements.
 pub(super) fn verifier_refused_structurally(
     command: &str,
     error: &Error,
     diagnosis: &crate::planner::verify::VerifyCommandDiagnosis,
-) -> bool {
+) -> Option<StructuralRefusal> {
     let whole = (diagnosis.violation
         == Some(crate::planner::verify::VerifyCommandViolationKind::Blocked)
         && crate::tools::bash::blocked_reason(&diagnosis.normalized, false).as_deref()
@@ -457,16 +445,15 @@ pub(super) fn verifier_refused_structurally(
         whole,
         crate::planner::verify::structural_verify_refusal_class(error),
     );
-    VERIFIER_CLASS.set(class);
-    class.is_some() && crate::tools::sensitive_path::command_references_secret(command).is_none()
+    class.filter(|_| crate::tools::sensitive_path::command_references_secret(command).is_none())
 }
 
 /// Issue #1238: the short guidance returned to the model. It names only safe
 /// alternatives and never the words, symbols, or combinations that trigger the
 /// refusal, so it cannot help the model probe or evade the filter. Issue #1662:
-/// the class is that of the refusal just recorded.
-pub(super) fn refusal_feedback(tool: &str) -> String {
-    let advice = match RECORDED_CLASS.get() {
+/// the advice follows the class of the refusal.
+pub(super) fn refusal_feedback(tool: &str, refusal: &Error) -> String {
+    let advice = match class_of(refusal) {
         StructuralRefusal::Dangerous => {
             "Use a safe alternative instead, such as deleting individual files you created (for example `rm path/to/file`) \
              or inspecting files with Read or Grep. Do not retry the same broad or destructive command."

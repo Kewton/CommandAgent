@@ -611,7 +611,8 @@ mod issue1238 {
 
     #[test]
     fn only_the_typed_stop_is_the_run_stop() {
-        let stop = dangerous_command_limit::run_stop();
+        let refusal = anyhow::Error::new(crate::tools::bash::DangerousCommandBlocked);
+        let stop = dangerous_command_limit::run_stop(&refusal);
         let text = stop.to_string();
         assert_eq!(text, "recoverable tool error repeated: dangerous_command");
         assert!(dangerous_command_limit::is_run_cap_stop(
@@ -948,7 +949,7 @@ mod issue1238 {
             &listing
         ));
         assert!(dangerous_command_limit::run_has_stopped());
-        let stop = dangerous_command_limit::run_stop();
+        let stop = dangerous_command_limit::run_stop(&listing);
         assert!(dangerous_command_limit::is_run_cap_stop(&stop));
         drop(outer);
         assert!(!dangerous_command_limit::run_has_stopped());

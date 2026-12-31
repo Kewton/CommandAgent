@@ -54,7 +54,8 @@ pub(super) fn apply_with_allowed_read_dirs(
     let raw_structural =
         raw_refusal.as_deref() == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE);
     if !placeholder
-        && (decision.structural_dangerous || (decision.verifier_policy_checked && raw_structural))
+        && (decision.structural_dangerous.is_some()
+            || (decision.verifier_policy_checked && raw_structural))
     {
         decision.verifier_policy_ok = !decision.verifier_policy_checked;
         decision.deterministic_verifier_evidence = false;
@@ -65,13 +66,10 @@ pub(super) fn apply_with_allowed_read_dirs(
             raw_structural
                 .then(|| crate::tools::bash::structural_refusal(command))
                 .flatten(),
-            decision
-                .structural_dangerous
-                .then(dangerous_command_limit::verifier_class)
-                .flatten(),
+            decision.structural_dangerous,
         )
         .unwrap_or_default();
-        dangerous_command_limit::note_prejudged_class(class);
+        decision.structural_dangerous = Some(class);
         decision.policy_error_kind = "dangerous_command";
         decision.violation_kind = match class {
             crate::tools::bash::StructuralRefusal::Dangerous => "dangerous_command",
