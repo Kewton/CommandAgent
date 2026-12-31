@@ -26,6 +26,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
 | `cold_start_timeout_secs` | preset 専用。既定は無効、宣言された CommandInfer は `120` で自動有効、`--chat-retries 0` で無効 |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` 秒 |
+| `bash_timeout_secs` | `--bash-timeout-secs` > `COMMANDAGENT_BASH_TIMEOUT_SECS` > preset > `180` 秒 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`。`ollama` の役割でのみ使用 |
 | `api` | `--api` > preset > `chat_completions`（OpenAI と LM Studio） |
@@ -115,6 +116,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
 | `cold_start_timeout_secs` | 正の 64 bit 整数。オンデマンドの `openai-compatible` / CommandInfer endpoint で cold start を待つ上限秒数。CLI flag は無し。`--chat-retries 0` で cold-start 待機も無効 | 未設定：無効（宣言された CommandInfer は `120`） |
 | `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
+| `bash_timeout_secs` | 正の 64 bit 整数。model の Bash command 1 回の時間上限（秒）。0・負数・整数でない値は設定エラー | `180` |
 | `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |
 | `narration` | `"normal"` または `"quiet"` | `"normal"` |
@@ -442,6 +444,7 @@ OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプ
 | `HOME` | ユーザー設定パスと state directory fallback のホームを指定します。 |
 | `LC_ALL`、次に `LANG` | spinner が UTF-8 frame を使うか決めます。 |
 | `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | step の時間上限をミリ秒で指定する運用向け設定です。優先順位は `--step-wall-clock-cap-secs` > この環境変数 > preset の `step_wall_clock_cap_secs` > 既定の 15 分です。値は trim して `u64` として解析し、未設定または解析不能なら次の層へ進みます。`0` も解析上は有効です。structured stage のある run は上限を stage ごとに適用し、run 全体は 上限 × stage 数 で抑えます。structured stage の無い run は step 全体で 1 つの上限を使います。 |
+| `COMMANDAGENT_BASH_TIMEOUT_SECS` / `ANVIL_BASH_TIMEOUT_SECS` | model の Bash command 1 回の時間上限を秒で指定します。優先順位は `--bash-timeout-secs` > この環境変数 > preset の `bash_timeout_secs` > 180 秒です。上の step の時間上限（解釈できない値は次の指定へ進み、`0` も受け付けます）と違い、0・負数・数値でない値は 3 つのどの指定でも設定エラーになり、別の指定が優先される場合も同じです。command が step の残り時間を超えて動くことはありません。2 つのうち短い方を適用し、タイムアウトのメッセージはどちらを適用したか（`configured limit` か `time left for the step`）を示します。Bash ツールの説明には設定値が表示されます。分割して実行する 1 回の呼び出しでは、すべての部分が 1 つの上限を共有します。command の process group の process を止めるには短い猶予時間がかかるため、残り時間をわずかに超えることがあります。依存関係のインストールと検証の command は、それぞれの上限のままです。 |
 | `COMMANDAGENT_PACK_DIRECTORY` | 選択済み pack の directory を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
 | `COMMANDAGENT_PACK_ID` | 選択済み pack の ID を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
 | `COMMANDAGENT_PACK_VERSION` | 選択済み pack の version を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |

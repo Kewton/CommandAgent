@@ -27,6 +27,10 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
+非表示の `--bash-timeout-secs <SECONDS>` は model の Bash command 1 回の時間上限を
+設定します（既定 180。flag の次に `COMMANDAGENT_BASH_TIMEOUT_SECS`、preset の
+`bash_timeout_secs` の順です）。step の上限と違い、0・負数・数値でない値は 3 つの
+どの指定でもエラーです。詳しくは[構成](configuration.md#環境変数)を参照してください。
 同様に非表示の `--stream-idle-timeout-secs <SECS>` と
 `--stream-total-timeout-secs <SECS>` は stream の手番だけを制限します（[stream の手番の期限](#stream-の手番の期限) を参照）。
 実在するフラグで preset からも設定できますが、公開フラグ数には数えません。
