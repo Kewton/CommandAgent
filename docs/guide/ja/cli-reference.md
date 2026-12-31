@@ -219,6 +219,16 @@ Read は symlink を実体に解決して
 通常ファイル以外を断ります（Read は folder の中身を並べ、`.git/`・
 `node_modules/`・`target/` を隠します）。
 
+Read は、自分の session が保存した出力も開きます。開くのは、symlink を解決した
+先がその session の `bash` か `kev` の folder の中にある、hard link が 1 本の
+通常ファイルです。folder の中身は並べません。1 回の呼び出しで返すのは行の単位で
+400 行までです。path と注記を含む結果の全体は 24,000 byte までです。指定した範囲の
+行を省いた時は、次の `start_line` を結果に書きます。1 回の結果に入らない 1 行は
+`sed` と `cut` を案内します。保存した出力への
+Write と Edit は断ります。これを含め、断った記録の path と `/proc` の Read は
+model に返し、run 全体の path の拒否の上限（5 回）に数えます。6 回目で run は
+終わり、同じ拒否の繰り返しはそれより早く終わります。
+
 run は `run_start` の追加 field（`workspace_scope`・
 `workspace_scope_container_detected`）、画面・summary の 1 行、workspace の外の
 `changed_paths` を記録します。併用できないものは `--sandbox required`・
