@@ -978,3 +978,64 @@ fn a_command_behind_an_expansion_that_can_give_nothing_is_read() {
     .map(|text| format!("eval {}", single(text)));
     assert_all(&fixture, ALLOW, &allowed);
 }
+
+fn assert_texts(fixture: &Fixture, allow: bool, texts: &[&str]) {
+    for text in texts {
+        assert_all(fixture, allow, &[format!("eval {}", single(text))]);
+    }
+}
+
+#[test]
+fn comments_and_line_continuations_do_not_hide_a_command_behind_an_expansion() {
+    let fixture = fixture();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &[
+            "true # it's\n`` eval 'cd ..'",
+            "true # a \\\n`` eval 'cd ..'",
+            "true; \\\n `` eval 'cd ..'",
+            "\"\\\n$()\"eval 'cd ..'",
+        ],
+    );
+}
+
+#[test]
+fn the_places_of_a_command_behind_an_expansion_are_read() {
+    let fixture = fixture();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &[
+            "if false; then :; elif $() eval 'cd ..'; then :; fi",
+            "until `` eval 'cd ..'; do :; done",
+            "time ${x:-}eval 'cd ..'",
+            "a=$(date -u x) $() eval 'cd ..'",
+            "case x in x) $() eval 'cd ..';; esac",
+            ">/dev/null ${x:-}eval 'cd ..'",
+            "2>/dev/null `` eval 'cd ..'",
+            "env -i $() eval 'cd ..'",
+            "timeout 5 ${x:-} eval 'cd ..'",
+        ],
+    );
+    // Short enough for the checks of the command line, with more texts than
+    // half the limit.
+    let many = format!("$() true;{}", "eval :;".repeat(34));
+    assert_texts(
+        &fixture,
+        ALLOW,
+        &["echo \"$(grep -c case a.txt)\"", many.as_str()],
+    );
+}
+
+#[test]
+fn a_value_of_a_flag_and_the_short_spelling_of_exec_are_read_for_npm() {
+    let fixture = fixture();
+    let refused = [
+        "npm exec --yes null eval 'cat out/secret'",
+        "npm --yes always exec eval 'cat out/secret'",
+        "npm exe --yes false eval 'cat out/secret'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+}

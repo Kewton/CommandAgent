@@ -500,6 +500,11 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// The spellings `npm` reads as `exec`.
+fn is_npm_exec(word: &str) -> bool {
+    matches!(word, "exec" | "exe" | "x")
+}
+
 fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -858,10 +863,7 @@ impl Texts {
     /// `npm` is `npm exec` when its first operand is `exec` or `x`. It reads
     /// its options on both sides of it, up to `--`.
     fn npm(&mut self, arguments: &[String], depth: usize) {
-        if !arguments
-            .iter()
-            .any(|word| matches!(word.as_str(), "exec" | "x"))
-        {
+        if !arguments.iter().any(|word| is_npm_exec(word)) {
             return;
         }
         let end = arguments
@@ -874,17 +876,16 @@ impl Texts {
             ..Texts::default()
         };
         let operands = read.scan(&NPM, &arguments[..end], depth);
-        // `true` or `false` behind a flag can be the value of the flag.
+        // Such a word behind a flag can be the value of the flag.
         let is_flag_value = |index: usize| {
-            matches!(arguments[index].as_str(), "true" | "false")
-                && index > 0
+            matches!(
+                arguments[index].as_str(),
+                "true" | "false" | "null" | "always"
+            ) && index > 0
                 && arguments[index - 1].starts_with('-')
         };
         let mut words = operands.iter().copied().filter(|i| !is_flag_value(*i));
-        if words
-            .next()
-            .is_some_and(|i| !matches!(arguments[i].as_str(), "exec" | "x"))
-        {
+        if words.next().is_some_and(|i| !is_npm_exec(&arguments[i])) {
             self.readings = read.readings;
             return;
         }
@@ -898,7 +899,7 @@ impl Texts {
         let behind = operands
             .iter()
             .copied()
-            .skip_while(|i| !matches!(arguments[*i].as_str(), "exec" | "x"))
+            .skip_while(|i| !is_npm_exec(&arguments[*i]))
             .skip(1);
         let first = behind.clone().next();
         let second = behind.clone().find(|i| !is_flag_value(*i));
@@ -1504,14 +1505,18 @@ pub(super) fn rejection(
         // The text as written, and as a shell reads it when the expansions in
         // front of its commands give nothing.
         let bare = bash_write_guard::bare_reading(&text);
+        // The texts of the first reading; the second adds only others.
+        let mut given: Vec<String> = Vec::new();
         for reading in std::iter::once(&text).chain(&bare) {
             let folders = match judge.text(reading, &folders) {
                 Ok(folders) => folders,
                 Err(finding) => return Some(refusal(finding, root)),
             };
-            let Some(inner) = texts_in(reading, readings) else {
+            let Some(mut inner) = texts_in(reading, readings) else {
                 return Some(refusal(Finding::Unreadable, root));
             };
+            inner.found.retain(|text| !given.contains(text));
+            given.extend(inner.found.iter().cloned());
             readings = inner.readings;
             overflow |= inner.overflow;
             count += inner.found.len();
