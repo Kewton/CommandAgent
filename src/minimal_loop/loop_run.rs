@@ -142,6 +142,7 @@ const VERIFY_REPAIR_NO_EDIT_LIMIT: usize = 1;
 /// call still failed and nothing was read or written; only the abort changes.
 fn recoverable_workspace_escape(err: &anyhow::Error) -> bool {
     crate::tools::path_guard::recoverable_workspace_path_rejection(err)
+        || crate::tools::workspace_scope::paths::is_record_refusal(err)
 }
 const MALFORMED_NATIVE_TOOL_RETRY_LIMIT: usize = 2;
 const COMMAND_TIMEOUT_STRATEGY_FEEDBACK_AT: usize = 2;

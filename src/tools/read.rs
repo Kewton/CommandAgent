@@ -68,7 +68,11 @@ pub(crate) fn run_container(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> anyhow::Result<String> {
-    let mut file = crate::tools::dir_fd::open_read_absolute(&prepared.resolved)?;
+    let mut file = if prepared.saved_output {
+        crate::tools::workspace_scope::paths::open_saved_output(&prepared.resolved)?
+    } else {
+        crate::tools::dir_fd::open_read_absolute(&prepared.resolved)?
+    };
     let metadata = file.metadata()?;
     let checked_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let heading = display::heading(root, Some(&checked_root), &prepared.resolved);
@@ -77,7 +81,11 @@ pub(crate) fn run_container(
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let content = String::from_utf8_lossy(&bytes).into_owned();
-        let body = read_body(&content, start_line, end_line);
+        let body = if prepared.saved_output {
+            saved_output_body(&content, &prepared.resolved, start_line, end_line)
+        } else {
+            read_body(&content, start_line, end_line)
+        };
         return Ok(ReadOutput { heading, body }.text());
     }
     if metadata.is_dir() {
@@ -127,6 +135,66 @@ pub(crate) fn run_container(
     bail!(
         "not a regular file or directory: {}",
         prepared.resolved.display()
+    )
+}
+
+/// Bytes of one very long line that the suggested command shows at a time,
+/// small enough to stay whole in the history of a Bash result.
+const LONG_LINE_STEP_BYTES: usize = 3_000;
+
+/// Saved output is returned in whole lines up to the bounds, and the result
+/// says where to go on when a line of the asked range is left out.
+fn saved_output_body(
+    content: &str,
+    path: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(total).min(total);
+    if start > end {
+        return String::new();
+    }
+    let mut shown = String::new();
+    let mut next = start;
+    while next <= end && next - start < MAX_READ_LINES {
+        let line = lines[next - 1];
+        let separator = usize::from(next > start);
+        if shown.len() + separator + line.len() > MAX_READ_BYTES {
+            break;
+        }
+        if next > start {
+            shown.push('\n');
+        }
+        shown.push_str(line);
+        next += 1;
+    }
+    if next > end {
+        return shown;
+    }
+    if next > start {
+        let last = next - 1;
+        return format!(
+            "{shown}\n[commandagent: saved output cut at the Read bound; lines {start}-{last} of {total} shown; continue with start_line={next}]"
+        );
+    }
+    let line = lines[start - 1];
+    let mut cut = MAX_READ_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let quoted = super::output_spill::quote_spill_path(&path.to_string_lossy());
+    let (from, to) = (cut + 1, cut + LONG_LINE_STEP_BYTES);
+    let go_on = if start < end {
+        format!("; continue with start_line={}", start + 1)
+    } else {
+        String::new()
+    };
+    format!(
+        "{}\n[commandagent: line {start} of {total} is longer than {MAX_READ_BYTES} bytes and is cut; read more of it with sed -n '{start}p' {quoted} | cut -b {from}-{to}{go_on}]",
+        &line[..cut]
     )
 }
 

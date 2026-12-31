@@ -254,6 +254,16 @@ evidence outside the workspace, the spill root, and the completion contract),
 destructive commands, `--allow`, `--offline`, and profile-tool isolation stay
 in force. Read resolves symlinks and checks the resolved path; Write and Edit refuse a symlink as the last component; all three refuse non-regular files (Read lists folders and hides `.git/`, `node_modules/`, and `target/`).
 
+Read also opens the saved output of its own session: a regular file with one
+hard link that lies, after symlinks are resolved, inside that session's `bash`
+or `kev` folder; the folders are not listed. One call returns whole lines, at
+most 400 lines and 24,000 bytes. When a line of the asked range is left out, the
+result names the next `start_line`; for one line longer than the bound it points
+to `sed` and `cut`. Write and Edit refuse saved output. A refused record path or
+`/proc` Read, including these, goes back to the model and counts toward the
+run's limit of five path refusals; the sixth ends the run, and repeating the
+same refusal ends it earlier.
+
 The run records extra `run_start` fields (`workspace_scope`,
 `workspace_scope_container_detected`), a screen/summary line, and outside
 changed paths in `changed_paths`. Refused combinations: `--sandbox required`,
