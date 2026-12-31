@@ -1053,3 +1053,71 @@ fn a_hash_that_the_second_reading_uncovers_starts_no_comment() {
         ],
     );
 }
+
+#[test]
+fn a_command_behind_an_expansion_after_a_here_document_is_read() {
+    let fixture = fixture();
+    assert_texts(&fixture, REFUSE, &["cat <<'EOF'\nx\nEOF\n`` eval 'cd ..'"]);
+    assert_texts(
+        &fixture,
+        ALLOW,
+        &[
+            "cat <<EOF\nx\nEOF\n$(command -v python3) a.txt",
+            "cat <<EOF\nx\nEOF\necho $(date +%F)",
+        ],
+    );
+}
+
+#[test]
+fn a_text_given_again_is_judged_in_the_folder_reached_behind_an_expansion() {
+    let fixture = fixture();
+    let outside = fixture.root.parent().unwrap().join("outside");
+    std::os::unix::fs::symlink(outside, fixture.root.join("sub/leak")).unwrap();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &[
+            "`` cd sub; sh -c 'cat leak/secret'",
+            "`` cd \"$DIR\"; sh -c 'echo $x; cat a.txt'",
+        ],
+    );
+}
+
+#[test]
+fn a_command_behind_many_prefixes_or_nested_default_words_is_read() {
+    let fixture = fixture();
+    let nested = format!("{}${{x:-}}eval 'cd ..'{}", "${x:-".repeat(9), "}".repeat(9));
+    let assigned = format!("env {}$() eval 'cd ..'", "a=1 ".repeat(33));
+    let prefixed = format!("{}$() eval 'cd ..'", "env ".repeat(17));
+    assert_texts(&fixture, REFUSE, &[&assigned, &prefixed, &nested]);
+}
+
+#[test]
+fn a_case_behind_a_prefix_inside_a_substitution_is_read() {
+    let fixture = fixture();
+    let refused = ["coproc ", "time -p "].map(|head| {
+        let odd = format!("echo \"$({head}case a in a) echo \"'\";; esac)\"");
+        format!("{odd}; sh -c 'cat out/secret'; {odd}")
+    });
+    assert_texts(&fixture, REFUSE, &[&refused[0], &refused[1]]);
+    assert_texts(
+        &fixture,
+        ALLOW,
+        &[
+            "echo \"$(grep -c 'coproc case' a.txt)\"",
+            "echo \"$(time -p grep -c case a.txt)\"",
+        ],
+    );
+}
+
+#[test]
+fn a_hash_in_a_quoted_default_word_keeps_its_path() {
+    let fixture = fixture();
+    let outside = fixture.root.parent().unwrap().join("outside");
+    std::os::unix::fs::symlink(outside, fixture.root.join("o#t")).unwrap();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &["${x:-cat 'o#t/secret'}", "${x:-cat \"o#t/secret\"}"],
+    );
+}
