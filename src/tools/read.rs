@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::bail;
 
 use super::workspace_policy::{WorkspacePolicy, should_skip_path};
+use crate::state::tool_history::READ_HISTORY_MAX_BYTES;
 
 mod display;
 
@@ -68,7 +69,11 @@ pub(crate) fn run_container(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> anyhow::Result<String> {
-    let mut file = crate::tools::dir_fd::open_read_absolute(&prepared.resolved)?;
+    let mut file = if prepared.saved_output {
+        crate::tools::workspace_scope::paths::open_saved_output(&prepared.resolved)?
+    } else {
+        crate::tools::dir_fd::open_read_absolute(&prepared.resolved)?
+    };
     let metadata = file.metadata()?;
     let checked_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let heading = display::heading(root, Some(&checked_root), &prepared.resolved);
@@ -77,6 +82,12 @@ pub(crate) fn run_container(
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let content = String::from_utf8_lossy(&bytes).into_owned();
+        if prepared.saved_output {
+            let path = &prepared.resolved;
+            return Ok(saved_output_text(
+                heading, &content, path, start_line, end_line,
+            ));
+        }
         let body = read_body(&content, start_line, end_line);
         return Ok(ReadOutput { heading, body }.text());
     }
@@ -128,6 +139,106 @@ pub(crate) fn run_container(
         "not a regular file or directory: {}",
         prepared.resolved.display()
     )
+}
+
+/// Bytes of one very long line that the suggested command shows at a time,
+/// small enough to stay whole in the history of a Bash result.
+const LONG_LINE_STEP_BYTES: usize = 3_000;
+
+/// The result of a Read of saved output. The history cuts a Read result at
+/// [`READ_HISTORY_MAX_BYTES`] and keeps its head, so heading, text and note
+/// stay within it after the history's scrubbing, and the note reaches the
+/// model.
+fn saved_output_text(
+    heading: String,
+    content: &str,
+    path: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> String {
+    let mut room = READ_HISTORY_MAX_BYTES.saturating_sub(heading.len() + 1);
+    loop {
+        let body = saved_output_body(content, path, start_line, end_line, room);
+        let text = format!("{heading}\n{body}");
+        let kept = crate::eval_events::scrub_sensitive_text(&text).len();
+        if kept <= READ_HISTORY_MAX_BYTES || room == 0 {
+            return text;
+        }
+        room = room.saturating_sub(kept - READ_HISTORY_MAX_BYTES);
+    }
+}
+
+/// Saved output is returned in whole lines, text and note within `room`
+/// bytes, and the result says where to go on when a line of the asked range is
+/// left out.
+fn saved_output_body(
+    content: &str,
+    path: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    room: usize,
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(total).min(total);
+    if start > end {
+        return String::new();
+    }
+    // The text of the lines from `start` that fits, and the first line left.
+    let fit = |room: usize| {
+        let mut shown = String::new();
+        let mut next = start;
+        while next <= end && next - start < MAX_READ_LINES {
+            let line = lines[next - 1];
+            let separator = usize::from(next > start);
+            if shown.len() + separator + line.len() > room {
+                break;
+            }
+            if next > start {
+                shown.push('\n');
+            }
+            shown.push_str(line);
+            next += 1;
+        }
+        (shown, next)
+    };
+    let (shown, next) = fit(room);
+    if next > end {
+        return shown;
+    }
+    let cut_note = |last: usize, next: usize| {
+        format!(
+            "[commandagent: saved output cut at the Read bound; lines {start}-{last} of {total} shown; continue with start_line={next}]"
+        )
+    };
+    let (shown, next) = fit(room.saturating_sub(cut_note(total, total).len() + 1));
+    if next > start {
+        return format!("{shown}\n{}", cut_note(next - 1, next));
+    }
+    let line = lines[start - 1];
+    let quoted = super::output_spill::quote_spill_path(&path.to_string_lossy());
+    let go_on = if start < end {
+        format!("; continue with start_line={}", start + 1)
+    } else {
+        String::new()
+    };
+    let long_note = |from: usize, to: usize| {
+        format!(
+            "[commandagent: line {start} of {total} does not fit in one result and is cut; read more of it with sed -n '{start}p' {quoted} | cut -b {from}-{to}{go_on}]"
+        )
+    };
+    // Room is kept for the note with the largest positions it can name.
+    let largest = line.len() + LONG_LINE_STEP_BYTES;
+    let part_room = room.saturating_sub(long_note(largest, largest).len() + 1);
+    let part = crate::util::truncate_at_char_boundary(line, part_room);
+    let next_part = crate::util::truncate_at_char_boundary(line, part.len() + LONG_LINE_STEP_BYTES);
+    let note = long_note(part.len() + 1, next_part.len());
+    if part.is_empty() {
+        note
+    } else {
+        format!("{part}\n{note}")
+    }
 }
 
 fn read_body(content: &str, start_line: Option<usize>, end_line: Option<usize>) -> String {

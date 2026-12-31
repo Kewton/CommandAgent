@@ -65,6 +65,7 @@ impl RecoverableToolErrorState {
     /// hand back to the model. The refusal still happened and nothing was written.
     pub(super) fn is_recoverable_workspace_path_rejection(&self, err: &anyhow::Error) -> bool {
         crate::tools::path_guard::recoverable_workspace_path_rejection(err)
+            || crate::tools::workspace_scope::paths::is_record_refusal(err)
     }
 
     /// Issue #1236: how many workspace-escape refusals this run has accumulated.
