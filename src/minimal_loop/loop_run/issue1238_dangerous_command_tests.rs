@@ -900,4 +900,57 @@ mod issue1238 {
             }
         }
     }
+
+    fn record_listing(
+        limit: &dangerous_command_limit::DangerousCommandRunLimit,
+        error: &anyhow::Error,
+    ) -> bool {
+        dangerous_command_limit::record_refusal(
+            limit,
+            &mut RecoverableToolErrorState::default(),
+            "Bash",
+            error,
+            3,
+            None,
+        )
+    }
+
+    /// The counts themselves: a success clears only the streak, and the eighth
+    /// listing ends the run.
+    #[test]
+    fn a_success_clears_the_listing_streak_and_never_the_total() {
+        let limit = dangerous_command_limit::DangerousCommandRunLimit::default();
+        let listing = tool_refusal("printenv");
+        for count in 1..8 {
+            assert!(!record_listing(&limit, &listing), "{count}");
+            limit.note_successful_tool_call();
+        }
+        assert!(record_listing(&limit, &listing));
+        assert_eq!(limit.total(), 0);
+    }
+
+    /// Every step, repair and Recovery of one plan run takes the scope's handle,
+    /// and a stop by the listing total marks the run as stopped, which is what
+    /// keeps automatic Recovery from starting.
+    #[test]
+    fn the_listing_counts_are_the_plan_runs_and_their_stop_marks_it() {
+        let listing = tool_refusal("printenv");
+        let outer = dangerous_command_limit::PlanRunScopeGuard::enter();
+        for count in 1..8 {
+            let session = dangerous_command_limit::current_handle();
+            let _inner = dangerous_command_limit::PlanRunScopeGuard::enter();
+            assert!(!record_listing(&session, &listing), "{count}");
+            dangerous_command_limit::current_handle().note_successful_tool_call();
+        }
+        assert!(!dangerous_command_limit::run_has_stopped());
+        assert!(record_listing(
+            &dangerous_command_limit::current_handle(),
+            &listing
+        ));
+        assert!(dangerous_command_limit::run_has_stopped());
+        let stop = dangerous_command_limit::run_stop();
+        assert!(dangerous_command_limit::is_run_cap_stop(&stop));
+        drop(outer);
+        assert!(!dangerous_command_limit::run_has_stopped());
+    }
 }

@@ -963,17 +963,43 @@ fn a_rewritten_verify_command_with_a_raw_refusal_changes_nothing() {
 }
 
 /// A rewritten Verify segment refused for the structural policy joins the same
-/// run total, so three of them end the run with nothing run.
+/// run total, so three of them end the run with nothing run. The tail adds a
+/// rule of the old class that only the verifier's normalized text shows, so a
+/// listing in the rewritten segment does not take the command out of the total.
 #[cfg(unix)]
 #[test]
 fn rewritten_segment_refusals_reach_the_run_cap() {
+    let (run, execution_unused) = run_rewritten_segments(" && rm\t-rf\t.nothing");
+    assert_ended_at_the_cap(&run, execution_unused);
+}
+
+/// Issue #1662: when only an environment listing matches the rewritten segment,
+/// the refusals are listings.
+#[cfg(unix)]
+#[test]
+fn rewritten_segment_listings_reach_the_listing_streak() {
+    let (run, execution_unused) = run_rewritten_segments("");
+    assert_ended_at_the_listing_streak(&run);
+    assert_eq!(execution_unused, 1, "{:?}", run.events());
+}
+
+/// Three Verify commands that reach a directory through an alias, so the raw
+/// text shows no listing and the rewritten segment does. Returns the run and the unused replies.
+#[cfg(unix)]
+fn run_rewritten_segments(tail: &str) -> (PlanRun, usize) {
+    let target = "printenv-dir";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    std::fs::create_dir(root.join("printenv-dir")).unwrap();
-    std::os::unix::fs::symlink(root.join("printenv-dir"), root.join("alias")).unwrap();
+    std::fs::create_dir_all(root.join(target)).unwrap();
+    std::os::unix::fs::symlink(root.join(target), root.join("alias")).unwrap();
     let replies = ["one", "two", "three"]
         .iter()
-        .map(|name| bash_reply(&format!("cd {}/alias && touch {name}", root.display())))
+        .map(|name| {
+            bash_reply(&format!(
+                "cd {}/alias && touch {name}{tail}",
+                root.display()
+            ))
+        })
         .chain([write_reply("tail.txt")])
         .collect();
     let mut client = ScriptedClient::new(replies);
@@ -986,14 +1012,11 @@ fn rewritten_segment_refusals_reach_the_run_cap() {
     .map_err(|err| err.to_string());
     let run = PlanRun { dir, result };
 
-    assert_ended_at_the_cap(&run, client.unused());
     assert!(run.named("verify_command_substituted").is_empty());
     for name in ["one", "two", "three"] {
-        assert!(
-            run.read(&format!("printenv-dir/{name}")).is_none(),
-            "{name}"
-        );
+        assert!(run.read(&format!("{target}/{name}")).is_none(), "{name}");
     }
+    (run, client.unused())
 }
 
 /// Runs an UltraPlan through the automatic-recovery entry point. The completion

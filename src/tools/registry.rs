@@ -1009,6 +1009,9 @@ pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
         "invalid_glob"
     } else if message.contains("Is a directory") || message.contains("is a directory") {
         "read_directory"
+    } else if super::bash::environment_listing_blocked_from_error(err) {
+        // Issue #1662: by type only, and before the old class's text match.
+        "environment_listing"
     } else if super::bash::dangerous_command_blocked_from_error(err)
         || message == super::bash::STRUCTURAL_BLOCKED_MESSAGE
     {
@@ -2539,6 +2542,16 @@ mod tests {
     #[test]
     fn dangerous_command() {
         assert!(crate::tools::bash::blocked_reason("rm -rf /", false).is_some());
+    }
+
+    /// Issue #1662: the tool's refusal of an environment listing has its own
+    /// kind, and a text that only reads like it does not.
+    #[test]
+    fn the_listing_refusal_has_its_own_kind() {
+        let listing = anyhow::Error::new(crate::tools::bash::EnvironmentListingBlocked);
+        assert_eq!(tool_error_kind(&listing), "environment_listing");
+        let quoted = anyhow::anyhow!("environment_listing: dangerous command blocked");
+        assert_ne!(tool_error_kind(&quoted), "environment_listing");
     }
 
     /// Issue #1238: only the host's own refusal classifies as `dangerous_command`.
