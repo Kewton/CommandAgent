@@ -221,10 +221,12 @@ pub(crate) struct CallDeadline {
 }
 
 impl CallDeadline {
-    /// Start a call under the configured limit.
-    pub(crate) fn start() -> Self {
+    /// Start a call under the smaller of the configured limit and the time
+    /// left for the step.
+    pub(crate) fn start(step_remaining: Duration) -> Self {
+        let configured = bash_timeout::installed().limit();
         Self {
-            limit: CallLimit::configured(bash_timeout::installed().limit()),
+            limit: CallLimit::within_step(configured, step_remaining),
             started: Instant::now(),
         }
     }

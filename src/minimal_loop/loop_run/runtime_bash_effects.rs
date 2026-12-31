@@ -8,6 +8,7 @@ pub(super) fn execute_split_runtime_bash<F, G>(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     eval_events_path: Option<&Path>,
+    step_remaining: Duration,
     is_cancelled: F,
     is_force_cancelled: G,
 ) -> anyhow::Result<String>
@@ -15,7 +16,7 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
-    let deadline = crate::tools::bash::CallDeadline::start();
+    let deadline = crate::tools::bash::CallDeadline::start(step_remaining);
     let mut out = Vec::new();
     let mut and_chain_failed = false;
     let mut first_failure: Option<(usize, String, BashOutcomeKind)> = None;

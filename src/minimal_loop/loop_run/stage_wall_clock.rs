@@ -1072,6 +1072,15 @@ mod tests {
 
     /// The split path is pinned here: `runtime_bash_effects.rs` holds no tests.
     fn run_split_call(root: &Path, command: &str, limit_secs: u64) -> String {
+        run_split_call_in_step(root, command, limit_secs, Duration::MAX)
+    }
+
+    fn run_split_call_in_step(
+        root: &Path,
+        command: &str,
+        limit_secs: u64,
+        step_remaining: Duration,
+    ) -> String {
         use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
         use crate::planner::verify::normalize_runtime_bash_command_for_boundary;
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
@@ -1085,6 +1094,7 @@ mod tests {
             NodeDependencySetupAuthority::None,
             true,
             None,
+            step_remaining,
             || false,
             || false,
         );
@@ -1099,6 +1109,17 @@ mod tests {
         let message = run_split_call(root.path(), "sleep 2 && sleep 2", 3);
         assert!(
             message.contains("command timed out after 3000 ms (configured limit)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_split_call_stops_at_the_time_left_for_the_step() {
+        let root = tempfile::tempdir().unwrap();
+        let second = Duration::from_secs(1);
+        let message = run_split_call_in_step(root.path(), "sleep 5 && sleep 5", 60, second);
+        assert!(
+            message.contains("command timed out after 1000 ms (time left for the step)"),
             "{message}"
         );
     }

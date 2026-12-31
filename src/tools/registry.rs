@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::bail;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::config::bash_timeout::CallLimit;
 use crate::eval_events;
 use crate::mode::ExecutionMode;
 
@@ -64,9 +66,17 @@ pub(crate) struct CallRegistry<'a> {
     registry: &'a ToolRegistry,
     budget: Option<crate::structured_budget::submission::CallBudget>,
     bash_access: Option<&'a BashDecision>,
+    /// Issue #1661: what the step has left when the call starts.
+    step_remaining: Duration,
 }
 
 impl<'a> CallRegistry<'a> {
+    /// Bound the Bash tool by the time the step has left.
+    pub(crate) fn with_step_remaining(mut self, remaining: Duration) -> Self {
+        self.step_remaining = remaining;
+        self
+    }
+
     /// Carry the container answer made before the call to the Bash tool.
     pub(crate) fn with_bash_access(mut self, access: Option<&'a BashDecision>) -> Self {
         self.bash_access = access;
@@ -250,6 +260,7 @@ impl ToolRegistry {
             registry: self,
             budget: None,
             bash_access: None,
+            step_remaining: Duration::MAX,
         };
         call.execute_with_cancel(name, arguments, context, is_cancelled, is_force_cancelled)
     }
@@ -266,6 +277,7 @@ impl ToolRegistry {
             registry: self,
             budget: crate::structured_budget::submission::for_call(config, response, call_index),
             bash_access: None,
+            step_remaining: Duration::MAX,
         }
     }
 
@@ -393,14 +405,19 @@ impl ToolRegistry {
                 if let Some(rejection) = rejection {
                     emit_bash_path_confinement_rejected(context, &command, &rejection);
                 }
-                let result = crate::tools::bash::run_with_answer(
+                let configured = crate::config::bash_timeout::installed().limit();
+                let terms = crate::tools::bash::CallTerms {
+                    spill: store,
+                    answer: &answer,
+                    limit: CallLimit::within_step(configured, call.step_remaining),
+                };
+                let result = crate::tools::bash::run_with_terms(
                     &command,
                     &context.root,
                     context.offline,
                     is_cancelled,
                     is_force_cancelled,
-                    store,
-                    &answer,
+                    terms,
                 );
                 if let (Ok(output), Some(spill)) = (&result, &spill) {
                     spill.store().note_bash_reinspect(
@@ -1093,6 +1110,7 @@ fn optional_usize(value: &Value, key: &str) -> Option<usize> {
 
 fn default_tool_specs() -> Vec<ToolSpec> {
     let container = crate::tools::workspace_scope::is_container();
+    let limit_secs = crate::config::bash_timeout::installed().secs();
     let absolute = if container {
         " Absolute paths are also allowed under --workspace-scope container."
     } else {
@@ -1101,7 +1119,9 @@ fn default_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "Bash",
-            "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.",
+            &format!(
+                "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after {limit_secs} seconds, or sooner when the step has less time left."
+            ),
             json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
         ),
         spec(
@@ -1625,6 +1645,7 @@ mod tests {
             registry: &ToolRegistry::default(),
             budget: None,
             bash_access: None,
+            step_remaining: Duration::MAX,
         }
         .with_bash_access(access)
         .execute_with_cancel(
@@ -1819,6 +1840,7 @@ mod tests {
                 registry: &registry,
                 budget: None,
                 bash_access: Some(&access),
+                step_remaining: Duration::MAX,
             }
             .execute_with_cancel(
                 "Bash",

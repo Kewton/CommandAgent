@@ -254,6 +254,17 @@ fn a_model_bash_call_uses_the_configured_limit() {
     );
 }
 
+#[test]
+fn the_bash_tool_description_shows_the_configured_limit() {
+    let record = run_record("true", &[FLAG, "7"]);
+    assert!(
+        record.contains(
+            "A command is stopped after 7 seconds, or sooner when the step has less time left."
+        ),
+        "{record}"
+    );
+}
+
 /// The step ends with the call, so no later request carries the result: the
 /// run record shows that the command was cut at the step's end.
 #[test]
