@@ -39,8 +39,22 @@ impl Rejection {
     pub(crate) fn into_error(self) -> anyhow::Error {
         match self {
             Self::Credential(refusal) => anyhow::Error::new(refusal),
+            record @ Self::Record(_) => record.into_record_refusal(),
             other => anyhow::anyhow!("{}", other.message()),
         }
+    }
+
+    /// A Read hands a refused `/proc` path back to the model like a record
+    /// place; Write and Edit keep their untyped `/proc` refusal.
+    fn into_read_error(self) -> anyhow::Error {
+        match self {
+            proc @ Self::Proc(_) => proc.into_record_refusal(),
+            other => other.into_error(),
+        }
+    }
+
+    fn into_record_refusal(self) -> anyhow::Error {
+        anyhow::Error::new(RecordRefusal(self.message()))
     }
 
     pub(crate) fn violation_kind(&self) -> &'static str {
@@ -51,6 +65,52 @@ impl Rejection {
             Self::Pattern(_) => "workspace_path_pattern",
         }
     }
+}
+
+/// A refused record place, or a refused Read below `/proc`. The loop returns
+/// it to the model and counts it with the other path refusals of the run.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct RecordRefusal(String);
+
+pub(crate) fn is_record_refusal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<RecordRefusal>().is_some()
+}
+
+#[cfg(unix)]
+fn is_single_link_file(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.is_file() && metadata.nlink() == 1
+}
+
+/// There is no spill store outside Unix.
+#[cfg(not(unix))]
+fn is_single_link_file(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `resolved` is saved output that Read may open: a regular file with
+/// one hard link inside one of `saved_dirs`, the real folders of this
+/// session's store. The check before approval and the Read both ask this.
+fn is_saved_output(resolved: &Path, saved_dirs: &[PathBuf]) -> bool {
+    saved_dirs
+        .iter()
+        .any(|dir| resolved != dir && resolved.starts_with(dir))
+        && std::fs::symlink_metadata(resolved).is_ok_and(|metadata| is_single_link_file(&metadata))
+}
+
+/// Open saved output without following a link or waiting on a FIFO, and check
+/// the opened file again.
+pub(crate) fn open_saved_output(resolved: &Path) -> anyhow::Result<std::fs::File> {
+    let refused = || Rejection::Record(display(resolved)).into_error();
+    let file = crate::tools::dir_fd::open_read_absolute(resolved).map_err(|_| refused())?;
+    if !file
+        .metadata()
+        .is_ok_and(|metadata| is_single_link_file(&metadata))
+    {
+        return Err(refused());
+    }
+    Ok(file)
 }
 
 /// Normalize any path to an absolute lexical path without `.`/`..` components.
@@ -222,7 +282,7 @@ fn record_rule(path: &Path) -> Option<Rejection> {
     None
 }
 
-fn check_one_path(path: &Path, check_dev_stdio: bool) -> Option<Rejection> {
+fn check_one_path(path: &Path, check_dev_stdio: bool, records: bool) -> Option<Rejection> {
     if check_dev_stdio && is_dev_stdio_path(path) {
         return Some(Rejection::Record(display(path)));
     }
@@ -232,7 +292,7 @@ fn check_one_path(path: &Path, check_dev_stdio: bool) -> Option<Rejection> {
     if let Some(rejection) = credential_rule(path) {
         return Some(rejection);
     }
-    record_rule(path)
+    records.then(|| record_rule(path)).flatten()
 }
 
 /// Check a lexical path and its resolved target against the container's
@@ -242,11 +302,20 @@ pub(crate) fn check_path_pair(
     resolved: &Path,
     check_dev_stdio: bool,
 ) -> Option<Rejection> {
-    if let Some(rejection) = check_one_path(lexical, check_dev_stdio) {
+    check_pair(lexical, resolved, check_dev_stdio, true)
+}
+
+fn check_pair(
+    lexical: &Path,
+    resolved: &Path,
+    check_dev_stdio: bool,
+    records: bool,
+) -> Option<Rejection> {
+    if let Some(rejection) = check_one_path(lexical, check_dev_stdio, records) {
         return Some(rejection);
     }
     if resolved != lexical {
-        return check_one_path(resolved, check_dev_stdio);
+        return check_one_path(resolved, check_dev_stdio, records);
     }
     None
 }
@@ -287,15 +356,29 @@ pub(crate) fn container_missing_read_from_error(
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedRead {
     pub(crate) resolved: PathBuf,
+    /// The target is this session's saved output.
+    pub(crate) saved_output: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_read(root: &Path, raw: &str) -> anyhow::Result<PreparedRead> {
+    prepare_read_in_session(root, raw, &[])
+}
+
+/// [`prepare_read`] for a session whose saved output is in `saved_dirs`. Only
+/// the record rules are lifted for it.
+pub(crate) fn prepare_read_in_session(
+    root: &Path,
+    raw: &str,
+    saved_dirs: &[PathBuf],
+) -> anyhow::Result<PreparedRead> {
     let lexical = normalize_tool_path(root, raw)?;
     let resolved = resolve_nearest_existing(&lexical);
     let canonical_root = canonical_root(root);
     check_inside_workspace_policy(root, &canonical_root, &lexical, &resolved)?;
-    if let Some(rejection) = check_path_pair(&lexical, &resolved, true) {
-        return Err(rejection.into_error());
+    let saved_output = is_saved_output(&resolved, saved_dirs);
+    if let Some(rejection) = check_pair(&lexical, &resolved, true, !saved_output) {
+        return Err(rejection.into_read_error());
     }
     match std::fs::symlink_metadata(&resolved) {
         Ok(_) => {}
@@ -312,7 +395,10 @@ pub(crate) fn prepare_read(root: &Path, raw: &str) -> anyhow::Result<PreparedRea
         }
         Err(error) => return Err(anyhow::anyhow!("{error}: {raw}")),
     }
-    Ok(PreparedRead { resolved })
+    Ok(PreparedRead {
+        resolved,
+        saved_output,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +421,10 @@ pub(crate) fn prepare_write_edit(root: &Path, raw: &str) -> anyhow::Result<Prepa
     let real_parent = resolve_nearest_existing(&parent);
     let resolved = real_parent.join(&leaf);
     if std::fs::symlink_metadata(&lexical).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        // A link that lies in a record place is refused as that place.
+        if let Some(record @ Rejection::Record(_)) = check_path_pair(&lexical, &resolved, false) {
+            return Err(record.into_error());
+        }
         bail!(
             "symlink_write_blocked: refusing to write through {}",
             lexical.display()
@@ -353,17 +443,27 @@ pub(crate) fn prepare_write_edit(root: &Path, raw: &str) -> anyhow::Result<Prepa
     })
 }
 
-/// Early container check for a built-in tool argument before approval.
+#[cfg(test)]
 pub(crate) fn container_argument_rejection(
     name: &str,
     arguments: &Value,
     root: &Path,
 ) -> Option<anyhow::Error> {
+    container_argument_rejection_in_session(name, arguments, root, &[])
+}
+
+/// Early container check for a built-in tool argument before approval.
+pub(crate) fn container_argument_rejection_in_session(
+    name: &str,
+    arguments: &Value,
+    root: &Path,
+    saved_dirs: &[PathBuf],
+) -> Option<anyhow::Error> {
     let _ = snapshot()?;
     match name {
         "Read" => {
             let raw = arguments.get("path")?.as_str()?;
-            prepare_read(root, raw)
+            prepare_read_in_session(root, raw, saved_dirs)
                 .err()
                 .filter(|error| crate::tools::read_missing::missing_read_path(error).is_none())
         }
@@ -698,5 +798,86 @@ mod tests {
             rejection.is_some(),
             "a permission error must not be filtered as a missing Read"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod saved_output_tests {
+    use super::*;
+    use crate::tools::workspace_scope::install_for_test;
+    use serde_json::json;
+
+    #[test]
+    fn the_check_before_approval_and_the_read_give_the_same_answer() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let spill = base.join("spill");
+        let own = spill.join("s/own/bash");
+        let other = spill.join("s/other/bash");
+        for directory in [&root, &own, &other] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let _guard = install_for_test(true, &root, &base, &base.join("state"), None, &spill);
+        for file in [own.join("saved"), own.join("twice"), other.join("saved")] {
+            std::fs::write(file, "made up").unwrap();
+        }
+        std::fs::hard_link(own.join("twice"), own.join("again")).unwrap();
+        std::os::unix::fs::symlink(other.join("saved"), own.join("link")).unwrap();
+        let saved_dirs = [own.clone()];
+        for (path, open) in [
+            (own.join("saved"), true),
+            (own.join("../bash/saved"), true),
+            (own.clone(), false),
+            (own.join("missing"), false),
+            (own.join("twice"), false),
+            (own.join("link"), false),
+            (other.join("saved"), false),
+        ] {
+            let raw = path.to_string_lossy().into_owned();
+            let read = prepare_read_in_session(&root, &raw, &saved_dirs);
+            let before = container_argument_rejection_in_session(
+                "Read",
+                &json!({"path": raw}),
+                &root,
+                &saved_dirs,
+            );
+            assert_eq!(read.is_ok(), open, "{raw}");
+            assert_eq!(before.is_none(), open, "{raw}");
+            if let (Err(read), Some(before)) = (read, before) {
+                assert!(is_record_refusal(&read), "{raw}: {read:#}");
+                assert_eq!(read.to_string(), before.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn the_opening_refuses_what_was_swapped_in_after_the_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let file = base.join("saved");
+        std::fs::write(&file, "made up").unwrap();
+        assert!(open_saved_output(&file).is_ok());
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let fifo = base.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let folder = base.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(base.join("twice"), "made up").unwrap();
+        std::fs::hard_link(base.join("twice"), base.join("again")).unwrap();
+        std::os::unix::fs::symlink(&base, base.join("parent")).unwrap();
+        for path in [
+            link,
+            fifo,
+            folder,
+            base.join("twice"),
+            base.join("parent/saved"),
+        ] {
+            let error = open_saved_output(&path).unwrap_err();
+            assert!(is_record_refusal(&error), "{path:?}: {error:#}");
+        }
     }
 }

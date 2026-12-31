@@ -51,16 +51,38 @@ const NORMALIZED_NUMBER_FIELDS: [&str; 2] = [
     "estimated_stable_prefix_chars",
 ];
 
-/// The fixed sentence (prompt version 2) for a kind and an output limit.
+/// The fixed sentence (prompt version 3) for a kind and an output limit that
+/// the reply reached.
 fn sentence(kind: &str, num_predict: u64) -> String {
-    let what = match kind {
-        "no_tool_call_at_output_limit" => "before any tool call arrived",
-        "tool_arguments_truncated_at_output_limit" => "and its tool call arguments were cut off",
+    match kind {
+        "no_tool_call_at_output_limit" => format!(
+            "Your previous response reached the output limit ({num_predict} tokens) before any tool call arrived, so it is not a final answer. Keep your reasoning short. Make the next tool call now, with one small part of the work. Give a short final report only if all requested work is already done."
+        ),
+        "tool_arguments_truncated_at_output_limit" => format!(
+            "Your previous response reached the output limit ({num_predict} tokens) and its tool call arguments were cut off. Keep your reasoning short. Make one smaller tool call now, and do the rest over several turns."
+        ),
         other => panic!("unknown kind {other}"),
-    };
-    format!(
-        "Your previous response reached the output limit ({num_predict} tokens) {what}. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns."
-    )
+    }
+}
+
+/// The row's sentence of `kind`. The no-tool sentence names the row's required
+/// paths: in every row they are still missing at the cut-off reply.
+fn row_sentence(row: &Value, kind: &str) -> String {
+    let base = sentence(kind, row["num_predict"].as_u64().unwrap());
+    let missing: Vec<&str> = row["required_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    if missing.is_empty() || kind != "no_tool_call_at_output_limit" {
+        return base;
+    }
+    let named = format!(
+        "not a final answer. Required files still missing: {}.",
+        missing.join(", ")
+    );
+    base.replacen("not a final answer.", &named, 1)
 }
 
 fn rows() -> Vec<Value> {
@@ -102,7 +124,8 @@ fn response_body(step: &Value) -> String {
         "object": "chat.completion",
         "model": MODEL,
         "created": 1_790_000_000,
-        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": message,
+            "finish_reason": step["finish_reason"].as_str().unwrap_or("stop")}],
         "usage": usage,
     })
     .to_string()
@@ -141,8 +164,9 @@ struct Server {
 
 impl Server {
     /// Serves `bodies` in order, one per connection, and records every
-    /// request body it receives, including any beyond the scripted ones.
-    fn spawn(bodies: Vec<String>) -> Self {
+    /// request body it receives, including any beyond the scripted ones. A
+    /// body's file, if any, is written before the body is sent.
+    fn spawn(bodies: Vec<(u64, Option<PathBuf>, String)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().expect("address");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -163,7 +187,13 @@ impl Server {
                 stream.set_nonblocking(false).expect("blocking stream");
                 requests.push(read_request(&mut stream));
                 let (status, body) = match bodies.next() {
-                    Some(body) => ("200 OK", body),
+                    Some((delay_ms, creates, body)) => {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        if let Some(path) = creates {
+                            std::fs::write(path, "created\n").expect("created file");
+                        }
+                        ("200 OK", body)
+                    }
                     None => (
                         "400 Bad Request",
                         r#"{"error":"script exhausted"}"#.to_string(),
@@ -174,8 +204,8 @@ impl Server {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
-                .expect("response");
-                stream.flush().expect("flush");
+                .ok();
+                stream.flush().ok();
             }
             requests
         });
@@ -218,6 +248,10 @@ fn config_for(address: SocketAddr, root: &Path, row: &Value) -> Config {
     .expect("arguments");
     let mut config = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
         .expect("config");
+    if let Some(secs) = row["step_wall_clock_cap_secs"].as_u64() {
+        config.field_sources.step_wall_clock_cap.cap = Duration::from_secs(secs);
+        config.field_sources.step_wall_clock_cap.source = "flag".to_string();
+    }
     config.eval_events_path = Some(root.join("events.jsonl"));
     config
 }
@@ -265,11 +299,22 @@ fn run_unlocked(row: &Value) -> Trace {
         .as_array()
         .unwrap()
         .iter()
-        .map(response_body)
+        .map(|step| {
+            (
+                step["delay_ms"].as_u64().unwrap_or(0),
+                step["creates"].as_str().map(|name| root.join(name)),
+                response_body(step),
+            )
+        })
         .collect();
     let server = Server::spawn(bodies);
     let address = server.address;
-    let config = config_for(address, &root, row);
+    let mut config = config_for(address, &root, row);
+    if let Some(contract) = row.get("contract") {
+        let path = root.join("completion-contract.json");
+        std::fs::write(&path, serde_json::to_vec(contract).unwrap()).unwrap();
+        config.completion_contract_path = Some(path);
+    }
     let mut client = commandagent::providers::client_from_config(&config, false).expect("client");
     let required: Vec<String> = row["required_paths"]
         .as_array()
@@ -380,10 +425,10 @@ impl Trace {
     /// The request bodies with the sentence taken back out: from the end of
     /// the last message's text, or the whole message when it was the
     /// sentence alone.
-    fn requests_without_sentence(&self, num_predict: u64) -> Vec<Value> {
+    fn requests_without_sentence(&self, row: &Value) -> Vec<Value> {
         let sentences = [
-            sentence("no_tool_call_at_output_limit", num_predict),
-            sentence("tool_arguments_truncated_at_output_limit", num_predict),
+            row_sentence(row, "no_tool_call_at_output_limit"),
+            row_sentence(row, "tool_arguments_truncated_at_output_limit"),
         ];
         self.requests
             .iter()
@@ -423,6 +468,13 @@ impl Trace {
                     // reported; the synthesized `finish_reason` is untouched.
                     object.remove(PROVIDER_FINISH_REASON_FIELD);
                     object.remove(PROVIDER_NATIVE_FINISH_REASON_FIELD);
+                    // Issue #1658: additive, only for a cut-off reply.
+                    object.remove("reply_cut_off");
+                }
+                if event["event"] == "loop_stop" {
+                    let object = event.as_object_mut().unwrap();
+                    object.remove("max_length_no_tool_call_session_count");
+                    object.remove("max_length_no_tool_call_session_limit");
                 }
                 event
             })
@@ -430,9 +482,9 @@ impl Trace {
     }
 
     /// The view of this run the base commit recorded.
-    fn base_view(&self, num_predict: u64) -> Value {
+    fn base_view(&self, row: &Value) -> Value {
         let requests: Vec<String> = self
-            .requests_without_sentence(num_predict)
+            .requests_without_sentence(row)
             .iter()
             .map(|request| digest(&self.normalize(&request.to_string())))
             .collect();
@@ -520,7 +572,6 @@ fn provider_finish_reason_problem(step: Option<&Value>, turn: &Value) -> Option<
 /// expectations.
 fn check(id: &str) {
     let row = row(id);
-    let num_predict = row["num_predict"].as_u64().unwrap();
     let trace = run(&row);
     // Issue #1104: the per-turn provider finish reason is checked before the base
     // comparison, so a `null` or another type on an unreported turn cannot hide
@@ -537,7 +588,7 @@ fn check(id: &str) {
             panic!("{id}: turn {index} {problem}");
         }
     }
-    let view = trace.base_view(num_predict);
+    let view = trace.base_view(&row);
     if view != row["base"] {
         println!("observed {id}: {view}");
     }
@@ -556,16 +607,15 @@ fn check(id: &str) {
             "no_tool_call_at_output_limit",
             "tool_arguments_truncated_at_output_limit",
         ] {
-            let count = trace.sentence_count(index, &sentence(kind, num_predict));
+            let count = trace.sentence_count(index, &row_sentence(&row, kind));
             let want = usize::from(wanted.is_some_and(|entry| entry["kind"] == kind));
             assert_eq!(count, want, "{id}: request {index} sentence {kind}");
         }
-        if wanted.is_some() {
+        if let Some(wanted) = wanted {
             let messages = trace.requests[index]["messages"].as_array().unwrap();
             let last = messages.last().unwrap()["content"].as_str().unwrap();
-            assert!(last.ends_with(
-                "one small part now, in a single tool call, instead of the whole file, and add the rest over several turns."
-            ));
+            let kind = wanted["kind"].as_str().unwrap();
+            assert!(last.ends_with(&row_sentence(&row, kind)));
         }
     }
     // The request the loop sends after switching to XML fallback carries no
@@ -606,9 +656,9 @@ fn check(id: &str) {
             "event": EVENT,
             "kind": entry["kind"],
             "attempt": entry["attempt"],
-            "num_predict": num_predict,
+            "num_predict": row["num_predict"],
             "completion_tokens": entry["completion_tokens"],
-            "prompt_version": 2,
+            "prompt_version": 3,
             "schema_version": "1",
         });
         if let Some(reasoning) = entry.get(REASONING_FIELD) {
@@ -655,17 +705,17 @@ fn check(id: &str) {
 }
 
 #[test]
-fn no_tool_reply_at_the_limit_keeps_the_missing_artifact_feedback() {
+fn no_tool_reply_at_the_limit_names_the_missing_artifact() {
     check("no-tool-missing-artifact");
 }
 
 #[test]
-fn the_sentence_survives_the_empty_response_stage_rewriting_the_feedback() {
+fn an_empty_reply_at_the_limit_is_only_cut_off() {
     check("empty-stage-rewrite");
 }
 
 #[test]
-fn the_fresh_session_retry_request_carries_the_sentence() {
+fn an_empty_reply_at_the_limit_does_not_start_the_fresh_session_retry() {
     check("fresh-session-retry");
 }
 
@@ -675,7 +725,7 @@ fn the_default_guard_stop_sends_nothing_more() {
 }
 
 #[test]
-fn an_accepted_final_at_the_limit_sends_nothing_more() {
+fn a_final_text_at_the_limit_is_asked_again() {
     check("accepted-final-at-limit");
 }
 
@@ -746,9 +796,8 @@ fn the_event_never_borrows_another_turns_reasoning_count() {
 
 /// With Issue #957's `COMMANDAGENT_BUDGET_CLOSING=once`, `--max-iterations 2`
 /// leaves three calls at the third request, right after the reply at the
-/// limit: that one request carries the existing feedback, then the #957
-/// notice, then the sentence, each once, and each leaf writes its own event
-/// once. Not a fixture row: the base of this file's rows runs without the
+/// limit: that one request carries the #957 notice, then the sentence, each
+/// once, and each leaf writes its own event once. Not a fixture row: the base of this file's rows runs without the
 /// setting.
 #[test]
 fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
@@ -765,7 +814,7 @@ fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
             {"content": "The notes file is written.", "completion": 8},
         ],
     });
-    let sentence = sentence("no_tool_call_at_output_limit", 100);
+    let sentence = row_sentence(&row, "no_tool_call_at_output_limit");
     let trace = run_with_closing(&row, "once");
     let last_contents: Vec<String> = trace
         .requests
@@ -788,8 +837,9 @@ fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
     }
     let shared = &last_contents[2];
     let notice_at = shared.find(NOTICE_MARKER).unwrap();
-    assert!(notice_at > 0, "the existing feedback comes first: {shared}");
-    assert!(shared[..notice_at].ends_with("\n\n"), "{shared}");
+    // Issue #1658: a cut-off reply is handled before the missing-path check,
+    // so no other feedback precedes the notice.
+    assert_eq!(notice_at, 0, "{shared}");
     assert!(shared.ends_with(&format!("\n\n{sentence}")), "{shared}");
     let named = |name: &str| -> Vec<&Value> {
         trace
@@ -943,5 +993,493 @@ mod num_predict_redaction {
             true,
             "raw",
         );
+    }
+}
+
+/// Issue #1658: a reply cut off at the output limit. Each scenario is inline,
+/// because it states the new rule and has no base recording.
+mod cut_off_replies {
+    use super::*;
+
+    const STOP: &str = "max_length_no_tool_call_repeated";
+
+    fn cut(content: &str) -> Value {
+        json!({"content": content, "completion": 100})
+    }
+
+    fn marked(content: &str) -> Value {
+        json!({"content": content, "completion": 20, "finish_reason": "length"})
+    }
+
+    fn tool(name: &str, arguments: Value) -> Value {
+        json!({
+            "function": {"name": name, "arguments": arguments.to_string()},
+            "completion": 20,
+        })
+    }
+
+    fn read() -> Value {
+        tool("Read", json!({"path": "seed.md"}))
+    }
+
+    fn bash(command: &str) -> Value {
+        tool("Bash", json!({"command": command}))
+    }
+
+    fn done() -> Value {
+        json!({"content": "The work is done.", "completion": 8})
+    }
+
+    fn scenario(script: Vec<Value>) -> Value {
+        json!({
+            "id": "cut-off",
+            "prompt": "Explain in one sentence what a notes file is for.",
+            "num_predict": 100,
+            "max_iterations": 12,
+            "script": script,
+        })
+    }
+
+    fn assert_not_a_final(trace: &Trace, calls: usize) {
+        assert_eq!(trace.requests.len(), calls, "{}", trace.outcome);
+        assert_eq!(
+            trace.outcome["stop_reason"], "AssistantFinal",
+            "{}",
+            trace.outcome
+        );
+    }
+
+    fn assert_stopped(trace: &Trace, calls: usize) {
+        assert!(
+            trace.outcome["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(STOP)),
+            "{}",
+            trace.outcome
+        );
+        assert_eq!(trace.requests.len(), calls, "{}", trace.outcome);
+    }
+
+    fn last_message(trace: &Trace, index: usize) -> String {
+        trace.requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn a_text_reply_at_the_limit_is_not_a_completion() {
+        let trace = run(&scenario(vec![
+            cut("Now I'll write the two scripts."),
+            done(),
+        ]));
+        assert_not_a_final(&trace, 2);
+    }
+
+    #[test]
+    fn a_reply_the_provider_marked_below_the_limit_is_not_a_completion() {
+        let trace = run(&scenario(vec![marked("Now I'll write them."), done()]));
+        assert_not_a_final(&trace, 2);
+        let guidance = last_message(&trace, 1);
+        assert!(guidance.contains("cut off"), "{guidance}");
+        assert!(!guidance.contains("100 tokens"), "{guidance}");
+    }
+
+    #[test]
+    fn two_replies_the_provider_marked_stop_the_run() {
+        let trace = run(&scenario(vec![
+            marked("Plan."),
+            marked("Plan again."),
+            done(),
+        ]));
+        assert_stopped(&trace, 2);
+    }
+
+    #[test]
+    fn a_successful_bash_command_gives_one_more_try() {
+        let trace = run(&scenario(vec![
+            cut("Plan."),
+            bash("mkdir built"),
+            cut("Plan again."),
+            done(),
+        ]));
+        assert_not_a_final(&trace, 4);
+    }
+
+    #[test]
+    fn two_text_replies_with_nothing_in_between_stop_the_run() {
+        let trace = run(&scenario(vec![cut("Plan."), cut("Plan again."), done()]));
+        assert_stopped(&trace, 2);
+    }
+
+    #[test]
+    fn two_empty_replies_at_the_limit_stop_the_run() {
+        let trace = run(&scenario(vec![cut(""), cut(""), done()]));
+        assert_stopped(&trace, 2);
+    }
+
+    #[test]
+    fn reads_by_tool_or_bash_do_not_give_another_try() {
+        let trace = run(&scenario(vec![
+            cut(""),
+            read(),
+            bash("cat seed.md; ls | head -n 3"),
+            cut(""),
+            done(),
+        ]));
+        assert_stopped(&trace, 4);
+    }
+
+    #[test]
+    fn replies_that_alternate_with_work_stop_at_five() {
+        let mut script = Vec::new();
+        for index in 0..5 {
+            script.push(cut("Plan."));
+            script.push(bash(&format!("mkdir built{index}")));
+        }
+        script.push(done());
+        let trace = run(&scenario(script));
+        assert_stopped(&trace, 9);
+    }
+
+    #[test]
+    fn a_cut_off_reply_in_the_last_iteration_is_not_a_completion() {
+        // `--max-iterations 1` leaves four calls: one and the three extra ones.
+        let mut row = scenario(vec![
+            read(),
+            tool("Glob", json!({"pattern": "*.md"})),
+            tool("Grep", json!({"pattern": "seed"})),
+            cut("Now I'll explain."),
+        ]);
+        row["max_iterations"] = json!(1);
+        let trace = run(&row);
+        assert_eq!(trace.requests.len(), 4, "{}", trace.outcome);
+        assert_ne!(
+            trace.outcome["stop_reason"], "AssistantFinal",
+            "{}",
+            trace.outcome
+        );
+    }
+
+    #[test]
+    fn the_guidance_names_the_missing_required_paths() {
+        let mut row = scenario(vec![
+            cut("Plan."),
+            tool("Write", json!({"path": "notes.md", "content": "notes\n"})),
+            done(),
+        ]);
+        row["required_paths"] = json!(["notes.md"]);
+        let trace = run(&row);
+        let guidance = last_message(&trace, 1);
+        assert!(guidance.contains("still missing: notes.md"), "{guidance}");
+        assert!(
+            !trace
+                .events
+                .iter()
+                .any(|event| event["event"] == "artifact_stagnation_feedback"),
+            "a cut-off reply is not stalled creation"
+        );
+    }
+
+    #[test]
+    fn the_event_marks_a_reply_the_provider_cut_off() {
+        let trace = run(&scenario(vec![marked("Plan."), done()]));
+        let turn = trace
+            .events
+            .iter()
+            .find(|event| event["event"] == "provider_turn_duration")
+            .unwrap();
+        assert_eq!(turn["output_limit_reached"], false, "{turn}");
+        assert_eq!(turn["reply_cut_off"], true, "{turn}");
+    }
+
+    /// Issue #1659's repeated-read hint and the sentence of a cut-off reply
+    /// both happen in one run, never in one request. The cut-off reply is not a
+    /// read turn: it gives no hint and does not end the series.
+    #[test]
+    fn a_cut_off_reply_and_the_repeated_read_hint_never_share_a_request() {
+        const HINT: &str = "Finish with a final answer if all work is done, otherwise go on.";
+        let trace = run(&scenario(vec![
+            tool("Write", json!({"path": "notes.md", "content": "notes\n"})),
+            read(),
+            cut("Now I'll check it."),
+            read(),
+            done(),
+        ]));
+        assert_not_a_final(&trace, 5);
+        let seen: Vec<(bool, bool)> = (0..5)
+            .map(|index| {
+                let last = last_message(&trace, index);
+                (
+                    last.contains(HINT),
+                    last.contains("before any tool call arrived"),
+                )
+            })
+            .collect();
+        let none = (false, false);
+        assert_eq!(seen, [none, none, none, (false, true), (true, false)]);
+    }
+
+    /// A cut-off reply counts only as cut off: it neither raises nor clears the
+    /// count of empty replies.
+    #[test]
+    fn a_cut_off_reply_leaves_the_empty_reply_count_alone() {
+        let empty = json!({"content": "", "completion": 8});
+        for cut_off in [cut(""), cut("Plan.")] {
+            let trace = run(&scenario(vec![
+                empty.clone(),
+                cut_off,
+                empty.clone(),
+                done(),
+            ]));
+            assert_not_a_final(&trace, 4);
+            let stages: Vec<&str> = trace
+                .events
+                .iter()
+                .filter(|event| event["event"] == "empty_response_escalation")
+                .map(|event| event["stage"].as_str().unwrap())
+                .collect();
+            assert_eq!(stages, ["nudge_1", "nudge_2"], "{}", trace.outcome);
+        }
+    }
+
+    fn write(path: &str, content: &str) -> Value {
+        tool("Write", json!({"path": path, "content": content}))
+    }
+
+    /// A run whose contract requires `required` and runs `check`.
+    fn contract_scenario(required: &str, check: &str, script: Vec<Value>) -> Value {
+        let mut row = scenario(script);
+        row["prompt"] = json!("Write the notes file.");
+        row["required_paths"] = json!([required]);
+        row["contract"] = json!({"required_paths": [required], "verify_commands": [check]});
+        row
+    }
+
+    const SENTENCE_PART: &str = "before any tool call arrived";
+
+    /// The feedback the cut-off request carried comes back with the sentence.
+    fn assert_carried_again(trace: &Trace, cut_request: usize, feedback_part: &str) {
+        assert!(
+            trace.requests.len() > cut_request + 1,
+            "asked again: {} requests, {}",
+            trace.requests.len(),
+            trace.outcome
+        );
+        let before = last_message(trace, cut_request);
+        assert!(before.contains(feedback_part), "{before}");
+        let after = last_message(trace, cut_request + 1);
+        assert!(after.contains(feedback_part), "{after}");
+        assert!(after.contains(SENTENCE_PART), "{after}");
+    }
+
+    #[test]
+    fn missing_import_feedback_survives_a_cut_off_reply() {
+        let trace = run(&contract_scenario(
+            "app.js",
+            "test -f app.js",
+            vec![
+                write("app.js", "import { help } from './help.js';\nhelp();\n"),
+                cut("Now I'll write the helper."),
+                write("help.js", "export function help() {}\n"),
+                done(),
+            ],
+        ));
+        assert_carried_again(&trace, 1, "help.js");
+        assert!(trace.root.join("help.js").is_file(), "{}", trace.outcome);
+    }
+
+    #[test]
+    fn a_failed_contract_check_survives_a_cut_off_reply() {
+        let trace = run(&contract_scenario(
+            "notes.md",
+            "test -f ready.md",
+            vec![
+                write("notes.md", "notes\n"),
+                cut("Now I'll fix the check."),
+                write("ready.md", "ready\n"),
+                done(),
+            ],
+        ));
+        assert_carried_again(&trace, 1, "test -f ready.md");
+    }
+
+    /// The required file appears while the cut-off reply is on its way, so
+    /// the check passes and no other feedback is waiting.
+    #[test]
+    fn a_satisfied_contract_does_not_end_the_run_right_after_a_cut_off_reply() {
+        let mut cut_off = cut("Now I'll write the notes.");
+        cut_off["creates"] = json!("notes.md");
+        let mut row = contract_scenario("notes.md", "test -f notes.md", vec![cut_off, done()]);
+        // Not an action prompt, so the final reply needs no write first.
+        row["prompt"] = scenario(Vec::new())["prompt"].clone();
+        let trace = run(&row);
+        assert_eq!(trace.requests.len(), 2, "{}", trace.outcome);
+        let after = last_message(&trace, 1);
+        assert!(after.contains(SENTENCE_PART), "{after}");
+    }
+
+    #[test]
+    fn the_repeated_read_hint_is_not_sent_again_with_the_sentence() {
+        const HINT: &str = "Finish with a final answer if all work is done, otherwise go on.";
+        let trace = run(&scenario(vec![
+            write("notes.md", "notes\n"),
+            read(),
+            read(),
+            cut("Now I'll check it."),
+            done(),
+        ]));
+        assert_not_a_final(&trace, 5);
+        let hinted = last_message(&trace, 3);
+        assert!(hinted.contains(HINT), "{hinted}");
+        let after = last_message(&trace, 4);
+        assert!(after.contains(SENTENCE_PART), "{after}");
+        assert!(!after.contains(HINT), "{after}");
+    }
+
+    #[test]
+    fn the_step_time_limit_applies_during_the_retry() {
+        let mut late = read();
+        late["delay_ms"] = json!(2500);
+        let mut row = scenario(vec![cut(""), late, done()]);
+        row["step_wall_clock_cap_secs"] = json!(1);
+        let trace = run(&row);
+        assert!(
+            trace.outcome["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("step_wall_clock_exhausted")),
+            "{}",
+            trace.outcome
+        );
+        assert_eq!(trace.requests.len(), 2);
+    }
+}
+
+/// Issue #1658: the lower effort of the one retry after a cut-off reply. The
+/// client reads both variables from its environment, so each case runs in a
+/// child process of this test binary with its own values.
+mod retry_effort {
+    use super::*;
+
+    const EFFORT: &str = "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT";
+    const RETRY: &str = "COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT";
+    const EXPECTED: &str = "COMMANDAGENT_ISSUE1658_EXPECTED_EFFORTS";
+
+    /// Runs only as the child of the tests below.
+    #[test]
+    fn child() {
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let script = json!([
+            {"content": "", "completion": 100},
+            {"function": {"name": "Bash", "arguments": "{\"command\":\"mkdir built\"}"}, "completion": 20},
+            {"content": "", "completion": 20, "finish_reason": "length"},
+            {"content": "A notes file keeps notes.", "completion": 8},
+        ]);
+        let trace = run(&json!({
+            "id": "retry-effort",
+            "prompt": "Explain in one sentence what a notes file is for.",
+            "num_predict": 100,
+            "script": script,
+        }));
+        let efforts: Vec<&str> = trace
+            .requests
+            .iter()
+            .map(|request| request["reasoning_effort"].as_str().unwrap_or("-"))
+            .collect();
+        assert_eq!(efforts.join(","), expected, "{}", trace.outcome);
+    }
+
+    /// Runs only as the child of the test below. The cut-off request carries
+    /// the empty-response nudge, so its retry is recorded as `repair`.
+    #[test]
+    fn repair_child() {
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let trace = run(&json!({
+            "id": "retry-effort-repair",
+            "prompt": "Explain in one sentence what a notes file is for.",
+            "num_predict": 100,
+            "script": [
+                {"content": "", "completion": 5},
+                {"content": "", "completion": 100},
+                {"function": {"name": "Bash", "arguments": "{\"command\":\"mkdir built\"}"}, "completion": 20},
+                {"content": "A notes file keeps notes.", "completion": 8},
+            ],
+        }));
+        let scopes = trace
+            .events
+            .iter()
+            .filter(|event| event["event"] == "provider_turn_duration")
+            .map(|event| event["caller_scope"].as_str().unwrap_or("-"));
+        let turns: Vec<String> = trace
+            .requests
+            .iter()
+            .zip(scopes)
+            .map(|(request, scope)| {
+                let effort = request["reasoning_effort"].as_str().unwrap_or("-");
+                format!("{effort}/{scope}")
+            })
+            .collect();
+        assert_eq!(turns.join(","), expected, "{}", trace.outcome);
+    }
+
+    fn check(effort: Option<&str>, retry: Option<&str>, expected: &str) {
+        check_child("retry_effort::child", effort, retry, expected);
+    }
+
+    fn check_child(child: &str, effort: Option<&str>, retry: Option<&str>, expected: &str) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", child, "--nocapture"])
+            .env_remove(EFFORT)
+            .env_remove(RETRY)
+            .env(EXPECTED, expected);
+        for (name, value) in [(EFFORT, effort), (RETRY, retry)] {
+            if let Some(value) = value {
+                command.env(name, value);
+            }
+        }
+        let output = command.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    fn the_retry_uses_the_lower_effort_and_the_next_request_the_normal_one() {
+        check(Some("high"), Some("low"), "high,low,high,low");
+    }
+
+    #[test]
+    fn a_retry_recorded_as_repair_uses_the_lower_effort_too() {
+        check_child(
+            "retry_effort::repair_child",
+            Some("high"),
+            Some("low"),
+            "high/executor,high/repair,low/repair,high/executor",
+        );
+    }
+
+    #[test]
+    fn without_the_retry_value_every_request_is_as_before() {
+        check(Some("high"), None, "high,high,high,high");
+        check(None, None, "-,-,-,-");
+    }
+
+    #[test]
+    fn without_a_normal_effort_only_the_retry_carries_one() {
+        check(None, Some("low"), "-,low,-,low");
+    }
+
+    #[test]
+    fn thinking_switched_off_sends_no_retry_effort() {
+        check(Some("none"), Some("low"), "none,none,none,none");
     }
 }

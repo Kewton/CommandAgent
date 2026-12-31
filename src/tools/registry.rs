@@ -296,11 +296,18 @@ impl ToolRegistry {
         enforce_mode(name, context.mode)?;
         let recovered = recover_tool_arguments(name, arguments.clone());
         let arguments = &recovered.arguments;
-        if let Some(error) = crate::tools::workspace_scope::paths::container_argument_rejection(
-            name,
-            arguments,
-            &context.root,
-        ) {
+        let saved_dirs = self
+            .spill_handle()
+            .map(|spill| spill.store().allowed_read_dirs())
+            .unwrap_or_default();
+        if let Some(error) =
+            crate::tools::workspace_scope::paths::container_argument_rejection_in_session(
+                name,
+                arguments,
+                &context.root,
+                &saved_dirs,
+            )
+        {
             return Err(error);
         }
         if let Some(rejection) =
@@ -409,9 +416,12 @@ impl ToolRegistry {
                 let raw = required_string(arguments, "path")?;
                 if container_scope {
                     let failure = super::read_missing::ReadFailureContext::capture(context, raw);
-                    let prepared =
-                        crate::tools::workspace_scope::paths::prepare_read(&context.root, raw)
-                            .map_err(|error| failure.classify(error, None))?;
+                    let prepared = crate::tools::workspace_scope::paths::prepare_read_in_session(
+                        &context.root,
+                        raw,
+                        &saved_dirs,
+                    )
+                    .map_err(|error| failure.classify(error, None))?;
                     let start_line = optional_usize(arguments, "start_line");
                     let end_line = optional_usize(arguments, "end_line");
                     return crate::tools::read::run_container(
@@ -1043,6 +1053,10 @@ pub fn recoverable_tool_error(err: &anyhow::Error) -> bool {
     if super::sensitive_path::refusal_from_error(err).is_some() {
         return true;
     }
+    // Issue #1657: a refused record path is typed; the kind string stays fatal.
+    if super::workspace_scope::paths::is_record_refusal(err) {
+        return true;
+    }
     matches!(
         tool_error_kind(err),
         "missing_arg"
@@ -1341,7 +1355,13 @@ mod tests {
         assert!(first.contains("line 25"), "{first}");
         assert!(!first.contains("unchanged since"), "{first}");
         assert!(second.contains("unchanged since"), "{second}");
-        assert!(second.contains("completion candidate"), "{second}");
+        assert!(
+            second.contains("follows a successful write to this path"),
+            "{second}"
+        );
+        // Issue #1658: a repeated Read no longer tells the model to finish.
+        assert!(!second.contains("completion candidate"), "{second}");
+        assert!(!second.contains("finish"), "{second}");
         assert!(second.contains("line 20"), "{second}");
         assert!(!second.contains("line 21"), "{second}");
 
@@ -1394,7 +1414,10 @@ mod tests {
             .unwrap();
 
         assert!(repeated.contains("unchanged since"), "{repeated}");
-        assert!(!repeated.contains("completion candidate"), "{repeated}");
+        assert!(
+            !repeated.contains("follows a successful write"),
+            "{repeated}"
+        );
     }
 
     #[test]

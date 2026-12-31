@@ -3,18 +3,76 @@
 //! provider request; it reports what CommandAgent would send, never that the
 //! server supports or applied it, and it never shows a rejected value.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, ProviderRole};
 use crate::providers::compatible_effort::{
-    COMPATIBLE_REASONING_EFFORT_ENV, COMPATIBLE_REASONING_EFFORT_VALUES, CompatibleEffortSetting,
-    declaration, invalid_message,
+    COMPATIBLE_REASONING_EFFORT_ENV, COMPATIBLE_REASONING_EFFORT_VALUES,
+    COMPATIBLE_RETRY_REASONING_EFFORT_ENV, CompatibleEffortSetting, declaration, invalid_message,
+    invalid_message_for, retry_setting_from_process_env, role_applies,
 };
 
 use super::{CheckStatus, DoctorCheck};
 
 pub(super) fn compatible_reasoning_effort_check(config: &Config) -> DoctorCheck {
-    check_with(config, CompatibleEffortSetting::from_process_env())
+    let setting = CompatibleEffortSetting::from_process_env();
+    with_retry_effort(
+        check_with(config, setting),
+        config,
+        setting,
+        retry_setting_from_process_env(),
+    )
+}
+
+/// Issue #1658: adds the retry effort of the executor, and warns when it is set
+/// but no request would carry it. Unset, the check is as before.
+fn with_retry_effort(
+    mut check: DoctorCheck,
+    config: &Config,
+    setting: CompatibleEffortSetting,
+    retry: CompatibleEffortSetting,
+) -> DoctorCheck {
+    if retry == CompatibleEffortSetting::Omitted {
+        return check;
+    }
+    let applies = role_applies(config, ProviderRole::Executor);
+    let unused = if !applies {
+        Some("the executor provider is not OpenAI-compatible or LM Studio")
+    } else if setting.requested_value() == Some("none") {
+        Some("thinking is switched off")
+    } else if config.field_sources.run_budget.is_some() {
+        Some("the run budget compares the effort")
+    } else {
+        None
+    };
+    let used = unused.is_none() && retry.requested_value().is_some();
+    check.details["retry_effort"] = json!({
+        "env": COMPATIBLE_RETRY_REASONING_EFFORT_ENV,
+        "setting": retry.as_str(),
+        "requested_value": retry.requested_value().filter(|_| used),
+        "used": used,
+    });
+    let note = match (retry.requested_value(), unused) {
+        (Some(value), None) => format!("retry after a cut-off reply: {value}"),
+        (Some(value), Some(why)) => {
+            if check.status == CheckStatus::Pass {
+                check.status = CheckStatus::Warn;
+            }
+            format!("{COMPATIBLE_RETRY_REASONING_EFFORT_ENV}={value} is not used: {why}")
+        }
+        (None, _) => {
+            if applies {
+                check.status = CheckStatus::Fail;
+                check.remediation = Some(format!(
+                    "set {COMPATIBLE_RETRY_REASONING_EFFORT_ENV} to one of {} or unset it, then rerun --doctor",
+                    COMPATIBLE_REASONING_EFFORT_VALUES.join(", ")
+                ));
+            }
+            invalid_message_for(COMPATIBLE_RETRY_REASONING_EFFORT_ENV)
+        }
+    };
+    check.message = format!("{}; {note}", check.message);
+    check
 }
 
 fn check_with(config: &Config, setting: CompatibleEffortSetting) -> DoctorCheck {
@@ -77,7 +135,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::Path;
 
-    use super::{CheckStatus, CompatibleEffortSetting, check_with};
+    use super::{CheckStatus, CompatibleEffortSetting, check_with, with_retry_effort};
     use crate::config::Config;
 
     fn config(root: &Path, extra: &[&str]) -> Config {
@@ -191,5 +249,36 @@ mod tests {
         assert_eq!(native.details["status"], "not_applicable");
         assert_eq!(native.details["setting"], "invalid");
         assert!(!serde_json::to_string(&native).unwrap().contains(rejected));
+    }
+
+    #[test]
+    fn compatible_effort_doctor_shows_the_retry_value_and_warns_when_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let compatible = config(dir.path(), MIXED);
+        let native = config(dir.path(), &["--provider", "ollama", "--model", "m"]);
+        let check = |config: &Config, normal, retry| {
+            with_retry_effort(check_with(config, normal), config, normal, retry)
+        };
+        let omitted = CompatibleEffortSetting::Omitted;
+
+        let unset = check(&compatible, setting("high"), omitted);
+        assert!(unset.details.get("retry_effort").is_none());
+
+        let shown = check(&compatible, setting("high"), setting("low"));
+        assert_eq!(shown.status, CheckStatus::Pass);
+        assert_eq!(shown.details["retry_effort"]["requested_value"], "low");
+        assert!(shown.message.contains("cut-off reply: low"));
+
+        for (config, normal) in [(&native, omitted), (&compatible, setting("none"))] {
+            let unused = check(config, normal, setting("low"));
+            assert_eq!(unused.status, CheckStatus::Warn, "{}", unused.message);
+            assert_eq!(unused.details["retry_effort"]["used"], false);
+            assert!(unused.message.contains("is not used"));
+        }
+
+        let invalid = check(&compatible, omitted, setting("Turbo-1658"));
+        assert_eq!(invalid.status, CheckStatus::Fail);
+        let rendered = serde_json::to_string(&invalid).unwrap();
+        assert!(!rendered.contains("Turbo-1658"), "{rendered}");
     }
 }

@@ -467,6 +467,7 @@ variables also affect normal user-visible behavior:
 | `COMMANDAGENT_UX_DEMO_FAST` / `ANVIL_UX_DEMO_FAST` | Speeds up the `--ux-demo` presentation waits for development and demos. The variable's presence, not its value, is tested. |
 | `COMMANDAGENT_SYSTEM_GUIDANCE` | Adds one common guidance text to the system prompt of every provider request of a direct `--prompt` run. Unset or empty changes nothing. See below. |
 | `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` | Declares a reasoning effort for the roles that use the OpenAI-compatible transport (`openai-compatible` and `lm-studio`). Unset or empty sends nothing. See below. |
+| `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` | The reasoning effort of the one retry after a cut-off reply, for the executor on the OpenAI-compatible transport. Unset or empty changes nothing. See below. |
 | `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | Experimental. `once` asks a generic edit run to review the request's obligations once before its first normal final answer; `once_fresh` runs that review in an isolated fresh session. Unset, empty, or `off` (the default) changes nothing. See below. |
 | `COMMANDAGENT_ADAPTER_CONFIG_ROOT` | The operator root: an absolute directory outside the workspace that holds `profile-tools/<id>.json` and `run-budgets/<id>.json`. See [Operator Root, Profile Tools, and Run Budget](profile-tools.md). |
 | `COMMANDAGENT_RUN_BUDGET` | Selects a run budget by ID, read from `<operator root>/run-budgets/<id>.json`. Unset means off. See [Run Budget](profile-tools.md#run-budget). |
@@ -842,6 +843,30 @@ COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low commandagent \
 The executor sends `reasoning_effort: "low"`; the Ollama planner keeps its own
 `--think` setting and receives no effort field. If the planner also used
 `--planner-provider openai-compatible`, it would send the same `low`.
+
+### A lower effort for the retry after a cut-off reply
+
+A reply is cut off when the provider marks it so (`finish_reason=length` or its
+equivalent) or when it reaches `--num-predict`. A thinking model can spend that
+whole limit on reasoning, and the same request then tends to do it again.
+`COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` sets a lower effort for the
+request right after a cut-off reply without a tool call. A resend of that
+request keeps it; after one reply, later requests use the normal effort again.
+
+- Values: the same words as `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`, read the
+  same way (process environment only). Unset, empty, or whitespace-only changes
+  no request. An invalid value stops a compatible executor before its first
+  request.
+- **Try the value once first.** Accepted values differ between models: a served
+  model can accept `low` and answer HTTP 400 to `medium`. That answer ends the
+  run, and here it would come only in the middle of one, at the first retry.
+- Only the executor on the OpenAI-compatible transport sends it. It is not sent
+  when `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=none` switched thinking off, or
+  under a run budget, which compares the effort.
+- `--doctor` shows the value in `config.compatible_reasoning_effort` and warns
+  when no request would use it.
+- A server that reports neither a finish reason nor token counts gives nothing
+  to recognize a cut-off reply by; such a reply is handled as a complete one.
 
 ## Inspect the effective configuration
 
