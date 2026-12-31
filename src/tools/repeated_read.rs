@@ -269,6 +269,11 @@ mod tests {
         };
         assert!(consecutive.identical_consecutive);
         assert!(consecutive.completion_candidate);
-        assert!(consecutive.response.contains("finish now"));
+        assert!(
+            consecutive
+                .response
+                .contains("follows a successful write to this path")
+        );
+        assert!(!consecutive.response.contains("finish"));
     }
 }
