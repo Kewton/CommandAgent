@@ -154,7 +154,7 @@ fn compact_head<'a>(lines: impl Iterator<Item = &'a str>) -> String {
 
 fn compact_response(display_path: &str, cached: &CachedRead, completion_candidate: bool) -> String {
     let completion = if completion_candidate {
-        " This identical consecutive Read follows a successful write to this path and is a completion candidate; finish now if the requested work is complete."
+        " This identical consecutive Read follows a successful write to this path. Avoid reading it again unless the file changes."
     } else {
         " Avoid reading it again unless the file changes."
     };
