@@ -963,13 +963,12 @@ fn a_rewritten_verify_command_with_a_raw_refusal_changes_nothing() {
 }
 
 /// A rewritten Verify segment refused for the structural policy joins the same
-/// run total, so three of them end the run with nothing run. The tail adds a
-/// rule of the old class that only the verifier's normalized text shows, so a
-/// listing in the rewritten segment does not take the command out of the total.
+/// run total, so three of them end the run with nothing run. The raw text holds
+/// no rule: only the refusing place sees the folder behind the alias.
 #[cfg(unix)]
 #[test]
 fn rewritten_segment_refusals_reach_the_run_cap() {
-    let (run, execution_unused) = run_rewritten_segments(" && rm\t-rf\t.nothing");
+    let (run, execution_unused) = run_rewritten_segments("keep/etc/passwd-dir");
     assert_ended_at_the_cap(&run, execution_unused);
 }
 
@@ -978,28 +977,23 @@ fn rewritten_segment_refusals_reach_the_run_cap() {
 #[cfg(unix)]
 #[test]
 fn rewritten_segment_listings_reach_the_listing_streak() {
-    let (run, execution_unused) = run_rewritten_segments("");
+    let (run, execution_unused) = run_rewritten_segments("printenv-dir");
     assert_ended_at_the_listing_streak(&run);
     assert_eq!(execution_unused, 1, "{:?}", run.events());
 }
 
-/// Three Verify commands that reach a directory through an alias, so the raw
-/// text shows no listing and the rewritten segment does. Returns the run and the unused replies.
+/// Three Verify commands that reach `target` through an alias, so the raw text
+/// shows no rule and the rewritten segment does. Returns the run and the unused
+/// replies.
 #[cfg(unix)]
-fn run_rewritten_segments(tail: &str) -> (PlanRun, usize) {
-    let target = "printenv-dir";
+fn run_rewritten_segments(target: &str) -> (PlanRun, usize) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join(target)).unwrap();
     std::os::unix::fs::symlink(root.join(target), root.join("alias")).unwrap();
     let replies = ["one", "two", "three"]
         .iter()
-        .map(|name| {
-            bash_reply(&format!(
-                "cd {}/alias && touch {name}{tail}",
-                root.display()
-            ))
-        })
+        .map(|name| bash_reply(&format!("cd {}/alias && touch {name}", root.display())))
         .chain([write_reply("tail.txt")])
         .collect();
     let mut client = ScriptedClient::new(replies);
