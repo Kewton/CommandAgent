@@ -256,3 +256,40 @@ cargo test --features gui --bin gui_server -- --exact \
 cargo test --features gui --bin gui_server -- --exact \
   trial_process::tests::dangerous_value_send_group_signal_refuses_init_caller_and_negative_groups
 ```
+
+## 6. Refused commands: the two kinds and their limits
+
+The sections above list sites in this repository's own code. This section is
+about commands a model sends to the `Bash` tool. `structural_refusal` in
+`src/tools/bash.rs` refuses them by pieces of the command text, before anything
+runs and before the `--offline` check. The refusal text is
+`dangerous command blocked` for both kinds.
+
+| `error_kind` | When | Limits |
+| --- | --- | --- |
+| `dangerous_command` | any rule other than the two environment-listing pieces matches, alone or together with a listing | 3 in one plan run, and the configurable identical-refusal limit |
+| `environment_listing` | only `printenv` or `env \|` matches | 3 in a row, and 8 in one plan run |
+
+For `environment_listing`:
+
+- A successful tool call ends the "in a row" count. A refusal or error of any
+  kind does not. A tool call that returns normally is successful, including a
+  `Bash` command that exits non-zero.
+- The total of 8 is never reset. Neither number follows the configurable repeat
+  limit, and these refusals add nothing to the `dangerous_command` counts.
+- Both counts are shared by all steps, repairs and automatic Recovery of one
+  plan run. A run stopped by either is not restarted by automatic Recovery.
+- A Verify or Report step refuses before the command runs, with the same kind
+  and counts. Its runtime policy record keeps `policy_error_kind`
+  `dangerous_command` and names the kind in the violation kind.
+- The guidance to the model says environment values are not shown and that a
+  network problem can be examined from the error of the failing command.
+- Events carry `environment_listing_run_total`,
+  `environment_listing_run_limit` and `environment_listing_streak`. On
+  `loop_stop`, `dangerous_command_stop_kind` is `listing_streak` or
+  `listing_total`.
+
+The match is a piece of the text, so a command that only holds it is refused
+too, for example `ls .venv | head` or a search for the word `printenv`.
+`tests/issue673_dangerous_command_inventory.rs` holds a table of command texts
+and whether each is refused.

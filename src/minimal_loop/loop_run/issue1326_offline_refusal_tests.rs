@@ -483,4 +483,43 @@ mod issue1326 {
                 .is_err()
         );
     }
+
+    /// Issue #1662: offline, a network command joined with an environment
+    /// listing is refused as a listing, which has a limit, and nothing runs.
+    #[test]
+    fn a_network_command_joined_with_a_listing_is_a_limited_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let events_path = dir.path().join("events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.offline = true;
+        cfg.eval_events_path = Some(events_path.clone());
+        cfg.max_iterations = 6;
+        let mut fake = Fake::new(vec![
+            Ok(bash_reply("curl -s example.invalid; printenv")),
+            Ok(bash_reply("printenv; npm install")),
+            Ok(bash_reply("wget example.invalid && env | sort")),
+            Ok(AssistantReply::text("unused")),
+        ]);
+        let mut session = SessionSnapshot::new();
+        let err = run_session_with_outcome_with_ui(
+            &mut fake,
+            &mut session,
+            "Look into the network failure.",
+            &[],
+            &cfg,
+            &NOOP_UI,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(err, "recoverable tool error repeated: environment_listing");
+        let all = events(&events_path);
+        let errors = tool_errors(&all, "Bash");
+        assert_eq!(errors.len(), 3, "{all:?}");
+        for error in errors {
+            assert_eq!(error["error_kind"], "environment_listing", "{all:?}");
+            assert!(error.get("offline_command_run_total").is_none(), "{all:?}");
+        }
+        assert_eq!(loop_stops(&all).len(), 1, "{all:?}");
+    }
 }

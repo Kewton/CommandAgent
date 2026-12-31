@@ -261,7 +261,7 @@ struct RuntimeBashPolicyDecision {
     /// Issue #1238: the verifier's own verdict was the structural dangerous
     /// policy. It is carried here because the verifier normalizes the command
     /// before judging it, so a rejection it makes need not match the raw text.
-    structural_dangerous: bool,
+    structural_dangerous: Option<crate::tools::bash::StructuralRefusal>,
     /// The container answer made for the text that will run.
     bash_access: Option<crate::tools::workspace_scope::bash_decision::BashDecision>,
 }
@@ -284,7 +284,7 @@ impl RuntimeBashPolicyDecision {
                 split_segments: Vec::new(),
                 normalization_kind: "",
                 normalization_reason: String::new(),
-                structural_dangerous: false,
+                structural_dangerous: None,
                 bash_access: None,
             };
         }
@@ -340,7 +340,7 @@ impl RuntimeBashPolicyDecision {
             split_segments: normalized_plan.segments,
             normalization_kind: normalized_plan.normalization_kind,
             normalization_reason: normalized_plan.normalization_reason,
-            structural_dangerous: false,
+            structural_dangerous: None,
             bash_access: None,
         }
     }
@@ -1667,6 +1667,7 @@ fn run_session_planned(
                         recoverable_tool_error_repeat_limit(),
                         config.eval_events_path.as_deref(),
                         targets,
+                        decision.structural_dangerous.unwrap_or_default(),
                     )?;
                     continue;
                 }
@@ -1873,6 +1874,7 @@ fn run_session_planned(
             let result = match result {
                 Ok(result) => {
                     recoverable_tool_error_state.reset();
+                    dangerous_command_run.note_successful_tool_call();
                     recoverable_tool_error_state.note_container_success(
                         &config.workspace_root,
                         &call.name,
@@ -1973,9 +1975,9 @@ fn run_session_planned(
                         config.eval_events_path.as_deref(),
                     );
                     if stop {
-                        return Err(dangerous_command_limit::run_stop());
+                        return Err(dangerous_command_limit::run_stop(&err));
                     }
-                    dangerous_command_limit::refusal_feedback(&call.name)
+                    dangerous_command_limit::refusal_feedback(&call.name, &err)
                 }
                 Err(err) if offline_command_refusal::is_offline_command_block(&call.name, &err) => {
                     batch_had_recoverable_tool_error = true;
