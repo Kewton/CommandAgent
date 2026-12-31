@@ -526,10 +526,11 @@ no CLI flag), and a change during the run has no effect.
   first normal assistant final is considered, after it passed every existing
   check (required paths, the action-prompt check, relative imports), and only
   when at least three loop iterations remain. Plan steps (`PlanRunStep`),
-  runs with a completion contract, read-only runs, the automatic post-write
-  read completion, the automatic required-artifact completion, and budget
-  exhaustion are never deferred; the wall-clock cap, cancellation, and every
-  existing failure keep priority.
+  runs with a completion contract, read-only runs, the automatic
+  required-artifact completion, and budget exhaustion are never deferred;
+  reads after a write never end the run, and this rule concerns the final
+  answer only; the wall-clock cap, cancellation, and every existing failure
+  keep priority.
 - Behavior: that final is deferred once and the model receives one fixed
   request: list up to five obligations the original request states, map what
   was already confirmed, choose one or two important unconfirmed boundary,
@@ -721,13 +722,9 @@ effect.
   the failure and pass the same check or report the work as unfinished, and
   the loop continues inside the existing budget. No call, iteration, time, or
   retry is added; when the budget runs out the run fails through the existing
-  budget exit, whose reason is chosen by the existing order. The automatic
-  post-write read completion follows the same rule after the notice: while a
-  failure remains it does not end the run; the tool results stay, the same
-  feedback goes into the next request, and the loop continues inside the
-  existing budget. Finals before the notice, that completion before the
-  notice or without a remaining failure, and other existing stops are judged
-  as before.
+  budget exit, whose reason is chosen by the existing order. Reads after a
+  write never end the run, and this rule concerns the final answer only;
+  finals before the notice and other existing stops are judged as before.
 - Events: the run records `budget_closing` with `phase` `notice`,
   `final_deferred`, `final_accepted`, or `exhausted_after_notice`, a fixed
   `guard_reason`, `prompt_version`, `iteration`, `iteration_limit`,

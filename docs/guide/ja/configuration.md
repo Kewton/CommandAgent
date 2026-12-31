@@ -495,8 +495,9 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
 - 対象：effective profile が `generic` で、completion contract がなく、Write か Edit が成功した、plan の step ではない
   minimal loop の run です。既存のチェック（必要な path、action prompt の確認、相対 import）をすべて通った
   最初の通常の assistant final だけを、残りの loop iteration が 3 以上のときに対象にします。plan の step
-  （`PlanRunStep`）、completion contract 付きの run、read-only の run、自動の post-write read 完了、自動の
-  required-artifact 完了、予算切れは延期しません。wall-clock の上限、cancel、既存の失敗が優先されます。
+  （`PlanRunStep`）、completion contract 付きの run、read-only の run、自動の
+  required-artifact 完了、予算切れは延期しません。書込み後の Read は run を終わらせず、この規則は
+  通常の final だけに掛かります。wall-clock の上限、cancel、既存の失敗が優先されます。
 - 動作：その final を一度だけ延期し、固定の依頼を 1 回渡します。元の依頼に明記された義務を最大 5 項目で整理し、
   確認済みのものと対応づけ、未確認の重要な境界・異常系・出力形式を 1〜2 件選び、実装ではなく依頼から期待結果を
   導いて、許可済みの tool で実行し、矛盾を観測した場合だけ直すよう求めます。次の通常の final は既存のチェックを
@@ -610,10 +611,8 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
   通った通常の final でも、失敗が 1 件でも残っていれば、何回目の final でも返しません。回答を取り除き、
   「失敗を直して同じ確認を通すか、未完了として報告する」固定の feedback を渡し、既存の予算の中で loop を
   続けます。呼出し・反復・時間・retry は増えません。予算が尽きれば既存の予算切れの経路で run は失敗し、
-  reason は既存の優先順で決まります。書込み後の Read による自動完了も、案内の後は同じ規則に従います。失敗が
-  残っている間は run を終えず、tool の結果は残したまま、同じ feedback を次の request に渡し、既存の予算の中で
-  loop を続けます。案内の前の final、案内の前や失敗が残っていないときのその自動完了、その他の既存の停止は
-  従来どおりです。
+  reason は既存の優先順で決まります。書込み後の Read は run を終わらせず、この規則は通常の
+  final だけに掛かります。案内の前の final とその他の既存の停止は従来どおりです。
 - event：run は `budget_closing` を記録します。`phase` は `notice`・`final_deferred`・`final_accepted`・
   `exhausted_after_notice`、`guard_reason` は固定の語で、`prompt_version`・`iteration`・`iteration_limit`・
   `remaining_calls`・`unresolved_bash_failures`・`unresolved_write_failures`・`resolved_failures`・

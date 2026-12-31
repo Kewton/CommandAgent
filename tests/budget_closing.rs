@@ -40,6 +40,9 @@ const REVIEW_EVENT: &str = "completion_obligation_review";
 const NOTICE_MARKER: &str = "残りの呼出しは現在の回を含めて3回です。";
 /// The opening sentence of the fixed deferral feedback.
 const DEFERRAL_MARKER: &str = "失敗した確認または書込みが残っています。";
+/// The closing sentence of the repeated-read hint (#1659).
+const REPEATED_READ_HINT_MARKER: &str =
+    "Finish with a final answer if all work is done, otherwise go on.";
 const EDIT_PROMPT: &str = "Write the notes file and check it with shell commands.";
 const QUESTION_PROMPT: &str = "Report what the shell says about the notes file.";
 const NUM_PREDICT: usize = 100;
@@ -1026,6 +1029,7 @@ fn reads_and_self_reports_do_not_resolve_the_failed_check() {
             .iter()
             .any(|event| event["reason"] == "post_write_read_confirmation_completed")
     );
+    assert!(trace.requests_with(REPEATED_READ_HINT_MARKER).is_empty());
 }
 
 #[test]
@@ -1269,39 +1273,38 @@ fn an_interruption_after_the_notice_request_reached_the_client_records_the_notic
 }
 
 #[test]
-fn a_post_write_read_completion_with_an_unresolved_failure_is_not_claimed() {
+fn a_repeated_read_with_an_unresolved_failure_is_not_claimed() {
     let row = row("post-write-read-after-failed-write");
-    // At base the second read batch ended the run as a success.
     assert_eq!(
-        row["base"]["outcome"]["final_text"],
-        "workspace changes confirmed by post-write reads (unverified)"
+        row["base"]["outcome"]["error"],
+        "budget_exhausted:workspace_progress_recorded: objective: Write the notes file and check it with shell commands."
     );
-    let trace = assert_guarded("post-write-read-after-failed-write");
+    let trace = run_once(&row);
+    assert!(!trace.claimed(), "{:?}", trace.outcome());
+    assert_eq!(trace.phases(), ["notice", "exhausted_after_notice"]);
     let events = trace.closing_events();
     assert_eq!(events[0]["unresolved_write_failures"], 1);
-    assert_eq!(events[1]["phase"], "final_deferred");
-    assert_eq!(events[1]["iteration"], notice_request(&row) + 1);
-    assert!(
-        !trace
-            .events
-            .iter()
-            .any(|event| event["reason"] == "post_write_read_confirmation_completed")
-    );
-}
-
-#[test]
-fn a_post_write_read_completion_without_a_failure_still_completes() {
-    let trace = assert_accepted("post-write-read-accepted");
-    let accepted = &trace.closing_events()[1];
-    assert_eq!(
-        accepted["iteration"],
-        notice_request(&row("post-write-read-accepted"))
-    );
     assert!(
         trace
             .events
             .iter()
-            .any(|event| event["reason"] == "post_write_read_confirmation_completed")
+            .all(|event| event["reason"] != "post_write_read_confirmation_completed")
+    );
+    assert_eq!(trace.requests_with(REPEATED_READ_HINT_MARKER), vec![5]);
+}
+
+#[test]
+fn a_repeated_read_after_a_write_gets_one_hint_and_the_next_final_answer_completes() {
+    let row = row("post-write-read-accepted");
+    let trace = assert_accepted("post-write-read-accepted");
+    assert_eq!(trace.outcome(), row["base"]["outcome"]);
+    assert_eq!(trace.requests_with(REPEATED_READ_HINT_MARKER), vec![4]);
+    assert!(trace.requests_with(DEFERRAL_MARKER).is_empty());
+    assert!(
+        trace
+            .events
+            .iter()
+            .all(|event| event["reason"] != "post_write_read_confirmation_completed")
     );
 }
 
