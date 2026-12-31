@@ -450,9 +450,8 @@ fn the_refused_command_list_is_the_same_as_before() {
                 .into_iter()
                 .filter_map(move |(mode, expected)| {
                     let answer = refusal_answer(command, mode);
-                    (answer != expected).then(|| {
-                        format!("{command:?} offline={mode}: was {expected}, is {answer}")
-                    })
+                    (answer != expected)
+                        .then(|| format!("{command:?} offline={mode}: was {expected}, is {answer}"))
                 })
         })
         .collect::<Vec<_>>();
