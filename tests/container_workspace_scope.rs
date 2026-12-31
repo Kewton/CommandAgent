@@ -499,7 +499,10 @@ fn container_read_honours_line_ranges_and_classifies_missing_reads() {
         .unwrap();
     assert!(read.contains("two"));
     assert!(read.contains("three"));
-    assert!(!read.contains("one"));
+    let path_text = outside.to_string_lossy();
+    assert!(read.contains(path_text.as_ref()), "{read}");
+    let without_path = read.replace(path_text.as_ref(), "");
+    assert!(!without_path.contains("one"), "{without_path}");
     let missing = registry
         .execute(
             "Read",
