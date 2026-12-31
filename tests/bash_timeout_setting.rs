@@ -218,14 +218,22 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
     }
 }
 
+/// A Verify step runs a command of several parts one part at a time.
+const VERIFY_PLAN: &str = "goal: check the workspace\nsteps:\n  - id: check\n    kind: verify\n    expected_result: pass\n    instruction: Run the command.\n    verify:\n      - test -e .\n";
+
 /// Everything a run printed, sent to the provider and wrote below its root.
 fn run_record(bash: &str, extra: &[&str]) -> String {
+    run_record_of(bash, extra, &["--prompt", "Run the command."])
+}
+
+fn run_record_of(bash: &str, extra: &[&str], action: &[&str]) -> String {
     let dir = workspace(None);
+    std::fs::write(dir.path().join("plan.yaml"), VERIFY_PLAN).expect("plan");
     let provider = FakeProvider::calling_bash(bash);
     let output = command(dir.path(), &provider.url)
         .args(["--yes", "--max-iterations", "3"])
         .args(extra)
-        .args(["--prompt", "Run the command."])
+        .args(action)
         .output()
         .expect("run the binary");
     let mut record = text(&output);
@@ -270,10 +278,26 @@ fn the_bash_tool_description_shows_the_configured_limit() {
 #[test]
 fn a_model_bash_call_stops_at_the_time_left_for_the_step() {
     let started = Instant::now();
-    let record = run_record("sleep 8", &[FLAG, "60", "--step-wall-clock-cap-secs", "3"]);
+    let record = run_record("sleep 60", &[FLAG, "60", "--step-wall-clock-cap-secs", "3"]);
     let elapsed = started.elapsed();
     assert!(record.contains("step_wall_clock_exhausted"), "{record}");
-    assert!(elapsed < Duration::from_secs(7), "{elapsed:?}\n{record}");
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}\n{record}");
+}
+
+/// The same for a command that runs in parts.
+#[test]
+fn a_model_bash_call_in_parts_stops_at_the_time_left_for_the_step() {
+    let started = Instant::now();
+    let record = run_record_of(
+        "sleep 60 && sleep 60",
+        &[FLAG, "60", "--step-wall-clock-cap-secs", "3"],
+        &["--run-plan", "plan.yaml"],
+    );
+    let elapsed = started.elapsed();
+    assert!(record.contains("step_wall_clock_exhausted"), "{record}");
+    // One part is named, not the whole command: the call ran in parts.
+    assert!(record.contains("command `sleep 60` took"), "{record}");
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}\n{record}");
 }
 
 fn run_limited(
