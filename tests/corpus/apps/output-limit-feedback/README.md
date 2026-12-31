@@ -71,6 +71,42 @@ recording of `c84aaa82`. `source` stays, as it names the origin of the script.
 | `empty-stage-rewrite` | no empty-response events; request 1 | a cut-off reply without text counts only as cut off |
 | `fresh-session-retry` | two `empty_response_escalation` events fewer | the third empty reply is cut off, so it no longer raises the empty count |
 
+The values of `c84aaa82`, before they were recorded again, for every field of
+`base` that differs:
+
+- `no-tool-missing-artifact`
+  - `event_digest`: `6d679df5dde0c8d4`
+  - `event_names` also had: `artifact_stagnation_feedback`
+  - `request_digests`: `46cb73cf8d9e2bc3`, `5d267f5d9227ae98`, `e5ba916c1349dfcf`
+- `empty-stage-rewrite`
+  - `event_digest`: `10005cb0676302c8`
+  - `event_names` also had: `empty_response_escalation`, `empty_response_recovered`
+  - `request_digests`: `46cb73cf8d9e2bc3`, `e46cf3fdef82ff43`, `e5ba916c1349dfcf`
+- `fresh-session-retry`
+  - `event_digest`: `0f40e5b2db3ee7a1`
+  - `event_names` also had: `empty_response_escalation`, `empty_response_escalation`
+- `guard-default-stop`
+  - `event_digest`: `d52dd65d40bc1f9a`
+  - `event_names` also had: `artifact_stagnation_feedback`
+  - `outcome`: `{"error":"max_length_no_tool_call_repeated: 2 output-limit responses without tool calls since the last successful Write/Edit (limit=2, total_duration_ms=<N>)\nPaths:\n- recovery prompt saved: .commandagent/repairs/repair-max_length_no_tool_call_repeated-<ID>.md\n- recovery YAML saved: .commandagent/plans/recovery-ultra-plan-max_length_no_tool_call_repeated-<ID>.yaml\nCommands:\n- suggested command: /ultra-plan-run --profile generic \"$(cat .commandagent/repairs/repair-max_length_no_tool_call_repeated-<ID>.md)\"\n- suggested YAML command: /run-ultra-plan .commandagent/plans/recovery-ultra-plan-max_length_no_tool_call_repeated-<ID>.yaml"}`
+  - `request_digests`: `46cb73cf8d9e2bc3`, `5d267f5d9227ae98`
+- `accepted-final-at-limit`
+  - `calls`: `1`
+  - `event_digest`: `400bda1cb04ce71f`
+  - `event_names`: `step_obligation_scope`, `provider_request`, `provider_response`, `provider_turn_duration`
+  - `outcome`: `{"iterations":1,"stop_reason":"AssistantFinal"}`
+  - `request_digests`: `5862c6c566dc6f39`
+  - `script`: `[{"content":"A notes file keeps short notes.","completion":100,"reasoning":70}]`
+  - `expect`: `{"feedback":[]}`
+- `reasoning-malformed-values`
+  - `event_digest`: `85826e9f4d72958a`
+  - `event_names` also had: `artifact_stagnation_feedback`
+  - `request_digests`: `46cb73cf8d9e2bc3`, `3b37c7f8f09c2935`, `4962152ecc72f319`, `78642c634f8d12d4`, `bac89bf3490f0c58`, `be41e630a1892230`
+- `reasoning-other-turn`
+  - `event_digest`: `2ca207f35686cc46`
+  - `event_names` also had: `artifact_stagnation_feedback`
+  - `request_digests`: `46cb73cf8d9e2bc3`, `3b37c7f8f09c2935`, `edb80c20f9a2248b`, `f6f3e3f46bce44ca`
+
 The test also removes the additive `reply_cut_off` field of a cut-off reply and
 the two session fields of `loop_stop` before comparing. The scenarios of the
 new rule are inline in the test, not rows here: they have no base.
