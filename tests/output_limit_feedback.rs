@@ -577,10 +577,10 @@ fn check(id: &str) {
             let want = usize::from(wanted.is_some_and(|entry| entry["kind"] == kind));
             assert_eq!(count, want, "{id}: request {index} sentence {kind}");
         }
-        if wanted.is_some() {
+        if let Some(wanted) = wanted {
             let messages = trace.requests[index]["messages"].as_array().unwrap();
             let last = messages.last().unwrap()["content"].as_str().unwrap();
-            let kind = wanted.unwrap()["kind"].as_str().unwrap();
+            let kind = wanted["kind"].as_str().unwrap();
             assert!(last.ends_with(&sentence(kind, num_predict)));
         }
     }
