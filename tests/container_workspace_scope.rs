@@ -118,6 +118,50 @@ struct FakeModel {
     replies: Arc<Mutex<Vec<AssistantReply>>>,
 }
 
+#[derive(Clone)]
+struct RecordingModel {
+    replies: Arc<Mutex<Vec<AssistantReply>>>,
+    requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
+}
+
+impl RecordingModel {
+    fn new(replies: Vec<AssistantReply>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies)),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl ChatClient for RecordingModel {
+    fn label(&self) -> &str {
+        "recording"
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        self.requests.lock().unwrap().push(messages.to_vec());
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            anyhow::bail!("recording model exhausted");
+        }
+        Ok(replies.remove(0))
+    }
+}
+
 impl ChatClient for FakeModel {
     fn label(&self) -> &str {
         "fake"
@@ -570,6 +614,66 @@ fn container_run_session_with_fake_model_allows_outside_write_and_records_it() {
         "{:?}",
         outcome.changed_paths
     );
+}
+
+/// Issue #1659: the repeated-read hint is decided in the loop, so it behaves
+/// the same under the container workspace scope, where a Read does not reach
+/// the workspace-scope repeated-read cache.
+#[test]
+fn container_scope_repeated_read_after_write_gets_one_hint_and_does_not_complete() {
+    const HINT_MARKER: &str = "Finish with a final answer if all work is done, otherwise go on.";
+    let fixture = fixture();
+    let workspace = fixture.root.canonicalize().unwrap();
+    let outside = workspace.parent().unwrap().join("outside-read.txt");
+    let write = AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new(
+            "Write",
+            json!({
+                "path": outside.to_string_lossy(),
+                "content": "alpha\nbeta\n",
+            }),
+        )],
+        prompt_tokens: None,
+        completion_tokens: None,
+    };
+    let read = || AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new(
+            "Read",
+            json!({"path": outside.to_string_lossy()}),
+        )],
+        prompt_tokens: None,
+        completion_tokens: None,
+    };
+    let mut replies = vec![write];
+    replies.extend((0..8).map(|_| read()));
+    let mut client = RecordingModel::new(replies);
+    let mut config = fake_config(&workspace);
+    config.max_iterations = 2;
+    config.eval_events_path = Some(workspace.parent().unwrap().join("events.jsonl"));
+
+    let result = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        &mut client,
+        &mut SessionSnapshot::new(),
+        "write a file outside and read it again",
+        &[],
+        &config,
+        &commandagent::tui::NOOP_UI,
+    );
+
+    assert!(
+        result.is_err(),
+        "a repeated Read must not complete the run: {:?}",
+        result.map(|outcome| outcome.final_text)
+    );
+    let requests = client.requests.lock().unwrap();
+    let occurrences: usize = requests
+        .iter()
+        .flatten()
+        .map(|message| message.content.matches(HINT_MARKER).count())
+        .sum();
+    assert_eq!(occurrences, 1);
 }
 
 /// The answer made before the call reaches the tool: the first command is not
