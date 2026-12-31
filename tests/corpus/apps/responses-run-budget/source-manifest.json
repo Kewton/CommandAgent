@@ -27,8 +27,9 @@
   },
   "derived_fixture": "tests/responses_run_budget.rs reads fixtures/off-golden.json",
   "regenerate_digests": "shasum -a 256 fixtures/cases.json fixtures/off-golden.json",
+  "issue_1661_recorded_again": "the Bash tool description now ends with the time limit of a command (A command is stopped after 180 seconds, or sooner when the step has less time left.), so the recorded values were recorded again; only that text and values computed from it changed. Before this: off-golden.json was 941742b5c6963ef1da2cc11d91c46afde5b99e168f3489add6b381e1a4b57ba5.",
   "fixture_sha256": {
     "cases.json": "701fe401e529be47ea8dd32ba3c1aa0258cfd57939e68a156dffbe015547afb2",
-    "off-golden.json": "941742b5c6963ef1da2cc11d91c46afde5b99e168f3489add6b381e1a4b57ba5"
+    "off-golden.json": "184662a9cc3f5d0bc25f28af8090c11a81dfdcf9e32530df11d5b7041afe12cb"
   }
 }

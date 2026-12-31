@@ -85,3 +85,11 @@ Observation limits: the rows prove the host mechanism only. `captured` means
 the block had the right shape, not that the obligations or expected results
 are right, and nothing here measures whether a note improves correctness. The
 mock replies never pass through a real provider response parser.
+
+## Issue #1661
+
+The Bash tool description now ends with the time limit of a command, so
+the `request_digests` of the rows `default-off-unset-xml` and
+`default-off-explicit-xml-unclosed-block` were recorded again. Nothing else in `fixtures/plan.json`
+changed. The sha256 of the file before this was
+`1b165b6af0f1fb7f0b64ba7f7a5fa0dfb73e1554d780b0b2783a03eb070d00a4`.
