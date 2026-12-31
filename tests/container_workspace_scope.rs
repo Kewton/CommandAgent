@@ -118,6 +118,50 @@ struct FakeModel {
     replies: Arc<Mutex<Vec<AssistantReply>>>,
 }
 
+#[derive(Clone)]
+struct RecordingModel {
+    replies: Arc<Mutex<Vec<AssistantReply>>>,
+    requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
+}
+
+impl RecordingModel {
+    fn new(replies: Vec<AssistantReply>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies)),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl ChatClient for RecordingModel {
+    fn label(&self) -> &str {
+        "recording"
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        self.requests.lock().unwrap().push(messages.to_vec());
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            anyhow::bail!("recording model exhausted");
+        }
+        Ok(replies.remove(0))
+    }
+}
+
 impl ChatClient for FakeModel {
     fn label(&self) -> &str {
         "fake"
@@ -573,6 +617,70 @@ fn container_run_session_with_fake_model_allows_outside_write_and_records_it() {
         "{:?}",
         outcome.changed_paths
     );
+}
+
+/// Issue #1659: the repeated-read hint is decided in the loop, so it behaves
+/// the same under the container workspace scope, where a Read does not reach
+/// the workspace-scope repeated-read cache.
+#[test]
+fn container_scope_repeated_read_after_write_gets_one_hint_and_does_not_complete() {
+    const HINT_MARKER: &str = "Finish with a final answer if all work is done, otherwise go on.";
+    let fixture = fixture();
+    let workspace = fixture.root.canonicalize().unwrap();
+    let outside = workspace.parent().unwrap().join("outside-read.txt");
+    let write = AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new(
+            "Write",
+            json!({
+                "path": outside.to_string_lossy(),
+                "content": "alpha\nbeta\n",
+            }),
+        )],
+        prompt_tokens: None,
+        completion_tokens: None,
+    };
+    let read = || AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new(
+            "Read",
+            json!({"path": outside.to_string_lossy()}),
+        )],
+        prompt_tokens: None,
+        completion_tokens: None,
+    };
+    let mut replies = vec![write];
+    replies.extend((0..8).map(|_| read()));
+    let mut client = RecordingModel::new(replies);
+    let mut config = fake_config(&workspace);
+    config.max_iterations = 2;
+    config.eval_events_path = Some(workspace.parent().unwrap().join("events.jsonl"));
+
+    let result = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        &mut client,
+        &mut SessionSnapshot::new(),
+        "write a file outside and read it again",
+        &[],
+        &config,
+        &commandagent::tui::NOOP_UI,
+    );
+
+    assert!(
+        result.is_err(),
+        "a repeated Read must not complete the run: {:?}",
+        result.map(|outcome| outcome.final_text)
+    );
+    assert!(
+        !client.replies.lock().unwrap().is_empty(),
+        "scripted replies were exhausted instead of reaching the limit"
+    );
+    let requests = client.requests.lock().unwrap();
+    let occurrences: usize = requests
+        .iter()
+        .flatten()
+        .map(|message| message.content.matches(HINT_MARKER).count())
+        .sum();
+    assert_eq!(occurrences, 1);
 }
 
 /// The answer made before the call reaches the tool: the first command is not
@@ -1176,36 +1284,55 @@ mod binary_completion_summary {
         }
 
         fn command(&self, host: &str, protocol: &str, prompt: &str) -> Command {
+            self.command_with(host, protocol, prompt, "ollama", false)
+        }
+
+        fn command_with_all_addresses(&self, host: &str, protocol: &str, prompt: &str) -> Command {
+            self.command_with(host, protocol, prompt, "openai-compatible", true)
+        }
+
+        fn command_with(
+            &self,
+            host: &str,
+            protocol: &str,
+            prompt: &str,
+            planner_provider: &str,
+            all_addresses: bool,
+        ) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+            command.args([
+                "--provider",
+                "ollama",
+                "--model",
+                "test-model",
+                "--planner-provider",
+                planner_provider,
+                "--planner-model",
+                "test-model",
+                "--ollama-host",
+                host,
+                "--chat-timeout-secs",
+                "30",
+                "--tool-protocol",
+                protocol,
+                "--prompt",
+                prompt,
+                "--workspace-scope",
+                "container",
+                "--sandbox",
+                "off",
+                "--cwd",
+                self.work.to_str().unwrap(),
+                "--state-dir",
+                self.state.to_str().unwrap(),
+                "--yes",
+                "--no-footer",
+            ]);
+            if all_addresses {
+                let base_url = format!("{host}/v1");
+                command.args(["--lm-studio-host", host, "--base-url", &base_url]);
+            }
             command
-                .args([
-                    "--provider",
-                    "ollama",
-                    "--model",
-                    "test-model",
-                    "--planner-provider",
-                    "ollama",
-                    "--planner-model",
-                    "test-model",
-                    "--ollama-host",
-                    host,
-                    "--chat-timeout-secs",
-                    "30",
-                    "--tool-protocol",
-                    protocol,
-                    "--prompt",
-                    prompt,
-                    "--workspace-scope",
-                    "container",
-                    "--sandbox",
-                    "off",
-                    "--cwd",
-                    self.work.to_str().unwrap(),
-                    "--state-dir",
-                    self.state.to_str().unwrap(),
-                    "--yes",
-                    "--no-footer",
-                ])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &self.home)
@@ -1262,6 +1389,55 @@ mod binary_completion_summary {
             json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "notes.md"}}}]}),
             json!({"role": "assistant", "content": "Created notes.md."}),
         ])
+    }
+
+    #[test]
+    fn repeated_read_after_write_exits_nonzero_and_is_not_completed() {
+        let paths = RunPaths::new();
+        let mut replies = VecDeque::from(vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "Write", "arguments": {"path": "notes.md", "content": "# Notes\nA small project.\n"}}}]
+        })]);
+        for _ in 0..100 {
+            replies.push_back(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "notes.md"}}}]
+            }));
+        }
+        let server = MockServer::start(MockMode::Replies(replies));
+        let output = ChildGuard {
+            child: Some(
+                paths
+                    .command_with_all_addresses(
+                        &server.host,
+                        "native",
+                        "Create notes.md and keep reading it.",
+                    )
+                    .spawn()
+                    .unwrap(),
+            ),
+        }
+        .wait_output();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            !combined.to_lowercase().contains("completed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let events = std::fs::read_to_string(&paths.events).unwrap_or_default();
+        assert!(
+            events.contains("\"event\":\"tool_execute\"")
+                && events.contains("\"name\":\"Write\"")
+                && events.contains("\"name\":\"Read\""),
+            "{events}"
+        );
     }
 
     #[test]

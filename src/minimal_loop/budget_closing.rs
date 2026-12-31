@@ -20,10 +20,8 @@
 //! cannot be identified stays unresolved. After the notice, every normal
 //! final that already passed every existing check is deferred while one
 //! entry remains, however many finals came before; the budget then ends the
-//! run through the existing exhaustion path. The existing post-write read
-//! confirmation, which also ends a direct run as a success, is held to the
-//! same rule. Before the notice, finals are judged by the existing checks
-//! alone. The notice is recorded only when the request that carried it was
+//! run through the existing exhaustion path. Before the notice, finals are
+//! judged by the existing checks alone. The notice is recorded only when the request that carried it was
 //! handed to the client, which a [`DispatchWatch`] around that one provider
 //! call observes; a call cancelled before that records nothing. When the same
 //! request also carries the Issue #958 sentence, both share that request's
@@ -501,20 +499,6 @@ impl BudgetClosing {
     /// completion check. Returns the deferral feedback when the final must
     /// not be returned; `None` lets the run return it unchanged.
     pub(crate) fn before_normal_final(
-        &mut self,
-        iteration: usize,
-        remaining_iterations: usize,
-    ) -> Option<&'static str> {
-        self.guard_success(iteration, remaining_iterations)
-    }
-
-    /// Called when the existing post-write read confirmation is about to end
-    /// the run as a success. It applies the same rule and records the same
-    /// events as [`Self::before_normal_final`]. When it returns the feedback,
-    /// the run does not stop there: there is no assistant answer to remove,
-    /// so the tool results stay in the history, the feedback goes into the
-    /// next request, and the loop continues inside its existing budget.
-    pub(crate) fn before_post_write_read_completion(
         &mut self,
         iteration: usize,
         remaining_iterations: usize,

@@ -3316,9 +3316,8 @@ mod with_the_strict_isolation {
         assert!(events.contains("structured_stage_incomplete"), "{events}");
     }
 
-    /// `post_write_read_confirmation_completed` ends a run at the second Read after a commit. With
-    /// a stage open, that end would give the model no chance to go on: it is held back and asked
-    /// again. `two_reads_after_every_stage_is_sealed_end_the_session` is the control.
+    /// Issue #1659: Read turns after a commit never end the run, and with a stage open no
+    /// repeated-read hint is given either; the run goes on to ask the model again.
     #[test]
     fn a_read_after_a_commit_does_not_end_a_run_with_a_stage_open() {
         let _guard = lock();

@@ -38,6 +38,17 @@ Rows without `entry` run through the public entry
 need crate-internal plan-step options and run in the leaf tests
 (`src/minimal_loop/loop_run/budget_exhaustion_observation/tests.rs`).
 
+## Issue #1659 update
+
+Issue #1659 changed the post-write read completion rule: `Read` turns after a
+write no longer complete the run, and a repeated Read turn gets one hint.
+Only `other-site-post-write-read` stated the old rule. Its write and two Read
+turns are kept; the script now goes on to three missing Reads, so the run ends
+at the existing `recoverable_tool_error_repeated` stop site (without the nine
+budget fields) after the once-only hint. Its `error`, `reason`,
+`base_loop_stop`, `event_names`, and `request_digests` were recorded on that
+rule; every other row, request digest, event sequence, and count is unchanged.
+
 ## Issue #1264 update
 
 Issue #1264 changed the stop reason only, and only on rows that made workspace

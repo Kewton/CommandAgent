@@ -699,7 +699,7 @@ mod moved {
     }
 
     #[test]
-    fn direct_prompt_write_then_confirming_reads_completes_unverified() {
+    fn direct_prompt_write_then_two_reads_gets_a_hint_and_a_final_answer() {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("README.md"), "# Example\n").unwrap();
@@ -707,7 +707,7 @@ mod moved {
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
         cfg.max_iterations = 8;
-        let mut fake = Fake::new(vec![
+        let mut fake = RecordingFake::new(vec![
             Ok(AssistantReply {
                 content: String::new(),
                 tool_calls: vec![ToolCall::new(
@@ -741,6 +741,7 @@ mod moved {
             }),
             Ok(read_reply("README.md")),
             Ok(read_reply("README.md")),
+            Ok(AssistantReply::text("done")),
         ]);
         let mut session = SessionSnapshot::new();
 
@@ -755,16 +756,24 @@ mod moved {
         .unwrap();
 
         assert_eq!(outcome.stop_reason, RunStopReason::AssistantFinal);
+        assert_eq!(outcome.final_text, "done");
         assert_eq!(outcome.tool_calls, 5);
         assert!(outcome.iterations <= 8);
-        assert!(outcome.final_text.contains("unverified"));
         assert!(outcome.changed_paths.contains(&"README.md".to_string()));
         assert!(outcome.changed_paths.contains(&"hello.py".to_string()));
         let event_text = std::fs::read_to_string(events).unwrap();
         assert!(event_text.contains("\"event\":\"tool_read_unchanged\""));
         assert!(event_text.contains("\"completion_candidate\":true"));
-        assert!(event_text.contains("\"reason\":\"post_write_read_confirmation_completed\""));
+        assert!(!event_text.contains("post_write_read_confirmation_completed"));
         assert!(!event_text.contains("model_stagnation:no_progress_recorded"));
+        let hint = "Finish with a final answer if all work is done, otherwise go on.";
+        let occurrences: usize = fake
+            .requests()
+            .iter()
+            .flatten()
+            .map(|message| message.content.matches(hint).count())
+            .sum();
+        assert_eq!(occurrences, 1);
     }
 
     #[test]
