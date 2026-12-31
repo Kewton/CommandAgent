@@ -105,50 +105,208 @@ pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<Stri
     }
 }
 
-/// Whether the flat reading of quotes is inside double quotes again at the end
-/// of every `$( )`, `${ }`, and pair of backticks that stands inside double
-/// quotes. A `${ }` there that holds both kinds of quote counts as not.
+/// Whether the flat reading agrees with a shell around every `$( )`, `${ }`,
+/// and pair of backticks: the same quote is open at its end, and no `#` stands
+/// where only one of the two takes it for a comment. A `${ }` inside double
+/// quotes that holds both kinds of quote counts as not.
 fn quotes_stay_paired(command: &str) -> bool {
     let chars: Vec<char> = command.chars().collect();
     let mut quote = None;
+    // Where a `#` starts a comment.
+    let mut at_word_start = true;
     let mut index = 0;
     while index < chars.len() {
-        match (quote, chars[index]) {
+        let ch = chars[index];
+        if quote != Some('\'') && opens_expansion(&chars, index) {
+            let Some(end) = expansion_end(&chars, index) else {
+                return false;
+            };
+            if flat_quote_after(quote, &chars[index..end]) != quote {
+                return false;
+            }
+            // Behind an expansion, and inside one that is not quoted, a `#`
+            // does not start what the flat reading takes for a comment.
+            if quote.is_none()
+                && (chars.get(end) == Some(&'#') || holds_broken_off_hash(&chars[index..end]))
+            {
+                return false;
+            }
+            at_word_start = false;
+            index = end;
+            continue;
+        }
+        match (quote, ch) {
             (Some('\''), '\'') | (Some('"'), '"') => quote = None,
             (Some('\''), _) => {}
-            (_, '\\') => index += 1,
-            (None, ch @ ('\'' | '"')) => quote = Some(ch),
-            (Some('"'), '$') if matches!(chars.get(index + 1), Some('(' | '{')) => {
-                let Some(end) = paired_end(&chars, index + 1, 0) else {
-                    return false;
-                };
-                if flat_quote_after(&chars[index..end]) != Some('"') {
-                    return false;
-                }
-                index = end;
-                continue;
+            (_, '\\') => {
+                // A line continuation keeps the state; an escape ends it.
+                at_word_start &= chars.get(index + 1) == Some(&'\n');
+                index += 1;
             }
-            (Some('"'), '`') => {
-                let Some(end) = closing_backtick(&chars, index) else {
-                    return false;
-                };
-                if flat_quote_after(&chars[index..end]) != Some('"') {
-                    return false;
-                }
-                index = end;
-                continue;
+            (Some(_), _) => {}
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                at_word_start = false;
             }
             // A comment holds no quote that opens anything.
-            (None, '#') if index == 0 || " \t\n;&|(".contains(chars[index - 1]) => {
+            (None, '#') if at_word_start => {
                 while index + 1 < chars.len() && chars[index + 1] != '\n' {
                     index += 1;
                 }
             }
-            _ => {}
+            (None, _) => at_word_start = " \t\n;&|()<>".contains(ch),
         }
         index += 1;
     }
     true
+}
+
+/// Whether `$(`, `${`, or a backtick stands at `index`.
+fn opens_expansion(chars: &[char], index: usize) -> bool {
+    match chars[index] {
+        '`' => true,
+        '$' => matches!(chars.get(index + 1), Some('(' | '{')),
+        _ => false,
+    }
+}
+
+/// The index after the expansion that opens at `index`.
+fn expansion_end(chars: &[char], index: usize) -> Option<usize> {
+    if chars[index] == '`' {
+        closing_backtick(chars, index)
+    } else {
+        paired_end(chars, index + 1, 0)
+    }
+}
+
+/// Whether an unquoted `#` in `region` follows a blank or a sign.
+fn holds_broken_off_hash(region: &[char]) -> bool {
+    let mut quote = None;
+    let mut index = 0;
+    while index < region.len() {
+        match (quote, region[index]) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (Some(_), _) => {}
+            (None, ch @ ('\'' | '"')) => quote = Some(ch),
+            (None, '#') if index > 0 && " \t\n;&|()<>}`".contains(region[index - 1]) => {
+                return true;
+            }
+            (None, _) => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// `text` as a shell reads it when the expansions in front of its command words
+/// give nothing, or the default word they name. `None` when that changes
+/// nothing.
+pub(super) fn bare_reading(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut bare = String::new();
+    let changed = strip_leading_expansions(&chars, &mut bare, 0);
+    changed.then_some(bare)
+}
+
+fn strip_leading_expansions(chars: &[char], out: &mut String, depth: usize) -> bool {
+    const MAX_NESTING: usize = 8;
+    let mut changed = false;
+    let mut quote = None;
+    // Whether the next word names a command, and where the present word began.
+    let mut at_command = true;
+    let mut word_start = out.len();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if at_command && depth < MAX_NESTING {
+            // `$(x)` in front of a command word, or a quoted run of them.
+            let quoted = quote.is_none() && ch == '"';
+            let mut end = index + usize::from(quoted);
+            let mut expansions = Vec::new();
+            while quote.is_none()
+                && end < chars.len()
+                && opens_expansion(chars, end)
+                && let Some(next) = expansion_end(chars, end)
+            {
+                expansions.push(&chars[end..next]);
+                end = next;
+                if !quoted {
+                    break;
+                }
+            }
+            let closed = !quoted || chars.get(end) == Some(&'"');
+            end += usize::from(quoted);
+            if !expansions.is_empty() && closed && chars.get(end) != Some(&'/') {
+                for default in expansions.iter().filter_map(|e| default_word(e)) {
+                    let before = out.len();
+                    strip_leading_expansions(default, out, depth + 1);
+                    at_command = out[before..].trim().is_empty();
+                    word_start = out.len();
+                }
+                index = end;
+                changed = true;
+                continue;
+            }
+        }
+        // An empty pair of quotes in front of a command word adds nothing to it.
+        if at_command
+            && quote.is_none()
+            && matches!(ch, '\'' | '"')
+            && chars.get(index + 1) == Some(&ch)
+        {
+            index += 2;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                out.push(ch);
+                index += 1;
+                if let Some(next) = chars.get(index) {
+                    out.push(*next);
+                    at_command &= *next == '\n';
+                }
+                index += 1;
+                continue;
+            }
+            (Some(_), _) => {}
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                at_command = false;
+            }
+            (None, ';' | '&' | '|' | '\n' | '(') => at_command = true,
+            (None, ' ' | '\t') => {
+                // An assignment or a word such as `then` leaves a command next.
+                let word = &out[word_start..];
+                if !word.is_empty() {
+                    at_command = word.contains('=')
+                        || matches!(word, "then" | "do" | "else" | "{" | "!" | "if" | "while");
+                }
+            }
+            (None, _) => at_command = false,
+        }
+        out.push(ch);
+        if quote.is_none() && " \t\n;&|(".contains(ch) {
+            word_start = out.len();
+        }
+        index += 1;
+    }
+    changed
+}
+
+/// The word behind the operator of `${name:-word}` and its relatives.
+fn default_word(expansion: &[char]) -> Option<&[char]> {
+    let body = expansion.strip_prefix(&['$', '{'])?.strip_suffix(&['}'])?;
+    let name = body
+        .iter()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
+        .count();
+    let rest = &body[name..];
+    let rest = rest.strip_prefix(&[':']).unwrap_or(rest);
+    matches!(rest.first(), Some('-' | '=' | '+')).then(|| &rest[1..])
 }
 
 /// The index after the next backtick that is not escaped.
@@ -166,9 +324,8 @@ fn closing_backtick(chars: &[char], open: usize) -> Option<usize> {
 }
 
 /// The quote that is open after `chars`, read without pairing expansions,
-/// from inside double quotes.
-fn flat_quote_after(chars: &[char]) -> Option<char> {
-    let mut quote = Some('"');
+/// from the state `quote`.
+fn flat_quote_after(mut quote: Option<char>, chars: &[char]) -> Option<char> {
     let mut index = 0;
     while index < chars.len() {
         match (quote, chars[index]) {
@@ -241,14 +398,13 @@ fn paired_end(chars: &[char], open: usize, depth: usize) -> Option<usize> {
 /// when a spelling in it cannot be read: ANSI-C or locale quoting, the string
 /// option of `env`, an unterminated quote, or an ambiguous expansion in double
 /// quotes that made a part be taken for a comment or a here-document, or whose
-/// own quotes change which parts read as quoted (Issue #1630). The marks for a backtick and an unresolved prefix are left
-/// out.
+/// own quotes change which parts read as quoted (Issue #1630). The marks for a
+/// backtick and an unresolved prefix are left out.
 pub(super) fn named_write_targets(command: &str) -> Option<Vec<(String, String)>> {
     let view = shell_lexical::write_guard_view(command)?;
-    let backtick = command.contains('`');
+    let expansion = ["$(", "${", "`"].iter().any(|open| command.contains(open));
     if (view.ambiguous_expansion && view.text != command)
-        || ((view.ambiguous_expansion || backtick)
-            && !(quotes_stay_paired(command) && quotes_stay_paired(&view.text)))
+        || (expansion && !(quotes_stay_paired(command) && quotes_stay_paired(&view.text)))
         || lex_shell(&view.text, CrMode::WordChar).is_none()
     {
         return None;

@@ -175,29 +175,34 @@ const NPM_LONG_FLAGS: &[&str] = &[
     "help",
     "version",
 ];
-const NPM_LONG_VALUED: &[&str] = &[
-    "package",
-    "workspace",
-    "cache",
-    "registry",
-    "userconfig",
-    "globalconfig",
-    "prefix",
-    "loglevel",
-    "location",
-    "script-shell",
-    "shell",
-    "node-arg",
-    "node-options",
-    "npm",
-    "tag",
-    "omit",
-    "include",
-    "before",
-    "install-strategy",
-    "logs-dir",
-    "logs-max",
-];
+/// The settings of `npm exec` that take a value, and those of `npx` only.
+macro_rules! npm_valued {
+    ($($only:literal),*) => {
+        &[
+            "package",
+            "workspace",
+            "cache",
+            "registry",
+            "userconfig",
+            "globalconfig",
+            "prefix",
+            "loglevel",
+            "location",
+            "script-shell",
+            "shell",
+            "node-options",
+            "npm",
+            "tag",
+            "omit",
+            "include",
+            "before",
+            "install-strategy",
+            "logs-dir",
+            "logs-max",
+            $($only,)*
+        ]
+    };
+}
 
 /// `-p` is a package and `-n` a `node` argument for `npx` only.
 const NPX: Options = Options {
@@ -208,7 +213,7 @@ const NPX: Options = Options {
     attached: "",
     command: "c",
     long_flags: NPM_LONG_FLAGS,
-    long_valued: NPM_LONG_VALUED,
+    long_valued: npm_valued!("node-arg"),
     long_command: &["call"],
 };
 
@@ -220,7 +225,7 @@ const NPM: Options = Options {
     attached: "",
     command: "c",
     long_flags: NPM_LONG_FLAGS,
-    long_valued: NPM_LONG_VALUED,
+    long_valued: npm_valued!(),
     long_command: &["call"],
 };
 
@@ -683,9 +688,10 @@ impl Texts {
                 return OptionWord::Next(taken);
             }
             if options.long_valued.contains(&name) {
-                return OptionWord::Next(if dash_next { index + 1 } else { taken });
-            }
-            if name.is_empty() || options.long_flags.contains(&name) {
+                if !(dash_next && value.is_none()) {
+                    return OptionWord::Next(taken);
+                }
+            } else if name.is_empty() || options.long_flags.contains(&name) {
                 return OptionWord::Next(index + 1);
             }
         } else {
@@ -709,8 +715,10 @@ impl Texts {
                     return OptionWord::Next(taken);
                 }
                 if options.valued.contains(letter) {
-                    let kept = dash_next && rest.is_empty();
-                    return OptionWord::Next(if kept { index + 1 } else { taken });
+                    if dash_next && rest.is_empty() {
+                        break;
+                    }
+                    return OptionWord::Next(taken);
                 }
                 if rest.is_empty() && options.differs.contains(letter) {
                     break;
@@ -847,7 +855,8 @@ impl Texts {
         }
     }
 
-    /// `npm` reads its options on both sides of `exec`, up to `--`.
+    /// `npm` is `npm exec` when its first operand is `exec` or `x`. It reads
+    /// its options on both sides of it, up to `--`.
     fn npm(&mut self, arguments: &[String], depth: usize) {
         if !arguments
             .iter()
@@ -859,15 +868,46 @@ impl Texts {
             .iter()
             .position(|word| word == "--")
             .unwrap_or(arguments.len());
-        let operands = self.scan(&NPM, &arguments[..end], depth);
-        // The words that run: after `--`, or from the operand behind `exec`.
-        let start = operands
+        // Read apart, so that another subcommand adds nothing.
+        let mut read = Texts {
+            readings: self.readings,
+            ..Texts::default()
+        };
+        let operands = read.scan(&NPM, &arguments[..end], depth);
+        // `true` or `false` behind a flag can be the value of the flag.
+        let is_flag_value = |index: usize| {
+            matches!(arguments[index].as_str(), "true" | "false")
+                && index > 0
+                && arguments[index - 1].starts_with('-')
+        };
+        let mut words = operands.iter().copied().filter(|i| !is_flag_value(*i));
+        if words
+            .next()
+            .is_some_and(|i| !matches!(arguments[i].as_str(), "exec" | "x"))
+        {
+            self.readings = read.readings;
+            return;
+        }
+        self.readings = read.readings;
+        self.overflow |= read.overflow;
+        for text in read.found {
+            self.push(text);
+        }
+        // The words that run: after `--`, or from the operand behind `exec`,
+        // read with and without a value of a flag in front.
+        let behind = operands
             .iter()
-            .skip_while(|index| !matches!(arguments[**index].as_str(), "exec" | "x"))
-            .nth(1)
             .copied()
-            .unwrap_or(end + 1);
+            .skip_while(|i| !matches!(arguments[*i].as_str(), "exec" | "x"))
+            .skip(1);
+        let first = behind.clone().next();
+        let second = behind.clone().find(|i| !is_flag_value(*i));
+        let start = first.unwrap_or(end + 1);
         self.run_words(arguments.get(start..).unwrap_or_default(), depth);
+        if second != first {
+            let start = second.unwrap_or(end + 1);
+            self.run_words(arguments.get(start..).unwrap_or_default(), depth);
+        }
     }
 
     /// The words that `npx` and `npm exec` run. The first one reaches a shell
@@ -1461,22 +1501,27 @@ pub(super) fn rejection(
             overflow = true;
             break;
         }
-        let folders = match judge.text(&text, &folders) {
-            Ok(folders) => folders,
-            Err(finding) => return Some(refusal(finding, root)),
-        };
-        let Some(inner) = texts_in(&text, readings) else {
-            return Some(refusal(Finding::Unreadable, root));
-        };
-        readings = inner.readings;
-        overflow |= inner.overflow;
-        count += inner.found.len();
-        pending.extend(
-            inner
-                .found
-                .into_iter()
-                .map(|text| (text, level + 1, folders.clone())),
-        );
+        // The text as written, and as a shell reads it when the expansions in
+        // front of its commands give nothing.
+        let bare = bash_write_guard::bare_reading(&text);
+        for reading in std::iter::once(&text).chain(&bare) {
+            let folders = match judge.text(reading, &folders) {
+                Ok(folders) => folders,
+                Err(finding) => return Some(refusal(finding, root)),
+            };
+            let Some(inner) = texts_in(reading, readings) else {
+                return Some(refusal(Finding::Unreadable, root));
+            };
+            readings = inner.readings;
+            overflow |= inner.overflow;
+            count += inner.found.len();
+            pending.extend(
+                inner
+                    .found
+                    .into_iter()
+                    .map(|text| (text, level + 1, folders.clone())),
+            );
+        }
     }
     overflow.then(|| {
         unread(

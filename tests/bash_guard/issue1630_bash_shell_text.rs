@@ -895,3 +895,86 @@ fn words_that_npx_runs_or_an_option_of_parallel_hands_on_are_read() {
     .map(str::to_string);
     assert_all(&fixture, ALLOW, &allowed);
 }
+
+#[test]
+fn a_hash_behind_an_escaped_blank_is_part_of_a_word() {
+    let fixture = fixture();
+    for odd in [r#"echo "$(echo "'")""#, r#"echo "`echo "'"`""#] {
+        for between in ["sh -c 'cat out/secret'", "cd \"$DIR\"; cat f"] {
+            let text = format!("echo a\\ #; {odd}; {between}; {odd}");
+            assert_all(&fixture, REFUSE, &[format!("eval {}", single(&text))]);
+        }
+    }
+}
+
+#[test]
+fn backticks_outside_quotes_must_leave_the_quote_state_as_it_was() {
+    let fixture = fixture();
+    let odd = "echo `echo '`";
+    for between in ["sh -c 'cat out/secret'", "cd \"$DIR\"; cat f"] {
+        let text = format!("{odd}; {between}; {odd}");
+        assert_all(&fixture, REFUSE, &[format!("eval {}", single(&text))]);
+    }
+    assert_all(
+        &fixture,
+        ALLOW,
+        &["bash -c 'echo `date +%F`; echo done'".to_string()],
+    );
+}
+
+#[test]
+fn words_of_npm_are_read_the_way_npm_reads_them() {
+    let fixture = fixture();
+    let refused = [
+        // `--node-arg` takes a value for `npx` only.
+        "npm exec --node-arg eval true ';cat out/secret'",
+        // `true` or `false` behind a flag is its value.
+        "npm exec --yes false eval 'cat out/secret'",
+        "npm --yes true exec eval 'cat out/secret'",
+        // A word that starts with `-` behind an option with a value.
+        "npx --prefix -p eval true ';cat out/secret'",
+        "npm exec --tag -w eval true ';cat out/secret'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+    let allowed = [
+        r#"npm run exec -- -c "it's""#,
+        r#"npm test -- x "it's""#,
+        r#"npm install x -c "it's""#,
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, ALLOW, &allowed);
+}
+
+#[test]
+fn a_command_behind_an_expansion_that_can_give_nothing_is_read() {
+    let fixture = fixture();
+    let refused = [
+        // The default word of an expansion is the command.
+        "${x:-cd ..; ls}",
+        "${x:-cat out/secret}",
+        // An expansion in front of the command word.
+        "`` cat out/secret",
+        "${x:-}cat out/secret",
+        "\"$()\" cd ..",
+        "true; `true` eval 'cd ..'",
+        "''`` eval 'cd ..'",
+        "${x:-${x:-}}eval 'cd ..'",
+        "\"${x:-}$()\"eval 'cd ..'",
+        // A `#` right behind an expansion is part of a word.
+        "$()#; cat out/secret",
+        "true ${x:- #}; cat out/secret",
+    ];
+    for text in refused {
+        assert_all(&fixture, REFUSE, &[format!("eval {}", single(text))]);
+    }
+    let allowed = [
+        "${CC:-gcc} -o sub/a a.txt",
+        "$(command -v python3) a.txt",
+        "`which ls` src",
+        "echo $(date +%F)",
+        "echo ${x:-none} \"$(grep -c ' #' a.txt)\"",
+    ]
+    .map(|text| format!("eval {}", single(text)));
+    assert_all(&fixture, ALLOW, &allowed);
+}
