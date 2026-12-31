@@ -297,11 +297,20 @@ pub(crate) fn prepare_read(root: &Path, raw: &str) -> anyhow::Result<PreparedRea
     if let Some(rejection) = check_path_pair(&lexical, &resolved, true) {
         return Err(rejection.into_error());
     }
-    if std::fs::symlink_metadata(&resolved).is_err() {
-        return Err(anyhow::Error::new(ContainerMissingRead {
-            raw: raw.to_string(),
-            path: resolved,
-        }));
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(anyhow::Error::new(ContainerMissingRead {
+                raw: raw.to_string(),
+                path: resolved,
+            }));
+        }
+        Err(error) => return Err(error.into()),
     }
     Ok(PreparedRead { resolved })
 }
@@ -356,7 +365,7 @@ pub(crate) fn container_argument_rejection(
             let raw = arguments.get("path")?.as_str()?;
             prepare_read(root, raw)
                 .err()
-                .filter(|error| !error.to_string().contains("read_path_missing"))
+                .filter(|error| crate::tools::read_missing::missing_read_path(error).is_none())
         }
         "Write" | "Edit" => {
             let raw = arguments.get("path")?.as_str()?;
@@ -529,13 +538,13 @@ mod tests {
             let error = prepare_read(&fixture.root, &raw).unwrap_err();
             let kind = tool_error_kind(&error);
             assert_eq!(kind, "workspace_policy_blocked", "{raw}: {error:#}");
-            assert!(!error.to_string().contains("path does not exist"), "{raw}: {error:#}");
-            let rejection = container_argument_rejection(
-                "Read",
-                &json!({"path": raw}),
-                &fixture.root,
-            )
-            .unwrap_or_else(|| panic!("container_argument_rejection must refuse {raw}"));
+            assert!(
+                !error.to_string().contains("path does not exist"),
+                "{raw}: {error:#}"
+            );
+            let rejection =
+                container_argument_rejection("Read", &json!({"path": raw}), &fixture.root)
+                    .unwrap_or_else(|| panic!("container_argument_rejection must refuse {raw}"));
             assert_eq!(tool_error_kind(&rejection), kind, "{raw}: {rejection:#}");
             kinds.push(kind);
         }
@@ -567,13 +576,15 @@ mod tests {
                 "workspace_policy_blocked",
                 "{raw}: {error:#}"
             );
-            assert!(!error.to_string().contains("path does not exist"), "{raw}: {error:#}");
-            let rejection = container_argument_rejection(
-                "Read",
-                &json!({"path": raw}),
-                &fixture.root,
-            )
-            .unwrap_or_else(|| panic!("must refuse {raw}, not filter it as a missing Read"));
+            assert!(
+                !error.to_string().contains("path does not exist"),
+                "{raw}: {error:#}"
+            );
+            let rejection =
+                container_argument_rejection("Read", &json!({"path": raw}), &fixture.root)
+                    .unwrap_or_else(|| {
+                        panic!("must refuse {raw}, not filter it as a missing Read")
+                    });
             assert_eq!(
                 tool_error_kind(&rejection),
                 "workspace_policy_blocked",
@@ -603,7 +614,12 @@ mod tests {
     fn a_folder_without_search_permission_is_not_a_missing_read() {
         use std::os::unix::fs::PermissionsExt;
         let fixture = fixture();
-        let locked = fixture.root.parent().unwrap().join("locked-parent").join("locked");
+        let locked = fixture
+            .root
+            .parent()
+            .unwrap()
+            .join("locked-parent")
+            .join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         let original = std::fs::metadata(&locked).unwrap().permissions();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -615,7 +631,10 @@ mod tests {
             !error.to_string().contains("read_path_missing"),
             "{error:#}"
         );
-        assert!(container_missing_read_from_error(&error).is_none(), "{error:#}");
+        assert!(
+            container_missing_read_from_error(&error).is_none(),
+            "{error:#}"
+        );
         assert!(
             rejection.is_some(),
             "a permission error must not be filtered as a missing Read"

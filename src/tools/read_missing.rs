@@ -23,6 +23,18 @@ pub(crate) fn from_error(error: &anyhow::Error) -> Option<&MissingRead> {
     error.downcast_ref()
 }
 
+/// Issue #1656: the one shared missing-Read classification. An error is a
+/// missing Read only when it carries one of the two typed errors, never when
+/// its text happens to contain `read_path_missing`. Returns the path the loop
+/// counts for repeated misses.
+pub(crate) fn missing_read_path(error: &anyhow::Error) -> Option<&Path> {
+    if let Some(missing) = from_error(error) {
+        return Some(missing.path.as_path());
+    }
+    super::workspace_scope::paths::container_missing_read_from_error(error)
+        .map(|missing| missing.path.as_path())
+}
+
 /// Capture before lookup so a failure after lookup can also be checked against
 /// the original root/ancestors. A workspace-internal absolute path is admitted
 /// as its lexical tail (Issue #1250); a salvable spelling, an outside path, or a

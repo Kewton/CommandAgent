@@ -962,7 +962,7 @@ pub fn required_string<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a st
 }
 
 pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
-    if super::read_missing::from_error(err).is_some() {
+    if super::read_missing::missing_read_path(err).is_some() {
         return "read_path_missing";
     }
     let message = err.to_string();
@@ -1027,7 +1027,7 @@ pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
 }
 
 pub fn recoverable_tool_error(err: &anyhow::Error) -> bool {
-    if super::read_missing::from_error(err).is_some() {
+    if super::read_missing::missing_read_path(err).is_some() {
         return true;
     }
     if super::hidden_path::access_from_error(err).is_some() {

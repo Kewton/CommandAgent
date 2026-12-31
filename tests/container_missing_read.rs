@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn scratch_tempdir() -> TempDir {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/scratch/container-missing-read-tests");
+    let base =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch/container-missing-read-tests");
     std::fs::create_dir_all(&base).unwrap();
     tempfile::Builder::new()
         .prefix("missing-")
@@ -42,14 +42,8 @@ fn fixture() -> Fixture {
     for directory in [&root, &home, &state, &spill, events.parent().unwrap()] {
         std::fs::create_dir_all(directory).unwrap();
     }
-    let guard = workspace_scope::install_for_test(
-        true,
-        &root,
-        &home,
-        &state,
-        Some(&events),
-        &spill,
-    );
+    let guard =
+        workspace_scope::install_for_test(true, &root, &home, &state, Some(&events), &spill);
     Fixture {
         _temp: temp,
         root,
@@ -201,11 +195,7 @@ fn repeat_counts(failures: &[&Value]) -> Vec<u64> {
 #[test]
 fn missing_read_inside_and_outside_the_workspace_are_followed_by_another_turn() {
     let fixture = fixture();
-    let outside = fixture
-        .root
-        .parent()
-        .unwrap()
-        .join("missing-outside.txt");
+    let outside = fixture.root.parent().unwrap().join("missing-outside.txt");
     let mut client = FakeModel::new(vec![
         path_reply("Read", json!({"path": "missing-inside.txt"})),
         path_reply("Read", json!({"path": outside.to_string_lossy()})),
