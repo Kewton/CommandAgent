@@ -63,8 +63,8 @@ impl MaxLengthGuard {
 
     /// A successful Bash call: it ends the sequence only when it is work.
     /// Reading never does.
-    pub(super) fn bash_finished(&mut self, progress: ExecutionProgress, command: &str) {
-        if bash_work::is_work(progress, command) {
+    pub(super) fn bash_finished(&mut self, progress: ExecutionProgress, command: Option<&str>) {
+        if command.is_some_and(|command| bash_work::is_work(progress, command)) {
             self.work_done();
         }
     }
@@ -201,7 +201,7 @@ mod tests {
         let mut guard = MaxLengthGuard::new(None);
         for index in 0..4 {
             assert!(!cut(&mut guard), "{index}");
-            guard.bash_finished(ExecutionProgress::New, "cargo test");
+            guard.bash_finished(ExecutionProgress::New, Some("cargo test"));
         }
         assert!(cut(&mut guard), "the fifth of the session stops");
     }
@@ -215,7 +215,7 @@ mod tests {
         ] {
             let mut guard = MaxLengthGuard::new(None);
             assert!(!cut(&mut guard));
-            guard.bash_finished(progress, command);
+            guard.bash_finished(progress, Some(command));
             assert!(cut(&mut guard), "{progress:?} {command}");
         }
     }
