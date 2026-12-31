@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod issue440 {
+    use super::super::cut_off_reply::{CutOffDecision, decide};
     use super::super::max_length_guard::{MaxLengthGuard, REASON};
     use super::*;
 
@@ -8,6 +9,16 @@ mod issue440 {
             completion_tokens: Some(8192),
             ..empty_reply()
         }
+    }
+
+    /// One reply as the loop counts it, without a provider mark.
+    fn observe(
+        guard: &mut MaxLengthGuard,
+        reply: &AssistantReply,
+        num_predict: usize,
+        elapsed: Duration,
+    ) -> bool {
+        decide(reply, false, num_predict, elapsed, guard) == CutOffDecision::Stop
     }
 
     fn page() -> &'static str {
@@ -131,8 +142,7 @@ mod issue440 {
                     })
                     .collect();
                 consumed.push(reply.clone());
-                if guard.observe(
-                    &reply,
+                if observe(&mut guard, &reply,
                     cfg.num_predict,
                     Duration::from_millis(event["duration_ms"].as_u64().unwrap()),
                 ) {
@@ -233,22 +243,50 @@ mod issue440 {
             assert_eq!(event["write_or_edit_succeeded"], false);
         }
         let mut guard = MaxLengthGuard::new(None);
-        assert!(!guard.observe(&capped(), 8192, Duration::from_secs(120)));
+        assert!(!observe(&mut guard, &capped(), 8192, Duration::from_secs(120)));
         let short = AssistantReply {
             completion_tokens: Some(8191),
             ..empty_reply()
         };
-        assert!(!guard.observe(&short, 8192, Duration::from_secs(3)));
-        assert!(!guard.observe(&empty_reply(), 8192, Duration::from_secs(3)));
-        assert!(!guard.observe(&capped(), 0, Duration::from_secs(3)));
+        assert!(!observe(&mut guard, &short, 8192, Duration::from_secs(3)));
+        assert!(!observe(&mut guard, &empty_reply(), 8192, Duration::from_secs(3)));
+        assert!(!observe(&mut guard, &capped(), 0, Duration::from_secs(3)));
         guard.write_or_edit_succeeded();
-        assert!(!guard.observe(&capped(), 8192, Duration::from_secs(7)));
-        assert!(guard.observe(&capped(), 8192, Duration::from_secs(11)));
+        assert!(!observe(&mut guard, &capped(), 8192, Duration::from_secs(7)));
+        assert!(observe(&mut guard, &capped(), 8192, Duration::from_secs(11)));
         let error = guard
             .stop(&cfg, &RunSessionOptions::default(), "Repair UI", &[])
             .to_string();
         assert!(error.contains("total_duration_ms=18000"), "{error}");
     }
+    /// Issue #1658: work between the replies never lifts the session's limit.
+    #[test]
+    fn alternating_writes_stop_at_the_fifth_cut_off_reply() {
+        let (_dir, cfg) = setup();
+        let mut replies = Vec::new();
+        for index in 0..4 {
+            replies.push(capped());
+            let mut write = capped();
+            write.tool_calls = vec![ToolCall::new(
+                "Write",
+                json!({"path": format!("part{index}.txt"), "content": "x"}),
+            )];
+            replies.push(write);
+        }
+        replies.push(capped());
+        let mut long = cfg.clone();
+        long.max_iterations = 20;
+        let error = run(&long, replies, RunSessionOptions::default());
+        let events = event_values(long.eval_events_path.as_ref().unwrap());
+        let stop = events
+            .iter()
+            .find(|event| event["event"] == "loop_stop")
+            .unwrap();
+        assert_eq!(stop["max_length_no_tool_call_count"], 1, "{error}");
+        assert_eq!(stop["max_length_no_tool_call_session_count"], 5);
+        assert_eq!(stop["max_length_no_tool_call_session_limit"], 5);
+    }
+
     #[test]
     fn long_normalized_text_write_is_allowed_and_counted() {
         let (_dir, mut cfg) = setup();

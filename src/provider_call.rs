@@ -219,8 +219,7 @@ pub struct ProviderCallOutcome {
     /// (Issue #1103). Set only when the call succeeded and its reply passed the
     /// response limit; a message built any other way stays empty.
     pub reasoning: Option<crate::providers::reasoning_replay::ReasoningCarry>,
-    /// Classifier-only provider length-cutoff signal (Issue #1622); never emitted
-    /// in existing events.
+    /// The provider's length-cutoff mark (Issues #1622, #1658).
     pub(crate) length_cutoff: bool,
 }
 

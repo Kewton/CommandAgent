@@ -63,6 +63,28 @@ and the `reason` inside `base_loop_stop` are now
 and the nine `budget_fields` values are unchanged.
 
 
+## Issue #1658 update
+
+A cut-off reply without a tool call now counts only as cut off, and the stop
+rule counts such replies since the last work, with a fixed total for the
+session. `other-site-max-length`, whose two replies are empty and cut off, was
+recorded again. Before this change it had:
+
+- `request_digests` `961976b087066853`, `a8490d6c726d389b` (the second request
+  carried the empty-response nudge, which is no longer sent);
+- `empty_response_escalation` between the two `provider_turn_duration` entries
+  of `event_names`;
+- in `error` and in `last_blocking_reason` of `base_loop_stop`, the text
+  `since the last successful Write/Edit (limit=2, total_duration_ms=<N>)`;
+- no `max_length_no_tool_call_session_count` or
+  `max_length_no_tool_call_session_limit` in `base_loop_stop`. Every field it
+  had is still there with its name and meaning.
+
+A repeated `Read` also no longer tells the model to finish. The text is part of
+the later requests of `other-site-post-write-read`, so its `request_digests` 4
+to 6 were recorded again; before this change they were `06ba9ac9da6fd002`,
+`e45c40955560d170`, and `6377c25b11eea4b7`. Nothing else in that row changed.
+
 ## Field contract
 
 Only the `loop_stop` emitted after the iteration budget is spent carries the
