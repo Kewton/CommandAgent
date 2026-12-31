@@ -590,6 +590,8 @@ const PROBE_PINNED_REJECTIONS: &[&str] = &[
     "ls {1..300}",
     "eval \"$(ssh-agent -s)\"",
     "LUA_PATH='./?.lua;;' lua app.lua",
+    // #1630 refuses it: the trap action holds a `..` search-path entry.
+    "trap -- 'export P\"\"ATH=.:..; evil' EXIT",
 ];
 
 // Ordinary commands another guard already refuses. The search-path check adds
@@ -700,7 +702,7 @@ fn probe_allows_stay_allowed_except_the_pinned_rejections() {
     let fixture = fixture();
     let root = &fixture.root;
     assert_eq!(PROBE_ALLOWS.len(), 91);
-    assert_eq!(PROBE_PINNED_REJECTIONS.len(), 14);
+    assert_eq!(PROBE_PINNED_REJECTIONS.len(), 15);
     for &input in PROBE_ALLOWS {
         let rejection = path_confinement_rejection(input, root);
         if PROBE_PINNED_REJECTIONS.contains(&input) {

@@ -16,6 +16,7 @@ pub(crate) mod path_tokens;
 mod read_guard;
 
 mod search_path;
+pub mod shell_text;
 mod spill_read_form;
 
 pub(crate) mod seam_secret;
@@ -80,6 +81,18 @@ impl BashOutcome {
 
 pub fn run(command: &str, root: &Path, offline: bool) -> anyhow::Result<String> {
     run_with_timeout(command, root, offline, DEFAULT_TIMEOUT)
+}
+
+/// Whether the word reader of the path proof ends the `$( )` that `region`
+/// spells where `region` ends, so that a word behind it stays apart.
+pub(crate) fn ends_for_the_word_reader(region: &str) -> bool {
+    let followed = format!("{region} x");
+    path_tokens::read_segments(&followed, path_tokens::CrMode::WordChar)
+        .and_then(|segments| segments.into_iter().next())
+        .is_some_and(|segment| {
+            let words = segment.words.iter().map(|word| word.text.as_str());
+            words.eq([region, "x"])
+        })
 }
 
 pub(crate) fn has_recognized_workspace_mutation(command: &str) -> bool {
@@ -1412,7 +1425,14 @@ fn path_confinement_rejection_inner(
             }
         }
     }
-    None
+    // Issue #1630: last, so the reasons of the refusals above stay.
+    shell_text::rejection(
+        command,
+        &root,
+        &raw_root,
+        &canonical_allowed_read_dirs,
+        &inspection,
+    )
 }
 
 pub fn workspace_relative_retry_guidance(nearest_relative: &str) -> String {

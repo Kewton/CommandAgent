@@ -286,8 +286,10 @@ fn applied_verifier_commands_cannot_write_outside() {
     }
     let fixture = fixture();
     install_available(&fixture);
+    // The text names its destination through a variable, which the lexical
+    // guard does not judge (Issue #1630).
     let command: NormalizedVerifyCommand =
-        normalize_verify_command("sh -c 'cp a.txt escape/secret.txt'").expect("normalize");
+        normalize_verify_command("sh -c 'd=escape; cp a.txt $d/secret.txt'").expect("normalize");
     assert!(
         path_confinement_rejection(command.as_str(), &fixture.root).is_none(),
         "the lexical guard must pass this form so the sandbox is what blocks it"
@@ -732,8 +734,10 @@ fn linux_applied_verifier_commands_cannot_write_outside() {
     }
     let fixture = fixture();
     install_available(&fixture);
+    // The text names its destination through a variable, which the lexical
+    // guard does not judge (Issue #1630).
     let command: NormalizedVerifyCommand =
-        normalize_verify_command("sh -c 'cp a.txt escape/secret.txt'").expect("normalize");
+        normalize_verify_command("sh -c 'd=escape; cp a.txt $d/secret.txt'").expect("normalize");
     assert!(
         path_confinement_rejection(command.as_str(), &fixture.root).is_none(),
         "the lexical guard must pass this form so the sandbox is what blocks it"

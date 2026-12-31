@@ -118,6 +118,36 @@ existing `env -P`, `read` / `printf -v` / `mapfile`, `xargs`, and alias forms:
 most are refused by the auxiliary checks, but a form no simpler than the limits
 below can still get through.
 
+Command text that one of the following tools hands to a shell is also read as a
+command, and the static paths in it are checked:
+
+- text that is always run by a shell: `eval`, the action of `trap`, `watch`;
+- the value of a command option: `-c` of the shells, of `su`, `flock` and
+  `script`, and of `npx` and `npm exec`;
+- the words that are run as a command by `find -exec`, `xargs`, `parallel`,
+  `npx`, `npm exec`, and prefixes such as `timeout` and `nice`; the two rules
+  above apply to them.
+
+At most 4 levels, 64 texts, and 1024 readings of a tool are read for one command;
+a command beyond that, or with a text that cannot be read, is refused. After an
+option that the check does not know, the later words are read as text too. Only words without a variable or a
+command substitution are judged; another word is refused only when its fixed part
+already leaves the workspace. Such words include a path that a command inside a
+substitution reads. The remaining limits of this reading, by kind: text
+given as a configuration value (version control settings, `make` variables,
+options of transfer tools); text for another machine or container; programs in
+another language; a shell that reads standard input or a here-document; words
+whose value is known only at run time; a program named by a variable; matching
+changed by shell options; and tools that are not listed above. A command whose
+first word is known only at run time (a variable, a default value or a command
+substitution before or in place of its name) is not looked up, so a text given
+to it is not read by this check; the present checks still apply to it. A folder
+that such a command changes is not used when the later commands are judged. A script file
+that a shell runs is not such a text. A tool that starts the text in another
+folder by itself (a login shell of `su`, `find -execdir`) is judged from the
+folder of the command. A folder or a variable that the text of `eval` changes is
+not used when the commands after it are judged.
+
 Remaining limits of this lexical check:
 
 - Quote removal makes a quoted or escaped shell or alias word count wherever it
@@ -126,6 +156,8 @@ Remaining limits of this lexical check:
   it, and neither word is counted when it is a path basename. Only space and tab
   separate words for this rule; other whitespace characters are ordinary
   characters, while a newline still ends a line.
+- The limits in this list describe the checks of the command line itself; the
+  reading of shell text above adds refusals on top of them.
 - For the expansion-side rule only, a line whose only `/` characters are inside
   single quotes is not counted, for example the body of a script passed as a
   quoted argument to `sh -c '…'`. Escaped dollars and escaped backticks inside
@@ -146,26 +178,28 @@ Remaining limits of this lexical check:
   list) are not inspected.
 - The check reads syntax only and does not count glob characters, so glob
   expansion still relies on the existing expansion proof. It does not inspect
-  variable values, scripts in other files, or commands assembled by `xargs`.
+  variable values, scripts in other files, or arguments that `xargs` adds at run
+  time.
   Forms that put values into variables through `read`, `printf -v`, `mapfile`,
   or similar built-ins are not counted by the variable-assignment-side rules;
   as a best-effort addition, an outside path written after a system prefix is
   usually refused (not a guarantee for strings that another program interprets),
   while other forms (such as code strings without that prefix) are not
   inspected.
-- Code or command strings handed to another program (a shell's `-c` string,
-  an inline script-language body, or a command carried through VCS
-  configuration, for example) are not inspected by this lexical check, except
-  that, as a best-effort addition, an outside path written after a system
+- Code or command strings handed to another program by other means than the
+  tools listed above (an inline script-language body, or a command carried
+  through VCS configuration, for example) are not inspected by this lexical
+  check, except that, as a best-effort addition, an outside path written after a system
   prefix is usually refused; this is not a guarantee for strings that another
   program interprets. Path lists that another program interprets as arguments
   (for example `env -P` or `java -cp`) are not inspected either, apart from the
   same best-effort check. Use `--sandbox required` when you need to prevent
   writes and reads of home secrets.
-- The search-path checks leave these limits: the code string passed to a shell
-  with `-c`; code strings handed to `eval`, `trap`, `compgen -C`/`-W`,
-  `complete -C`, or `bind -x` when quoting, escaping, or expansion splits a
-  listed name; arithmetic and subscript integer values (creating an outward
+- The search-path checks leave these limits: in the code string passed to a
+  shell with `-c`, to `eval`, or as the action of `trap`, entries that hold a
+  variable and refused forms that name no path; code strings handed to
+  `compgen -C`/`-W`, `complete -C`, or `bind -x` when quoting, escaping, or
+  expansion splits a listed name; arithmetic and subscript integer values (creating an outward
   symlink named by the resulting integer is still refused); and arguments that
   another program interprets in its own option form rather than as an
   assignment word.

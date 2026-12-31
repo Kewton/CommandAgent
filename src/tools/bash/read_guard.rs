@@ -75,6 +75,12 @@ pub(super) struct ReadVerdict {
     pub(super) search_path_refusal: Option<String>,
     /// Search-path entries to confine (Issue #1425).
     pub(super) search_path_entries: Vec<String>,
+    /// In the reading of a shell text (Issue #1630): the words that hold a
+    /// variable or a substitution, which only their fixed part can judge.
+    pub(super) dynamic_words: Vec<String>,
+    /// In the reading of a shell text: the static words that stand where a
+    /// program takes an operand.
+    pub(super) operand_words: Vec<String>,
 }
 
 /// Reads the read-path judgement for a command the write guard allowed.
@@ -83,13 +89,13 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
     // has readable text, so the raw fallback is only a belt-and-braces guard.
     let elided = super::super::shell_lexical::strip_comments_and_heredocs(command);
     let text = elided.as_deref().unwrap_or(command);
-    let mut verdict = inspect_text(text, CrMode::Separator);
+    let mut verdict = inspect_text(text, CrMode::Separator, false);
     // Issue #613: Bash keeps a carriage return inside the word. Read the text
     // that way too and union the verdicts, so an outward path whose spelling
     // holds a `\r` is refused when either reading sees it. The two readings
     // coincide when the text has no `\r`.
     if text.contains('\r') {
-        merge(&mut verdict, inspect_text(text, CrMode::WordChar));
+        merge(&mut verdict, inspect_text(text, CrMode::WordChar, false));
     }
     if verdict.unverifiable.is_none()
         && super::expansion_abs_path::input_command_refused(elided.as_deref())
@@ -100,8 +106,27 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
     verdict
 }
 
+/// The path words of a text that a tool hands to a shell (Issue #1630). Unlike
+/// [`inspect`], a word with a variable is not refused here; it is returned for
+/// the caller to judge by its fixed part. `unverifiable` is set only for a text
+/// that cannot be read. A `$( )` that the word reader does not end where it
+/// ends is read as `$()`: the words inside it are not judged here.
+pub(super) fn inspect_shell_text(command: &str) -> ReadVerdict {
+    let elided = super::super::shell_lexical::strip_comments_and_heredocs(command);
+    let text = super::super::bash_write_guard::empty_substitutions(
+        elided.as_deref().unwrap_or(command),
+        super::ends_for_the_word_reader,
+    );
+    let text = text.as_str();
+    let mut verdict = inspect_text(text, CrMode::Separator, true);
+    if text.contains('\r') {
+        merge(&mut verdict, inspect_text(text, CrMode::WordChar, true));
+    }
+    verdict
+}
+
 /// The read-path judgement of one carriage-return reading of the elided text.
-fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
+fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
     let Some(segments) = path_tokens::read_segments(text, cr_mode) else {
         return ReadVerdict {
             unverifiable: Some("<shell text>".to_string()),
@@ -111,6 +136,8 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
             case_c: false,
             search_path_refusal: None,
             search_path_entries: Vec::new(),
+            dynamic_words: Vec::new(),
+            operand_words: Vec::new(),
         };
     };
     let search = super::search_path::inspect(&segments, text);
@@ -142,8 +169,17 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
         let echo = segment
             .get(leading)
             .is_some_and(|word| word.text == "echo" && !word.dynamic && !word.glob);
+        if shell_text {
+            collect_operands(&mut verdict.operand_words, segment, |index| {
+                roles.is_data(segment_index, index)
+            });
+        }
         for (index, word) in segment.iter().enumerate() {
             if roles.is_data(segment_index, index) {
+                continue;
+            }
+            if word.dynamic && shell_text {
+                verdict.dynamic_words.push(word.text.clone());
                 continue;
             }
             if word.dynamic {
@@ -152,6 +188,15 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
                     verdict.unverifiable = Some(word.text.clone());
                 }
                 extend_embedded(&mut verdict.candidates, &word.text);
+                continue;
+            }
+            if word.glob && shell_text {
+                // Both the spelled path and what it can match are proven.
+                push_static(&mut verdict.candidates, word, index >= leading, false);
+                collect_relative_targets(&mut verdict.relative_words, word, index >= leading);
+                verdict
+                    .candidates
+                    .push(ReadCandidate::Expand(word.text.clone()));
                 continue;
             }
             if word.glob {
@@ -217,6 +262,35 @@ fn merge(into: &mut ReadVerdict, other: ReadVerdict) {
         into.search_path_refusal = other.search_path_refusal;
     }
     into.search_path_entries.extend(other.search_path_entries);
+    into.dynamic_words.extend(other.dynamic_words);
+    into.operand_words.extend(other.operand_words);
+}
+
+/// Records the static operands of one segment: the words after its program that
+/// are neither options nor data.
+fn collect_operands(operands: &mut Vec<String>, words: &[Word], is_data: impl Fn(usize) -> bool) {
+    let mut rest = words.iter().enumerate().skip_while(|(_, word)| {
+        is_assignment(&word.text)
+            || matches!(
+                word.text.as_str(),
+                "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{"
+            )
+    });
+    let Some((_, program)) = rest.next() else {
+        return;
+    };
+    if matches!(
+        program.text.as_str(),
+        "cd" | "pushd" | "popd" | "for" | "select" | "case" | "echo" | "printf"
+    ) {
+        return;
+    }
+    operands.extend(
+        rest.filter(|(index, word)| {
+            !word.dynamic && !word.text.starts_with('-') && !is_data(*index)
+        })
+        .map(|(_, word)| word.text.clone()),
+    );
 }
 
 /// Records the `/`-less static words the caller re-checks against the
