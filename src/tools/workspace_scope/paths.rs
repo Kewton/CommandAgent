@@ -310,7 +310,7 @@ pub(crate) fn prepare_read(root: &Path, raw: &str) -> anyhow::Result<PreparedRea
                 path: resolved,
             }));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(anyhow::anyhow!("{error}: {raw}")),
     }
     Ok(PreparedRead { resolved })
 }
@@ -518,6 +518,26 @@ mod tests {
 
         let pid = std::process::id();
         let proc_link = open.join("proc-link").join(pid.to_string());
+
+        let inside_missing_env_dir = fixture.root.join("missing-env-dir");
+        std::fs::create_dir_all(&inside_missing_env_dir).unwrap();
+        let env_inside = fixture.root.join(".env");
+        std::fs::write(&env_inside, "MADE_UP=not-a-key\n").unwrap();
+        let env_inside_missing = inside_missing_env_dir.join(".env");
+        let base = fixture.root.parent().unwrap();
+        let outside_env_dir = base.join("outside-env");
+        let outside_missing_env_dir = base.join("outside-missing-env");
+        std::fs::create_dir_all(&outside_env_dir).unwrap();
+        std::fs::create_dir_all(&outside_missing_env_dir).unwrap();
+        let env_outside = outside_env_dir.join(".env");
+        std::fs::write(&env_outside, "MADE_UP=not-a-key\n").unwrap();
+        let env_outside_missing = outside_missing_env_dir.join(".env");
+        std::os::unix::fs::symlink(&env_inside, open.join("env-link")).unwrap();
+        std::os::unix::fs::symlink(&env_inside_missing, open.join("missing-env-link")).unwrap();
+        std::os::unix::fs::symlink(&env_outside, open.join("outside-env-link")).unwrap();
+        std::os::unix::fs::symlink(&env_outside_missing, open.join("missing-outside-env-link"))
+            .unwrap();
+
         let paths = vec![
             kube.join("config"),
             kube.join("missing-credential"),
@@ -531,6 +551,14 @@ mod tests {
             PathBuf::from(format!("/proc/{pid}/fd/missing-proc")),
             proc_link.join("environ"),
             proc_link.join("fd/missing-proc"),
+            env_inside,
+            env_inside_missing,
+            open.join("env-link"),
+            open.join("missing-env-link"),
+            env_outside,
+            env_outside_missing,
+            open.join("outside-env-link"),
+            open.join("missing-outside-env-link"),
         ];
         let mut kinds = Vec::new();
         for path in paths {
@@ -609,6 +637,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_parent_that_is_not_a_folder_is_still_missing() {
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("plain.txt"), "not a folder").unwrap();
+        let raw = fixture
+            .root
+            .join("plain.txt/child")
+            .to_string_lossy()
+            .into_owned();
+        let error = prepare_read(&fixture.root, &raw).unwrap_err();
+        assert_eq!(tool_error_kind(&error), "read_path_missing", "{error:#}");
+        assert!(
+            container_argument_rejection("Read", &json!({"path": raw}), &fixture.root).is_none(),
+            "a path below a plain file must not be refused before approval"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_without_search_permission_is_not_a_missing_read() {
@@ -623,12 +668,26 @@ mod tests {
         std::fs::create_dir_all(&locked).unwrap();
         let original = std::fs::metadata(&locked).unwrap().permissions();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, original).unwrap();
+            // A root process can still read the 000 mode folder, so the error cannot be seen.
+            return;
+        }
         let raw = locked.join("child.txt").to_string_lossy().into_owned();
         let error = prepare_read(&fixture.root, &raw).unwrap_err();
         let rejection = container_argument_rejection("Read", &json!({"path": raw}), &fixture.root);
         std::fs::set_permissions(&locked, original).unwrap();
         assert!(
             !error.to_string().contains("read_path_missing"),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains(&raw),
+            "the error keeps the raw path: {error:#}"
+        );
+        assert_eq!(tool_error_kind(&error), "tool_execution_error", "{error:#}");
+        assert!(
+            !crate::tools::registry::recoverable_tool_error(&error),
             "{error:#}"
         );
         assert!(

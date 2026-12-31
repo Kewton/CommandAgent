@@ -196,9 +196,11 @@ fn repeat_counts(failures: &[&Value]) -> Vec<u64> {
 fn missing_read_inside_and_outside_the_workspace_are_followed_by_another_turn() {
     let fixture = fixture();
     let outside = fixture.root.parent().unwrap().join("missing-outside.txt");
+    std::fs::write(fixture.root.join("plain.txt"), "not a folder").unwrap();
     let mut client = FakeModel::new(vec![
         path_reply("Read", json!({"path": "missing-inside.txt"})),
         path_reply("Read", json!({"path": outside.to_string_lossy()})),
+        path_reply("Read", json!({"path": "plain.txt/child"})),
         Step::Reply(AssistantReply::text("done")),
     ]);
     let mut session = SessionSnapshot::new();
@@ -215,19 +217,19 @@ fn missing_read_inside_and_outside_the_workspace_are_followed_by_another_turn() 
     assert_eq!(outcome.final_text, "done");
     let all = events(&fixture.events);
     let failures = tool_failures(&all, "Read");
-    assert_eq!(failures.len(), 2, "{all:?}");
+    assert_eq!(failures.len(), 3, "{all:?}");
     for failure in &failures {
         assert_eq!(failure["error_kind"], "read_path_missing", "{all:?}");
         assert_eq!(failure["repeat_count"], 1, "{all:?}");
     }
-    assert_eq!(repeat_counts(&failures), vec![1, 1], "{all:?}");
+    assert_eq!(repeat_counts(&failures), vec![1, 1, 1], "{all:?}");
     assert!(loop_stops(&all).is_empty(), "{all:?}");
     let tool_messages: Vec<_> = session
         .messages
         .iter()
         .filter(|message| message.role == "tool" && message.name.as_deref() == Some("Read"))
         .collect();
-    assert_eq!(tool_messages.len(), 2, "{:?}", session.messages);
+    assert_eq!(tool_messages.len(), 3, "{:?}", session.messages);
     for message in tool_messages {
         assert!(message.content.contains("absent"), "{}", message.content);
     }
