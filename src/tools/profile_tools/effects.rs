@@ -7477,12 +7477,13 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
 
             /// The control of the test above: the same two Reads with every stage sealed get one
             /// repeated-read hint and continue to the next reply; the old read completion is gone.
+            /// The name is kept because the row in `structured-stage-receipts` names it.
             #[test]
-            fn two_reads_after_every_stage_is_sealed_get_one_hint_and_continue() {
+            fn two_reads_after_every_stage_is_sealed_end_the_session() {
                 const HINT_MARKER: &str =
                     "Finish with a final answer if all work is done, otherwise go on.";
                 let Some(world) =
-                    one_process("two_reads_after_every_stage_is_sealed_get_one_hint_and_continue")
+                    one_process("two_reads_after_every_stage_is_sealed_end_the_session")
                 else {
                     return;
                 };

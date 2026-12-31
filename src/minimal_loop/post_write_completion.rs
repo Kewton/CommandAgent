@@ -176,6 +176,7 @@ impl PostWriteCompletionTracker {
         }
         let failure_open = self.unresolved_bash_failure || self.unresolved_mutation_failure;
         if may_hint
+            && !self.written_paths.is_empty()
             && !failure_open
             && all_tools_are_reads
             && all_already_read
@@ -208,6 +209,7 @@ mod tests {
     #[test]
     fn a_repeated_read_turn_gives_one_hint_per_series() {
         let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
         assert!(!tracker.observe_turn(true, &[read("notes.txt", Some(1), Some(2))], true));
         assert!(tracker.observe_turn(true, &[read("notes.txt", Some(1), Some(2))], true));
         assert!(!tracker.observe_turn(true, &[read("notes.txt", Some(1), Some(2))], true));
@@ -216,12 +218,14 @@ mod tests {
     #[test]
     fn different_ranges_and_alternating_files_hint_only_once_both_are_in_the_series() {
         let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
         assert!(!tracker.observe_turn(true, &[read("notes.txt", Some(1), Some(2))], true));
         assert!(!tracker.observe_turn(true, &[read("notes.txt", Some(3), Some(4))], true));
         assert!(tracker.observe_turn(true, &[read("notes.txt", Some(1), Some(2))], true));
         assert!(!tracker.observe_turn(true, &[read("notes.txt", Some(3), Some(4))], true));
 
         let mut alternating = PostWriteCompletionTracker::default();
+        alternating.note_successful_write("a.txt");
         assert!(!alternating.observe_turn(true, &[read("a.txt", None, None)], true));
         assert!(!alternating.observe_turn(true, &[read("b.txt", None, None)], true));
         assert!(alternating.observe_turn(true, &[read("a.txt", None, None)], true));
@@ -231,12 +235,14 @@ mod tests {
     #[test]
     fn a_break_starts_a_new_series_and_non_read_turns_do_not_hint() {
         let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
         assert!(!tracker.observe_turn(false, &[ReadSeriesEvent::Break], true));
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
         assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
 
         let mut mixed = PostWriteCompletionTracker::default();
+        mixed.note_successful_write("notes.txt");
         assert!(!mixed.observe_turn(true, &[read("notes.txt", None, None)], true));
         assert!(!mixed.observe_turn(false, &[read("notes.txt", None, None)], true));
         assert!(mixed.observe_turn(true, &[read("notes.txt", None, None)], true));
@@ -245,8 +251,20 @@ mod tests {
     #[test]
     fn a_suppressed_hint_is_not_used_up() {
         let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], false));
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], false));
+        assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+    }
+
+    #[test]
+    fn reads_without_a_write_get_no_hint_and_do_not_use_it_up() {
+        let mut tracker = PostWriteCompletionTracker::default();
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        tracker.note_successful_write("notes.txt");
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
         assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
     }
 
@@ -279,6 +297,7 @@ mod tests {
     #[test]
     fn an_open_failure_does_not_use_up_the_series_hint() {
         let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
         tracker.unresolved_bash_failure = true;
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
@@ -293,6 +312,7 @@ mod tests {
         std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
         let read_args = json!({"path": "notes.txt"});
         let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
         let read_turn = |root: &Path| {
             let mut turn = ReadSeriesTurn::new();
             turn.note_call(root, "Read", false, &read_args);

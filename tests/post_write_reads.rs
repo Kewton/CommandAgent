@@ -332,6 +332,55 @@ fn glob_and_grep_neither_break_the_series_nor_count_as_reads() {
 }
 
 #[test]
+fn reads_without_a_write_get_no_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let mut client = ScriptedClient::new(vec![
+        read("notes.txt"),
+        read("notes.txt"),
+        bash("printf 'changed\\n' > notes.txt"),
+        read("notes.txt"),
+        read("notes.txt"),
+        AssistantReply::text("done"),
+    ]);
+
+    let (result, requests) = run(&root, 8, &[], &mut client);
+
+    let outcome = result.unwrap_or_else(|error| panic!("expected a normal final: {error}"));
+    assert_eq!(outcome.final_text, "done");
+    assert_eq!(hint_occurrences(&requests), 0);
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "changed\n"
+    );
+}
+
+#[test]
+fn a_repeated_read_after_an_edit_gets_one_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let mut client = ScriptedClient::new(vec![
+        edit("notes.txt", "beta", "BETA"),
+        read("notes.txt"),
+        read("notes.txt"),
+        AssistantReply::text("done"),
+    ]);
+
+    let (result, requests) = run(&root, 8, &[], &mut client);
+
+    let outcome = result.unwrap_or_else(|error| panic!("expected a normal final: {error}"));
+    assert_eq!(outcome.final_text, "done");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "alpha\nBETA\n"
+    );
+    assert_eq!(hint_occurrences(&requests), 1);
+    assert_eq!(hint_requests(&requests), 1);
+}
+
+#[test]
 fn no_hint_while_a_required_path_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
