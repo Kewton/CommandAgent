@@ -55,10 +55,12 @@ use super::repair_progress::{RepairProgressVerdict, VerificationSignature};
 use super::requirement_plan::RequirementPlan;
 
 mod after_tool_completion;
+mod bash_work;
 mod budget_exhaustion_observation;
 #[path = "loop_run/context.rs"]
 mod context;
 mod contract_outcome;
+pub(crate) mod cut_off_reply;
 #[path = "loop_run/dangerous_command_limit.rs"]
 mod dangerous_command_limit;
 pub(crate) use dangerous_command_limit::{
@@ -648,7 +650,8 @@ fn run_session_planned(
 
     for iteration in 0..iteration_limit {
         step_wall_clock.stop_structured(config, &options, &time_sinks)?;
-        let short_circuit = if iteration > 0 && pending_feedback.is_none() {
+        let waiting = pending_feedback.is_some() || output_limit.sentence_waiting();
+        let short_circuit = if iteration > 0 && !waiting {
             step_wall_clock.short_circuit_step(
                 config,
                 &options,
@@ -932,6 +935,7 @@ fn run_session_planned(
             );
             provider_turn_timeouts = 0;
         }
+        let carried_feedback = pending_feedback.clone();
         let mut reply = match chat_result {
             Ok(reply) => {
                 pending_feedback = None;
@@ -1024,7 +1028,7 @@ fn run_session_planned(
                 }
             }
         }
-        turn_events.response(&reply, config.num_predict);
+        turn_events.response(&reply, config.num_predict, output_limit.provider_cut_off());
         if reply.tool_calls.is_empty() {
             turn_events.finish()?;
         }
@@ -1038,7 +1042,14 @@ fn run_session_planned(
         if ui.interrupted() {
             bail!("interrupted by user");
         }
-        if max_length_guard.observe(&reply, config.num_predict, provider_turn_elapsed) {
+        let cut_off = cut_off_reply::decide(
+            &reply,
+            output_limit.provider_cut_off(),
+            config.num_predict,
+            provider_turn_elapsed,
+            &mut max_length_guard,
+        );
+        if cut_off == cut_off_reply::CutOffDecision::Stop {
             drop(turn_events);
             return Err(max_length_guard.stop(config, &options, user_prompt, &changed_paths));
         }
@@ -1075,7 +1086,11 @@ fn run_session_planned(
         }
         tool_call_count += tool_calls.len();
         let empty_reply_without_tools = tool_calls.is_empty() && reply.content.trim().is_empty();
-        if !empty_reply_without_tools && (empty_feedbacks > 0 || empty_fresh_retry_active) {
+        let asked_again = cut_off == cut_off_reply::CutOffDecision::AskAgain;
+        if !asked_again
+            && !empty_reply_without_tools
+            && (empty_feedbacks > 0 || empty_fresh_retry_active)
+        {
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -1095,6 +1110,13 @@ fn run_session_planned(
         session.messages.push(message);
         if tool_calls.is_empty() {
             let mut missing = missing_paths(&config.workspace_root, &required_paths);
+            if asked_again {
+                session.messages.pop();
+                output_limit.note_missing_paths(&missing);
+                pending_feedback = cut_off_reply::feedback_to_send_again(carried_feedback);
+                last_blocking_reason = Some("reply cut off".to_string());
+                continue;
+            }
             if !missing.is_empty() {
                 if remaining_iterations <= SETUP_SCAFFOLD_COMPLETION_REMAINING_THRESHOLD {
                     maybe_complete_setup_scaffold(
@@ -2140,6 +2162,7 @@ fn run_session_planned(
             });
             if let Some(execution_progress) = execution_progress {
                 budget_observation.note_bash(execution_progress);
+                max_length_guard.bash_finished(execution_progress, &call.name, &call.arguments);
                 budget_closing.note_bash(
                     recovered_bash_command(&call.name, &call.arguments).as_deref(),
                     execution_progress,

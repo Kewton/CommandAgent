@@ -16,6 +16,11 @@ use crate::config::{Config, Provider, ProviderRole};
 
 pub const COMPATIBLE_REASONING_EFFORT_ENV: &str = "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT";
 
+/// Issue #1658: the lower effort of the one retry after a cut-off reply, for
+/// the executor on this transport. Same accepted words.
+pub const COMPATIBLE_RETRY_REASONING_EFFORT_ENV: &str =
+    "COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT";
+
 /// The accepted words, matched exactly after trimming surrounding whitespace.
 pub const COMPATIBLE_REASONING_EFFORT_VALUES: [&str; 7] =
     ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -89,10 +94,35 @@ impl CompatibleEffortSetting {
     }
 }
 
+/// The retry setting of this process.
+pub(crate) fn retry_setting_from_process_env() -> CompatibleEffortSetting {
+    CompatibleEffortSetting::parse(
+        std::env::var_os(COMPATIBLE_RETRY_REASONING_EFFORT_ENV).as_deref(),
+    )
+}
+
+/// The retry value a client of `role` holds. Only the executor reads it.
+pub(crate) fn retry_effort_for_client(
+    role: ProviderRole,
+    setting: CompatibleEffortSetting,
+) -> anyhow::Result<Option<&'static str>> {
+    match (role, setting) {
+        (ProviderRole::Executor, CompatibleEffortSetting::Invalid) => Err(anyhow::anyhow!(
+            invalid_message_for(COMPATIBLE_RETRY_REASONING_EFFORT_ENV)
+        )),
+        (ProviderRole::Executor, setting) => Ok(setting.requested_value()),
+        _ => Ok(None),
+    }
+}
+
 /// Names the variable and the accepted words, never the rejected value.
 pub(crate) fn invalid_message() -> String {
+    invalid_message_for(COMPATIBLE_REASONING_EFFORT_ENV)
+}
+
+pub(crate) fn invalid_message_for(env: &str) -> String {
     format!(
-        "{COMPATIBLE_REASONING_EFFORT_ENV} is not a supported reasoning effort (the value is not shown); use one of {} exactly, or unset it to omit the request field",
+        "{env} is not a supported reasoning effort (the value is not shown); use one of {} exactly, or unset it to omit the request field",
         COMPATIBLE_REASONING_EFFORT_VALUES.join(", ")
     )
 }
@@ -173,3 +203,33 @@ pub(crate) fn declaration(config: &Config, setting: CompatibleEffortSetting) -> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn compatible_effort_retry_value_is_read_for_the_executor_only() {
+        let parse = |raw: &str| CompatibleEffortSetting::parse(Some(OsStr::new(raw)));
+        for (role, raw, expected) in [
+            (ProviderRole::Executor, "low", Some("low")),
+            (ProviderRole::Executor, "  ", None),
+            (ProviderRole::Planner, "low", None),
+            (ProviderRole::Classifier, "Turbo", None),
+        ] {
+            assert_eq!(
+                retry_effort_for_client(role, parse(raw)).unwrap(),
+                expected,
+                "{role:?} {raw}"
+            );
+        }
+        let error = retry_effort_for_client(ProviderRole::Executor, parse("Turbo-1658"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(COMPATIBLE_RETRY_REASONING_EFFORT_ENV),
+            "{error}"
+        );
+        assert!(!error.contains("Turbo-1658"), "{error}");
+    }
+}

@@ -57,6 +57,15 @@ and `post-write-read-accepted` now carries one hint and completes with the
 normal final answer `Done.`. Each row carries `rule_change` naming #1659.
 Every other row, request digest, event sequence, and count is unchanged.
 
+## Issue #1658 update
+
+A repeated `Read` no longer tells the model to finish. The text is part of a
+later request, so `request_digests` of `post-write-read-after-failed-write` and
+`post-write-read-accepted` were recorded again; nothing else in them changed.
+The values before this change were, for the fifth request of the first row,
+`4ebd2a2298eac730`, and for the fourth request of the second row,
+`ae7ed003d8931c41`.
+
 ## Issue #1264 update
 
 Issue #1264 changed, for `default-budget-tool-turns` and
