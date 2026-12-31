@@ -1025,7 +1025,7 @@ fn run_session_planned(
                 }
             }
         }
-        turn_events.response(&reply, config.num_predict);
+        turn_events.response(&reply, config.num_predict, output_limit.provider_cut_off());
         if reply.tool_calls.is_empty() {
             turn_events.finish()?;
         }
@@ -1039,7 +1039,14 @@ fn run_session_planned(
         if ui.interrupted() {
             bail!("interrupted by user");
         }
-        if max_length_guard.observe(&reply, config.num_predict, provider_turn_elapsed) {
+        let cut_off = cut_off_reply::decide(
+            &reply,
+            output_limit.provider_cut_off(),
+            config.num_predict,
+            provider_turn_elapsed,
+            &mut max_length_guard,
+        );
+        if cut_off == cut_off_reply::CutOffDecision::Stop {
             drop(turn_events);
             return Err(max_length_guard.stop(config, &options, user_prompt, &changed_paths));
         }
@@ -1076,7 +1083,11 @@ fn run_session_planned(
         }
         tool_call_count += tool_calls.len();
         let empty_reply_without_tools = tool_calls.is_empty() && reply.content.trim().is_empty();
-        if !empty_reply_without_tools && (empty_feedbacks > 0 || empty_fresh_retry_active) {
+        let asked_again = cut_off == cut_off_reply::CutOffDecision::AskAgain;
+        if !asked_again
+            && !empty_reply_without_tools
+            && (empty_feedbacks > 0 || empty_fresh_retry_active)
+        {
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -1096,6 +1107,12 @@ fn run_session_planned(
         session.messages.push(message);
         if tool_calls.is_empty() {
             let mut missing = missing_paths(&config.workspace_root, &required_paths);
+            if asked_again {
+                session.messages.pop();
+                output_limit.note_missing_paths(&missing);
+                last_blocking_reason = Some("reply cut off".to_string());
+                continue;
+            }
             if !missing.is_empty() {
                 if remaining_iterations <= SETUP_SCAFFOLD_COMPLETION_REMAINING_THRESHOLD {
                     maybe_complete_setup_scaffold(
@@ -2141,6 +2158,7 @@ fn run_session_planned(
             });
             if let Some(execution_progress) = execution_progress {
                 budget_observation.note_bash(execution_progress);
+                max_length_guard.bash_finished(execution_progress, &call.name, &call.arguments);
                 budget_closing.note_bash(
                     recovered_bash_command(&call.name, &call.arguments).as_deref(),
                     execution_progress,

@@ -1,5 +1,4 @@
 use super::bash_work;
-use super::cut_off_reply::reached_output_limit;
 use super::{
     MinimalRecoveryPaths, RunSessionOptions, RunSessionStepKind, recovered_bash_command,
     render_minimal_recovery_stop_reason,
@@ -8,7 +7,6 @@ use crate::config::Config;
 use crate::eval_events;
 use crate::minimal_loop::execution_progress::ExecutionProgress;
 use crate::planner::repair::{self, RecoveryHandoff};
-use crate::providers::AssistantReply;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -34,19 +32,6 @@ impl MaxLengthGuard {
             total: 0,
             duration: Duration::ZERO,
         }
-    }
-
-    /// Counts a reply by the token count alone. `cut_off_reply::decide` also
-    /// takes the provider's mark.
-    pub(super) fn observe(
-        &mut self,
-        reply: &AssistantReply,
-        num_predict: usize,
-        elapsed: Duration,
-    ) -> bool {
-        reply.tool_calls.is_empty()
-            && reached_output_limit(reply.completion_tokens, num_predict).is_some()
-            && self.count_cut_off(elapsed)
     }
 
     /// Counts one cut-off reply without a tool call. True when the run stops.

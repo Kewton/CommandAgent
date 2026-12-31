@@ -65,6 +65,26 @@ fn sentence(kind: &str, num_predict: u64) -> String {
     }
 }
 
+/// The row's sentence of `kind`. The no-tool sentence names the row's required
+/// paths: in every row they are still missing at the cut-off reply.
+fn row_sentence(row: &Value, kind: &str) -> String {
+    let base = sentence(kind, row["num_predict"].as_u64().unwrap());
+    let missing: Vec<&str> = row["required_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    if missing.is_empty() || kind != "no_tool_call_at_output_limit" {
+        return base;
+    }
+    let named = format!(
+        "not a final answer. Required files still missing: {}.",
+        missing.join(", ")
+    );
+    base.replacen("not a final answer.", &named, 1)
+}
+
 fn rows() -> Vec<Value> {
     FIXTURE
         .lines()
@@ -390,10 +410,10 @@ impl Trace {
     /// The request bodies with the sentence taken back out: from the end of
     /// the last message's text, or the whole message when it was the
     /// sentence alone.
-    fn requests_without_sentence(&self, num_predict: u64) -> Vec<Value> {
+    fn requests_without_sentence(&self, row: &Value) -> Vec<Value> {
         let sentences = [
-            sentence("no_tool_call_at_output_limit", num_predict),
-            sentence("tool_arguments_truncated_at_output_limit", num_predict),
+            row_sentence(row, "no_tool_call_at_output_limit"),
+            row_sentence(row, "tool_arguments_truncated_at_output_limit"),
         ];
         self.requests
             .iter()
@@ -447,9 +467,9 @@ impl Trace {
     }
 
     /// The view of this run the base commit recorded.
-    fn base_view(&self, num_predict: u64) -> Value {
+    fn base_view(&self, row: &Value) -> Value {
         let requests: Vec<String> = self
-            .requests_without_sentence(num_predict)
+            .requests_without_sentence(row)
             .iter()
             .map(|request| digest(&self.normalize(&request.to_string())))
             .collect();
@@ -537,7 +557,6 @@ fn provider_finish_reason_problem(step: Option<&Value>, turn: &Value) -> Option<
 /// expectations.
 fn check(id: &str) {
     let row = row(id);
-    let num_predict = row["num_predict"].as_u64().unwrap();
     let trace = run(&row);
     // Issue #1104: the per-turn provider finish reason is checked before the base
     // comparison, so a `null` or another type on an unreported turn cannot hide
@@ -554,7 +573,7 @@ fn check(id: &str) {
             panic!("{id}: turn {index} {problem}");
         }
     }
-    let view = trace.base_view(num_predict);
+    let view = trace.base_view(&row);
     if view != row["base"] {
         println!("observed {id}: {view}");
     }
@@ -573,7 +592,7 @@ fn check(id: &str) {
             "no_tool_call_at_output_limit",
             "tool_arguments_truncated_at_output_limit",
         ] {
-            let count = trace.sentence_count(index, &sentence(kind, num_predict));
+            let count = trace.sentence_count(index, &row_sentence(&row, kind));
             let want = usize::from(wanted.is_some_and(|entry| entry["kind"] == kind));
             assert_eq!(count, want, "{id}: request {index} sentence {kind}");
         }
@@ -581,7 +600,7 @@ fn check(id: &str) {
             let messages = trace.requests[index]["messages"].as_array().unwrap();
             let last = messages.last().unwrap()["content"].as_str().unwrap();
             let kind = wanted["kind"].as_str().unwrap();
-            assert!(last.ends_with(&sentence(kind, num_predict)));
+            assert!(last.ends_with(&row_sentence(&row, kind)));
         }
     }
     // The request the loop sends after switching to XML fallback carries no
@@ -622,7 +641,7 @@ fn check(id: &str) {
             "event": EVENT,
             "kind": entry["kind"],
             "attempt": entry["attempt"],
-            "num_predict": num_predict,
+            "num_predict": row["num_predict"],
             "completion_tokens": entry["completion_tokens"],
             "prompt_version": 3,
             "schema_version": "1",
@@ -671,17 +690,17 @@ fn check(id: &str) {
 }
 
 #[test]
-fn no_tool_reply_at_the_limit_keeps_the_missing_artifact_feedback() {
+fn no_tool_reply_at_the_limit_names_the_missing_artifact() {
     check("no-tool-missing-artifact");
 }
 
 #[test]
-fn the_sentence_survives_the_empty_response_stage_rewriting_the_feedback() {
+fn an_empty_reply_at_the_limit_is_only_cut_off() {
     check("empty-stage-rewrite");
 }
 
 #[test]
-fn the_fresh_session_retry_request_carries_the_sentence() {
+fn an_empty_reply_at_the_limit_does_not_start_the_fresh_session_retry() {
     check("fresh-session-retry");
 }
 
@@ -691,7 +710,7 @@ fn the_default_guard_stop_sends_nothing_more() {
 }
 
 #[test]
-fn an_accepted_final_at_the_limit_sends_nothing_more() {
+fn a_final_text_at_the_limit_is_asked_again() {
     check("accepted-final-at-limit");
 }
 
@@ -762,9 +781,8 @@ fn the_event_never_borrows_another_turns_reasoning_count() {
 
 /// With Issue #957's `COMMANDAGENT_BUDGET_CLOSING=once`, `--max-iterations 2`
 /// leaves three calls at the third request, right after the reply at the
-/// limit: that one request carries the existing feedback, then the #957
-/// notice, then the sentence, each once, and each leaf writes its own event
-/// once. Not a fixture row: the base of this file's rows runs without the
+/// limit: that one request carries the #957 notice, then the sentence, each
+/// once, and each leaf writes its own event once. Not a fixture row: the base of this file's rows runs without the
 /// setting.
 #[test]
 fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
@@ -781,7 +799,7 @@ fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
             {"content": "The notes file is written.", "completion": 8},
         ],
     });
-    let sentence = sentence("no_tool_call_at_output_limit", 100);
+    let sentence = row_sentence(&row, "no_tool_call_at_output_limit");
     let trace = run_with_closing(&row, "once");
     let last_contents: Vec<String> = trace
         .requests
@@ -804,8 +822,9 @@ fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
     }
     let shared = &last_contents[2];
     let notice_at = shared.find(NOTICE_MARKER).unwrap();
-    assert!(notice_at > 0, "the existing feedback comes first: {shared}");
-    assert!(shared[..notice_at].ends_with("\n\n"), "{shared}");
+    // Issue #1658: a cut-off reply is handled before the missing-path check,
+    // so no other feedback precedes the notice.
+    assert_eq!(notice_at, 0, "{shared}");
     assert!(shared.ends_with(&format!("\n\n{sentence}")), "{shared}");
     let named = |name: &str| -> Vec<&Value> {
         trace

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod issue440 {
+    use super::super::cut_off_reply::{CutOffDecision, decide};
     use super::super::max_length_guard::{MaxLengthGuard, REASON};
     use super::*;
 
@@ -8,6 +9,16 @@ mod issue440 {
             completion_tokens: Some(8192),
             ..empty_reply()
         }
+    }
+
+    /// One reply as the loop counts it, without a provider mark.
+    fn observe(
+        guard: &mut MaxLengthGuard,
+        reply: &AssistantReply,
+        num_predict: usize,
+        elapsed: Duration,
+    ) -> bool {
+        decide(reply, false, num_predict, elapsed, guard) == CutOffDecision::Stop
     }
 
     fn page() -> &'static str {
@@ -131,8 +142,7 @@ mod issue440 {
                     })
                     .collect();
                 consumed.push(reply.clone());
-                if guard.observe(
-                    &reply,
+                if observe(&mut guard, &reply,
                     cfg.num_predict,
                     Duration::from_millis(event["duration_ms"].as_u64().unwrap()),
                 ) {
@@ -233,17 +243,17 @@ mod issue440 {
             assert_eq!(event["write_or_edit_succeeded"], false);
         }
         let mut guard = MaxLengthGuard::new(None);
-        assert!(!guard.observe(&capped(), 8192, Duration::from_secs(120)));
+        assert!(!observe(&mut guard, &capped(), 8192, Duration::from_secs(120)));
         let short = AssistantReply {
             completion_tokens: Some(8191),
             ..empty_reply()
         };
-        assert!(!guard.observe(&short, 8192, Duration::from_secs(3)));
-        assert!(!guard.observe(&empty_reply(), 8192, Duration::from_secs(3)));
-        assert!(!guard.observe(&capped(), 0, Duration::from_secs(3)));
+        assert!(!observe(&mut guard, &short, 8192, Duration::from_secs(3)));
+        assert!(!observe(&mut guard, &empty_reply(), 8192, Duration::from_secs(3)));
+        assert!(!observe(&mut guard, &capped(), 0, Duration::from_secs(3)));
         guard.write_or_edit_succeeded();
-        assert!(!guard.observe(&capped(), 8192, Duration::from_secs(7)));
-        assert!(guard.observe(&capped(), 8192, Duration::from_secs(11)));
+        assert!(!observe(&mut guard, &capped(), 8192, Duration::from_secs(7)));
+        assert!(observe(&mut guard, &capped(), 8192, Duration::from_secs(11)));
         let error = guard
             .stop(&cfg, &RunSessionOptions::default(), "Repair UI", &[])
             .to_string();

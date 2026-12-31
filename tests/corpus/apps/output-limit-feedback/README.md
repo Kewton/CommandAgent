@@ -58,13 +58,22 @@ output.
 
 ## Issue #1658
 
-`guard-default-stop` alone was re-recorded in part: its stop text now says
-"since the last work" and carries the session count and limit, which changes
-`outcome` and `event_digest`. Its request digests and event names are the
-recorded ones. The test also removes the additive `reply_cut_off` field of a
-cut-off reply and the two session fields of `loop_stop` before comparing. The
-scenarios of the new rule are inline in the test, not rows here: they have no
-base.
+The `base` of the rows below was re-recorded from this change, because the new
+rule changes what these scripted runs do. Every other row is still the
+recording of `c84aaa82`. `source` stays, as it names the origin of the script.
+
+| Row | What differs from the earlier recording | Reason |
+|---|---|---|
+| `accepted-final-at-limit` | a second request and reply; the script gained that final reply | a cut-off reply is never a completion |
+| `no-tool-missing-artifact` | no `artifact_stagnation_feedback`; request 1 | a cut-off reply is handled before the missing-path check, and the sentence names the path |
+| `reasoning-other-turn`, `reasoning-malformed-values` | the same, at the request after the cut-off reply | the same |
+| `guard-default-stop` | the same; also the stop text and the session count and limit of `loop_stop` | the same, and the count is since the last work, with a fixed total for the session |
+| `empty-stage-rewrite` | no empty-response events; request 1 | a cut-off reply without text counts only as cut off |
+| `fresh-session-retry` | two `empty_response_escalation` events fewer | the third empty reply is cut off, so it no longer raises the empty count |
+
+The test also removes the additive `reply_cut_off` field of a cut-off reply and
+the two session fields of `loop_stop` before comparing. The scenarios of the
+new rule are inline in the test, not rows here: they have no base.
 
 Cases that need crate-internal options (a configured max-length guard
 limit, a client without XML fallback, the last iteration) run in the leaf
@@ -152,5 +161,5 @@ behave as before.
 `tests/output_limit_feedback.rs` also runs one script with Issue #957's
 `COMMANDAGENT_BUDGET_CLOSING=once` (not a fixture row, since every row's
 base runs without it): the request that leaves three calls follows the
-reply at the limit, and carries the existing feedback, the #957 notice,
-and the sentence in that order, each once, with one event from each.
+reply at the limit, and carries the #957 notice and the sentence in that
+order, each once, with one event from each.

@@ -31,6 +31,8 @@ use crate::tui::NOOP_UI;
 
 const LIMIT: usize = 100;
 const NO_TOOL_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived, so it is not a final answer. Keep your reasoning short. Make the next tool call now, with one small part of the work. Give a short final report only if all requested work is already done.";
+/// The no-tool sentence of a run whose required `notes.md` is still missing.
+const NOTES_MISSING_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived, so it is not a final answer. Required files still missing: notes.md. Keep your reasoning short. Make the next tool call now, with one small part of the work. Give a short final report only if all requested work is already done.";
 const TRUNCATED_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) and its tool call arguments were cut off. Keep your reasoning short. Make one smaller tool call now, and do the rest over several turns.";
 const EOF_MESSAGE: &str = "OpenAI chat tool_call arguments are not valid JSON: EOF while parsing a string at line 1 column 30";
 
@@ -1348,9 +1350,9 @@ fn a_configured_guard_limit_is_kept_and_its_stop_sends_no_sentence() {
     );
     assert_eq!(run.requests.len(), 3, "no extra request at the guard stop");
     assert_eq!(run.unused, 0);
-    assert_eq!(run.sentences_in(0, NO_TOOL_SENTENCE), 0);
-    assert_eq!(run.sentences_in(1, NO_TOOL_SENTENCE), 1);
-    assert_eq!(run.sentences_in(2, NO_TOOL_SENTENCE), 1);
+    assert_eq!(run.sentences_in(0, NOTES_MISSING_SENTENCE), 0);
+    assert_eq!(run.sentences_in(1, NOTES_MISSING_SENTENCE), 1);
+    assert_eq!(run.sentences_in(2, NOTES_MISSING_SENTENCE), 1);
     let written = run.feedback();
     let seen: Vec<(u64, u64)> = written
         .iter()
@@ -1375,12 +1377,12 @@ fn the_default_guard_stop_at_the_second_limit_reply_sends_no_sentence() {
             .contains("max_length_no_tool_call_repeated")
     );
     assert_eq!(run.requests.len(), 2);
-    assert_eq!(run.sentences_in(1, NO_TOOL_SENTENCE), 1);
+    assert_eq!(run.sentences_in(1, NOTES_MISSING_SENTENCE), 1);
     assert_eq!(run.feedback().len(), 1);
 }
 
 #[test]
-fn an_xml_fallback_request_carries_the_sentence_after_the_existing_feedback() {
+fn an_xml_fallback_request_carries_the_sentence_alone() {
     let mut client = Scripted::new(vec![limit_text(None), limit_text(None)]);
     client.native = false;
     let run = run(client, &["notes.md"], RunSessionOptions::default(), |_| {});
@@ -1389,12 +1391,9 @@ fn an_xml_fallback_request_carries_the_sentence_after_the_existing_feedback() {
     assert!(system.contains("XML fallback"), "{system}");
     let last = run.requests[1].last().unwrap();
     assert_eq!(last.role, "user");
-    assert!(
-        last.content.ends_with(&format!("\n\n{NO_TOOL_SENTENCE}")),
-        "{}",
-        last.content
-    );
-    assert!(last.content.len() > NO_TOOL_SENTENCE.len() + 2);
+    // Issue #1658: a cut-off reply is handled before the missing-path check,
+    // so no other feedback comes with the sentence.
+    assert_eq!(last.content, NOTES_MISSING_SENTENCE);
     assert_eq!(run.feedback().len(), 1);
 }
 
