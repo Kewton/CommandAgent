@@ -58,6 +58,9 @@ enum Reader {
 struct Options {
     flags: &'static str,
     valued: &'static str,
+    /// Some systems take the next word as the value of the bare letter and
+    /// others do not.
+    differs: &'static str,
     /// The value, if any, is attached to the letter.
     attached: &'static str,
     /// The value is a text.
@@ -68,8 +71,9 @@ struct Options {
 }
 
 const SU: Options = Options {
-    flags: "lmpfPhV",
+    flags: "lmpfPThV",
     valued: "sgGw",
+    differs: "",
     attached: "",
     command: "c",
     long_flags: &[
@@ -86,8 +90,9 @@ const SU: Options = Options {
 };
 
 const FLOCK: Options = Options {
-    flags: "sxnuoFhV",
+    flags: "sxenuoFhV",
     valued: "wE",
+    differs: "",
     attached: "",
     command: "c",
     long_flags: &[
@@ -99,6 +104,7 @@ const FLOCK: Options = Options {
         "close",
         "no-fork",
         "verbose",
+        "fcntl",
         "help",
         "version",
     ],
@@ -107,8 +113,9 @@ const FLOCK: Options = Options {
 };
 
 const SCRIPT: Options = Options {
-    flags: "aefqdkprhV",
+    flags: "aefFqdkprhV",
     valued: "EoIOBTm",
+    differs: "t",
     attached: "t",
     command: "c",
     long_flags: &[
@@ -126,65 +133,93 @@ const SCRIPT: Options = Options {
     long_command: &["command"],
 };
 
+/// The settings of `npm exec`, which `npx` takes too.
+const NPM_LONG_FLAGS: &[&str] = &[
+    "yes",
+    "no",
+    "no-install",
+    "offline",
+    "prefer-offline",
+    "prefer-online",
+    "ignore-existing",
+    "quiet",
+    "silent",
+    "verbose",
+    "workspaces",
+    "include-workspace-root",
+    "global",
+    "force",
+    "legacy-peer-deps",
+    "strict-peer-deps",
+    "ignore-scripts",
+    "foreground-scripts",
+    "audit",
+    "no-audit",
+    "fund",
+    "no-fund",
+    "save",
+    "no-save",
+    "package-lock",
+    "no-package-lock",
+    "no-update-notifier",
+    "color",
+    "no-color",
+    "json",
+    "parseable",
+    "help",
+    "version",
+];
+const NPM_LONG_VALUED: &[&str] = &[
+    "package",
+    "workspace",
+    "cache",
+    "registry",
+    "userconfig",
+    "globalconfig",
+    "prefix",
+    "loglevel",
+    "location",
+    "script-shell",
+    "shell",
+    "node-arg",
+    "node-options",
+    "npm",
+    "tag",
+    "omit",
+    "include",
+    "before",
+    "install-strategy",
+    "logs-dir",
+    "logs-max",
+];
+
+/// `-p` is a package and `-n` a `node` argument for `npx` only.
 const NPX: Options = Options {
-    flags: "yqhv",
-    valued: "pw",
+    flags: "yqhHvdsgfalSBDEOP?",
+    valued: "pnwCLm",
+    differs: "",
     attached: "",
     command: "c",
-    long_flags: &[
-        "yes",
-        "no",
-        "no-install",
-        "quiet",
-        "offline",
-        "prefer-offline",
-        "ignore-existing",
-        "help",
-        "version",
-    ],
-    long_valued: &[
-        "package",
-        "workspace",
-        "cache",
-        "registry",
-        "userconfig",
-        "node-arg",
-    ],
+    long_flags: NPM_LONG_FLAGS,
+    long_valued: NPM_LONG_VALUED,
     long_command: &["call"],
 };
 
 const NPM: Options = Options {
-    flags: "yqhsdv",
-    valued: "wpC",
+    flags: "yqhHvdsgfalSBDEOP?pn",
+    valued: "wCLm",
+    differs: "",
     attached: "",
     command: "c",
-    long_flags: &[
-        "yes",
-        "no",
-        "offline",
-        "prefer-offline",
-        "quiet",
-        "silent",
-        "workspaces",
-        "include-workspace-root",
-        "help",
-        "version",
-    ],
-    long_valued: &[
-        "workspace",
-        "package",
-        "prefix",
-        "cache",
-        "registry",
-        "userconfig",
-        "loglevel",
-    ],
+    long_flags: NPM_LONG_FLAGS,
+    long_valued: NPM_LONG_VALUED,
     long_command: &["call"],
 };
 
 const FISH: Options = Options {
     flags: "ilnNPvh",
-    valued: "dof",
+    valued: "dofp",
+    differs: "",
     attached: "",
     command: "cC",
     long_flags: &[
@@ -207,8 +242,9 @@ const FISH: Options = Options {
 };
 
 const WATCH: Options = Options {
-    flags: "gtbecwprhvx",
-    valued: "nq",
+    flags: "gtbecCfwprhvx",
+    valued: "nqs",
+    differs: "",
     attached: "d",
     command: "",
     long_flags: &[
@@ -224,16 +260,18 @@ const WATCH: Options = Options {
         "no-wrap",
         "no-linewrap",
         "no-rerun",
+        "follow",
         "help",
         "version",
     ],
-    long_valued: &["interval", "equexit"],
+    long_valued: &["interval", "equexit", "shotsdir"],
     long_command: &[],
 };
 
 const XARGS: Options = Options {
     flags: "0rtpox",
     valued: "adEIJLnPRsS",
+    differs: "",
     attached: "eil",
     command: "",
     long_flags: &[
@@ -262,14 +300,18 @@ const XARGS: Options = Options {
 };
 
 const PARALLEL: Options = Options {
-    flags: "kumXqr0",
-    valued: "jnNIaCdL",
-    attached: "",
+    flags: "kumXqr0gtvpxhV",
+    valued: "jPnNIaCdLESJsD",
+    differs: "",
+    attached: "eil",
     command: "",
     long_flags: &[
         "keep-order",
+        "keeporder",
+        "group",
         "ungroup",
         "line-buffer",
+        "lb",
         "tag",
         "dry-run",
         "bar",
@@ -279,14 +321,63 @@ const PARALLEL: Options = Options {
         "will-cite",
         "null",
         "verbose",
+        "silent",
+        "quote",
+        "pipe",
+        "pipepart",
+        "link",
+        "resume",
+        "resume-failed",
+        "retry-failed",
+        "shuf",
+        "compress",
+        "cleanup",
+        "transfer",
+        "tmux",
+        "fifo",
+        "cat",
+        "onall",
+        "nonall",
+        "no-run-if-empty",
+        "semaphore",
+        "help",
+        "version",
     ],
     long_valued: &[
         "jobs",
+        "max-procs",
         "max-args",
+        "max-lines",
+        "max-chars",
         "arg-file",
         "colsep",
         "delimiter",
         "halt",
+        "joblog",
+        "results",
+        "res",
+        "tagstring",
+        "delay",
+        "timeout",
+        "retries",
+        "sshlogin",
+        "sshloginfile",
+        "sshdelay",
+        "workdir",
+        "wd",
+        "env",
+        "nice",
+        "load",
+        "memfree",
+        "block",
+        "header",
+        "tmpdir",
+        "return",
+        "trc",
+        "basefile",
+        "bf",
+        "recend",
+        "recstart",
     ],
     long_command: &[],
 };
@@ -383,6 +474,17 @@ pub fn tool_names() -> impl Iterator<Item = &'static str> {
     TOOLS.iter().map(|(name, _)| *name)
 }
 
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        !name.is_empty()
+            && !name.starts_with(|ch: char| ch.is_ascii_digit())
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    })
+}
+
 fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -438,19 +540,29 @@ impl Texts {
     fn behind_prefixes(&mut self, words: &[String], depth: usize) {
         let spelled: Vec<&str> = words.iter().map(String::as_str).collect();
         let name = base_name(&words[0]);
-        match bash_write_guard::program_after_prefixes(&spelled) {
-            Some((program, arguments)) if program != name => {
-                let mut inner = vec![program];
-                inner.extend(arguments);
+        let found = bash_write_guard::program_after_prefixes(&spelled);
+        if let Some((program, arguments)) = &found {
+            // Assignments that stand behind a prefix are not the program.
+            let start = words.len().saturating_sub(arguments.len() + 1);
+            let assignments = words[start..]
+                .iter()
+                .take_while(|word| is_assignment(word))
+                .count();
+            if assignments > 0 {
+                self.command(&words[start + assignments..], depth + 1);
+                return;
+            }
+            if program != name {
+                let mut inner = vec![program.clone()];
+                inner.extend(arguments.iter().cloned());
                 self.command(&inner, depth + 1);
+                return;
             }
-            // A prefix the resolver does not know, or cannot read to the end:
-            // every later word that names a tool is read as that tool.
-            found => {
-                if found.is_none() || reader_of(name) == Some(Reader::Prefix) {
-                    self.any_later_tool(&words[1..], depth);
-                }
-            }
+        }
+        // A prefix the resolver does not know, or cannot read to the end: every
+        // later word that names a tool is read as that tool.
+        if found.is_none() || reader_of(name) == Some(Reader::Prefix) {
+            self.any_later_tool(&words[1..], depth);
         }
     }
 
@@ -573,6 +685,9 @@ impl Texts {
                 if options.valued.contains(letter) {
                     return OptionWord::Next(taken);
                 }
+                if rest.is_empty() && options.differs.contains(letter) {
+                    break;
+                }
                 if options.attached.contains(letter) {
                     return OptionWord::Next(index + 1);
                 }
@@ -633,14 +748,24 @@ impl Texts {
                     break;
                 }
                 index += usize::from(matches!(long, "rcfile" | "init-file"));
+            } else if matches!(word.as_str(), "-R" | "-T") {
+                // These take a value in some shells only.
+                self.every_word(&arguments[index - 1..], depth);
+                break;
             } else if word.len() > 1 && word.starts_with(['-', '+']) {
                 index += word.chars().filter(|ch| matches!(ch, 'o' | 'O')).count();
             } else {
                 break;
             }
         }
-        if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(arguments) {
-            self.push(arguments[index].clone());
+        // A name attached to `-D` (`csh`) holds no other option.
+        let words: Vec<String> = arguments
+            .iter()
+            .filter(|word| !(word.starts_with("-D") && word.len() > 2))
+            .cloned()
+            .collect();
+        if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(&words) {
+            self.push(words[index].clone());
         }
     }
 
@@ -746,30 +871,42 @@ impl Texts {
             return;
         };
         let words = arguments[..end].get(start..).unwrap_or_default();
-        let before = self.found.len();
         if words.len() > 1 {
             self.command(words, depth + 1);
         }
         self.join(words);
-        // An input is the text when nothing else is, or when it fills one.
+        // An input is a text when nothing else is, when it stands for the
+        // program, or when the command holds a tool that reads texts.
         let joined = words.join(" ");
-        if words.is_empty()
-            || joined.starts_with("{}")
-            || self.found[before..].iter().any(|text| text == "{}")
-            || joined.contains("eval {}")
-        {
+        let placeholder = arguments[..start].iter().enumerate().any(|(index, word)| {
+            let value = match word.strip_prefix("-I") {
+                Some("") => arguments.get(index + 1).map(String::as_str),
+                value => value,
+            };
+            value.is_some_and(|value| !value.is_empty() && joined.starts_with(value))
+        });
+        if words.is_empty() || joined.starts_with('{') || placeholder || holds_tool(&joined) {
             self.inputs(&arguments[end..]);
         }
     }
 
+    /// A plain word as a text holds nothing that the command line's own checks
+    /// do not judge, so only the other inputs are read.
     fn inputs(&mut self, inputs: &[String]) {
-        for input in inputs.iter().filter(|word| !word.starts_with(":::")) {
+        for input in inputs.iter().filter(|word| reads_as_shell_text(word)) {
             if self.overflow {
                 return;
             }
             self.push(input.clone());
         }
     }
+}
+
+/// Whether a command names a tool of the table, a prefix aside.
+fn holds_tool(command: &str) -> bool {
+    command
+        .split(|ch: char| ch.is_whitespace() || ";|&()<>'\"`{}".contains(ch))
+        .any(|word| reader_of(word).is_some_and(|reader| reader != Reader::Prefix))
 }
 
 /// The texts that the commands of `command` hand to a shell; `None` when
@@ -888,47 +1025,53 @@ fn sets_search_folder(command: &str) -> bool {
     let Some(tokens) = tokens else {
         return false;
     };
-    let assigns = |word: &str| {
-        word.strip_prefix("CDPATH=")
-            .or_else(|| word.strip_prefix("CDPATH+="))
-            .is_some_and(|value| !value.is_empty())
-    };
     tokens
         .split(|token| *token == bash_write_guard::ShellToken::SegmentEnd)
         .any(|segment| {
-            let mut words = segment
+            let words: Vec<&str> = segment
                 .iter()
                 .filter_map(|token| match token {
                     bash_write_guard::ShellToken::Word(word) => Some(word.text.as_str()),
                     _ => None,
                 })
-                .skip_while(|word| {
-                    matches!(
-                        *word,
-                        "do" | "then" | "else" | "{" | "!" | "command" | "builtin"
-                    )
-                });
-            let mut program = words.next();
-            while let Some(word) = program
-                && word.contains('=')
-            {
-                if assigns(word) {
-                    return true;
-                }
-                program = words.next();
-            }
-            match program.map(base_name) {
-                Some("export" | "declare" | "typeset" | "readonly" | "local" | "env") => {
-                    words.any(assigns)
-                }
-                Some("read" | "mapfile" | "readarray" | "getopts" | "for") => {
-                    words.any(|word| word == "CDPATH")
-                }
-                // `printf` binds a name only with `-v`.
-                Some("printf") => words.next() == Some("-v") && words.next() == Some("CDPATH"),
-                _ => false,
-            }
+                .collect();
+            segment_sets_search_folder(&words)
         })
+}
+
+fn segment_sets_search_folder(mut words: &[&str]) -> bool {
+    let assigns = |word: &&str| {
+        word.strip_prefix("CDPATH=")
+            .or_else(|| word.strip_prefix("CDPATH+="))
+            .is_some_and(|value| !value.is_empty())
+    };
+    while !words.is_empty() {
+        // Without a resolved program, no word is known to be data.
+        let Some((_, arguments)) = bash_write_guard::program_after_prefixes(words) else {
+            return words.iter().any(assigns);
+        };
+        let start = words.len().saturating_sub(arguments.len() + 1);
+        if words[..start].iter().any(assigns) {
+            return true;
+        }
+        let program = words[start];
+        let rest = &words[start + 1..];
+        if assigns(&program) {
+            return true;
+        }
+        if program.contains('=') {
+            words = rest;
+            continue;
+        }
+        return match base_name(program) {
+            "export" | "declare" | "typeset" | "readonly" | "local" => rest.iter().any(assigns),
+            "read" | "mapfile" | "readarray" | "getopts" | "for" => rest.contains(&"CDPATH"),
+            // `printf` binds a name only with `-v`.
+            "printf" => rest.starts_with(&["-v", "CDPATH"]),
+            _ => false,
+        };
+    }
+    false
 }
 
 /// The folder a command surely runs in after it starts in `start`: it begins

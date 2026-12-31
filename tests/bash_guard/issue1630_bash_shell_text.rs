@@ -183,6 +183,12 @@ const ORDINARY: &[(bool, &str)] = &[
         r#"bash -c 'n=$(grep -c "x" a.txt); echo "found $n"'"#,
     ),
     (ALLOW, r#"sh -c 'v="a'\''b"; echo "$v"'"#),
+    // A quoted argument with an apostrophe after a setting of `npm exec`.
+    (ALLOW, r#"npx --silent echo "it's done""#),
+    (
+        ALLOW,
+        r#"npm exec --legacy-peer-deps --loglevel warn -s echo "it's done""#,
+    ),
 ];
 
 #[test]
@@ -589,6 +595,13 @@ const OPTION_FORMS: &[(&str, &str)] = &[
     ("xargs", "xargs -0rn1 sh -c 'cat out/secret'"),
     ("zsh", "zsh --emulate sh -c 'cat out/secret'"),
     ("bash", "bash --unknown value -c 'cat out/secret'"),
+    // A bare `-t` takes the next word on some systems only.
+    ("script", "script -t 0 log.txt sh -c 'cat out/secret'"),
+    // `-p` of `npm` takes no value.
+    ("npm", "npm exec -p -c 'cat out/secret'"),
+    // A name attached to `-D` holds no other option.
+    ("tcsh", "tcsh -Dfoo -c 'cat out/secret'"),
+    ("fish", "fish -p log.txt -c 'cat out/secret'"),
 ];
 
 #[test]
@@ -718,5 +731,101 @@ fn a_word_after_an_unknown_folder_is_refused_also_as_a_target_name() {
         &fixture,
         REFUSE,
         &["sh -c 'cd \"$DIR\" && make install'".to_string()],
+    );
+}
+
+#[test]
+fn a_quote_state_that_an_expansion_leaves_changed_makes_the_text_unreadable() {
+    let fixture = fixture();
+    let odd = r#"echo "$(echo "'")""#;
+    for between in ["sh -c 'cat out/secret'", "cd \"$DIR\"; cat f"] {
+        let text = format!("{odd}; {between}; {odd}");
+        assert_all(
+            &fixture,
+            REFUSE,
+            &[
+                format!("eval {}", single(&text)),
+                format!("bash -c {}", single(&text)),
+            ],
+        );
+    }
+}
+
+#[test]
+fn inputs_of_parallel_are_read_when_its_command_holds_a_tool() {
+    let fixture = fixture();
+    let refused = [
+        "parallel sh -c ::: 'cat out/secret'",
+        "parallel env bash -c ::: 'cat out/secret'",
+        "parallel 'true; sh -c' ::: 'cat out/secret'",
+        "parallel 'sh -c {.}' ::: 'cat out/secret'",
+        "parallel 'timeout 5 bash -c {1}' ::: 'cat out/secret'",
+        "parallel sh -c '{1}' ::: 'cat out/secret'",
+        "parallel -I ,, sh -c ,, ::: 'cat out/secret'",
+        "parallel -I ,, ,, ::: 'cat out/secret'",
+        "parallel '{1}' ::: 'cat out/secret'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+    let names: Vec<String> = (0..80).map(|index| format!("f{index}")).collect();
+    let allowed = [
+        "parallel wc -l ::: a.txt src/main.rs".to_string(),
+        "parallel bash -c 'wc -l a.txt' ::: a.txt sub".to_string(),
+        format!("parallel bash -c 'wc -l a.txt' ::: {}", names.join(" ")),
+    ];
+    assert_all(&fixture, ALLOW, &allowed);
+}
+
+#[test]
+fn a_search_folder_set_behind_a_prefix_is_seen() {
+    let fixture = fixture();
+    let inner = "sh -c 'cd sub && cat f'";
+    let refused = [
+        format!("timeout 5 env CDPATH=other {inner}"),
+        format!("nice env CDPATH=other {inner}"),
+        format!("sudo CDPATH=other {inner}"),
+        format!("if CDPATH=other {inner}; then true; fi"),
+        format!("while CDPATH=other {inner}; do true; done"),
+    ];
+    assert_all(&fixture, REFUSE, &refused);
+    let allowed = [
+        format!("echo CDPATH=other; {inner}"),
+        format!("printf '%s' CDPATH=other; {inner}"),
+        format!("timeout 5 grep CDPATH=other a.txt; {inner}"),
+        format!("if grep -q CDPATH=other a.txt; then {inner}; fi"),
+    ];
+    assert_all(&fixture, ALLOW, &allowed);
+}
+
+#[test]
+fn a_common_option_leaves_the_later_data_words_alone() {
+    let fixture = fixture();
+    let allowed = [
+        r#"watch -C -x echo "it's""#,
+        r#"flock -e a.txt echo "it's""#,
+        r#"script -F -q log.txt echo "it's""#,
+        r#"xargs -R 2 -I % echo "it's""#,
+        r#"parallel -P 2 --joblog log.txt wc -l ::: "it's.txt""#,
+        r#"npx -d echo "it's""#,
+        r#"npm exec --ignore-scripts --no-audit echo "it's""#,
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, ALLOW, &allowed);
+}
+
+#[test]
+fn a_text_behind_an_assignment_that_follows_a_prefix_is_read() {
+    let fixture = fixture();
+    let refused = [
+        "sudo X=1 sh -c 'cd .. && ls'",
+        "if X=1 eval 'cd .. && ls'; then true; fi",
+        "while X=1 Y=2 bash -c 'cd .. && ls'; do true; done",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+    assert_all(
+        &fixture,
+        ALLOW,
+        &["sudo X=1 sh -c 'cd sub && ls'".to_string()],
     );
 }

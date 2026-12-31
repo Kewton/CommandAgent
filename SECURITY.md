@@ -127,8 +127,9 @@ command, and the static paths in it are checked:
 - the words that are run as a command by `find -exec`, `xargs`, `parallel`, and
   prefixes such as `timeout` and `nice`; the two rules above apply to them.
 
-At most 4 levels and 64 texts are read for one command; a command beyond that, or
-with a text that cannot be read, is refused. Only words without a variable or a
+At most 4 levels, 64 texts, and 1024 readings of a tool are read for one command;
+a command beyond that, or with a text that cannot be read, is refused. After an
+option that the check does not know, the later words are read as text too. Only words without a variable or a
 command substitution are judged; another word is refused only when its fixed part
 already leaves the workspace. The remaining limits of this reading, by kind: text
 given as a configuration value (version control settings, `make` variables,
@@ -138,7 +139,8 @@ whose value is known only at run time; a program named by a variable; matching
 changed by shell options; and tools that are not listed above. A script file
 that a shell runs is not such a text. A tool that starts the text in another
 folder by itself (a login shell of `su`, `find -execdir`) is judged from the
-folder of the command.
+folder of the command. A folder or a variable that the text of `eval` changes is
+not used when the commands after it are judged.
 
 Remaining limits of this lexical check:
 

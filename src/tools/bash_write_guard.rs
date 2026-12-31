@@ -105,15 +105,112 @@ pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<Stri
     }
 }
 
+/// Whether the flat reading of quotes is inside double quotes again at the end
+/// of every `$( )` and `${ }` that stands inside double quotes.
+fn quotes_stay_paired(command: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote = None;
+    let mut index = 0;
+    while index < chars.len() {
+        match (quote, chars[index]) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (None, ch @ ('\'' | '"')) => quote = Some(ch),
+            (Some('"'), '$') if matches!(chars.get(index + 1), Some('(' | '{')) => {
+                let Some(end) = paired_end(&chars, index + 1, 0) else {
+                    return false;
+                };
+                if flat_quote_after(&chars[index..end]) != Some('"') {
+                    return false;
+                }
+                index = end;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The quote that is open after `chars`, read without pairing expansions,
+/// from inside double quotes.
+fn flat_quote_after(chars: &[char]) -> Option<char> {
+    let mut quote = Some('"');
+    let mut index = 0;
+    while index < chars.len() {
+        match (quote, chars[index]) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (None, ch @ ('\'' | '"')) => quote = Some(ch),
+            _ => {}
+        }
+        index += 1;
+    }
+    quote
+}
+
+/// The index after the closer of the expansion opened at `open`, reading the
+/// quotes inside it as pairs. A single quote is literal directly inside `${ }`.
+/// `None` without a closer, or for a `case`, whose `)` closes nothing.
+fn paired_end(chars: &[char], open: usize, depth: usize) -> Option<usize> {
+    const MAX_NESTING: usize = 32;
+    if depth >= MAX_NESTING {
+        return None;
+    }
+    let (opener, closer) = match chars.get(open)? {
+        '(' => ('(', ')'),
+        _ => ('{', '}'),
+    };
+    let mut open_count = 0usize;
+    let mut quote = None;
+    let mut word = String::new();
+    let mut index = open;
+    while index < chars.len() {
+        let ch = chars[index];
+        if quote.is_none() && ch.is_ascii_alphabetic() {
+            word.push(ch);
+        } else {
+            if opener == '(' && word == "case" {
+                return None;
+            }
+            word.clear();
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (_, '$') if matches!(chars.get(index + 1), Some('(' | '{')) => {
+                index = paired_end(chars, index + 1, depth + 1)?;
+                continue;
+            }
+            (None, '"') => quote = Some('"'),
+            (None, '\'') if opener == '(' => quote = Some('\''),
+            (None, _) if ch == opener => open_count += 1,
+            (None, _) if ch == closer => {
+                open_count -= 1;
+                if open_count == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
 /// The paths a command names as write targets, as `(path, operation)`; `None`
 /// when a spelling in it cannot be read: ANSI-C or locale quoting, the string
 /// option of `env`, an unterminated quote, or an ambiguous expansion in double
-/// quotes that made a part be taken for a comment or a here-document
-/// (Issue #1630). The marks for a backtick and an unresolved prefix are left
+/// quotes that made a part be taken for a comment or a here-document, or whose
+/// own quotes change which parts read as quoted (Issue #1630). The marks for a backtick and an unresolved prefix are left
 /// out.
 pub(super) fn named_write_targets(command: &str) -> Option<Vec<(String, String)>> {
     let view = shell_lexical::write_guard_view(command)?;
-    if (view.ambiguous_expansion && view.text != command)
+    if (view.ambiguous_expansion && (view.text != command || !quotes_stay_paired(command)))
         || lex_shell(&view.text, CrMode::WordChar).is_none()
     {
         return None;
