@@ -321,6 +321,28 @@ fn write_and_edit_never_reach_saved_output() {
     }
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "MARKER-own\n");
     assert!(!missing.exists());
+
+    // A link in the folder is a record place too: the refusal goes back.
+    let ordinary = fixture.base.join("ordinary.txt");
+    std::fs::write(&ordinary, "MARKER-target\n").unwrap();
+    let link = session.bash_dir.join("link.log");
+    std::os::unix::fs::symlink(&ordinary, &link).unwrap();
+    for (tool, arguments) in [
+        ("Write", json!({"path": link, "content": "x"})),
+        (
+            "Edit",
+            json!({"path": link, "old_string": "MARKER-target", "new_string": "x"}),
+        ),
+    ] {
+        assert_refused_record(
+            session.registry.execute(tool, &arguments, &session.context),
+            tool,
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&ordinary).unwrap(),
+        "MARKER-target\n"
+    );
 }
 
 #[test]
