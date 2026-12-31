@@ -239,14 +239,13 @@ mod tests {
     use super::*;
     use crate::planner::verify::normalize_runtime_bash_command_for_boundary;
 
-    fn run_split(command: &str, limit: CallLimit) -> anyhow::Result<String> {
+    fn run_split(root: &Path, command: &str, limit: CallLimit) -> anyhow::Result<String> {
         let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
-        let root = tempfile::tempdir().unwrap();
-        let plan = normalize_runtime_bash_command_for_boundary(command, root.path()).unwrap();
+        let plan = normalize_runtime_bash_command_for_boundary(command, root).unwrap();
         assert!(plan.segments.len() > 1, "{plan:?}");
         let call = SplitBashCall {
             segments: &plan.segments,
-            root: root.path(),
+            root,
             profile: "generic",
             setup_authority: NodeDependencySetupAuthority::None,
             offline: true,
@@ -259,7 +258,8 @@ mod tests {
     #[test]
     fn all_parts_of_one_call_share_one_deadline() {
         let limit = CallLimit::configured(Duration::from_millis(1500));
-        let error = run_split("sleep 1 && sleep 1", limit)
+        let root = tempfile::tempdir().unwrap();
+        let error = run_split(root.path(), "sleep 1 && sleep 1", limit)
             .expect_err("the second part passes the shared deadline");
         let message = error.to_string();
         assert!(
@@ -271,9 +271,13 @@ mod tests {
     #[test]
     fn no_part_starts_after_the_deadline() {
         let limit = CallLimit::within_step(Duration::from_secs(60), Duration::ZERO);
-        let error = run_split("true && true", limit).expect_err("no time is left");
+        // Starting a process in a directory that is not there fails, so a
+        // timeout here means that none was started.
+        let root = tempfile::tempdir().unwrap();
+        let error = run_split(&root.path().join("gone"), "true && true", limit)
+            .expect_err("no time is left");
         let message = error.to_string();
-        assert!(message.contains("elapsed_ms: 0\n"), "{message}");
+        assert!(message.starts_with("command_timeout: true\n"), "{message}");
         assert!(message.contains("(time left for the step)"), "{message}");
     }
 }
