@@ -197,7 +197,11 @@ Remaining limits, by kind:
 - a shell that reads standard input or a here-document;
 - words with a variable or a command substitution, unless their fixed part
   already leaves the workspace;
-- a program named by a variable, and matching changed by shell options;
+- a program named by a variable, and matching changed by shell options. A
+  command whose first word is known only at run time (a variable, a default
+  value or a command substitution before or in place of its name) is not looked
+  up, so a text given to it is not read by this check; the present checks still
+  apply to it;
 - tools that are not in the table: they get the other checks only;
 - a tool that starts the text in another folder by itself (a login shell of
   `su`, `find -execdir`) is judged from the folder of the command;
@@ -207,7 +211,7 @@ Remaining limits, by kind:
 A script file that a shell runs is not such a text. The lexical check is one
 layer and not a full sandbox. Under `--workspace-scope container`, a command
 that hands quoted text to a shell is not relaxed, so these checks refuse it when
-its text leaves the workspace.
+its text leaves the workspace, within the limits above.
 
 ## OS write, read, and network sandbox
 

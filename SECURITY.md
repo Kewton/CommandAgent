@@ -137,7 +137,10 @@ given as a configuration value (version control settings, `make` variables,
 options of transfer tools); text for another machine or container; programs in
 another language; a shell that reads standard input or a here-document; words
 whose value is known only at run time; a program named by a variable; matching
-changed by shell options; and tools that are not listed above. A script file
+changed by shell options; and tools that are not listed above. A command whose
+first word is known only at run time (a variable, a default value or a command
+substitution before or in place of its name) is not looked up, so a text given
+to it is not read by this check; the present checks still apply to it. A script file
 that a shell runs is not such a text. A tool that starts the text in another
 folder by itself (a login shell of `su`, `find -execdir`) is judged from the
 folder of the command. A folder or a variable that the text of `eval` changes is

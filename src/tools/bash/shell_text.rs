@@ -1502,32 +1502,19 @@ pub(super) fn rejection(
             overflow = true;
             break;
         }
-        // What stands behind an expansion in a program's place, as one more
-        // small text; a folder it reaches holds for the whole text.
-        let Some(behind) = bash_write_guard::commands_behind_expansions(&text) else {
+        let folders = match judge.text(&text, &folders) {
+            Ok(folders) => folders,
+            Err(finding) => return Some(refusal(finding, root)),
+        };
+        let Some(inner) = texts_in(&text, readings) else {
             return Some(refusal(Finding::Unreadable, root));
         };
-        let mut folders = folders;
-        let again = behind.iter().flat_map(|behind| [behind, &text]);
-        for reading in std::iter::once(&text).chain(again) {
-            folders = match judge.text(reading, &folders) {
-                Ok(folders) => folders,
-                Err(finding) => return Some(refusal(finding, root)),
-            };
-        }
-        let mut found: Vec<String> = Vec::new();
-        for reading in std::iter::once(&text).chain(&behind) {
-            let Some(mut inner) = texts_in(reading, readings) else {
-                return Some(refusal(Finding::Unreadable, root));
-            };
-            inner.found.retain(|text| !found.contains(text));
-            readings = inner.readings;
-            overflow |= inner.overflow;
-            found.append(&mut inner.found);
-        }
-        count += found.len();
+        readings = inner.readings;
+        overflow |= inner.overflow;
+        count += inner.found.len();
         pending.extend(
-            found
+            inner
+                .found
                 .into_iter()
                 .map(|text| (text, level + 1, folders.clone())),
         );

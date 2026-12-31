@@ -189,6 +189,60 @@ const ORDINARY: &[(bool, &str)] = &[
         ALLOW,
         r#"npm exec --legacy-peer-deps --loglevel warn -s echo "it's done""#,
     ),
+    // A command whose first word is known only at run time.
+    (ALLOW, r#"eval '$(command -v python3) a.txt'"#),
+    (ALLOW, r#"sh -c '$(command -v python3) a.txt'"#),
+    (ALLOW, r#"eval '$(command -v cargo) build --release'"#),
+    (ALLOW, r#"sh -c '$(command -v cargo) build --release'"#),
+    (ALLOW, r#"eval '$(which ls) -la src'"#),
+    (ALLOW, r#"sh -c '$(which ls) -la src'"#),
+    (ALLOW, r#"eval '$(command -v grep) -rn '\''cd ..'\'' src'"#),
+    (ALLOW, r#"sh -c '$(command -v grep) -rn '\''cd ..'\'' src'"#),
+    (ALLOW, r#"eval '${CC:-gcc} -o a a.txt'"#),
+    (ALLOW, r#"sh -c '${CC:-gcc} -o a a.txt'"#),
+    (ALLOW, r#"eval '${PYTHON:-python3} -c '\''print(1)'\'''"#),
+    (ALLOW, r#"sh -c '${PYTHON:-python3} -c '\''print(1)'\'''"#),
+    (ALLOW, r#"eval '${EDITOR:-vi} a.txt'"#),
+    (ALLOW, r#"sh -c '${EDITOR:-vi} a.txt'"#),
+    (ALLOW, r#"eval '${x:-echo} "done; ok"'"#),
+    (ALLOW, r#"sh -c '${x:-echo} "done; ok"'"#),
+    (ALLOW, r#"eval '${MAKE:-make} -C src'"#),
+    (ALLOW, r#"sh -c '${MAKE:-make} -C src'"#),
+    (ALLOW, r#"eval '"$(command -v node)" --version'"#),
+    (ALLOW, r#"sh -c '"$(command -v node)" --version'"#),
+    (
+        ALLOW,
+        r#"eval '$(command -v python3) -m pytest -q 2>&1 | tail -5'"#,
+    ),
+    (
+        ALLOW,
+        r#"sh -c '$(command -v python3) -m pytest -q 2>&1 | tail -5'"#,
+    ),
+    (ALLOW, r#"eval '`which ls` src'"#),
+    (ALLOW, r#"sh -c '`which ls` src'"#),
+    (ALLOW, r#"eval 'echo ${x:-/usr/local}'"#),
+    (ALLOW, r#"sh -c 'echo ${x:-/usr/local}'"#),
+    (ALLOW, r#"eval 'echo "${HOME:-/root}"'"#),
+    (ALLOW, r#"sh -c 'echo "${HOME:-/root}"'"#),
+    (ALLOW, r#"eval 'test -n "${CI:-}" && echo ci'"#),
+    (ALLOW, r#"sh -c 'test -n "${CI:-}" && echo ci'"#),
+    (ALLOW, r#"eval ': ${OUT:=build}; echo $OUT'"#),
+    (ALLOW, r#"sh -c ': ${OUT:=build}; echo $OUT'"#),
+    (ALLOW, r#"eval '${x:-cd src}; ls'"#),
+    (ALLOW, r#"sh -c '${x:-cd src}; ls'"#),
+    (ALLOW, r#"sh -c '${RUNNER:-env} FOO=1 cat a.txt'"#),
+    (ALLOW, r#"eval '$(date +%s) || true'"#),
+    (ALLOW, r#"sh -c '$(date +%s) || true'"#),
+    (ALLOW, r#"eval 'V=${V:-1.0}; echo $V'"#),
+    (ALLOW, r#"sh -c 'V=${V:-1.0}; echo $V'"#),
+    (ALLOW, r#"eval '$SHELL -c '\''echo hi'\'''"#),
+    (ALLOW, r#"sh -c '$SHELL -c '\''echo hi'\'''"#),
+    (ALLOW, r#"eval 'cd sub && ${PAGER:-cat} ../a.txt'"#),
+    (ALLOW, r#"sh -c 'cd sub && ${PAGER:-cat} ../a.txt'"#),
+    (ALLOW, r#"eval 'cd sub && ${PAGER:-ls} ..'"#),
+    (ALLOW, r#"sh -c 'cd sub && ${PAGER:-ls} ..'"#),
+    (ALLOW, r#"eval 'nice --zz cp a.txt ${X:-sub/g}'"#),
+    (ALLOW, r#"sh -c 'nice --zz cp a.txt ${X:-sub/g}'"#),
 ];
 
 #[test]
@@ -947,20 +1001,13 @@ fn words_of_npm_are_read_the_way_npm_reads_them() {
 }
 
 #[test]
-fn a_command_behind_an_expansion_that_can_give_nothing_is_read() {
+fn commands_with_an_expansion_in_front_keep_their_answer() {
     let fixture = fixture();
     let refused = [
-        // The default word of an expansion is the command.
-        "${x:-cd ..; ls}",
-        "${x:-cat out/secret}",
         // An expansion in front of the command word.
         "`` cat out/secret",
         "${x:-}cat out/secret",
         "\"$()\" cd ..",
-        "true; `true` eval 'cd ..'",
-        "''`` eval 'cd ..'",
-        "${x:-${x:-}}eval 'cd ..'",
-        "\"${x:-}$()\"eval 'cd ..'",
         // A `#` right behind an expansion is part of a word.
         "$()#; cat out/secret",
         "true ${x:- #}; cat out/secret",
@@ -986,40 +1033,18 @@ fn assert_texts(fixture: &Fixture, allow: bool, texts: &[&str]) {
 }
 
 #[test]
-fn comments_and_line_continuations_do_not_hide_a_command_behind_an_expansion() {
-    let fixture = fixture();
-    assert_texts(
-        &fixture,
-        REFUSE,
-        &[
-            "true # it's\n`` eval 'cd ..'",
-            "true # a \\\n`` eval 'cd ..'",
-            "true; \\\n `` eval 'cd ..'",
-            "\"\\\n$()\"eval 'cd ..'",
-        ],
-    );
-}
-
-#[test]
-fn the_places_of_a_command_behind_an_expansion_are_read() {
+fn commands_with_an_expansion_in_other_places_keep_their_answer() {
     let fixture = fixture();
     assert_texts(
         &fixture,
         REFUSE,
         &[
             "if false; then :; elif $() eval 'cd ..'; then :; fi",
-            "until `` eval 'cd ..'; do :; done",
-            "time ${x:-}eval 'cd ..'",
             "a=$(date -u x) $() eval 'cd ..'",
             "case x in x) $() eval 'cd ..';; esac",
-            ">/dev/null ${x:-}eval 'cd ..'",
-            "2>/dev/null `` eval 'cd ..'",
             "env -i $() eval 'cd ..'",
-            "timeout 5 ${x:-} eval 'cd ..'",
         ],
     );
-    // Short enough for the checks of the command line, with more texts than
-    // half the limit.
     let many = format!("$() true;{}", "eval :;".repeat(34));
     assert_texts(
         &fixture,
@@ -1041,23 +1066,8 @@ fn a_value_of_a_flag_and_the_short_spelling_of_exec_are_read_for_npm() {
 }
 
 #[test]
-fn a_hash_behind_an_expansion_starts_no_comment() {
+fn commands_after_a_here_document_stay_allowed() {
     let fixture = fixture();
-    assert_texts(
-        &fixture,
-        REFUSE,
-        &[
-            "${x:-#a }; `` eval 'cd ..'",
-            "''#; `` eval 'cd ..'",
-            "\"$()\"#; `` eval 'cd ..'",
-        ],
-    );
-}
-
-#[test]
-fn a_command_behind_an_expansion_after_a_here_document_is_read() {
-    let fixture = fixture();
-    assert_texts(&fixture, REFUSE, &["cat <<'EOF'\nx\nEOF\n`` eval 'cd ..'"]);
     assert_texts(
         &fixture,
         ALLOW,
@@ -1069,31 +1079,15 @@ fn a_command_behind_an_expansion_after_a_here_document_is_read() {
 }
 
 #[test]
-fn a_text_given_again_is_judged_in_the_folder_reached_behind_an_expansion() {
+fn an_expansion_behind_many_prefixes_is_refused() {
     let fixture = fixture();
-    let outside = fixture.root.parent().unwrap().join("outside");
-    std::os::unix::fs::symlink(outside, fixture.root.join("sub/leak")).unwrap();
-    assert_texts(
-        &fixture,
-        REFUSE,
-        &[
-            "`` cd sub; sh -c 'cat leak/secret'",
-            "`` cd \"$DIR\"; sh -c 'echo $x; cat a.txt'",
-        ],
-    );
-}
-
-#[test]
-fn a_command_behind_many_prefixes_or_nested_default_words_is_read() {
-    let fixture = fixture();
-    let nested = format!("{}${{x:-}}eval 'cd ..'{}", "${x:-".repeat(9), "}".repeat(9));
     let assigned = format!("env {}$() eval 'cd ..'", "a=1 ".repeat(33));
     let prefixed = format!("{}$() eval 'cd ..'", "env ".repeat(17));
-    assert_texts(&fixture, REFUSE, &[&assigned, &prefixed, &nested]);
+    assert_texts(&fixture, REFUSE, &[&assigned, &prefixed]);
 }
 
 #[test]
-fn a_case_behind_a_prefix_inside_a_substitution_is_read() {
+fn a_case_behind_a_prefix_inside_a_substitution_is_unreadable() {
     let fixture = fixture();
     let refused = ["coproc ", "time -p "].map(|head| {
         let odd = format!("echo \"$({head}case a in a) echo \"'\";; esac)\"");
@@ -1111,19 +1105,7 @@ fn a_case_behind_a_prefix_inside_a_substitution_is_read() {
 }
 
 #[test]
-fn a_hash_in_a_quoted_default_word_keeps_its_path() {
-    let fixture = fixture();
-    let outside = fixture.root.parent().unwrap().join("outside");
-    std::os::unix::fs::symlink(outside, fixture.root.join("o#t")).unwrap();
-    assert_texts(
-        &fixture,
-        REFUSE,
-        &["${x:-cat 'o#t/secret'}", "${x:-cat \"o#t/secret\"}"],
-    );
-}
-
-#[test]
-fn the_words_behind_an_expansion_keep_their_meaning() {
+fn static_words_beside_an_expansion_are_judged() {
     let fixture = fixture();
     assert_texts(
         &fixture,
@@ -1132,7 +1114,6 @@ fn the_words_behind_an_expansion_keep_their_meaning() {
             "$() cat \"out\"/secret",
             "$() cd \"$DIR\"; cat a.txt",
             "$(echo \\') eval 'cd ..'",
-            "${x:-cat \"out/secret\"}",
         ],
     );
     assert_texts(
@@ -1151,8 +1132,62 @@ fn the_words_behind_an_expansion_keep_their_meaning() {
 }
 
 #[test]
-fn more_prefix_words_than_are_followed_are_refused() {
+fn an_expansion_behind_many_option_words_is_refused() {
     let fixture = fixture();
     let many = format!("env {}$() true", "-i ".repeat(70));
     assert_texts(&fixture, REFUSE, &[&many]);
+}
+
+#[test]
+fn an_escaped_quote_in_a_substitution_does_not_hide_a_later_command() {
+    let fixture = fixture();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &[
+            "$(true \\'); cat out/secret",
+            "echo $(true \\'); cat out/secret",
+            "echo $(true x); cat out/secret",
+        ],
+    );
+}
+
+/// A command whose first word is known only at run time (Issue #1667).
+const KNOWN_LIMITS: &[&str] = &[
+    "${x:-cd ..; ls}",
+    "${x:-cat out/secret}",
+    "true; `true` eval 'cd ..'",
+    "''`` eval 'cd ..'",
+    "${x:-${x:-}}eval 'cd ..'",
+    "\"${x:-}$()\"eval 'cd ..'",
+    "${x:-#a }; `` eval 'cd ..'",
+    "''#; `` eval 'cd ..'",
+    "\"$()\"#; `` eval 'cd ..'",
+    "true # it's\n`` eval 'cd ..'",
+    "true # a \\\n`` eval 'cd ..'",
+    "true; \\\n `` eval 'cd ..'",
+    "\"\\\n$()\"eval 'cd ..'",
+    "until `` eval 'cd ..'; do :; done",
+    "time ${x:-}eval 'cd ..'",
+    ">/dev/null ${x:-}eval 'cd ..'",
+    "2>/dev/null `` eval 'cd ..'",
+    "timeout 5 ${x:-} eval 'cd ..'",
+    "cat <<'EOF'\nx\nEOF\n`` eval 'cd ..'",
+    "`` cd sub; sh -c 'cat leak/secret'",
+    "`` cd \"$DIR\"; sh -c 'echo $x; cat a.txt'",
+    "${x:-${x:-${x:-${x:-${x:-${x:-${x:-${x:-${x:-${x:-}eval 'cd ..'}}}}}}}}}",
+    "${x:-cat 'o#t/secret'}",
+    "${x:-cat \"o#t/secret\"}",
+    "${x:-cat \"out/secret\"}",
+];
+
+#[test]
+fn known_limits_keep_their_present_answer() {
+    let fixture = fixture();
+    let outside = fixture.root.parent().unwrap().join("outside");
+    for link in ["sub/leak", "o#t"] {
+        std::os::unix::fs::symlink(&outside, fixture.root.join(link)).unwrap();
+    }
+    assert_eq!(KNOWN_LIMITS.len(), 25);
+    assert_texts(&fixture, ALLOW, KNOWN_LIMITS);
 }
