@@ -20,10 +20,8 @@ pub(crate) enum ReadSeriesEvent {
 
 pub(crate) fn read_key(root: &Path, arguments: &Value) -> Option<ReadKey> {
     let raw = arguments.get("path")?.as_str()?;
-    let path = if crate::tools::workspace_scope::is_container() {
-        crate::tools::workspace_scope::paths::prepare_read(root, raw)
-            .ok()?
-            .resolved
+    let path = if crate::tools::workspace_scope::snapshot().is_some() {
+        crate::tools::workspace_scope::paths::container_read_key(root, raw)?
     } else {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let target = if Path::new(raw).is_absolute() {
@@ -46,6 +44,54 @@ pub(crate) fn read_key(root: &Path, arguments: &Value) -> Option<ReadKey> {
         start_line,
         end_line,
     })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReadSeriesTurn {
+    events: Vec<ReadSeriesEvent>,
+    read_calls: usize,
+    recorded_reads: usize,
+    non_read_calls: usize,
+    pending_read: Option<ReadKey>,
+}
+
+impl ReadSeriesTurn {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn note_call(
+        &mut self,
+        root: &Path,
+        name: &str,
+        stage_tool: bool,
+        arguments: &Value,
+    ) {
+        self.pending_read = None;
+        if matches!(name, "Write" | "Edit" | "Bash") || stage_tool {
+            self.events.push(ReadSeriesEvent::Break);
+            self.non_read_calls += 1;
+        } else if name == "Read" {
+            self.read_calls += 1;
+            self.pending_read = read_key(root, arguments);
+        } else {
+            self.non_read_calls += 1;
+        }
+    }
+
+    pub(crate) fn note_read_success(&mut self) {
+        if let Some(key) = self.pending_read.take() {
+            self.events.push(ReadSeriesEvent::Read(key));
+            self.recorded_reads += 1;
+        }
+    }
+
+    pub(crate) fn observe(&self, tracker: &mut PostWriteCompletionTracker, may_hint: bool) -> bool {
+        let all_tools_are_reads = self.read_calls > 0
+            && self.non_read_calls == 0
+            && self.recorded_reads == self.read_calls;
+        tracker.observe_turn(all_tools_are_reads, &self.events, may_hint)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -128,7 +174,13 @@ impl PostWriteCompletionTracker {
                 }
             }
         }
-        if may_hint && all_tools_are_reads && all_already_read && !self.series_hinted {
+        let failure_open = self.unresolved_bash_failure || self.unresolved_mutation_failure;
+        if may_hint
+            && !failure_open
+            && all_tools_are_reads
+            && all_already_read
+            && !self.series_hinted
+        {
             self.series_hinted = true;
             return true;
         }
@@ -139,6 +191,7 @@ impl PostWriteCompletionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn key(path: &str, start_line: Option<usize>, end_line: Option<usize>) -> ReadKey {
         ReadKey {
@@ -195,6 +248,65 @@ mod tests {
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], false));
         assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], false));
         assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+    }
+
+    #[test]
+    fn an_open_bash_failure_suppresses_a_hint_until_it_is_resolved() {
+        let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
+        tracker.note_bash_result(false, Some("exit_127"));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        tracker.note_bash_result(true, None);
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+    }
+
+    #[test]
+    fn an_open_edit_failure_suppresses_a_hint_until_it_is_resolved() {
+        let mut tracker = PostWriteCompletionTracker::default();
+        tracker.note_successful_write("notes.txt");
+        tracker.note_recoverable_tool_error("Edit");
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        tracker.note_successful_write("notes.txt");
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+    }
+
+    #[test]
+    fn an_open_failure_does_not_use_up_the_series_hint() {
+        let mut tracker = PostWriteCompletionTracker::default();
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        tracker.unresolved_bash_failure = true;
+        assert!(!tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+        tracker.unresolved_bash_failure = false;
+        assert!(tracker.observe_turn(true, &[read("notes.txt", None, None)], true));
+    }
+
+    #[test]
+    fn a_stage_tool_call_starts_a_new_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
+        let read_args = json!({"path": "notes.txt"});
+        let mut tracker = PostWriteCompletionTracker::default();
+        let read_turn = |root: &Path| {
+            let mut turn = ReadSeriesTurn::new();
+            turn.note_call(root, "Read", false, &read_args);
+            turn.note_read_success();
+            turn
+        };
+        assert!(!read_turn(&root).observe(&mut tracker, true));
+        assert!(read_turn(&root).observe(&mut tracker, true));
+
+        let mut stage = ReadSeriesTurn::new();
+        stage.note_call(&root, "SubmitStage", true, &json!({}));
+        assert!(!stage.observe(&mut tracker, true));
+        assert!(!read_turn(&root).observe(&mut tracker, true));
+        assert!(read_turn(&root).observe(&mut tracker, true));
     }
 
     #[test]

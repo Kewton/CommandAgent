@@ -325,7 +325,7 @@ fn hard_block_skips_the_blocked_command_after_a_soft_nudge() {
 }
 
 #[test]
-fn hard_block_reads_after_a_write_never_complete_the_run() {
+fn hard_block_counts_as_an_open_failure_for_the_repeated_read_hint() {
     let parent = tempfile::tempdir().unwrap();
     let server = MockKevServer::spawn(true);
     let env = kev_env(&server);
@@ -360,7 +360,11 @@ fn hard_block_reads_after_a_write_never_complete_the_run() {
     );
     let requests = result["requests"].to_string();
     let hint = "Finish with a final answer if all work is done, otherwise go on.";
-    assert_eq!(requests.matches(hint).count(), 1, "{result}");
+    assert_eq!(
+        requests.matches(hint).count(),
+        0,
+        "a repeated-read hint was given while the hard block is an open failure: {result}"
+    );
     assert!(
         events
             .iter()

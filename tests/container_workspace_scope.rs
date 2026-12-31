@@ -667,6 +667,10 @@ fn container_scope_repeated_read_after_write_gets_one_hint_and_does_not_complete
         "a repeated Read must not complete the run: {:?}",
         result.map(|outcome| outcome.final_text)
     );
+    assert!(
+        !client.replies.lock().unwrap().is_empty(),
+        "scripted replies were exhausted instead of reaching the limit"
+    );
     let requests = client.requests.lock().unwrap();
     let occurrences: usize = requests
         .iter()
@@ -1277,36 +1281,55 @@ mod binary_completion_summary {
         }
 
         fn command(&self, host: &str, protocol: &str, prompt: &str) -> Command {
+            self.command_with(host, protocol, prompt, "ollama", false)
+        }
+
+        fn command_with_all_addresses(&self, host: &str, protocol: &str, prompt: &str) -> Command {
+            self.command_with(host, protocol, prompt, "openai-compatible", true)
+        }
+
+        fn command_with(
+            &self,
+            host: &str,
+            protocol: &str,
+            prompt: &str,
+            planner_provider: &str,
+            all_addresses: bool,
+        ) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+            command.args([
+                "--provider",
+                "ollama",
+                "--model",
+                "test-model",
+                "--planner-provider",
+                planner_provider,
+                "--planner-model",
+                "test-model",
+                "--ollama-host",
+                host,
+                "--chat-timeout-secs",
+                "30",
+                "--tool-protocol",
+                protocol,
+                "--prompt",
+                prompt,
+                "--workspace-scope",
+                "container",
+                "--sandbox",
+                "off",
+                "--cwd",
+                self.work.to_str().unwrap(),
+                "--state-dir",
+                self.state.to_str().unwrap(),
+                "--yes",
+                "--no-footer",
+            ]);
+            if all_addresses {
+                let base_url = format!("{host}/v1");
+                command.args(["--lm-studio-host", host, "--base-url", &base_url]);
+            }
             command
-                .args([
-                    "--provider",
-                    "ollama",
-                    "--model",
-                    "test-model",
-                    "--planner-provider",
-                    "ollama",
-                    "--planner-model",
-                    "test-model",
-                    "--ollama-host",
-                    host,
-                    "--chat-timeout-secs",
-                    "30",
-                    "--tool-protocol",
-                    protocol,
-                    "--prompt",
-                    prompt,
-                    "--workspace-scope",
-                    "container",
-                    "--sandbox",
-                    "off",
-                    "--cwd",
-                    self.work.to_str().unwrap(),
-                    "--state-dir",
-                    self.state.to_str().unwrap(),
-                    "--yes",
-                    "--no-footer",
-                ])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &self.home)
@@ -1363,6 +1386,55 @@ mod binary_completion_summary {
             json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "notes.md"}}}]}),
             json!({"role": "assistant", "content": "Created notes.md."}),
         ])
+    }
+
+    #[test]
+    fn repeated_read_after_write_exits_nonzero_and_is_not_completed() {
+        let paths = RunPaths::new();
+        let mut replies = VecDeque::from(vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "Write", "arguments": {"path": "notes.md", "content": "# Notes\nA small project.\n"}}}]
+        })]);
+        for _ in 0..100 {
+            replies.push_back(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "notes.md"}}}]
+            }));
+        }
+        let server = MockServer::start(MockMode::Replies(replies));
+        let output = ChildGuard {
+            child: Some(
+                paths
+                    .command_with_all_addresses(
+                        &server.host,
+                        "native",
+                        "Create notes.md and keep reading it.",
+                    )
+                    .spawn()
+                    .unwrap(),
+            ),
+        }
+        .wait_output();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            !combined.to_lowercase().contains("completed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let events = std::fs::read_to_string(&paths.events).unwrap_or_default();
+        assert!(
+            events.contains("\"event\":\"tool_execute\"")
+                && events.contains("\"name\":\"Write\"")
+                && events.contains("\"name\":\"Read\""),
+            "{events}"
+        );
     }
 
     #[test]

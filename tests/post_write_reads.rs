@@ -246,6 +246,10 @@ fn repeated_read_after_write_gets_one_hint_and_stops_at_the_limit() {
         "a repeated Read must not complete the run: {:?}",
         result.map(|outcome| outcome.final_text)
     );
+    assert!(
+        !client.replies.lock().unwrap().is_empty(),
+        "scripted replies were exhausted instead of reaching the limit"
+    );
     assert_eq!(hint_occurrences(&requests), 1);
     assert_eq!(hint_requests(&requests), 1);
     let events = std::fs::read_to_string(root.join("events.jsonl")).unwrap_or_default();
@@ -339,5 +343,9 @@ fn no_hint_while_a_required_path_is_missing() {
     let (result, requests) = run(&root, 2, &required, &mut client);
 
     assert!(result.is_err());
+    assert!(
+        !client.replies.lock().unwrap().is_empty(),
+        "scripted replies were exhausted instead of reaching the limit"
+    );
     assert_eq!(hint_occurrences(&requests), 0);
 }

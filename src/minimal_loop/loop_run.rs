@@ -1474,10 +1474,7 @@ fn run_session_planned(
         let mut batch_changed_paths = Vec::new();
         let mut batch_non_edit_tools = 0usize;
         let mut batch_all_read_only_tools = !tool_calls.is_empty();
-        let mut batch_read_series = Vec::new();
-        let mut batch_read_calls = 0usize;
-        let mut batch_recorded_reads = 0usize;
-        let mut batch_non_read_calls = 0usize;
+        let mut batch_read_turn = post_write_completion::ReadSeriesTurn::new();
         let mut batch_had_recoverable_tool_error = false;
         let mut batch_had_hidden_path_feedback = false;
         let mut batch_had_execution_progress = false;
@@ -1497,19 +1494,12 @@ fn run_session_planned(
             if ui.interrupted() {
                 bail!("interrupted by user");
             }
-            match call.name.as_str() {
-                "Write" | "Edit" | "Bash" => {
-                    batch_read_series.push(post_write_completion::ReadSeriesEvent::Break);
-                    batch_non_read_calls += 1;
-                }
-                "Read" => {
-                    batch_read_calls += 1;
-                }
-                _ => batch_non_read_calls += 1,
-            }
-            let read_key = (call.name == "Read")
-                .then(|| post_write_completion::read_key(&config.workspace_root, &call.arguments))
-                .flatten();
+            batch_read_turn.note_call(
+                &config.workspace_root,
+                &call.name,
+                registry.is_stage_tool(&call.name),
+                &call.arguments,
+            );
             let bash_command = recovered_bash_command(&call.name, &call.arguments);
             if let Some(reason) = crate::planner::recovery_inspection::tool_rejection(
                 config,
@@ -1898,10 +1888,7 @@ fn run_session_planned(
                             batch_changed_paths.push(path);
                         }
                     }
-                    if let Some(key) = read_key {
-                        batch_read_series.push(post_write_completion::ReadSeriesEvent::Read(key));
-                        batch_recorded_reads += 1;
-                    }
+                    batch_read_turn.note_read_success();
                     if matches!(call.name.as_str(), "Write" | "Edit") {
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
@@ -2276,14 +2263,7 @@ fn run_session_planned(
             && required_paths.is_empty()
             && combined_contract.is_none()
             && !implementation_completion.stage_has_unmet_obligation();
-        let batch_all_read_tools = batch_read_calls > 0
-            && batch_non_read_calls == 0
-            && batch_recorded_reads == batch_read_calls;
-        if post_write_completion_tracker.observe_turn(
-            batch_all_read_tools,
-            &batch_read_series,
-            may_hint,
-        ) {
+        if batch_read_turn.observe(&mut post_write_completion_tracker, may_hint) {
             pending_feedback = Some(post_write_completion::REPEATED_READ_HINT.to_string());
             continue;
         }
