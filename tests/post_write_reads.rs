@@ -168,7 +168,10 @@ fn run(
     max_iterations: usize,
     required_paths: &[String],
     client: &mut ScriptedClient,
-) -> (Result<RunSessionOutcome, String>, Vec<Vec<ConversationMessage>>) {
+) -> (
+    Result<RunSessionOutcome, String>,
+    Vec<Vec<ConversationMessage>>,
+) {
     let config = config(root, max_iterations);
     let result = run_session_with_outcome_with_ui(
         client,

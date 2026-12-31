@@ -7438,10 +7438,12 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                 );
             }
 
-            /// `stage_has_unmet_obligation`: the second Read of a committed output would end this
-            /// run (the control below). With a stage open it is asked again instead.
+            /// Read turns after a commit never end the run (Issue #1659). With a stage open they
+            /// are not even a repeated-read hint series start; the run is asked again instead.
             #[test]
             fn a_read_after_a_commit_goes_on_while_a_stage_is_open() {
+                const HINT_MARKER: &str =
+                    "Finish with a final answer if all work is done, otherwise go on.";
                 let Some(world) =
                     one_process("a_read_after_a_commit_goes_on_while_a_stage_is_open")
                 else {
@@ -7461,16 +7463,24 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                     requests.len()
                 );
                 assert!(
+                    !requests
+                        .iter()
+                        .any(|body| body.to_string().contains(HINT_MARKER)),
+                    "a repeated-read hint was given while the stage is open"
+                );
+                assert!(
                     !world
                         .events()
                         .contains("post_write_read_confirmation_completed")
                 );
             }
 
-            /// The control of the test above: the same two Reads with every stage sealed do end the
-            /// session there, so those Reads are the ones that path counts.
+            /// The control of the test above: the same two Reads with every stage sealed get one
+            /// repeated-read hint and continue to the next reply; the old read completion is gone.
             #[test]
             fn two_reads_after_every_stage_is_sealed_end_the_session() {
+                const HINT_MARKER: &str =
+                    "Finish with a final answer if all work is done, otherwise go on.";
                 let Some(world) =
                     one_process("two_reads_after_every_stage_is_sealed_end_the_session")
                 else {
@@ -7485,9 +7495,14 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                 });
                 let (requests, result) = world.prompt(responder);
                 result.unwrap();
-                assert_eq!(requests.len(), 4);
+                assert_eq!(requests.len(), 5);
+                let hints = requests
+                    .iter()
+                    .filter(|body| body.to_string().contains(HINT_MARKER))
+                    .count();
+                assert_eq!(hints, 1);
                 assert!(
-                    world
+                    !world
                         .events()
                         .contains("post_write_read_confirmation_completed"),
                     "{}",

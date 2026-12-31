@@ -1,12 +1,12 @@
 case_id = "issue238-repeated-read-completion"
-source = "Issue #238 unchanged identical Read compaction and bounded completion regression"
+source = "Issue #238 unchanged identical Read compaction and bounded completion regression; Issue #1659 changed the rule: Read turns after a write no longer complete the run, a repeated Read turn gets one hint, and a run that only repeats Reads ends at the existing limit rather than as completed"
 required_paths = []
 verify_commands = []
 required_capabilities = []
 required_evidence = []
 required_obligations = []
 deferred_verify_requirements = []
-evidence_hint_tokens = ["tool_read_unchanged", "post_write_read_confirmation_completed", "completed", "turn_limit:8"]
+evidence_hint_tokens = ["tool_read_unchanged", "budget_exhausted:workspace_progress_recorded", "failed", "turn_limit:8"]
 
 [route_closure]
 include = []
@@ -27,9 +27,10 @@ fixtures/repeated-read-completion.jsonl = [
   "\"identical_consecutive\":true",
   "\"completion_candidate\":true",
   "\"compact_head_lines\":20",
-  "\"reason\":\"post_write_read_confirmation_completed\"",
-  "\"status\":\"completed\"",
-  "\"turns\":3",
+  "\"reason\":\"budget_exhausted:workspace_progress_recorded\"",
+  "\"hints\":1",
+  "\"status\":\"failed\"",
+  "\"turns\":8",
   "\"turn_limit\":8"
 ]
 
@@ -41,6 +42,6 @@ fixtures/repeated-read-completion.jsonl = [
   "\"name\":\"Read\"",
   "\"turn\":3",
   "\"event\":\"tool_read_unchanged\"",
-  "\"reason\":\"post_write_read_confirmation_completed\"",
-  "\"status\":\"completed\""
+  "\"reason\":\"budget_exhausted:workspace_progress_recorded\"",
+  "\"status\":\"failed\""
 ]
