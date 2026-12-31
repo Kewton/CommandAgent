@@ -934,9 +934,7 @@ fn run_session_planned(
             );
             provider_turn_timeouts = 0;
         }
-        let carried_feedback = pending_feedback
-            .clone()
-            .filter(|_| !empty_fresh_retry_active);
+        let carried_feedback = pending_feedback.clone();
         let mut reply = match chat_result {
             Ok(reply) => {
                 pending_feedback = None;
