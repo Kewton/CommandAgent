@@ -29,6 +29,8 @@ fixtures/repeated-read-completion.jsonl = [
   "\"compact_head_lines\":20",
   "\"reason\":\"budget_exhausted:workspace_progress_recorded\"",
   "\"hints\":1",
+  "\"turn\":8",
+  "\"tool_calls\":8",
   "\"status\":\"failed\"",
   "\"turns\":8",
   "\"turn_limit\":8"

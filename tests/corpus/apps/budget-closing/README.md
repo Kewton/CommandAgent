@@ -82,7 +82,7 @@ contract, and only with `once`.
 | Phase | When | `guard_reason` |
 |---|---|---|
 | `notice` | the request sent with three calls left, counting itself, carried the notice and was handed to the client (also when the call was interrupted afterwards); 0 or 1 per run, never when the limit is 3 or less | `remaining_calls_reached` |
-| `final_deferred` | after the notice, a normal final passed every existing check, or the existing post-write read confirmation was about to end the run, while an unresolved failure remained; 0 or more | `unresolved_failure` |
+| `final_deferred` | after the notice, a normal final passed every existing check while an unresolved failure remained; 0 or more | `unresolved_failure` |
 | `final_accepted` | after the notice, the same with no unresolved failure; at most once, and the run ends with it | `no_unresolved_failure` |
 | `exhausted_after_notice` | after the notice, the run reached the existing iteration-budget exit; at most once | `iteration_budget_exhausted` |
 
