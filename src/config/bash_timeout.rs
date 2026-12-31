@@ -122,6 +122,12 @@ pub fn installed() -> Resolved {
     INSTALLED.with(|cell| cell.borrow().clone())
 }
 
+/// Set this thread's configured limit without a command line.
+#[cfg(test)]
+pub(crate) fn install_for_test(secs: u64) {
+    INSTALLED.with(|cell| cell.borrow_mut().secs = secs);
+}
+
 /// Resolve every source and install the winner for this thread.
 pub(super) fn install(cli: &Cli, workspace_root: &Path) -> anyhow::Result<()> {
     let selected = default_preset::resolve_effective_preset_name(

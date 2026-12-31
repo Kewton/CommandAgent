@@ -213,32 +213,46 @@ where
     )
 }
 
-/// One part of a call whose parts share one deadline: the part runs for what
-/// is left of `limit` since `started`.
-pub(crate) fn run_structured_part<F, G>(
-    command: &str,
-    root: &Path,
-    offline: bool,
+/// The one deadline that all parts of a split model call share: each part runs
+/// for what is left of the call's limit since the call started.
+pub(crate) struct CallDeadline {
     limit: CallLimit,
     started: Instant,
-    is_cancelled: F,
-    is_force_cancelled: G,
-) -> anyhow::Result<BashOutcome>
-where
-    F: Fn() -> bool,
-    G: Fn() -> bool,
-{
-    run_structured_cancel_and_force_inner(
-        command,
-        root,
-        offline,
-        limit.limit().saturating_sub(started.elapsed()),
-        is_cancelled,
-        is_force_cancelled,
-        None,
-        &BashAnswer::UNDECIDED,
-        Some(limit),
-    )
+}
+
+impl CallDeadline {
+    /// Start a call under the configured limit.
+    pub(crate) fn start() -> Self {
+        Self {
+            limit: CallLimit::configured(bash_timeout::installed().limit()),
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn run_part<F, G>(
+        &self,
+        command: &str,
+        root: &Path,
+        offline: bool,
+        is_cancelled: F,
+        is_force_cancelled: G,
+    ) -> anyhow::Result<BashOutcome>
+    where
+        F: Fn() -> bool,
+        G: Fn() -> bool,
+    {
+        run_structured_cancel_and_force_inner(
+            command,
+            root,
+            offline,
+            self.limit.limit().saturating_sub(self.started.elapsed()),
+            is_cancelled,
+            is_force_cancelled,
+            None,
+            &BashAnswer::UNDECIDED,
+            Some(self.limit),
+        )
+    }
 }
 
 fn run_with_timeout(

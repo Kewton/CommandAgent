@@ -1072,6 +1072,48 @@ mod tests {
 
     /// With no stage, the one cap measured from the start is today's behavior,
     /// and the event gets no new field.
+    /// The split path is pinned here: `runtime_bash_effects.rs` holds no tests.
+    fn run_split_call(root: &Path, command: &str, limit_secs: u64) -> String {
+        use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
+        use crate::planner::verify::normalize_runtime_bash_command_for_boundary;
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let plan = normalize_runtime_bash_command_for_boundary(command, root).unwrap();
+        assert!(plan.segments.len() > 1, "{plan:?}");
+        crate::config::bash_timeout::install_for_test(limit_secs);
+        let result = super::super::runtime_bash_effects::execute_split_runtime_bash(
+            &plan.segments,
+            root,
+            "generic",
+            NodeDependencySetupAuthority::None,
+            true,
+            None,
+            || false,
+            || false,
+        );
+        crate::config::bash_timeout::install_for_test(180);
+        result.expect_err("the call passes its limit").to_string()
+    }
+
+    #[test]
+    fn all_parts_of_one_split_call_share_one_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        // Each part alone is within the limit of 3 s; together they are not.
+        let message = run_split_call(root.path(), "sleep 2 && sleep 2", 3);
+        assert!(
+            message.contains("command timed out after 3000 ms (configured limit)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn no_part_of_a_split_call_starts_after_the_deadline() {
+        // Starting a process in a directory that is not there fails, so a
+        // timeout here means that none was started.
+        let root = tempfile::tempdir().unwrap();
+        let message = run_split_call(&root.path().join("gone"), "true && true", 0);
+        assert!(message.starts_with("command_timeout: true\n"), "{message}");
+    }
+
     #[test]
     fn without_a_stage_the_single_cap_and_the_event_are_unchanged() {
         let start = Instant::now();

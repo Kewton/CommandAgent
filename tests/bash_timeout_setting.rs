@@ -316,8 +316,8 @@ fn a_timed_out_command_leaves_no_process_of_its_group() {
     assert!(message.starts_with("command_timeout: "), "{message}");
     let pid = std::fs::read_to_string(dir.path().join("child.pid")).expect("child pid");
     let alive = || {
-        Command::new("kill")
-            .args(["-0", pid.trim()])
+        Command::new("ps")
+            .args(["-p", pid.trim()])
             .output()
             .expect("probe the child")
             .status

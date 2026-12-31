@@ -1,18 +1,4 @@
-use std::time::Instant;
-
 use super::*;
-use crate::config::bash_timeout::CallLimit;
-
-/// The parts of one split Bash call and the limit that they share.
-struct SplitBashCall<'a> {
-    segments: &'a [RuntimeNormalizedCommandSegment],
-    root: &'a Path,
-    profile: &'a str,
-    setup_authority: NodeDependencySetupAuthority,
-    offline: bool,
-    eval_events_path: Option<&'a Path>,
-    limit: CallLimit,
-}
 
 #[allow(clippy::too_many_arguments, reason = "cancel closures plus ctx")]
 pub(super) fn execute_split_runtime_bash<F, G>(
@@ -29,38 +15,7 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
-    let call = SplitBashCall {
-        segments,
-        root,
-        profile,
-        setup_authority,
-        offline,
-        eval_events_path,
-        limit: CallLimit::default(),
-    };
-    execute_split_call(call, is_cancelled, is_force_cancelled)
-}
-
-fn execute_split_call<F, G>(
-    call: SplitBashCall<'_>,
-    is_cancelled: F,
-    is_force_cancelled: G,
-) -> anyhow::Result<String>
-where
-    F: Fn() -> bool,
-    G: Fn() -> bool,
-{
-    let SplitBashCall {
-        segments,
-        root,
-        profile,
-        setup_authority,
-        offline,
-        eval_events_path,
-        limit,
-    } = call;
-    // Every part runs against this one start: one call has one deadline.
-    let started = Instant::now();
+    let deadline = crate::tools::bash::CallDeadline::start();
     let mut out = Vec::new();
     let mut and_chain_failed = false;
     let mut first_failure: Option<(usize, String, BashOutcomeKind)> = None;
@@ -110,12 +65,10 @@ where
             }
             RuntimeNormalizedCommand::Verify(verify_command) => {
                 let command = verify_command.as_str();
-                let outcome = crate::tools::bash::run_structured_part(
+                let outcome = deadline.run_part(
                     command,
                     root,
                     offline,
-                    limit,
-                    started,
                     &is_cancelled,
                     &is_force_cancelled,
                 )?;
@@ -232,52 +185,4 @@ fn runtime_dependency_setup_allows_verify_continuation(
         || setup
             .primary_reason
             .contains("has no project.dependencies table")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::planner::verify::normalize_runtime_bash_command_for_boundary;
-
-    fn run_split(root: &Path, command: &str, limit: CallLimit) -> anyhow::Result<String> {
-        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
-        let plan = normalize_runtime_bash_command_for_boundary(command, root).unwrap();
-        assert!(plan.segments.len() > 1, "{plan:?}");
-        let call = SplitBashCall {
-            segments: &plan.segments,
-            root,
-            profile: "generic",
-            setup_authority: NodeDependencySetupAuthority::None,
-            offline: true,
-            eval_events_path: None,
-            limit,
-        };
-        execute_split_call(call, || false, || false)
-    }
-
-    #[test]
-    fn all_parts_of_one_call_share_one_deadline() {
-        let limit = CallLimit::configured(Duration::from_millis(1500));
-        let root = tempfile::tempdir().unwrap();
-        let error = run_split(root.path(), "sleep 1 && sleep 1", limit)
-            .expect_err("the second part passes the shared deadline");
-        let message = error.to_string();
-        assert!(
-            message.contains("command timed out after 1500 ms (configured limit)"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn no_part_starts_after_the_deadline() {
-        let limit = CallLimit::within_step(Duration::from_secs(60), Duration::ZERO);
-        // Starting a process in a directory that is not there fails, so a
-        // timeout here means that none was started.
-        let root = tempfile::tempdir().unwrap();
-        let error = run_split(&root.path().join("gone"), "true && true", limit)
-            .expect_err("no time is left");
-        let message = error.to_string();
-        assert!(message.starts_with("command_timeout: true\n"), "{message}");
-        assert!(message.contains("(time left for the step)"), "{message}");
-    }
 }
