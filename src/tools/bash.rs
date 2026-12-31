@@ -553,8 +553,9 @@ where
     }
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
     remove_shell_cdpath(&mut process);
-    // A shell reads these at its start; `./FILE` is the other relaxed call.
-    if relaxed && crate::tools::workspace_scope::script_call::is_form(&command) {
+    // A shell reads these at its start. The text alone decides, so the removal
+    // holds for every way into this runner.
+    if crate::tools::workspace_scope::script_call::is_form(&command) {
         process.env_remove("BASH_ENV").env_remove("ENV");
     }
     let mut output = bounded_process::run_with_timeout_cancel_and_force(

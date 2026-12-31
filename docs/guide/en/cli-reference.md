@@ -378,7 +378,7 @@ A shell script of the workspace can be called in one form: `[cd DIR &&] bash|sh 
 - `bash gen.sh` without a `/`, which ran under the ordinary confinement before, is now relaxed.
 - The content of FILE is not checked.
 
-Known limit: FILE and DIR are looked at before the command starts, and a later replacement is not seen, as for `./FILE`. It can come from a process that an earlier call left, from another process of the container, or, in the same call, from a reading program of the pipe that writes files (`tee`, `tar -x`, `sed -i`) or an output redirect that names FILE, because they start together with the shell.
+Known limit: FILE and DIR are looked at before the command starts, and a later replacement is not seen, as for `./FILE`. It can come from a process that an earlier call left, from another process of the container, or, in the same call, from a program of the pipe that writes files or an output redirect that names FILE, because they start together with the shell.
 
 Every word written in a relaxed command, every redirect target, and every `cd` folder is compared with the protected places: credential files, `/run/secrets`, `/var/run/secrets`, `/proc` process entries, and CommandAgent records and state. A path that a program builds is not seen. A parent folder of a protected place outside the workspace may be listed by name, be the destination of a new file, or be entered with `cd`; reading it recursively, unpacking into it (except `/tmp`), deleting it, moving it, or changing its rights is refused. A name inside a protected place can appear in the output of a search by name such as `find / -name pmars`. A pattern that can match a protected place, such as `ls /tmp/*` or `ls /*`, is refused.
 
