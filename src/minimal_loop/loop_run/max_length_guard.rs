@@ -1,7 +1,7 @@
 use super::bash_work;
 use super::cut_off_reply::reached_output_limit;
 use super::{
-    MinimalRecoveryPaths, RunSessionOptions, RunSessionStepKind,
+    MinimalRecoveryPaths, RunSessionOptions, RunSessionStepKind, recovered_bash_command,
     render_minimal_recovery_stop_reason,
 };
 use crate::config::Config;
@@ -9,7 +9,7 @@ use crate::eval_events;
 use crate::minimal_loop::execution_progress::ExecutionProgress;
 use crate::planner::repair::{self, RecoveryHandoff};
 use crate::providers::AssistantReply;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Cut-off replies with no work in between that stop the run.
@@ -63,8 +63,15 @@ impl MaxLengthGuard {
 
     /// A successful Bash call: it ends the sequence only when it is work.
     /// Reading never does.
-    pub(super) fn bash_finished(&mut self, progress: ExecutionProgress, command: Option<&str>) {
-        if command.is_some_and(|command| bash_work::is_work(progress, command)) {
+    pub(super) fn bash_finished(
+        &mut self,
+        progress: ExecutionProgress,
+        name: &str,
+        arguments: &Value,
+    ) {
+        if recovered_bash_command(name, arguments)
+            .is_some_and(|command| bash_work::is_work(progress, &command))
+        {
             self.work_done();
         }
     }
@@ -201,7 +208,11 @@ mod tests {
         let mut guard = MaxLengthGuard::new(None);
         for index in 0..4 {
             assert!(!cut(&mut guard), "{index}");
-            guard.bash_finished(ExecutionProgress::New, Some("cargo test"));
+            guard.bash_finished(
+                ExecutionProgress::New,
+                "Bash",
+                &json!({"command": "cargo test"}),
+            );
         }
         assert!(cut(&mut guard), "the fifth of the session stops");
     }
@@ -215,7 +226,7 @@ mod tests {
         ] {
             let mut guard = MaxLengthGuard::new(None);
             assert!(!cut(&mut guard));
-            guard.bash_finished(progress, Some(command));
+            guard.bash_finished(progress, "Bash", &json!({"command": command}));
             assert!(cut(&mut guard), "{progress:?} {command}");
         }
     }

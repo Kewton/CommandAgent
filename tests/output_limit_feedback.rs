@@ -1199,7 +1199,7 @@ mod retry_effort {
         };
         let script = json!([
             {"content": "", "completion": 100},
-            {"function": {"name": "Read", "arguments": "{\"path\":\"seed.md\"}"}, "completion": 20},
+            {"function": {"name": "Bash", "arguments": "{\"command\":\"mkdir built\"}"}, "completion": 20},
             {"content": "", "completion": 20, "finish_reason": "length"},
             {"content": "A notes file keeps notes.", "completion": 8},
         ]);
