@@ -166,6 +166,41 @@ as `not_checked`, is kept), and keeps `next_action: "fix_command_failure"`. See
 | `--footer` | `<on\|off>` | `on` | Control the fixed TUI footer; off keeps scrollback breadcrumbs. | [Footer problems](troubleshooting.md#footer-rendering-problems) |
 | `--no-footer` | none | off | Disable the fixed TUI footer. Equivalent in effect to `--footer off`. | [Footer problems](troubleshooting.md#footer-rendering-problems) |
 
+## Text handed to a shell
+
+The path check of the Bash tool reads command text that these tools hand to a
+shell, and checks the static paths in it:
+
+| Kind | Tools |
+| --- | --- |
+| The text is always run by a shell | `eval`, the action of `trap`, `watch` |
+| Only the value of an option is | `-c` of the shells, of `su`, `flock` and `script`, and of `npx` and `npm exec` |
+| The following words are run as a command | `find -exec`, `xargs`, `parallel`, and prefixes such as `timeout` and `nice`; the two rules above apply to that command |
+
+- A path that leaves the workspace is refused. Relative paths are judged from
+  every folder a `cd` before the tool or inside the text can lead to; after a
+  `cd` to an unknown folder they are refused.
+- At most 4 levels and 64 texts are read for one command. A command beyond that,
+  or with a text that cannot be read, is refused.
+- The refusal names the path.
+
+Remaining limits, by kind:
+
+- text given as a configuration value (version control settings, `make`
+  variables, options of transfer tools);
+- text for another machine or container (`ssh`, `docker exec`);
+- programs in another language (`python3 -c`, `node -e`, `awk`);
+- a shell that reads standard input or a here-document;
+- words with a variable or a command substitution, unless their fixed part
+  already leaves the workspace;
+- a program named by a variable, and matching changed by shell options;
+- tools that are not in the table: they get the other checks only.
+
+A script file that a shell runs is not such a text. The lexical check is one
+layer and not a full sandbox. Under `--workspace-scope container`, a command
+that hands quoted text to a shell is not relaxed, so these checks refuse it when
+its text leaves the workspace.
+
 ## OS write, read, and network sandbox
 
 The `--sandbox auto|required|off` flag (default `auto`) controls an OS-level
