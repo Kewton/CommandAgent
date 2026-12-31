@@ -113,6 +113,24 @@ fn quotes_stay_paired(command: &str) -> bool {
     paired_substitutions(command).is_some()
 }
 
+/// Whether a text holds `$(`, `${`, or a backtick.
+fn holds_expansion(text: &str) -> bool {
+    ["$(", "${", "`"].iter().any(|open| text.contains(open))
+}
+
+/// Whether the text that a shell reads, its line continuations removed and its
+/// comments kept, holds an expansion that [`quotes_stay_paired`] does not hold
+/// for, with or without its heredoc bodies. An expansion that a line
+/// continuation splits is seen here.
+pub(super) fn joined_text_is_unpaired(command: &str) -> bool {
+    [
+        shell_lexical::join_line_continuations(command),
+        shell_lexical::join_lines_without_bodies(command),
+    ]
+    .iter()
+    .any(|joined| holds_expansion(joined) && !quotes_stay_paired(joined))
+}
+
 /// Where each outermost `$( )` of a command stands, as character positions;
 /// `None` when [`quotes_stay_paired`] does not hold.
 fn paired_substitutions(command: &str) -> Option<Vec<(usize, usize)>> {
@@ -339,9 +357,14 @@ fn paired_end(chars: &[char], open: usize, depth: usize) -> Option<usize> {
 /// backtick and an unresolved prefix are left out.
 pub(super) fn named_write_targets(command: &str) -> Option<Vec<(String, String)>> {
     let view = shell_lexical::write_guard_view(command)?;
-    let expansion = ["$(", "${", "`"].iter().any(|open| command.contains(open));
+    let joined = shell_lexical::join_line_continuations(command);
+    let expansion = holds_expansion(command) || holds_expansion(&joined);
     if (view.ambiguous_expansion && view.text != command)
-        || (expansion && !(quotes_stay_paired(command) && quotes_stay_paired(&view.text)))
+        || joined_text_is_unpaired(command)
+        || (expansion
+            && !(quotes_stay_paired(command)
+                && quotes_stay_paired(&joined)
+                && quotes_stay_paired(&view.text)))
         || lex_shell(&view.text, CrMode::WordChar).is_none()
     {
         return None;
@@ -598,7 +621,9 @@ pub(crate) fn protected_path_mutation(
     // When the elision cannot read the command, the write guard still fails
     // closed, but the protected-path reference would be lost. Read the raw text
     // as well so a protected mutation is still named (design 6 "None なら生").
-    if shell_lexical::strip_comments_and_heredocs(command).is_none() {
+    if shell_lexical::strip_comments_and_heredocs(command).is_none()
+        || splits_an_unpaired_expansion(command)
+    {
         targets.extend(raw_write_targets(command));
     }
     targets
@@ -668,6 +693,12 @@ fn backtick_target() -> WriteTarget {
     }
 }
 
+/// Whether a command with a line continuation is one the elided text cannot be
+/// trusted for: a `#` can be taken for a comment that a shell does not see.
+fn splits_an_unpaired_expansion(command: &str) -> bool {
+    command.contains("\\\n") && joined_text_is_unpaired(command)
+}
+
 fn write_targets(command: &str) -> Vec<WriteTarget> {
     let view = shell_lexical::write_guard_view(command);
     // #575: the ANSI-C / locale introducer is refused on the raw text and on the
@@ -693,6 +724,9 @@ fn write_targets(command: &str) -> Vec<WriteTarget> {
     // the two readings coincide and the second pass is skipped.
     if view.text.contains('\r') {
         targets.extend(targets_for_view(&view, CrMode::WordChar));
+    }
+    if splits_an_unpaired_expansion(command) {
+        targets.push(unreadable_target());
     }
     targets
 }

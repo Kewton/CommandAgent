@@ -114,6 +114,244 @@ pub(crate) fn write_guard_view(command: &str) -> Option<WriteGuardView> {
     })
 }
 
+/// What [`walk`] reads from a command.
+struct Walked {
+    joined: Vec<u8>,
+    /// Where each outermost `$(` or opening backtick that a shell runs stands
+    /// in `joined`.
+    substitutions: Vec<usize>,
+}
+
+/// `command` with the line continuations removed that a shell removes, and
+/// nothing else changed: comments and heredoc bodies stay. A backslash and
+/// newline inside single quotes or a comment is kept.
+///
+/// The result only adds to what the guards refuse; it never replaces the text
+/// that another check reads.
+pub(crate) fn join_line_continuations(command: &str) -> String {
+    String::from_utf8(walk(command, true).joined).unwrap_or_else(|_| command.to_string())
+}
+
+/// [`join_line_continuations`] without the heredoc bodies, so that a quote
+/// inside a body does not change how the commands behind it are read.
+pub(crate) fn join_lines_without_bodies(command: &str) -> String {
+    String::from_utf8(walk(command, false).joined).unwrap_or_else(|_| command.to_string())
+}
+
+/// The text inside each outermost `$( )` and pair of backticks of `command` that
+/// a shell runs, those in double quotes included; the first `limit` of them.
+pub(crate) fn substitution_interiors(command: &str, limit: usize) -> Vec<String> {
+    let walked = walk(command, true);
+    let Ok(joined) = String::from_utf8(walked.joined) else {
+        return Vec::new();
+    };
+    let chars: Vec<char> = joined.chars().collect();
+    // Byte and character position of the last opener, counted once.
+    let (mut byte, mut counted) = (0, 0);
+    walked
+        .substitutions
+        .into_iter()
+        .take(limit)
+        .filter_map(|position| {
+            counted += joined.get(byte..position)?.chars().count();
+            byte = position;
+            let start = counted;
+            let end = super::bash_write_guard::expansion_end(&chars, start)?;
+            let opener = if chars[start] == '`' { 1 } else { 2 };
+            Some(chars.get(start + opener..end - 1)?.iter().collect())
+        })
+        .collect()
+}
+
+/// Follows the quoting of `command`, a quoting of its own inside each `$( )`
+/// and `${ }`. A heredoc body changes no quoting; it is kept in the result when
+/// `keep_bodies` is set.
+fn walk(command: &str, keep_bodies: bool) -> Walked {
+    let bytes = command.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut substitutions = Vec::new();
+    // The closer of each open group, the quote around it, and whether a `#`
+    // right behind it is part of a word.
+    let mut open: Vec<(u8, Option<u8>, bool)> = Vec::new();
+    // `\'` stands for a single quote, `$` for the quote of `$'...'`.
+    let mut quote: Option<u8> = None;
+    let mut backtick = false;
+    let mut at_word_start = true;
+    // How many of `open` are a `$( )` or `${ }` that a `)` closes, so that no
+    // step reads the whole of `open`.
+    let mut inside_substitution = 0usize;
+    // With `((` a `<<` can be a shift; such a command with `<<` is refused as
+    // unreadable, so no body is looked for.
+    let shifts = command.contains("((");
+    let mut pending: Vec<Heredoc> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        let next = bytes.get(index + 1).copied();
+        if quote == Some(b'\'') {
+            out.push(ch);
+            if ch == b'\'' {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            if next == Some(b'\n') && quote != Some(b'$') {
+                index += 2;
+                continue;
+            }
+            out.push(ch);
+            out.extend(next);
+            at_word_start = false;
+            index += 2;
+            continue;
+        }
+        if quote == Some(b'$') {
+            out.push(ch);
+            if ch == b'\'' {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        // The `(` or `{` of an expansion, continuations between them removed.
+        if ch == b'$' {
+            let mut behind = index + 1;
+            while bytes.get(behind..behind + 2) == Some(b"\\\n") {
+                behind += 2;
+            }
+            match bytes.get(behind) {
+                Some(&opener @ (b'(' | b'{')) => {
+                    if opener == b'(' && !backtick && inside_substitution == 0 {
+                        substitutions.push(out.len());
+                    }
+                    let closer = if opener == b'(' { b')' } else { b'}' };
+                    open.push((closer, quote, true));
+                    inside_substitution += usize::from(closer == b')');
+                    out.extend_from_slice(&[b'$', opener]);
+                    quote = None;
+                    at_word_start = opener == b'(';
+                    index = behind + 1;
+                    continue;
+                }
+                Some(b'\'') if quote.is_none() => {
+                    out.extend_from_slice(b"$'");
+                    quote = Some(b'$');
+                    index = behind + 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if ch == b'`' {
+            if !backtick && inside_substitution == 0 {
+                substitutions.push(out.len());
+            }
+            backtick = !backtick;
+        }
+        if quote == Some(b'"') {
+            out.push(ch);
+            if ch == b'"' {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        let in_braces = matches!(open.last(), Some((b'}', ..)));
+        if ch == b'#' && at_word_start && !in_braces {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                out.push(bytes[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if ch == b'<' && !shifts && bytes.get(index + 1) == Some(&b'<') {
+            if bytes.get(index + 2) == Some(&b'<') {
+                out.extend_from_slice(b"<<<");
+                at_word_start = true;
+                index += 3;
+                continue;
+            }
+            if let Parsed::Heredoc(heredoc, end) = parse_heredoc(bytes, index + 2) {
+                out.extend_from_slice(&bytes[index..end]);
+                pending.push(heredoc);
+                at_word_start = false;
+                index = end;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+        if ch == b'\n' {
+            for heredoc in pending.drain(..) {
+                let kept = out.len();
+                index = copy_body(bytes, index, &heredoc, &mut out);
+                if !keep_bodies {
+                    out.truncate(kept);
+                }
+            }
+        }
+        at_word_start = matches!(ch, b' ' | b'\t' | b'\n') || is_word_boundary(ch);
+        match ch {
+            b'\'' | b'"' => quote = Some(ch),
+            b'(' => open.push((b')', None, false)),
+            b')' | b'}' if open.last().is_some_and(|group| group.0 == ch) => {
+                if let Some((_, around, part_of_word)) = open.pop() {
+                    quote = around;
+                    inside_substitution -= usize::from(part_of_word && ch == b')');
+                    at_word_start = !part_of_word;
+                }
+            }
+            _ => {}
+        }
+    }
+    Walked {
+        joined: out,
+        substitutions,
+    }
+}
+
+/// Copies one heredoc body and its terminator line, and gives the index behind
+/// them. A shell removes the line continuations of an unquoted body only.
+fn copy_body(bytes: &[u8], mut index: usize, heredoc: &Heredoc, out: &mut Vec<u8>) -> usize {
+    while index < bytes.len() {
+        let start = out.len();
+        while index < bytes.len() {
+            let ch = bytes[index];
+            if !heredoc.quoted && ch == b'\\' {
+                match bytes.get(index + 1) {
+                    Some(b'\n') => {
+                        index += 2;
+                        continue;
+                    }
+                    Some(&next) => {
+                        out.extend_from_slice(&[ch, next]);
+                        index += 2;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            out.push(ch);
+            index += 1;
+            if ch == b'\n' {
+                break;
+            }
+        }
+        let line = out[start..].strip_suffix(b"\n").unwrap_or(&out[start..]);
+        let line = if heredoc.dash {
+            strip_leading_tabs(line)
+        } else {
+            line
+        };
+        if line == heredoc.delimiter.as_slice() {
+            break;
+        }
+    }
+    index
+}
+
 /// `nested` is true when this text is a kept heredoc body being read as commands:
 /// an inner heredoc body is never dropped then, because the outer command may
 /// define a function or rewrite `PATH` and execute it (H-06 blocker 1).

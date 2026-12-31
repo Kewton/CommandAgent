@@ -660,6 +660,12 @@ allowlist such as `PATH`, `HOME`, locale variables, `TERM`, `RUSTUP_HOME` and
 settings, and explicit verifier/dev-server variables. Provider API keys and
 unrelated parent environment variables must not be inherited by child commands.
 
+On Linux the launch sets `dumpable = 0`, which stops a same-user, unprivileged reader from reading
+the process's `/proc/<pid>/environ` and `/proc/<pid>/mem` and suppresses the process's core dump. A
+privileged reader holding `CAP_SYS_PTRACE` (for example under `--privileged`) can still read both the
+environment and the memory, and a key left in the parent shell's environment stays readable because
+the parent is a separate process.
+
 ## Symlink Policy
 
 Write/Edit reject a symlink as the final target, re-check existing components
@@ -712,6 +718,10 @@ workspace credentials in this change.
   case-insensitive name and compound rule (keeping the strict templates), and the
   caller-supplied command is scanned before that rewrite, so a command appended
   after a recognized broad prefix is still refused.
+  The same refusal applies to a credential path named in text passed to a shell
+  such as `sh -c` or `eval`. A tool that joins words and re-reads them (`eval`,
+  `watch`, `parallel`, or a shell builtin) may over-reject a benign mention of a
+  credential file name; this errs on the safe side and is not a bypass.
 - Extension tool `WorkspacePath` arguments refuse credentials, and an unmediated
   directory `WorkspacePath` is refused because nested credentials cannot be
   guaranteed before the executor runs.
@@ -839,16 +849,48 @@ rest of the security model.
   changes after install, the reported reason can disagree with the actual grant;
   this is a reporting limit only.
 
+## Masking of Registered Values
+
+Registered values are masked in tool output (Read, Grep, Bash) and in run reports.
+
+- A credential-named value — and any value whose origin cannot be told apart from a credential — is
+  masked both in full and by a contiguous fragment of 16 or more characters.
+- An ordinary (non-credential) value — a `host:port`, a file path, a model name, or plain prose — is
+  masked only as a whole value, so an ordinary source line such as `http://localhost:3000` stays
+  readable and editable even when a similar value is registered. In a URL, the userinfo and the query,
+  and a random-looking key segment of the path, are masked where they run to 16 or more characters;
+  the scheme, host, and port are not. A scheme-less URL such as `github.com/owner/repo` is treated as
+  a URL.
+- A value shorter than 8 characters is not registered, and a credential configured with a value that
+  short is refused at startup rather than run unprotected. A value of 16 characters or fewer, and a
+  fragment shorter than 16 characters, is not masked on a partial appearance; the whole value is still
+  masked.
+- A short or ambiguous plain value — a lowercase passphrase with digits, or a lowercase secret inside
+  a path — reads like an ordinary value and is not masked by fragment. Register such a secret under a
+  credential-like name so its partial appearances are masked too.
+- Output that encodes or reorders a registered value (for example through `base64` or `rev`) is not
+  masked; neither a whole-value nor a contiguous-fragment match sees it.
+- `Grep` matches against the original line and masks only the displayed output, so a match that hits or
+  misses can reveal a value gradually. A whole-file write can place the mask marker into the source in
+  place of a matched value.
+- In the summary and gate display only, an ordinary value's fragment may also be masked, because that
+  display does not carry the value's type; this does not affect what a model reads through Read, Grep,
+  or Bash.
+
 ## Run Report Redaction Limits
 
 Run reports (`summary.md`, the Gate 3/Gate 4 transcript, and its display) mask
 registered values with the run's exact-value catalog, including report-only
-pieces split around a label separator. Three limits remain (Issue #1079):
+pieces split around a label separator. Beyond the exact-value catalog,
+credential-named values are also masked by contiguous fragments of 16 or more
+characters, as described under “Masking of Registered Values” above. The
+following limits remain (Issue #1079):
 
 - A registered value that includes free text before or after the value itself
-  is masked only as that whole string. When the same secret appears elsewhere in
-  the report as the value alone, without that free text, the shorter form
-  remains.
+  is masked as that whole string. The value-alone form that appears elsewhere is
+  also masked when it is a contiguous run of 16 or more characters of a
+  credential-named value; a shorter value-alone form remains, and one from an
+  ordinary value may remain.
 - When a registered value begins or ends partway through a word, the part of
   the word that still appears inside another unrelated value remains.
 - Two whole-match behaviors change the report's shape without leaking: a match

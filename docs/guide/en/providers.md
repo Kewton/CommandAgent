@@ -660,3 +660,11 @@ security consequences; follow the official
   local server to an untrusted network.
 - Apply the same restriction to LM Studio, especially when Serve on Local
   Network is enabled.
+- When you must use a workspace `.env` value, give it a credential-like name so it is masked by
+  fragment, not only where it appears whole.
+- A registered credential value is masked in full and by any contiguous 16-character fragment (in a
+  URL, its userinfo, query, and a random key segment); ordinary values — `host:port`, paths, model
+  names — are masked only as a whole value, and values under 8 characters are not registered, so do
+  not rely on redaction for short secrets.
+- The command-text check inspects the text it is given and is not a sandbox; run with
+  `--sandbox required` for OS-level isolation.

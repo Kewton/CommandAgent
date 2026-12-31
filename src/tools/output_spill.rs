@@ -211,13 +211,45 @@ pub fn default_root() -> PathBuf {
     PathBuf::from(format!("/tmp/commandagent-{euid}"))
 }
 
-/// The root used by both the spill store and the Kev blob fallback.
+/// Stands for "save nothing": a place below a character device, which no
+/// folder can be created at and which holds no file of the run.
+const UNUSABLE_ROOT: &str = "/dev/null/commandagent-no-spill-root";
+
+/// The root used by both the spill store and the Kev blob fallback. It is
+/// absolute, so the record protection and the store name the same folder.
 pub fn spill_root_from_env() -> PathBuf {
-    std::env::var("KEV_BLOB_DIR")
+    let root = std::env::var("KEV_BLOB_DIR")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(default_root)
+        .unwrap_or_else(default_root);
+    if root.is_absolute() {
+        return root;
+    }
+    absolute_root(&root).unwrap_or_else(|| PathBuf::from(UNUSABLE_ROOT))
+}
+
+/// Where the OS takes the relative `root`: from the process folder, never
+/// from `--cwd`. `None` when that cannot be told.
+///
+/// The protection removes `..` from the text, while the OS applies it after
+/// following links. So the part up to the last `..` is resolved here. The rest
+/// stays as written, so the store still refuses a link or a `.` at the end.
+fn absolute_root(root: &Path) -> Option<PathBuf> {
+    let current = std::env::current_dir().ok()?;
+    let parts: Vec<&str> = root.to_str()?.split('/').collect();
+    let Some(last_parent) = parts.iter().rposition(|part| *part == "..") else {
+        return Some(current.join(root));
+    };
+    let rest = parts[last_parent + 1..].join("/");
+    // The store refuses a root that ends in `.` or `..`.
+    let end = rest.trim_end_matches('/').rsplit('/').next();
+    if matches!(end, Some("" | ".")) {
+        return None;
+    }
+    let prefix = current.join(parts[..=last_parent].join("/"));
+    let resolved = prefix.canonicalize().ok()?;
+    Some(resolved.join(rest.trim_start_matches('/')))
 }
 
 /// A shared handle stored in the tool registry and the Kev gate.

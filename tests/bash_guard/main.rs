@@ -26,6 +26,7 @@ mod issue641_bash_brace_home;
 mod issue643_bash_literal_bracket_cd_destination;
 mod issue645_bash_option_directory_variants;
 mod read_symlink_root;
+mod shell_input_parity;
 mod verify_command_shape_lint;
 mod verify_quote_aware;
 mod verify_runtime_bash_mutation;
