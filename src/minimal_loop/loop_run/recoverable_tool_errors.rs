@@ -4,19 +4,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::tools::registry::tool_error_kind;
-use crate::tools::workspace_scope::script_call::SHELL_REFUSAL;
+use crate::tools::workspace_scope::script_call::{SHELL_REFUSAL, is_refusal};
 
 /// Issue #1236: refusals of a path outside the workspace are counted for the whole
 /// run, not just consecutively, because a model can reword the path to escape the
 /// per-error streak. The refusal itself is unchanged; only the stop is bounded.
 pub(super) const WORKSPACE_PATH_REJECTION_RUN_LIMIT: usize = 5;
-
-/// Whether the error is a refused shell form of the container scope. Both the
-/// check before the call and the call itself start it this way.
-fn is_shell_form_refusal(err: &anyhow::Error) -> bool {
-    err.to_string()
-        .starts_with(&format!("bash_path_confinement_error: {SHELL_REFUSAL} ("))
-}
 
 #[derive(Debug, Default)]
 pub(super) struct RecoverableToolErrorState {
@@ -57,7 +50,7 @@ impl RecoverableToolErrorState {
                 "{tool_name}:{kind}:{}",
                 super::command_timeout_similarity_key(&err.to_string())
             )
-        } else if is_shell_form_refusal(err) {
+        } else if is_refusal(&err.to_string()) {
             // Issue #1660: neither the command, the word nor the reason.
             format!("{tool_name}:{kind}:{SHELL_REFUSAL}")
         } else {
@@ -147,6 +140,8 @@ impl RecoverableToolErrorState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::runtime_bash_workspace_policy as policy;
+    use super::super::{RunSessionStepKind, RuntimeBashPolicyDecision};
     use super::*;
     use crate::mode::ExecutionMode;
     use crate::tools::registry::{ToolContext, ToolRegistry};
@@ -285,38 +280,189 @@ mod tests {
         assert_eq!(state.record("Bash", &error("b")), 1);
     }
 
-    /// The two texts that reach the count: of the check before the call, and of
-    /// the call itself.
-    #[test]
-    fn a_mix_of_both_paths_shares_the_count() {
-        use super::super::runtime_bash_workspace_policy as policy;
-        use super::super::{RunSessionStepKind, RuntimeBashPolicyDecision};
+    /// A workspace under the container scope, and the two texts that reach the
+    /// count: of the check before the call, and of the call itself.
+    struct Paths {
+        _base: tempfile::TempDir,
+        root: PathBuf,
+        _scope: crate::tools::workspace_scope::ScopeGuard,
+        _sandbox: crate::tools::os_sandbox::SandboxTestState,
+    }
 
-        let base = tempfile::tempdir().unwrap();
-        let root = base.path().canonicalize().unwrap().join("workspace");
-        std::fs::create_dir_all(&root).unwrap();
-        let _scope = crate::tools::workspace_scope::install_for_test(
-            true,
-            &root,
-            &base.path().join("home"),
-            &base.path().join("home/state"),
-            None,
-            &base.path().join("spill"),
-        );
-        let before = |command: &str| {
-            let step = RunSessionStepKind::Implement;
-            let mut decision = RuntimeBashPolicyDecision::for_step(step, command, &root);
-            policy::attach_bash_access(&mut decision, command, &root, &[]);
-            let decision = policy::apply_with_allowed_read_dirs(decision, command, &root, &[]);
+    impl Paths {
+        fn new() -> Self {
+            let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().canonicalize().unwrap().join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".env"), "KEY=fake\n").unwrap();
+            let _scope = crate::tools::workspace_scope::install_for_test(
+                true,
+                &root,
+                &base.path().join("home"),
+                &base.path().join("home/state"),
+                None,
+                &base.path().join("spill"),
+            );
+            Self {
+                _base: base,
+                root,
+                _scope,
+                _sandbox,
+            }
+        }
+
+        fn before_in(&self, step: RunSessionStepKind, command: &str) -> anyhow::Error {
+            let mut decision = RuntimeBashPolicyDecision::for_step(step, command, &self.root);
+            policy::attach_bash_access(&mut decision, command, &self.root, &[]);
+            let decision = policy::apply_with_allowed_read_dirs(decision, command, &self.root, &[]);
+            assert!(decision.blocked, "{command}");
             anyhow::anyhow!("{}: {}", decision.policy_error_kind, decision.reason)
-        };
-        let call = |command: &str| {
-            crate::tools::workspace_scope::bash_run_for_test(command, &root).unwrap_err()
-        };
+        }
+
+        fn before(&self, command: &str) -> anyhow::Error {
+            self.before_in(RunSessionStepKind::Implement, command)
+        }
+
+        /// The call without an answer of the check, so nothing is relaxed.
+        fn call(&self, command: &str) -> anyhow::Error {
+            crate::tools::bash::run(command, &self.root, false).expect_err(command)
+        }
+    }
+
+    fn counts(errors: &[anyhow::Error]) -> Vec<usize> {
         let mut state = RecoverableToolErrorState::default();
-        assert_eq!(state.record("Bash", &before("bash ../x.sh")), 1);
-        assert_eq!(state.record("Bash", &call("sh -e ../x.sh")), 2);
-        assert_eq!(state.record("Bash", &before("echo x && zsh ../x.sh")), 3);
+        errors
+            .iter()
+            .map(|error| state.record("Bash", error))
+            .collect()
+    }
+
+    #[test]
+    fn three_refused_shell_forms_stop_on_each_path_and_on_a_mix() {
+        let paths = Paths::new();
+        let forms = [
+            "bash -e ssl/gen.sh",
+            "source ssl/gen.sh",
+            "eval \"bash ssl/gen.sh\"",
+        ];
+        assert_eq!(counts(&forms.map(|form| paths.before(form))), [1, 2, 3]);
+        assert_eq!(counts(&forms.map(|form| paths.call(form))), [1, 2, 3]);
+        let mix = [
+            paths.call(". ssl/gen.sh"),
+            paths.before("alias r=bash; r ssl/gen.sh"),
+            paths.call("echo x && zsh ../x.sh"),
+        ];
+        assert_eq!(counts(&mix), [1, 2, 3]);
+    }
+
+    /// The other files that write `<shell text>` keep their own string: each
+    /// refusal of theirs has to reach the same count.
+    #[test]
+    fn every_place_that_refuses_a_shell_text_reaches_the_count() {
+        let paths = Paths::new();
+        let places = [
+            ("source ssl/gen.sh", "path reference"),
+            ("watch \"echo 'a\"", "shell text"),
+            ("tee 'unterminated", "unreadable shell text"),
+        ];
+        for (command, operation) in places {
+            let rejection = crate::tools::bash::path_confinement_rejection(command, &paths.root)
+                .expect(command);
+            assert_eq!(rejection.operation, operation, "{command}");
+        }
+        assert_eq!(
+            counts(&places.map(|(command, _)| paths.before(command))),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            counts(&places.map(|(command, _)| paths.call(command))),
+            [1, 2, 3]
+        );
+    }
+
+    /// A refusal without a shell and without a shell text keeps the text, and so
+    /// the key, that it had before this Issue.
+    #[test]
+    fn a_refusal_of_something_else_keeps_its_text_and_count() {
+        use RunSessionStepKind::{Implement, Verify};
+        let paths = Paths::new();
+        let shown = |error: anyhow::Error| {
+            error
+                .to_string()
+                .replace(&*paths.root.to_string_lossy(), "{root}")
+        };
+        let before = [
+            (
+                Verify,
+                "cat ../a",
+                "relative path `../a` resolves outside current workspace root `{root}`",
+            ),
+            (
+                Verify,
+                "cat ../b",
+                "relative path `../b` resolves outside current workspace root `{root}`",
+            ),
+            (
+                Verify,
+                "cp a.txt ../c",
+                "Bash cp target `../c` is outside the Gate 1 workspace boundary: path may not contain ..; use workspace-relative paths",
+            ),
+            (
+                Implement,
+                "cat \"$D/file\"",
+                "relative path `$D/file` is a read argument whose expanded value cannot be proven to remain in the workspace and resolves outside current workspace root `{root}`",
+            ),
+            (
+                Verify,
+                "cat ../missing",
+                "relative path `../missing` resolves outside current workspace root `{root}`",
+            ),
+        ];
+        for (step, command, reason) in before {
+            assert_eq!(
+                shown(paths.before_in(step, command)),
+                format!("bash_path_confinement_error: {reason}"),
+                "{command}"
+            );
+        }
+        let call = [
+            (
+                "cat ../a",
+                "bash_path_confinement_error: rejected relative path `../a` outside current workspace root `{root}`; use workspace-relative path `.`; workspace相対で再実行せよ: .",
+            ),
+            (
+                "cp a.txt ../c",
+                "bash_path_confinement_error: Bash cp target `../c` is outside the Gate 1 workspace boundary: path may not contain ..; use workspace-relative paths; use workspace-relative path `.`; workspace相対で再実行せよ: .; Bash may create, modify, or delete only within current workspace root `{root}`",
+            ),
+            (
+                "cat \"$D/file\"",
+                "bash_path_confinement_error: rejected relative path `$D/file` outside current workspace root `{root}`; use workspace-relative path `file`; workspace相対で再実行せよ: file",
+            ),
+            (
+                "cat .env",
+                "workspace_policy_blocked: `.env` is a protected credential path (bash_reference); CommandAgent does not read or write workspace credentials. Keep real secrets outside the agent workspace and edit templates; #502 tracks dynamic/indirect Bash exfiltration isolation",
+            ),
+        ];
+        for (command, text) in call {
+            assert_eq!(shown(paths.call(command)), text, "{command}");
+        }
+        // Three different ones do not add up, on either path.
+        let checked = before.map(|(step, command, _)| paths.before_in(step, command));
+        assert_eq!(counts(&checked), [1, 1, 1, 1, 1]);
+        assert_eq!(
+            counts(&call.map(|(command, _)| paths.call(command))),
+            [1, 1, 1, 1]
+        );
+        // Between two shell refusals each starts the count again, as before.
+        for (command, _) in call {
+            let series = [
+                paths.before("bash -e ssl/gen.sh"),
+                paths.call(command),
+                paths.before("bash -e ssl/gen.sh"),
+            ];
+            assert_eq!(counts(&series), [1, 1, 1], "{command}");
+        }
     }
 
     #[test]

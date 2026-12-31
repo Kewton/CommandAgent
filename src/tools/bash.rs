@@ -1304,6 +1304,13 @@ pub struct BashPathConfinementRejection {
     pub message: String,
 }
 
+impl BashPathConfinementRejection {
+    /// Whether the shell text as a whole is refused, not a path of it.
+    pub(crate) fn is_of_shell_text(&self) -> bool {
+        self.path == read_guard::UNREADABLE_WORD
+    }
+}
+
 pub fn path_confinement_rejection(
     command: &str,
     root: &Path,

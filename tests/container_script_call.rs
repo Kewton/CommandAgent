@@ -1032,6 +1032,10 @@ fn the_ordinary_scope_keeps_its_text() {
         "sh -e ssl/gen.sh",
         "zsh ssl/gen.sh",
         "echo x && bash ssl/gen.sh",
+        "source ssl/gen.sh",
+        ". ssl/gen.sh",
+        "eval \"bash ssl/gen.sh\"",
+        "alias r=bash; r ssl/gen.sh",
     ] {
         let (_, results) = session(&fixture, &[command]);
         let results: Vec<String> = results.iter().map(|text| without_root(text)).collect();
@@ -1042,4 +1046,137 @@ fn the_ordinary_scope_keeps_its_text() {
         assert_eq!(without_root(&error), of_the_call, "{command}");
     }
     drop(ordinary);
+}
+
+// ---- order 3: one count for every refusal of a shell text ----
+
+/// A form without a shell name as a word of its own counts with the others.
+#[test]
+fn a_series_that_changes_between_the_two_kinds_stops() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let named = "bash -e ssl/gen.sh";
+    let mut wrong = Vec::new();
+    for unnamed in [
+        ["source ssl/gen.sh", "eval \"bash ssl/gen.sh\""],
+        [". ssl/gen.sh", "alias r=bash; r ssl/gen.sh"],
+    ] {
+        for series in [
+            [named, unnamed[0], unnamed[1]],
+            [unnamed[1], unnamed[0], named],
+        ] {
+            let (outcome, results) = session(&fixture, &series);
+            if !outcome.as_ref().is_err_and(|error| error.contains(STOPPED)) {
+                let seen: Vec<&str> = results
+                    .iter()
+                    .map(|text| &text[..text.len().min(160)])
+                    .collect();
+                wrong.push(format!("{series:?}: {outcome:?} {seen:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A shell name as an argument and a quoted word have their own reason, and a
+/// form without a shell name has no word.
+#[test]
+fn the_reason_fits_the_form() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let text = |command: &str| {
+        let (_, results) = session(&fixture, &[command]);
+        results.last().expect(command).clone()
+    };
+    for command in ["grep sh ../x", "bash ssl/gen.sh sh"] {
+        let text = text(command);
+        for part in [
+            "(`sh`)",
+            "a shell name stands as an argument",
+            "into a call of its own, with no `/` in it",
+        ] {
+            let found = text.contains(part) || part == "(`sh`)" && text.contains("(`bash`)");
+            assert!(found, "{command}: {part}: {text}");
+        }
+    }
+    let quoted = text("bash ssl/gen.sh \"a b\"");
+    assert!(
+        quoted.contains("a quoted word holds a space or a shell character"),
+        "{quoted}"
+    );
+    let unnamed = text("source ssl/gen.sh");
+    for part in [
+        "shell form not relaxed: the shell text cannot be read as a call of a script.",
+        "`bash FILE [ARGS]`",
+        "`./FILE`",
+    ] {
+        assert!(unnamed.contains(part), "{part}: {unnamed}");
+    }
+    // The advice for an argument: each part in its own call, without a `/`.
+    for command in [
+        "cd ssl && bash gen.sh sh",
+        "grep sh a.txt",
+        "cat ssl/gen.sh",
+    ] {
+        assert_ne!(outcome(&fixture.root, command), Refused, "{command}");
+    }
+}
+
+/// Every form of the table that the path check refuses as a `<shell text>` has
+/// the mark of the one key.
+#[test]
+fn every_shell_text_form_of_the_table_has_the_mark() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let (mut seen, mut wrong) = (0, Vec::new());
+    for (form, direct, ..) in [RELAXED_FORM, WRITING_READERS, NOT_RELAXED, REFUSED]
+        .into_iter()
+        .flatten()
+    {
+        let forms = ["bash", "sh"].map(|shell| form.replace("{sh}", shell));
+        for command in forms.iter().map(String::as_str).chain([*direct]) {
+            let command = fixture.fill(command);
+            let answer = workspace_scope::bash_answer_for_test(&command, &fixture.root, &[], true);
+            let refused_as_shell_text = answer == "not relaxed"
+                && commandagent::tools::bash::blocked_reason(&command, false).is_none()
+                && commandagent::tools::bash::path_confinement_rejection(&command, &fixture.root)
+                    .is_some_and(|rejection| rejection.path == "<shell text>");
+            if !refused_as_shell_text {
+                continue;
+            }
+            seen += 1;
+            // Listed, so that a log shows which forms the row covers.
+            writeln!(std::io::stderr(), "shell text form: {command:?}").unwrap();
+            let error = workspace_scope::bash_run_for_test(&command, &fixture.root)
+                .unwrap_err()
+                .to_string();
+            let marked = error
+                .strip_prefix("bash_path_confinement_error: shell form not relaxed")
+                .is_some_and(|rest| rest.starts_with([' ', ':']));
+            if !marked {
+                wrong.push(format!("{command:?}: {error}"));
+            }
+        }
+    }
+    assert!(seen > 15, "the row covers only {seen} forms");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An ordinary-scope refusal that holds the words of the mark in its path keeps
+/// the advice it had.
+#[test]
+fn a_path_with_the_words_of_the_mark_keeps_its_advice() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let _ordinary = workspace_scope::install_for_test(
+        false,
+        &fixture.root,
+        &fixture.home,
+        &fixture.home.join(".local/state/commandagent"),
+        None,
+        &fixture.home.join("spill"),
+    );
+    let (_, results) = session(&fixture, &["cat '/shell form not relaxed/x'"]);
+    let text = results.last().unwrap();
+    assert!(text.ends_with("workspace相対で再実行せよ."), "{text}");
 }

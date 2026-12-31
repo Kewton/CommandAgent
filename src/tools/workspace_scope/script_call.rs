@@ -8,8 +8,8 @@
 use std::path::{Component, Path};
 
 use super::bash_grammar::{
-    Folder, Item, Operator, Script, Simple, Word, is_literal, is_shell, lex, reads_as_stage,
-    simple_is_readable, tokens_are_readable,
+    Folder, Item, Operator, Script, Simple, Word, invocation, is_literal, is_shell, lex,
+    reads_as_stage, simple_is_readable, tokens_are_readable,
 };
 use super::paths;
 use crate::tools::bash::BashPathConfinementRejection;
@@ -17,6 +17,15 @@ use crate::tools::bash::BashPathConfinementRejection;
 /// What the reason of a refused shell form starts with. The repeat limit counts
 /// every refusal that starts so as one.
 pub(crate) const SHELL_REFUSAL: &str = "shell form not relaxed";
+
+/// Whether an error is a refusal that [`refusal_of`] wrote: the mark stands at
+/// its start, not in a path that it names.
+pub(crate) fn is_refusal(error: &str) -> bool {
+    error
+        .strip_prefix("bash_path_confinement_error: ")
+        .and_then(|reason| reason.strip_prefix(SHELL_REFUSAL))
+        .is_some_and(|rest| rest.starts_with([' ', ':']))
+}
 
 /// The parts of a text in this form.
 struct Form {
@@ -173,10 +182,11 @@ fn are_reading_stages(items: &[Item]) -> bool {
     })
 }
 
-/// The reason the model gets for a command with a shell in it that the path
-/// check refused under the container scope: the word, the kind of reason, how
-/// to go on, and then the refusal of the check. Of the command, only the name
-/// of the shell goes into it.
+/// The reason the model gets for a shell form that the path check refused under
+/// the container scope: a command with a shell in it, or a refusal of the shell
+/// text as a whole. It holds the word where there is one, the kind of reason,
+/// how to go on, and then the refusal of the check. Of the command, only the
+/// name of the shell goes into it.
 pub(crate) fn refusal_of(
     command: &str,
     rejection: &BashPathConfinementRejection,
@@ -188,16 +198,24 @@ pub(crate) fn refusal_of(
         return None;
     }
     let reason = &rejection.reason;
-    let Shell { name, kind, has_cd } = shell_of(command)?;
+    let (word, kind, has_cd) = match shell_of(command) {
+        Some(shell) => (format!(" (`{}`)", shell.name), shell.kind, shell.has_cd),
+        None if rejection.is_of_shell_text() => (String::new(), NOT_A_CALL, false),
+        None => return None,
+    };
     let (kind, advice) = if relaxation_possible {
         let after_cd = if has_cd {
             " After a `cd`, write `cd DIR && bash FILE`."
         } else {
             ""
         };
-        let advice = format!(
-            "Call a script of the workspace as `bash FILE [ARGS]`, or run it directly as `./FILE` (it needs the execute bit).{after_cd}"
-        );
+        let advice = if kind == ARGUMENT {
+            "Put the part with the shell name into a call of its own, with no `/` in it (`cd DIR && ..` first for a file of DIR).".to_string()
+        } else {
+            format!(
+                "Call a script of the workspace as `bash FILE [ARGS]`, or run it directly as `./FILE` (it needs the execute bit).{after_cd}"
+            )
+        };
         (kind, advice)
     } else {
         (
@@ -207,7 +225,7 @@ pub(crate) fn refusal_of(
         )
     };
     Some(format!(
-        "{SHELL_REFUSAL} (`{name}`): {kind}. {advice} Path check: {reason}"
+        "{SHELL_REFUSAL}{word}: {kind}. {advice} Path check: {reason}"
     ))
 }
 
@@ -220,7 +238,9 @@ struct Shell {
 
 const SPELLING: &str =
     "only the plain words `bash` and `sh` at the start of the command are relaxed";
-const ARGUMENT: &str = "a shell name stands as an argument or behind another program";
+const ARGUMENT: &str = "a shell name stands as an argument";
+const QUOTED: &str = "a quoted word holds a space or a shell character";
+const NOT_A_CALL: &str = "the shell text cannot be read as a call of a script";
 const INPUT: &str = "the shell reads its commands from a pipe";
 const OPTION: &str = "an option, or no file, stands after the shell";
 const NOT_LITERAL: &str = "a word is not literal, or holds `..`";
@@ -250,6 +270,8 @@ fn shell_of(command: &str) -> Option<Shell> {
     let kind = match &items[at] {
         Item::Command(call) => match call.words.iter().position(is_shell) {
             Some(0) => kind_of_call(&script, at, call),
+            // Behind `env`, `timeout` or an assignment it is still the program.
+            Some(_) if invocation(&call.words).is_some_and(|run| is_shell(run.program)) => SPELLING,
             Some(_) => ARGUMENT,
             None => JOINED,
         },
@@ -295,8 +317,14 @@ fn kind_of_call(script: &Script, at: usize, call: &Simple) -> &'static str {
     if file.text().starts_with(['-', '+']) {
         return OPTION;
     }
-    let goes_up = path_of(file).is_none();
-    if goes_up || !call.words.iter().chain(&call.redirects).all(is_literal) {
+    if call.words[2..].iter().any(is_shell) {
+        return ARGUMENT;
+    }
+    if call.words.iter().any(Word::is_quoted_text) {
+        return QUOTED;
+    }
+    let file_is_no_plain_path = path_of(file).is_none();
+    if file_is_no_plain_path || !call.words.iter().chain(&call.redirects).all(is_literal) {
         return NOT_LITERAL;
     }
     let before_is_cd = match &items[..at] {
