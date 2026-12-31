@@ -1395,10 +1395,49 @@ mod retry_effort {
         assert_eq!(efforts.join(","), expected, "{}", trace.outcome);
     }
 
+    /// Runs only as the child of the test below. The cut-off request carries
+    /// the empty-response nudge, so its retry is recorded as `repair`.
+    #[test]
+    fn repair_child() {
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let trace = run(&json!({
+            "id": "retry-effort-repair",
+            "prompt": "Explain in one sentence what a notes file is for.",
+            "num_predict": 100,
+            "script": [
+                {"content": "", "completion": 5},
+                {"content": "", "completion": 100},
+                {"function": {"name": "Bash", "arguments": "{\"command\":\"mkdir built\"}"}, "completion": 20},
+                {"content": "A notes file keeps notes.", "completion": 8},
+            ],
+        }));
+        let scopes = trace
+            .events
+            .iter()
+            .filter(|event| event["event"] == "provider_turn_duration")
+            .map(|event| event["caller_scope"].as_str().unwrap_or("-"));
+        let turns: Vec<String> = trace
+            .requests
+            .iter()
+            .zip(scopes)
+            .map(|(request, scope)| {
+                let effort = request["reasoning_effort"].as_str().unwrap_or("-");
+                format!("{effort}/{scope}")
+            })
+            .collect();
+        assert_eq!(turns.join(","), expected, "{}", trace.outcome);
+    }
+
     fn check(effort: Option<&str>, retry: Option<&str>, expected: &str) {
+        check_child("retry_effort::child", effort, retry, expected);
+    }
+
+    fn check_child(child: &str, effort: Option<&str>, retry: Option<&str>, expected: &str) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "retry_effort::child", "--nocapture"])
+            .args(["--exact", child, "--nocapture"])
             .env_remove(EFFORT)
             .env_remove(RETRY)
             .env(EXPECTED, expected);
@@ -1416,6 +1455,16 @@ mod retry_effort {
     #[test]
     fn the_retry_uses_the_lower_effort_and_the_next_request_the_normal_one() {
         check(Some("high"), Some("low"), "high,low,high,low");
+    }
+
+    #[test]
+    fn a_retry_recorded_as_repair_uses_the_lower_effort_too() {
+        check_child(
+            "retry_effort::repair_child",
+            Some("high"),
+            Some("low"),
+            "high/executor,high/repair,low/repair,high/executor",
+        );
     }
 
     #[test]
