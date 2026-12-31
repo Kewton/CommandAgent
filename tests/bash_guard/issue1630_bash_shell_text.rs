@@ -1039,3 +1039,17 @@ fn a_value_of_a_flag_and_the_short_spelling_of_exec_are_read_for_npm() {
     .map(str::to_string);
     assert_all(&fixture, REFUSE, &refused);
 }
+
+#[test]
+fn a_hash_that_the_second_reading_uncovers_starts_no_comment() {
+    let fixture = fixture();
+    assert_texts(
+        &fixture,
+        REFUSE,
+        &[
+            "${x:-#a }; `` eval 'cd ..'",
+            "''#; `` eval 'cd ..'",
+            "\"$()\"#; `` eval 'cd ..'",
+        ],
+    );
+}

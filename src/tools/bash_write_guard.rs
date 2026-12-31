@@ -282,9 +282,14 @@ fn strip_leading_expansions(chars: &[char], out: &mut String, depth: usize) -> b
             }
             let closed = !quoted || chars.get(end) == Some(&'"');
             end += usize::from(quoted);
-            if !expansions.is_empty() && closed && chars.get(end) != Some(&'/') {
+            // A `#` behind them is part of a word, not a comment.
+            if !expansions.is_empty() && closed && !matches!(chars.get(end), Some('/' | '#')) {
                 for default in expansions.iter().filter_map(|e| default_word(e)) {
+                    let before = out.len();
                     strip_leading_expansions(default, out, depth + 1);
+                    // What an expansion gives starts no comment.
+                    let given = out.split_off(before).replace('#', "\\#");
+                    out.push_str(&given);
                     for word in out[word_start..].split_whitespace() {
                         segment.end_word(word);
                     }
@@ -295,7 +300,10 @@ fn strip_leading_expansions(chars: &[char], out: &mut String, depth: usize) -> b
                 continue;
             }
             // An empty pair of quotes in front of a command word adds nothing.
-            if matches!(ch, '\'' | '"') && chars.get(index + 1) == Some(&ch) {
+            if matches!(ch, '\'' | '"')
+                && chars.get(index + 1) == Some(&ch)
+                && chars.get(index + 2) != Some(&'#')
+            {
                 index += 2;
                 continue;
             }
