@@ -1811,13 +1811,13 @@ mod notice_tests {
             sandbox: true,
             ..PLAIN
         };
-        let failed = one(&sandboxed, "sh denied.sh");
+        let failed = one(&sandboxed, "sh -e denied.sh");
         assert!(failed.contains("Permission denied"), "{failed}");
         assert_eq!(failed.ends_with(NOT_READ), applied, "{failed}");
 
         for (setup, command) in [
             (&sandboxed, "sh compile.sh"),
-            (&PLAIN, "sh denied.sh"),
+            (&PLAIN, "sh -e denied.sh"),
             (&PLAIN, "cat /proc/1/environ"),
             // The output of a successful command decides nothing.
             (&PLAIN, "sh prints.sh"),

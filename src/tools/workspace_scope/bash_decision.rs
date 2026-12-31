@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::bash_grammar::{is_readable, lex};
 use super::bash_targets::{Judge, RootChange};
-use super::{RecordSnapshot, bash_xargs, paths};
+use super::{RecordSnapshot, bash_xargs, paths, script_call};
 use crate::tools::bash::BashPathConfinementRejection;
 
 /// What the container scope says about one command text.
@@ -46,6 +46,13 @@ impl ContainerBashRefusal {
     pub(super) fn parent(path: &str, root: &Path) -> Self {
         let reason = format!(
             "workspace_policy_blocked: `{path}` holds a protected credential, /proc, or CommandAgent record location; name a file or folder below it that is not protected"
+        );
+        Self::new(&reason, "workspace_path_outside_root", root)
+    }
+
+    fn leads_out(file: &str, root: &Path) -> Self {
+        let reason = format!(
+            "workspace_policy_blocked: the script `{file}` is a link that leads out of the workspace"
         );
         Self::new(&reason, "workspace_path_outside_root", root)
     }
@@ -203,13 +210,21 @@ fn answer(text: &str, context: &BashDecisionContext<'_>) -> BashAnswer {
     else {
         return not_readable;
     };
-    let Some(script) = lex(text).ok().filter(is_readable) else {
-        return not_readable;
+    let judge = Judge::new(context.root, snapshot, context.allowed_read_dirs);
+    let (script, leads_out) = match script_call::find(text, context.root) {
+        Some(call) => (call.script, call.leads_out),
+        None => match lex(text).ok().filter(is_readable) {
+            Some(script) => (script, None),
+            None => return not_readable,
+        },
     };
-    match Judge::new(context.root, snapshot, context.allowed_read_dirs).may_relax(&script) {
+    match judge.may_relax(&script) {
         Err(refusal) => BashAnswer::Refused(refusal),
-        Ok(true) if !is_rewritten(text, context.root) => BashAnswer::Relaxed,
-        Ok(_) => not_readable,
+        Ok(may_relax) => match leads_out {
+            Some(file) => BashAnswer::Refused(ContainerBashRefusal::leads_out(&file, context.root)),
+            None if may_relax && !is_rewritten(text, context.root) => BashAnswer::Relaxed,
+            None => not_readable,
+        },
     }
 }
 
