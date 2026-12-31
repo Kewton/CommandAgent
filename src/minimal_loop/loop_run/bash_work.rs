@@ -254,6 +254,7 @@ mod tests {
             "sed -i s/a/b/ f",
             "sed -n 'w out' f",
             "sort -o out in",
+            "sort -uo out in",
             "uniq in out",
             "git commit -m x",
             "echo $(./build.sh)",

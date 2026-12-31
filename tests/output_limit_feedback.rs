@@ -164,8 +164,9 @@ struct Server {
 
 impl Server {
     /// Serves `bodies` in order, one per connection, and records every
-    /// request body it receives, including any beyond the scripted ones.
-    fn spawn(bodies: Vec<(u64, String)>) -> Self {
+    /// request body it receives, including any beyond the scripted ones. A
+    /// body's file, if any, is written before the body is sent.
+    fn spawn(bodies: Vec<(u64, Option<PathBuf>, String)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().expect("address");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -186,8 +187,11 @@ impl Server {
                 stream.set_nonblocking(false).expect("blocking stream");
                 requests.push(read_request(&mut stream));
                 let (status, body) = match bodies.next() {
-                    Some((delay_ms, body)) => {
+                    Some((delay_ms, creates, body)) => {
                         std::thread::sleep(Duration::from_millis(delay_ms));
+                        if let Some(path) = creates {
+                            std::fs::write(path, "created\n").expect("created file");
+                        }
                         ("200 OK", body)
                     }
                     None => (
@@ -295,11 +299,22 @@ fn run_unlocked(row: &Value) -> Trace {
         .as_array()
         .unwrap()
         .iter()
-        .map(|step| (step["delay_ms"].as_u64().unwrap_or(0), response_body(step)))
+        .map(|step| {
+            (
+                step["delay_ms"].as_u64().unwrap_or(0),
+                step["creates"].as_str().map(|name| root.join(name)),
+                response_body(step),
+            )
+        })
         .collect();
     let server = Server::spawn(bodies);
     let address = server.address;
-    let config = config_for(address, &root, row);
+    let mut config = config_for(address, &root, row);
+    if let Some(contract) = row.get("contract") {
+        let path = root.join("completion-contract.json");
+        std::fs::write(&path, serde_json::to_vec(contract).unwrap()).unwrap();
+        config.completion_contract_path = Some(path);
+    }
     let mut client = commandagent::providers::client_from_config(&config, false).expect("client");
     let required: Vec<String> = row["required_paths"]
         .as_array()
@@ -1230,6 +1245,101 @@ mod cut_off_replies {
                 .collect();
             assert_eq!(stages, ["nudge_1", "nudge_2"], "{}", trace.outcome);
         }
+    }
+
+    fn write(path: &str, content: &str) -> Value {
+        tool("Write", json!({"path": path, "content": content}))
+    }
+
+    /// A run whose contract requires `required` and runs `check`.
+    fn contract_scenario(required: &str, check: &str, script: Vec<Value>) -> Value {
+        let mut row = scenario(script);
+        row["prompt"] = json!("Write the notes file.");
+        row["required_paths"] = json!([required]);
+        row["contract"] = json!({"required_paths": [required], "verify_commands": [check]});
+        row
+    }
+
+    const SENTENCE_PART: &str = "before any tool call arrived";
+
+    /// The feedback the cut-off request carried comes back with the sentence.
+    fn assert_carried_again(trace: &Trace, cut_request: usize, feedback_part: &str) {
+        assert!(
+            trace.requests.len() > cut_request + 1,
+            "asked again: {} requests, {}",
+            trace.requests.len(),
+            trace.outcome
+        );
+        let before = last_message(trace, cut_request);
+        assert!(before.contains(feedback_part), "{before}");
+        let after = last_message(trace, cut_request + 1);
+        assert!(after.contains(feedback_part), "{after}");
+        assert!(after.contains(SENTENCE_PART), "{after}");
+    }
+
+    #[test]
+    fn missing_import_feedback_survives_a_cut_off_reply() {
+        let trace = run(&contract_scenario(
+            "app.js",
+            "test -f app.js",
+            vec![
+                write("app.js", "import { help } from './help.js';\nhelp();\n"),
+                cut("Now I'll write the helper."),
+                write("help.js", "export function help() {}\n"),
+                done(),
+            ],
+        ));
+        assert_carried_again(&trace, 1, "help.js");
+        assert!(trace.root.join("help.js").is_file(), "{}", trace.outcome);
+    }
+
+    #[test]
+    fn a_failed_contract_check_survives_a_cut_off_reply() {
+        let trace = run(&contract_scenario(
+            "notes.md",
+            "test -f ready.md",
+            vec![
+                write("notes.md", "notes\n"),
+                cut("Now I'll fix the check."),
+                write("ready.md", "ready\n"),
+                done(),
+            ],
+        ));
+        assert_carried_again(&trace, 1, "test -f ready.md");
+    }
+
+    /// The required file appears while the cut-off reply is on its way, so
+    /// the check passes and no other feedback is waiting.
+    #[test]
+    fn a_satisfied_contract_does_not_end_the_run_right_after_a_cut_off_reply() {
+        let mut cut_off = cut("Now I'll write the notes.");
+        cut_off["creates"] = json!("notes.md");
+        let trace = run(&contract_scenario(
+            "notes.md",
+            "test -f notes.md",
+            vec![cut_off, done()],
+        ));
+        assert_eq!(trace.requests.len(), 2, "{}", trace.outcome);
+        let after = last_message(&trace, 1);
+        assert!(after.contains(SENTENCE_PART), "{after}");
+    }
+
+    #[test]
+    fn the_repeated_read_hint_is_not_sent_again_with_the_sentence() {
+        const HINT: &str = "Finish with a final answer if all work is done, otherwise go on.";
+        let trace = run(&scenario(vec![
+            write("notes.md", "notes\n"),
+            read(),
+            read(),
+            cut("Now I'll check it."),
+            done(),
+        ]));
+        assert_not_a_final(&trace, 5);
+        let hinted = last_message(&trace, 3);
+        assert!(hinted.contains(HINT), "{hinted}");
+        let after = last_message(&trace, 4);
+        assert!(after.contains(SENTENCE_PART), "{after}");
+        assert!(!after.contains(HINT), "{after}");
     }
 
     #[test]
