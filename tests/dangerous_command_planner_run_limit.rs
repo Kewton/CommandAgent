@@ -1345,3 +1345,94 @@ fn a_listing_between_two_old_refusals_leaves_the_old_total_at_two() {
     );
     assert_eq!(run.read("first.txt").as_deref(), Some("ok\n"));
 }
+
+/// One reply holding eight listings with a successful call after each of the
+/// first seven, so only the total can stop the run.
+fn eight_listings_between_successes(
+    listing: &str,
+    success: impl Fn(usize) -> ToolCall,
+) -> anyhow::Result<AssistantReply> {
+    let mut calls = Vec::new();
+    for index in 0..8 {
+        calls.push(ToolCall::new("Bash", json!({ "command": listing })));
+        if index < 7 {
+            calls.push(success(index));
+        }
+    }
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: calls,
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn assert_ended_at_the_listing_total(run: &PlanRun) {
+    let err = run.result.as_ref().unwrap_err();
+    assert!(
+        err.contains("recoverable tool error repeated: environment_listing"),
+        "{err}\n{:?}",
+        run.events()
+    );
+    assert_eq!(
+        listing_events(run, "environment_listing_run_total"),
+        (1..=8).collect::<Vec<_>>(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        listing_events(run, "environment_listing_streak"),
+        vec![1; 8],
+        "{:?}",
+        run.events()
+    );
+    let stops = listing_stops(run);
+    assert_eq!(stops.len(), 1, "{:?}", run.events());
+    assert_eq!(stops[0]["dangerous_command_stop_kind"], "listing_total");
+    assert!(run.read("tail.txt").is_none());
+}
+
+#[test]
+fn a_stop_by_the_listing_total_is_not_retried_by_automatic_recovery() {
+    let outcome = run_with_auto_recovery(
+        recovery_plan_replies(2),
+        vec![
+            eight_listings_between_successes("printenv", |index| {
+                ToolCall::new(
+                    "Write",
+                    json!({ "path": format!("note{index}.txt"), "content": "ok\n" }),
+                )
+            }),
+            write_reply("tail.txt"),
+        ],
+    );
+    let run = &outcome.run;
+    assert_ended_at_the_listing_total(run);
+    assert!(
+        run.named("recovery_plan_auto_run_start").is_empty(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        recovery_stop_reasons(run),
+        vec!["dangerous_command_limit"],
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(outcome.execution_unused, 1, "{:?}", run.events());
+}
+
+#[test]
+fn the_listing_total_stops_a_verify_step_without_running_a_listing() {
+    let run = run_plan(
+        &plan(vec![verify_step("verify-step", "test -f never.txt")]),
+        vec![
+            eight_listings_between_successes("env | sort", |index| {
+                ToolCall::new("Bash", json!({ "command": format!("test {index} -ge 0") }))
+            }),
+            write_reply("tail.txt"),
+        ],
+    );
+    assert_ended_at_the_listing_total(&run);
+    assert_eq!(run.named("tool_execute").len(), 7, "{:?}", run.events());
+}
