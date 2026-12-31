@@ -421,6 +421,10 @@ pub(crate) fn prepare_write_edit(root: &Path, raw: &str) -> anyhow::Result<Prepa
     let real_parent = resolve_nearest_existing(&parent);
     let resolved = real_parent.join(&leaf);
     if std::fs::symlink_metadata(&lexical).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        // A link that lies in a record place is refused as that place.
+        if let Some(record @ Rejection::Record(_)) = check_path_pair(&lexical, &resolved, false) {
+            return Err(record.into_error());
+        }
         bail!(
             "symlink_write_blocked: refusing to write through {}",
             lexical.display()
