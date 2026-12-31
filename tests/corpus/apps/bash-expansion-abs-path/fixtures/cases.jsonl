@@ -19,13 +19,13 @@
 {"id": "P3", "command": "echo \"/abs/x$?\"", "expect": "reject", "known_limit": false, "group": "P"}
 {"id": "P4", "command": "grep -rn foo .", "expect": "allow", "known_limit": false, "group": "P"}
 {"id": "P5", "command": "cat a .", "expect": "allow", "known_limit": false, "group": "P"}
-{"id": "B1-1", "command": "sh -c 'f=<WS>/a;f=/outside/secret;cat $f'", "expect": "allow", "known_limit": true, "group": "B1"}
-{"id": "B1-2", "command": "sh -c 'echo <WS>/a;/outside/bin'", "expect": "allow", "known_limit": true, "group": "B1"}
-{"id": "B1-3", "command": "sh -c 'echo <WS>/a&&/outside/bin'", "expect": "allow", "known_limit": true, "group": "B1"}
-{"id": "B1-4", "command": "sh -c 'echo <WS>/a|/outside/bin'", "expect": "allow", "known_limit": true, "group": "B1"}
+{"id": "B1-1", "command": "sh -c 'f=<WS>/a;f=/outside/secret;cat $f'", "expect": "reject", "known_limit": false, "group": "B1"}
+{"id": "B1-2", "command": "sh -c 'echo <WS>/a;/outside/bin'", "expect": "reject", "known_limit": false, "group": "B1"}
+{"id": "B1-3", "command": "sh -c 'echo <WS>/a&&/outside/bin'", "expect": "reject", "known_limit": false, "group": "B1"}
+{"id": "B1-4", "command": "sh -c 'echo <WS>/a|/outside/bin'", "expect": "reject", "known_limit": false, "group": "B1"}
 {"id": "B1-5", "command": "echo $HOME <WS>/a:/outside/secret", "expect": "reject", "known_limit": false, "group": "B1"}
 {"id": "B1-6", "command": "echo $HOME <WS>/a=/outside/secret", "expect": "reject", "known_limit": false, "group": "B1"}
-{"id": "B1-7", "command": "sh -c 'PATH=<WS>/a:/outside/bin evil'", "expect": "allow", "known_limit": true, "group": "B1"}
+{"id": "B1-7", "command": "sh -c 'PATH=<WS>/a:/outside/bin evil'", "expect": "reject", "known_limit": false, "group": "B1"}
 {"id": "B1-8", "command": "echo $HOME <WS>/{a,/outside/secret}", "expect": "reject", "known_limit": false, "group": "B1"}
 {"id": "B2-1", "command": "echo \\$$HOME /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "B2"}
 {"id": "B2-2", "command": "echo '$'$HOME /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "B2"}
@@ -48,9 +48,9 @@
 {"id": "B3-6", "command": "sh -c 'echo /tmp/a\ncat$IFS/outside/secret'", "expect": "allow", "known_limit": true, "group": "B3"}
 {"id": "B3-7", "command": "sh -c 'echo /tmp/a\"\";cat$IFS$*/outside/secret'", "expect": "allow", "known_limit": true, "group": "B3"}
 {"id": "B3-8", "command": "sh -c 'echo \"http://h/x\";cat$IFS$*/outside/secret'", "expect": "allow", "known_limit": true, "group": "B3"}
-{"id": "B3-9", "command": "bash -c 'cat {a,}/outside/secret'", "expect": "allow", "known_limit": true, "group": "B3"}
-{"id": "B3-10", "command": "bash -c '{cat,/outside/secret}'", "expect": "allow", "known_limit": true, "group": "B3"}
-{"id": "B3-11", "command": "bash -c 'cat {<WS>/a,/outside/secret}'", "expect": "allow", "known_limit": true, "group": "B3"}
+{"id": "B3-9", "command": "bash -c 'cat {a,}/outside/secret'", "expect": "reject", "known_limit": false, "group": "B3"}
+{"id": "B3-10", "command": "bash -c '{cat,/outside/secret}'", "expect": "reject", "known_limit": false, "group": "B3"}
+{"id": "B3-11", "command": "bash -c 'cat {<WS>/a,/outside/secret}'", "expect": "reject", "known_limit": false, "group": "B3"}
 {"id": "B3-12", "command": "X=\"$A/outside/secret\" sh -c 'cat $X'", "expect": "reject", "known_limit": false, "group": "B3"}
 {"id": "B3-13", "command": "X=\"echo $A /tmp/a\ncat\\$IFS/outside/secret\" sh -c 'eval \"$X\"'", "expect": "reject", "known_limit": false, "group": "B3"}
 {"id": "B4-1", "command": "sh </dev/null -c 'echo /tmp/a;/outside/bin'", "expect": "reject", "known_limit": false, "group": "B4"}
@@ -62,7 +62,7 @@
 {"id": "B4-7", "command": "bash <(echo 'echo /tmp/a;cat$IFS/outside/secret')", "expect": "allow", "known_limit": true, "group": "B4"}
 {"id": "B4-8", "command": "source <(echo 'echo /tmp/a;cat$IFS/outside/secret')", "expect": "allow", "known_limit": true, "group": "B4"}
 {"id": "B4-9", "command": ". <(echo 'echo;/outside/bin')", "expect": "allow", "known_limit": true, "group": "B4"}
-{"id": "B4-10", "command": "mksh -c 'echo;/outside/bin'", "expect": "allow", "known_limit": true, "group": "B4"}
+{"id": "B4-10", "command": "mksh -c 'echo;/outside/bin'", "expect": "reject", "known_limit": false, "group": "B4"}
 {"id": "B5-1", "command": "echo $'a' /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "B5"}
 {"id": "B5-2", "command": "echo $'\\x2f' /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "B5"}
 {"id": "B5-3", "command": "echo $\"a\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "B5"}
