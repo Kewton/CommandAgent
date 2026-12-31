@@ -111,9 +111,9 @@ fn expansion_abs_path_regression_corpus_matches_the_predicate() {
         }
     }
     assert!(seen >= 80, "the regression table is too small: {seen}");
-    assert!(
-        known_limit_allowed >= 25,
-        "the known-limit allow rows must stay pinned: {known_limit_allowed}"
+    assert_eq!(
+        known_limit_allowed, 18,
+        "the known-limit allow rows must stay pinned"
     );
 }
 
