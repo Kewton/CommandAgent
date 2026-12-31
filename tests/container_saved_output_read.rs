@@ -701,3 +701,176 @@ fn loop_stops_earlier_when_one_refused_path_is_repeated() {
     let error = outcome.unwrap_err().to_string();
     assert!(error.contains("recoverable tool error repeated"), "{error}");
 }
+
+/// The message the model gets: what the history keeps of a Read result.
+fn kept(output: &str) -> String {
+    ConversationMessage::tool_result("Read", None::<String>, output).content
+}
+
+/// The shown text and the note of a kept result that left something out.
+fn text_and_note(kept: &str) -> (&str, &str) {
+    assert!(kept.len() <= BOUND_BYTES, "{}", kept.len());
+    let (_, body) = kept.split_once('\n').unwrap();
+    let (text, note) = body.rsplit_once('\n').unwrap_or(("", body));
+    assert!(
+        note.starts_with("[commandagent: ")
+            && note.ends_with(']')
+            && !note.contains("truncated in history"),
+        "the note must reach the model: {note:.300}"
+    );
+    (text, note)
+}
+
+/// The number after `key` in a note.
+fn number(note: &str, key: &str) -> Option<usize> {
+    let (_, rest) = note.split_once(key)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn wide_lines(width: usize) -> Vec<String> {
+    (1..=30_000 / width + 5)
+        .map(|n| format!("{n:06}-{}", "x".repeat(width - 7)))
+        .collect()
+}
+
+/// Read on from each named `start_line` until no note is left.
+fn read_to_the_end(session: &Session, saved: &Path, lines: &[String]) {
+    let mut start = 1;
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        let output = session
+            .registry
+            .execute(
+                "Read",
+                &json!({"path": saved, "start_line": start}),
+                &session.context,
+            )
+            .unwrap();
+        let kept = kept(&output);
+        assert!(kept.len() <= BOUND_BYTES, "{}", kept.len());
+        let body = body(&kept);
+        if !body.contains("[commandagent: ") {
+            seen.extend(body.lines().map(str::to_string));
+            break;
+        }
+        let (text, note) = text_and_note(&kept);
+        seen.extend(text.lines().map(str::to_string));
+        assert_eq!(
+            number(note, "shown; continue with start_line="),
+            Some(seen.len() + 1)
+        );
+        assert_eq!(number(note, &format!("lines {start}-")), Some(seen.len()));
+        start = seen.len() + 1;
+    }
+    assert_eq!(seen, lines);
+}
+
+#[test]
+fn the_note_reaches_the_model_for_every_line_width() {
+    let fixture = fixture();
+    let session = session(&fixture);
+    for width in [60, 100, 200, 999] {
+        let lines = wide_lines(width);
+        let saved = session.save(&format!("{}\n", lines.join("\n")));
+        let kept = kept(&session.read(&saved).unwrap());
+        let (text, note) = text_and_note(&kept);
+        let last = number(note, "lines 1-").unwrap();
+        assert_eq!(
+            text.lines().last(),
+            Some(lines[last - 1].as_str()),
+            "{width}"
+        );
+        assert_eq!(text.lines().count(), last, "{width}");
+        read_to_the_end(&session, &saved, &lines);
+    }
+}
+
+fn assert_long_line_note(session: &Session, long: &str) {
+    let saved = session.save(&format!("{long}\nlast\n"));
+    let kept = kept(&session.read(&saved).unwrap());
+    let (text, note) = text_and_note(&kept);
+    assert!(!text.is_empty() && long.starts_with(text));
+    assert!(note.contains("sed -n '1p' "), "{note}");
+    assert_eq!(number(note, "| cut -b "), Some(text.len() + 1), "{note}");
+    let to = number(note, &format!("| cut -b {}-", text.len() + 1)).unwrap();
+    assert!(to > text.len() && long.is_char_boundary(to), "{note}");
+    assert_eq!(number(note, "start_line="), Some(2), "{note}");
+}
+
+#[test]
+fn the_note_of_a_very_long_line_reaches_the_model() {
+    let fixture = fixture();
+    let session = session(&fixture);
+    assert_long_line_note(&session, &"q".repeat(60_000));
+    for prefix in ["", "a", "ab"] {
+        assert_long_line_note(&session, &format!("{prefix}{}", "あ".repeat(20_000)));
+    }
+}
+
+#[test]
+fn the_note_reaches_the_model_with_a_path_of_several_hundred_bytes() {
+    let mut fixture = fixture();
+    let deep = fixture.base.join("d".repeat(200)).join("e".repeat(200));
+    std::fs::create_dir_all(&deep).unwrap();
+    fixture.spill = deep.join("spill");
+    let _guard = workspace_scope::install_for_test(
+        true,
+        &fixture.root,
+        &fixture.home,
+        &fixture.state,
+        None,
+        &fixture.spill,
+    );
+    let session = session(&fixture);
+    assert!(session.bash_dir.as_os_str().len() > 400);
+    let lines = wide_lines(100);
+    let saved = session.save(&format!("{}\n", lines.join("\n")));
+    text_and_note(&kept(&session.read(&saved).unwrap()));
+    read_to_the_end(&session, &saved, &lines);
+    assert_long_line_note(&session, &"q".repeat(60_000));
+}
+
+#[test]
+fn the_note_stays_when_the_history_scrubbing_lengthens_the_text() {
+    let fixture = fixture();
+    let session = session(&fixture);
+    // Written directly, so the text is not scrubbed before the Read.
+    let saved = session.bash_dir.join("plain.log");
+    let line = "password=a ".repeat(20);
+    std::fs::write(&saved, format!("{line}\n").repeat(400)).unwrap();
+    let output = session.read(&saved).unwrap();
+    let kept = kept(&output);
+    assert!(
+        !kept.contains("password=a "),
+        "the history scrubs this text"
+    );
+    let (_, note) = text_and_note(&kept);
+    assert!(note.contains("start_line="), "{note}");
+}
+
+#[test]
+fn loop_keeps_the_note_of_a_saved_output_with_wide_lines() {
+    let fixture = loop_fixture();
+    let (outcome, messages) = run_loop(
+        &fixture,
+        vec![
+            Step::Reply(tool_reply(
+                "Bash",
+                json!({"command": "seq -f '%099g' 1 2000"}),
+            )),
+            Step::ReadSaved,
+            Step::Reply(AssistantReply::text("done")),
+        ],
+    );
+    assert_eq!(outcome.unwrap(), "done");
+    let read = messages
+        .iter()
+        .find(|message| message.role == "tool" && message.name.as_deref() == Some("Read"))
+        .unwrap();
+    let (text, note) = text_and_note(&read.content);
+    let last = number(note, "lines 1-").unwrap();
+    assert_eq!(text.lines().last(), Some(format!("{last:099}").as_str()));
+}
