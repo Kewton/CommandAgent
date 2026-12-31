@@ -5,6 +5,7 @@ use super::dangerous_command_limit;
 use crate::planner::verify::VerifyCommandViolationKind;
 use crate::tools::bash_write_guard::verifier_mutation;
 use crate::tools::workspace_scope::bash_decision::{self, BashAnswer};
+use crate::tools::workspace_scope::script_call;
 
 #[allow(
     dead_code,
@@ -137,7 +138,14 @@ pub(super) fn apply_with_allowed_read_dirs(
     } else {
         "workspace_write_outside_root"
     };
-    decision.reason = rejection.reason;
+    let relaxation_possible = matches!(
+        decision.bash_access.as_ref().map(|access| &access.answer),
+        Some(BashAnswer::NotReadable {
+            relaxation_possible: true
+        })
+    );
+    decision.reason = script_call::refusal_of(command, &rejection, relaxation_possible)
+        .unwrap_or(rejection.reason);
     if crate::tools::placeholder_path::detected(command)
         && crate::tools::placeholder_path::record_rejection(root, command).is_err()
     {

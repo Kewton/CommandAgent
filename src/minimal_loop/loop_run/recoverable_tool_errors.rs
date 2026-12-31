@@ -4,11 +4,19 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::tools::registry::tool_error_kind;
+use crate::tools::workspace_scope::script_call::SHELL_REFUSAL;
 
 /// Issue #1236: refusals of a path outside the workspace are counted for the whole
 /// run, not just consecutively, because a model can reword the path to escape the
 /// per-error streak. The refusal itself is unchanged; only the stop is bounded.
 pub(super) const WORKSPACE_PATH_REJECTION_RUN_LIMIT: usize = 5;
+
+/// Whether the error is a refused shell form of the container scope. Both the
+/// check before the call and the call itself start it this way.
+fn is_shell_form_refusal(err: &anyhow::Error) -> bool {
+    err.to_string()
+        .starts_with(&format!("bash_path_confinement_error: {SHELL_REFUSAL} ("))
+}
 
 #[derive(Debug, Default)]
 pub(super) struct RecoverableToolErrorState {
@@ -49,6 +57,9 @@ impl RecoverableToolErrorState {
                 "{tool_name}:{kind}:{}",
                 super::command_timeout_similarity_key(&err.to_string())
             )
+        } else if is_shell_form_refusal(err) {
+            // Issue #1660: neither the command, the word nor the reason.
+            format!("{tool_name}:{kind}:{SHELL_REFUSAL}")
         } else {
             format!("{tool_name}:{kind}:{err}")
         };
@@ -255,6 +266,57 @@ mod tests {
             state.record("Write", &err);
             assert_eq!(state.workspace_path_rejections(), 0, "{message}");
         }
+    }
+
+    /// Issue #1660: one key for a refused shell form, on both paths.
+    #[test]
+    fn refused_shell_forms_share_one_count() {
+        let mark = crate::tools::workspace_scope::script_call::SHELL_REFUSAL;
+        let error = |text: &str| anyhow::anyhow!("bash_path_confinement_error: {text}");
+        let mut state = RecoverableToolErrorState::default();
+        // The check before the call, then the call itself.
+        let before = error(&format!("{mark} (`bash`): one kind. Path check: a"));
+        let call = error(&format!("{mark} (`zsh`): another kind. Path check: b"));
+        assert_eq!(state.record("Bash", &before), 1);
+        assert_eq!(state.record("Bash", &call), 2);
+        assert_eq!(state.record("Bash", &before), 3);
+        // Other refusals are still told apart by their text.
+        assert_eq!(state.record("Bash", &error("a")), 1);
+        assert_eq!(state.record("Bash", &error("b")), 1);
+    }
+
+    /// The two texts that reach the count: of the check before the call, and of
+    /// the call itself.
+    #[test]
+    fn a_mix_of_both_paths_shares_the_count() {
+        use super::super::runtime_bash_workspace_policy as policy;
+        use super::super::{RunSessionStepKind, RuntimeBashPolicyDecision};
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let _scope = crate::tools::workspace_scope::install_for_test(
+            true,
+            &root,
+            &base.path().join("home"),
+            &base.path().join("home/state"),
+            None,
+            &base.path().join("spill"),
+        );
+        let before = |command: &str| {
+            let step = RunSessionStepKind::Implement;
+            let mut decision = RuntimeBashPolicyDecision::for_step(step, command, &root);
+            policy::attach_bash_access(&mut decision, command, &root, &[]);
+            let decision = policy::apply_with_allowed_read_dirs(decision, command, &root, &[]);
+            anyhow::anyhow!("{}: {}", decision.policy_error_kind, decision.reason)
+        };
+        let call = |command: &str| {
+            crate::tools::workspace_scope::bash_run_for_test(command, &root).unwrap_err()
+        };
+        let mut state = RecoverableToolErrorState::default();
+        assert_eq!(state.record("Bash", &before("bash ../x.sh")), 1);
+        assert_eq!(state.record("Bash", &call("sh -e ../x.sh")), 2);
+        assert_eq!(state.record("Bash", &before("echo x && zsh ../x.sh")), 3);
     }
 
     #[test]

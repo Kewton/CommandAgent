@@ -512,13 +512,14 @@ where
             None => path_confinement_rejection(&command, root),
         };
         if let Some(rejection) = confinement {
+            let summary = container_shell_summary(submitted, answer, &rejection);
             return Ok(BashOutcome {
                 kind: BashOutcomeKind::Blocked,
                 status: None,
                 stdout: String::new(),
                 stderr: String::new(),
                 elapsed_ms: started.elapsed().as_millis(),
-                summary: rejection.message,
+                summary,
             });
         }
     }
@@ -1575,6 +1576,25 @@ fn path_confinement_rejection_inner(
 
 pub fn workspace_relative_retry_guidance(nearest_relative: &str) -> String {
     format!("workspace相対で再実行せよ: {nearest_relative}")
+}
+
+/// What the model is told about a refusal of the path check.
+fn container_shell_summary(
+    command: &str,
+    answer: &BashAnswer,
+    rejection: &BashPathConfinementRejection,
+) -> String {
+    let relaxation_possible = matches!(
+        answer,
+        BashAnswer::NotReadable {
+            relaxation_possible: true
+        }
+    );
+    crate::tools::workspace_scope::script_call::refusal_of(command, rejection, relaxation_possible)
+        .map_or_else(
+            || rejection.message.clone(),
+            |reason| format!("bash_path_confinement_error: {reason}"),
+        )
 }
 
 /// Whether the write guard refused the *form* of the command rather than a path

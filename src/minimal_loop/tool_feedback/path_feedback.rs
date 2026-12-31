@@ -6,6 +6,11 @@ pub(super) fn missing_read(name: &str, error: &anyhow::Error) -> Option<String> 
 }
 
 pub(super) fn confinement_retry_guidance(err_text: &str) -> Option<String> {
+    // Issue #1660: a refused shell form says how to go on itself. A text that
+    // the error already holds is not appended.
+    if err_text.contains(crate::tools::workspace_scope::script_call::SHELL_REFUSAL) {
+        return Some(crate::tools::workspace_scope::script_call::SHELL_REFUSAL.to_string());
+    }
     let marker = "use workspace-relative path `";
     let nearest = err_text.split_once(marker)?.1.split('`').next()?;
     (!nearest.is_empty()).then(|| crate::tools::bash::workspace_relative_retry_guidance(nearest))

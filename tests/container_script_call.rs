@@ -3,6 +3,7 @@
 //! The table holds what the scope and the Bash checks say about each form,
 //! beside the direct call `./FILE` of the same form. Nothing in it is run.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -201,6 +202,24 @@ const RELAXED_FORM: &[Row] = &[
     (
         "{sh} ssl/gen.sh 2>&1 | grep x | head",
         "./ssl/gen.sh 2>&1 | grep x | head",
+        Relaxed,
+        Relaxed,
+    ),
+    (
+        "cd ssl/ && {sh} gen.sh",
+        "cd ssl/ && ./gen.sh",
+        Relaxed,
+        Relaxed,
+    ),
+    (
+        "cd ssl// && {sh} gen.sh",
+        "cd ssl// && ./gen.sh",
+        Relaxed,
+        Relaxed,
+    ),
+    (
+        "cd {ws}/ && {sh} ssl/gen.sh",
+        "cd {ws}/ && ./ssl/gen.sh",
         Relaxed,
         Relaxed,
     ),
@@ -469,6 +488,13 @@ const NOT_RELAXED: &[Row] = &[
     ("dash gen.sh", "", NotRelaxed, Relaxed),
     ("source gen.sh", "", NotRelaxed, Relaxed),
     (". gen.sh", "", NotRelaxed, Relaxed),
+    (
+        "cd dirlink/ && {sh} gen.sh",
+        "cd dirlink/ && ./gen.sh",
+        Refused,
+        Relaxed,
+    ),
+    ("{sh} ssl/gen.sh/", "./ssl/gen.sh/", Refused, Relaxed),
 ];
 
 /// Protected places, and links that lead out of the workspace.
@@ -569,6 +595,8 @@ fn run_lock() -> std::sync::MutexGuard<'static, ()> {
 #[derive(Clone)]
 struct FakeModel {
     replies: Arc<Mutex<Vec<AssistantReply>>>,
+    /// The last tool result of every request that holds one.
+    results: Arc<Mutex<Vec<String>>>,
 }
 
 impl ChatClient for FakeModel {
@@ -587,10 +615,13 @@ impl ChatClient for FakeModel {
     fn chat(
         &mut self,
         _model: &str,
-        _messages: &[ConversationMessage],
+        messages: &[ConversationMessage],
         _tools: &[ToolSpec],
         _native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        if let Some(result) = messages.iter().rev().find(|message| message.role == "tool") {
+            self.results.lock().unwrap().push(result.content.clone());
+        }
         Ok(self.replies.lock().unwrap().remove(0))
     }
 }
@@ -640,6 +671,42 @@ fn fake_config(root: &Path) -> Config {
     }
 }
 
+/// One Bash call per command and then an answer: how the run ends, and the
+/// tool results as the model got them.
+fn session(fixture: &Fixture, commands: &[&str]) -> (Result<String, String>, Vec<String>) {
+    let mut replies: Vec<AssistantReply> = commands
+        .iter()
+        .map(|command| AssistantReply {
+            content: String::new(),
+            tool_calls: vec![ToolCall::new(
+                "Bash",
+                json!({"command": fixture.fill(command)}),
+            )],
+            prompt_tokens: None,
+            completion_tokens: None,
+        })
+        .collect();
+    replies.push(AssistantReply::text("done"));
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut client = FakeModel {
+        replies: Arc::new(Mutex::new(replies)),
+        results: Arc::clone(&results),
+    };
+    let outcome = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        &mut client,
+        &mut SessionSnapshot::new(),
+        "what do the scripts print?",
+        &[],
+        &fake_config(&fixture.root),
+        &commandagent::tui::NOOP_UI,
+    );
+    let outcome = outcome
+        .map(|outcome| outcome.final_text)
+        .map_err(|error| format!("{error:#}"));
+    let results = results.lock().unwrap().clone();
+    (outcome, results)
+}
+
 /// The three commands of the Issue run in a session.
 #[test]
 fn a_session_runs_the_three_commands_of_the_issue() {
@@ -648,36 +715,16 @@ fn a_session_runs_the_three_commands_of_the_issue() {
     let root = &fixture.root;
     std::fs::write(root.join("ssl/gen.sh"), "echo gen >> ran.txt\n").unwrap();
     std::fs::write(root.join("tools/check.sh"), "echo check >> ran.txt\n").unwrap();
-    let mut replies: Vec<AssistantReply> = [
-        "bash ssl/gen.sh",
-        "bash {ws}/ssl/gen.sh",
-        "sh tools/check.sh",
-    ]
-    .iter()
-    .map(|command| AssistantReply {
-        content: String::new(),
-        tool_calls: vec![ToolCall::new(
-            "Bash",
-            json!({"command": fixture.fill(command)}),
-        )],
-        prompt_tokens: None,
-        completion_tokens: None,
-    })
-    .collect();
-    replies.push(AssistantReply::text("done"));
-    let mut client = FakeModel {
-        replies: Arc::new(Mutex::new(replies)),
-    };
-    let outcome = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
-        &mut client,
-        &mut SessionSnapshot::new(),
-        "what do the scripts print?",
-        &[],
-        &fake_config(root),
-        &commandagent::tui::NOOP_UI,
+    let (outcome, _) = session(
+        &fixture,
+        &[
+            "bash ssl/gen.sh",
+            "bash {ws}/ssl/gen.sh",
+            "sh tools/check.sh",
+        ],
     );
     let ran = std::fs::read_to_string(root.join("ran.txt")).unwrap_or_default();
-    let text = outcome.map(|outcome| outcome.final_text);
+    let text = outcome;
     assert_eq!(ran, "gen\ngen\ncheck\n", "{text:?}");
     assert_eq!(text.unwrap(), "done");
 }
@@ -768,7 +815,16 @@ fn a_script_without_the_execute_bit_runs_only_through_the_shell() {
 #[test]
 fn the_relaxed_form_has_the_sandbox_of_the_direct_call() {
     let _turn = run_lock();
-    if let SandboxAvailability::Unavailable(reason) = os_sandbox::probe() {
+    let probe = os_sandbox::probe();
+    // Printed, so that a log shows which half of the test ran. Not `eprintln!`,
+    // which a passing test keeps to itself.
+    writeln!(
+        std::io::stderr(),
+        "container_script_call: OS sandbox applied: {}",
+        probe == SandboxAvailability::Available
+    )
+    .unwrap();
+    if let SandboxAvailability::Unavailable(reason) = probe {
         eprintln!("SKIP: sandbox backend unavailable: {reason}");
         return;
     }
@@ -798,6 +854,9 @@ fn the_relaxed_form_has_the_sandbox_of_the_direct_call() {
     let direct = stdout("./probe.sh");
     let calls = ["bash probe.sh", "sh probe.sh"].map(stdout);
     os_sandbox::reset_for_test();
+    // The relaxed sandbox lets the write outside through; two narrow sandboxes
+    // would agree too.
+    assert!(direct.contains("ok 1\n"), "{direct}");
     assert!(!direct.contains("canary-key"), "{direct}");
     assert_eq!(direct.lines().count(), 5, "{direct:?}");
     #[cfg(target_os = "macos")]
@@ -805,4 +864,182 @@ fn the_relaxed_form_has_the_sandbox_of_the_direct_call() {
     for call in calls {
         assert_eq!(call, direct);
     }
+}
+
+// ---- order 2: the text of a refused shell form, and its repeat key ----
+
+const MARK: &str = "shell form not relaxed";
+
+/// A refused form, the word it is refused for, and the kind of reason.
+const REFUSED_FORMS: &[(&str, &str, &str)] = &[
+    (
+        "bash -e ssl/gen.sh",
+        "bash",
+        "an option, or no file, stands after the shell",
+    ),
+    (
+        "sh -c 'x' ssl/gen.sh",
+        "sh",
+        "an option, or no file, stands after the shell",
+    ),
+    (
+        "./bash ssl/gen.sh",
+        "bash",
+        "only the plain words `bash` and `sh`",
+    ),
+    (
+        "zsh ssl/gen.sh",
+        "zsh",
+        "only the plain words `bash` and `sh`",
+    ),
+    (
+        "cat ../a.txt | sh",
+        "sh",
+        "the shell reads its commands from a pipe",
+    ),
+    (
+        "bash \"$f\"",
+        "bash",
+        "a word is not literal, or holds `..`",
+    ),
+    (
+        "bash ssl/../gen.sh",
+        "bash",
+        "a word is not literal, or holds `..`",
+    ),
+    (
+        "echo x && bash ssl/gen.sh",
+        "bash",
+        "another command is joined to the call",
+    ),
+    (
+        "bash ssl/missing.sh",
+        "bash",
+        "the file or folder is not a plain one of the workspace",
+    ),
+];
+
+#[test]
+fn the_model_reads_the_reason_the_word_and_the_way_on() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    for (command, word, kind) in REFUSED_FORMS {
+        let (outcome, results) = session(&fixture, &[command]);
+        assert_eq!(outcome.as_deref(), Ok("done"), "{command}");
+        let text = results.last().expect(command);
+        for part in [
+            MARK,
+            &format!("(`{word}`)"),
+            kind,
+            "`bash FILE [ARGS]`",
+            "`./FILE`",
+            "bash_path_confinement_error",
+        ] {
+            assert!(text.contains(part), "{command}: {part}: {text}");
+        }
+        assert!(!text.contains("workspace相対"), "{command}: {text}");
+    }
+    // The other form of advice stands only where the command changes folder.
+    let (_, results) = session(&fixture, &["cd ssl && bash -e ../gen.sh"]);
+    assert!(results[0].contains("`cd DIR && bash FILE`"), "{results:?}");
+}
+
+/// Every advice of the texts is accepted by the scope and the checks.
+#[test]
+fn no_advice_is_refused() {
+    let fixture = fixture();
+    for command in ["bash ssl/gen.sh", "bash gen.sh x", "cd ssl && bash gen.sh"] {
+        assert_eq!(outcome(&fixture.root, command), Relaxed, "{command}");
+    }
+    for command in ["./gen.sh", "./ssl/gen.sh"] {
+        assert_ne!(outcome(&fixture.root, command), Refused, "{command}");
+        // Where a step does not relax.
+        let answer = workspace_scope::bash_answer_for_test(command, &fixture.root, &[], false);
+        assert_eq!(answer, "not relaxed", "{command}");
+        let refusal = commandagent::tools::bash::path_confinement_rejection(command, &fixture.root);
+        assert_eq!(refusal, None, "{command}");
+    }
+}
+
+const STOPPED: &str = "recoverable tool error repeated: bash_path_confinement_error";
+
+#[test]
+fn three_refused_forms_stop_the_run() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let stops = |commands: &[&str]| {
+        let (outcome, _) = session(&fixture, commands);
+        let error = outcome.expect_err(commands[0]);
+        assert!(error.contains(STOPPED), "{commands:?}: {error}");
+    };
+    // They differ only in the word.
+    stops(&["bash ../x.sh", "sh ../x.sh", "zsh ../x.sh"]);
+    // They differ only in the command, and in the kind of reason.
+    stops(&[
+        "bash ../x.sh",
+        "bash -e ssl/gen.sh",
+        "echo x && bash ssl/gen.sh",
+    ]);
+    // A success between two refusals starts the count again, as before.
+    let (outcome, results) = session(
+        &fixture,
+        &["bash ../x.sh", "sh ../x.sh", "echo ok", "zsh ../x.sh"],
+    );
+    assert_eq!(outcome.as_deref(), Ok("done"), "{results:?}");
+}
+
+/// The call itself refuses with the same text as the check before it.
+#[test]
+fn the_call_itself_names_the_reason_too() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let error = workspace_scope::bash_run_for_test("bash ../x.sh", &fixture.root)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("bash_path_confinement_error: shell form not relaxed (`bash`)"),
+        "{error}"
+    );
+}
+
+/// The text with the workspace root cut out: the model gets it with the user
+/// name hidden.
+fn without_root(text: &str) -> String {
+    const BEFORE: &str = "current workspace root `";
+    let (head, rest) = text.split_once(BEFORE).expect(text);
+    let (_, tail) = rest.split_once('`').expect(text);
+    format!("{head}{BEFORE}{{root}}`{tail}")
+}
+
+/// The ordinary scope keeps its texts. The expected texts are what the base of
+/// this order printed.
+#[test]
+fn the_ordinary_scope_keeps_its_text() {
+    let _turn = run_lock();
+    let fixture = fixture();
+    let ordinary = workspace_scope::install_for_test(
+        false,
+        &fixture.root,
+        &fixture.home,
+        &fixture.home.join(".local/state/commandagent"),
+        None,
+        &fixture.home.join("spill"),
+    );
+    let recorded = "Tool call `Bash` was rejected: bash_path_confinement_error: relative path `<shell text>` is a read argument whose expanded value cannot be proven to remain in the workspace and resolves outside current workspace root `{root}`. workspace相対で再実行せよ.";
+    let of_the_call = "bash_path_confinement_error: rejected relative path `<shell text>` outside current workspace root `{root}`; use a workspace-relative path such as `./scripts/x.sh`, write each brace word separately, or place `/` inside single quotes";
+    for command in [
+        "bash ssl/gen.sh",
+        "sh -e ssl/gen.sh",
+        "zsh ssl/gen.sh",
+        "echo x && bash ssl/gen.sh",
+    ] {
+        let (_, results) = session(&fixture, &[command]);
+        let results: Vec<String> = results.iter().map(|text| without_root(text)).collect();
+        assert_eq!(results, [recorded], "{command}");
+        let error = workspace_scope::bash_run_for_test(command, &fixture.root)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(without_root(&error), of_the_call, "{command}");
+    }
+    drop(ordinary);
 }

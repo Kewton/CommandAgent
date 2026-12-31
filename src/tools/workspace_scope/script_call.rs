@@ -8,10 +8,15 @@
 use std::path::{Component, Path};
 
 use super::bash_grammar::{
-    Folder, Item, Operator, Script, Simple, Word, is_literal, lex, reads_as_stage,
+    Folder, Item, Operator, Script, Simple, Word, is_literal, is_shell, lex, reads_as_stage,
     simple_is_readable, tokens_are_readable,
 };
 use super::paths;
+use crate::tools::bash::BashPathConfinementRejection;
+
+/// What the reason of a refused shell form starts with. The repeat limit counts
+/// every refusal that starts so as one.
+pub(crate) const SHELL_REFUSAL: &str = "shell form not relaxed";
 
 /// The parts of a text in this form.
 struct Form {
@@ -109,6 +114,7 @@ fn folder_of(command: &Simple) -> Option<String> {
     let [cd, folder] = command.words.as_slice() else {
         return None;
     };
+    // A `/` at the end of DIR changes neither the folder nor its links.
     let folder = path_of(folder)?;
     (command.redirects.is_empty() && is_plain(cd, "cd") && !folder.starts_with('-'))
         .then_some(folder)
@@ -122,6 +128,7 @@ fn file_of(command: &Simple) -> Option<String> {
     let file = path_of(operands.first()?)?;
     if !(is_plain(shell, "bash") || is_plain(shell, "sh"))
         || file.starts_with(['-', '+'])
+        || file.ends_with('/')
         || !operands.iter().chain(&command.redirects).all(is_literal)
     {
         return None;
@@ -143,7 +150,6 @@ fn is_plain(word: &Word, text: &str) -> bool {
 fn path_of(word: &Word) -> Option<String> {
     let text = word.text();
     let is_alike = !text.is_empty()
-        && !text.ends_with('/')
         && !word.has_home_prefix()
         && !Path::new(&text)
             .components()
@@ -165,4 +171,144 @@ fn are_reading_stages(items: &[Item]) -> bool {
                     && reads_as_stage(reader)
         )
     })
+}
+
+/// The reason the model gets for a command with a shell in it that the path
+/// check refused under the container scope: the word, the kind of reason, how
+/// to go on, and then the refusal of the check. Of the command, only the name
+/// of the shell goes into it.
+pub(crate) fn refusal_of(
+    command: &str,
+    rejection: &BashPathConfinementRejection,
+    relaxation_possible: bool,
+) -> Option<String> {
+    super::snapshot()?;
+    // A display placeholder has its own count and advice.
+    if rejection.operation == "placeholder path" {
+        return None;
+    }
+    let reason = &rejection.reason;
+    let Shell { name, kind, has_cd } = shell_of(command)?;
+    let (kind, advice) = if relaxation_possible {
+        let after_cd = if has_cd {
+            " After a `cd`, write `cd DIR && bash FILE`."
+        } else {
+            ""
+        };
+        let advice = format!(
+            "Call a script of the workspace as `bash FILE [ARGS]`, or run it directly as `./FILE` (it needs the execute bit).{after_cd}"
+        );
+        (kind, advice)
+    } else {
+        (
+            "this step does not relax shell calls",
+            "Run a script of the workspace directly as `./FILE` (it needs the execute bit)."
+                .to_string(),
+        )
+    };
+    Some(format!(
+        "{SHELL_REFUSAL} (`{name}`): {kind}. {advice} Path check: {reason}"
+    ))
+}
+
+/// The first shell of a command, and why that command is not the call form.
+struct Shell {
+    name: String,
+    kind: &'static str,
+    has_cd: bool,
+}
+
+const SPELLING: &str =
+    "only the plain words `bash` and `sh` at the start of the command are relaxed";
+const ARGUMENT: &str = "a shell name stands as an argument or behind another program";
+const INPUT: &str = "the shell reads its commands from a pipe";
+const OPTION: &str = "an option, or no file, stands after the shell";
+const NOT_LITERAL: &str = "a word is not literal, or holds `..`";
+const JOINED: &str = "another command is joined to the call";
+const CONSTRUCT: &str = "it uses a redirect or a construct that the call form does not take";
+const NOT_PLAIN: &str = "the file or folder is not a plain one of the workspace";
+
+fn shell_of(command: &str) -> Option<Shell> {
+    let name_of = |text: &str| text.rsplit('/').next().unwrap_or(text).to_string();
+    let Ok(script) = lex(command) else {
+        // A text that cannot be read still names its shell.
+        let name = command
+            .split(|ch: char| ch.is_whitespace() || "()`;|&<>'\"".contains(ch))
+            .find(|piece| super::bash_grammar::is_shell_name(piece))?;
+        return Some(Shell {
+            name: name_of(name),
+            kind: CONSTRUCT,
+            has_cd: false,
+        });
+    };
+    let items = &script.items;
+    let at = items.iter().position(|item| first_shell(item).is_some())?;
+    let name = name_of(&first_shell(&items[at])?);
+    let has_cd = items.iter().any(|item| {
+        matches!(item, Item::Command(command) if command.words.first().is_some_and(|word| word.text() == "cd"))
+    });
+    let kind = match &items[at] {
+        Item::Command(call) => match call.words.iter().position(is_shell) {
+            Some(0) => kind_of_call(&script, at, call),
+            Some(_) => ARGUMENT,
+            None => JOINED,
+        },
+        _ => JOINED,
+    };
+    Some(Shell { name, kind, has_cd })
+}
+
+/// The first shell word of an item, also in a group or a substitution.
+fn first_shell(item: &Item) -> Option<String> {
+    let in_script = |script: &Script| script.items.iter().find_map(first_shell);
+    match item {
+        Item::Command(command) => command
+            .words
+            .iter()
+            .find(|word| is_shell(word))
+            .map(Word::text)
+            .or_else(|| {
+                command
+                    .words
+                    .iter()
+                    .chain(&command.redirects)
+                    .flat_map(|word| &word.subs)
+                    .find_map(in_script)
+            }),
+        Item::Group(group) => in_script(group),
+        Item::Operator(_) => None,
+    }
+}
+
+/// Why the command at `at`, which starts with a shell, is not the call form.
+fn kind_of_call(script: &Script, at: usize, call: &Simple) -> &'static str {
+    let items = &script.items;
+    if !(is_plain(&call.words[0], "bash") || is_plain(&call.words[0], "sh")) {
+        return SPELLING;
+    }
+    if at > 0 && matches!(items[at - 1], Item::Operator(Operator::Pipe)) {
+        return INPUT;
+    }
+    let Some(file) = call.words.get(1) else {
+        return OPTION;
+    };
+    if file.text().starts_with(['-', '+']) {
+        return OPTION;
+    }
+    let goes_up = path_of(file).is_none();
+    if goes_up || !call.words.iter().chain(&call.redirects).all(is_literal) {
+        return NOT_LITERAL;
+    }
+    let before_is_cd = match &items[..at] {
+        [] => true,
+        [Item::Command(cd), Item::Operator(Operator::And)] => folder_of(cd).is_some(),
+        _ => false,
+    };
+    if !before_is_cd || !are_reading_stages(&items[at + 1..]) {
+        return JOINED;
+    }
+    if !tokens_are_readable(script) {
+        return CONSTRUCT;
+    }
+    NOT_PLAIN
 }
