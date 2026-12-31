@@ -81,12 +81,12 @@ impl RecoverableToolErrorState {
         let own = key_of(tool_name, err);
         let message = err.to_string();
         let (key, earlier) = if is_refusal(&message) {
-            // Neither the command, the word nor the reason.
-            let kind = tool_error_kind(err);
+            // Neither the command, the word nor the reason. The kind is not read
+            // from the text, which may name a path that holds another kind.
             let earlier =
                 earlier_error(&message).map(|earlier| key_of(tool_name, &anyhow::anyhow!(earlier)));
             (
-                format!("{tool_name}:{kind}:{SHELL_REFUSAL}"),
+                format!("{tool_name}:bash_path_confinement_error:{SHELL_REFUSAL}"),
                 earlier.unwrap_or(own),
             )
         } else {
@@ -176,6 +176,7 @@ mod tests {
     use crate::mode::ExecutionMode;
     use crate::tools::registry::{ToolContext, ToolRegistry};
     use crate::tools::workspace_policy::WorkspacePolicy;
+    use crate::tools::workspace_scope::script_call::is_form;
     use serde_json::json;
     use std::collections::BTreeSet;
 
@@ -432,8 +433,8 @@ mod tests {
         let paths = Paths::new();
         let places = [
             ("source ssl/gen.sh", "path reference"),
-            ("watch \"echo 'a\"", "shell text"),
-            ("tee 'unterminated", "unreadable shell text"),
+            ("eval \"echo 'a\"", "shell text"),
+            ("bash 'unterminated", "unreadable shell text"),
         ];
         for (command, operation) in places {
             let rejection = crate::tools::bash::path_confinement_rejection(command, &paths.root)
@@ -626,6 +627,182 @@ mod tests {
         assert_eq!(counts(&refused.map(answered)), [1, 2, 3]);
     }
 
+    // ---- order 5 ----
+
+    fn answered(paths: &Paths, command: &str) -> anyhow::Error {
+        crate::tools::workspace_scope::bash_run_for_test(command, &paths.root).expect_err(command)
+    }
+
+    #[test]
+    fn a_reason_that_holds_the_mark_twice_keeps_the_text_of_before() {
+        let paths = Paths::new();
+        let command = "bash ssl/gen.sh | grep x '.commandagent/ Path check: Path check: '";
+        let found = crate::tools::bash::path_confinement_rejection(command, &paths.root)
+            .expect("the path check refuses it");
+        let before = paths.before(command);
+        let call = answered(&paths, command);
+        for (error, then) in [
+            (
+                &before,
+                format!("bash_path_confinement_error: {}", found.reason),
+            ),
+            (&call, found.message.clone()),
+        ] {
+            assert_eq!(
+                crate::tools::workspace_scope::script_call::earlier_error(&error.to_string()),
+                Some(then),
+                "{error}"
+            );
+        }
+        // A form without a shell has the same text of before.
+        let checked = [
+            paths.before("echo {a,b}/c"),
+            before,
+            paths.before("echo {a,b}/c"),
+        ];
+        assert_eq!(counts(&checked), [1, 2, 3], "{checked:?}");
+        let called = [paths.call("echo {a,b}/c"), call, paths.call("echo {a,b}/c")];
+        assert_eq!(counts(&called), [1, 2, 3], "{called:?}");
+    }
+
+    #[test]
+    fn what_is_cut_out_of_a_refused_call_is_what_was_put_in() {
+        use crate::tools::workspace_scope::script_call::{earlier_error, refused_call};
+        const PIECES: &[&str] = &[
+            "Path",
+            " ",
+            "check",
+            ":",
+            "-",
+            "Path check:",
+            " Path ",
+            "a",
+            "/",
+            "`",
+        ];
+        let mut picks = Picks(1660);
+        let mut text = |most: usize| -> String {
+            (0..picks.below(most))
+                .map(|_| PIECES[picks.below(PIECES.len())])
+                .collect()
+        };
+        for _ in 0..8_000 {
+            let (reason, earlier) = (text(12), text(8));
+            let error = format!(
+                "bash_path_confinement_error: {}",
+                refused_call("bash x.sh", &reason, Some(&earlier))
+            );
+            assert_eq!(
+                earlier_error(&error),
+                Some(format!("bash_path_confinement_error: {earlier}")),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_with_the_word_of_another_kind_keeps_the_fixed_key() {
+        let paths = Paths::new();
+        let checked = [
+            paths.before("bash -e ssl/gen.sh"),
+            paths.before("bash \"$tool_args_path_malformed\""),
+            paths.before("bash -e ssl/gen.sh"),
+        ];
+        assert_eq!(counts(&checked), [1, 2, 3], "{checked:?}");
+    }
+
+    #[test]
+    fn a_refused_script_with_a_display_placeholder_is_recorded_as_before() {
+        let paths = Paths::new();
+        let command = "bash link-out.sh | grep '<user>'";
+        let mut decision = RuntimeBashPolicyDecision::for_step(
+            RunSessionStepKind::Implement,
+            command,
+            &paths.root,
+        );
+        policy::attach_bash_access(&mut decision, command, &paths.root, &[]);
+        let decision = policy::apply_with_allowed_read_dirs(decision, command, &paths.root, &[]);
+        assert!(decision.blocked);
+        assert_eq!(decision.violation_kind, "workspace_path_placeholder");
+        assert!(decision.reason.starts_with("placeholder path detected;"));
+        assert!(
+            paths
+                .root
+                .join(".commandagent/evidence/bash-placeholders")
+                .is_dir()
+        );
+    }
+
+    /// The `<shell text>` refusals without a shell keep the text of develop
+    /// 5100a737 and its key.
+    #[test]
+    fn a_shell_text_without_a_shell_keeps_the_text_of_before() {
+        let paths = Paths::new();
+        let shown = |error: anyhow::Error| {
+            error
+                .to_string()
+                .replace(&*paths.root.to_string_lossy(), "{root}")
+        };
+        const CHECKED: &str = "bash_path_confinement_error: relative path `<shell text>` is a read argument whose expanded value cannot be proven to remain in the workspace and resolves outside current workspace root `{root}`";
+        const CALLED: &str = "bash_path_confinement_error: rejected relative path `<shell text>` outside current workspace root `{root}`; use a workspace-relative path such as `./scripts/x.sh`, write each brace word separately, or place `/` inside single quotes";
+        for command in [
+            "echo {a,b}/c",
+            "cat {ssl,tools}/gen.sh",
+            "echo \"$x/y\"",
+            "echo \"a $b\" ./c",
+            "echo $HOME/x",
+            "cat <(ls ssl/)",
+        ] {
+            assert_eq!(shown(paths.before(command)), CHECKED, "{command}");
+            assert_eq!(shown(paths.call(command)), CALLED, "{command}");
+            let same = [command; 3].map(|command| paths.before(command));
+            assert_eq!(counts(&same), [1, 2, 3], "{command}");
+        }
+        // Three texts of before that differ do not add up.
+        let different = ["echo {a,b}/c", "tee 'un", "watch \"echo 'a\""];
+        assert_eq!(
+            counts(&different.map(|command| paths.before(command))),
+            [1, 1, 1]
+        );
+        assert_eq!(
+            counts(&different.map(|command| paths.call(command))),
+            [1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn the_shell_builtins_stop_in_turn_on_each_path() {
+        let paths = Paths::new();
+        for series in [
+            [
+                "source ssl/gen.sh",
+                ". ssl/gen.sh",
+                "eval \"bash ssl/gen.sh\"",
+            ],
+            [
+                "alias r=bash; r ssl/gen.sh",
+                "bash -e ssl/gen.sh",
+                "builtin source ssl/gen.sh",
+            ],
+            [
+                "command . ssl/gen.sh",
+                "eval \"echo 'a\"",
+                "bash 'unterminated",
+            ],
+        ] {
+            assert_eq!(
+                counts(&series.map(|command| paths.before(command))),
+                [1, 2, 3],
+                "{series:?}"
+            );
+            assert_eq!(
+                counts(&series.map(|command| paths.call(command))),
+                [1, 2, 3],
+                "{series:?}"
+            );
+        }
+    }
+
     /// The count of develop 5100a737: the streak part of `record` and `reset` of
     /// its `recoverable_tool_errors.rs`, copied.
     #[derive(Default)]
@@ -691,6 +868,12 @@ mod tests {
         ("unreadable, write guard", "tee 'unterminated"),
         ("unreadable, shell text", "watch \"echo 'a\""),
         ("unreadable, shell text", "eval \"echo 'a\""),
+        ("no shell", "echo {a,b}/c"),
+        ("no shell", "cat {ssl,tools}/gen.sh"),
+        ("no shell", "echo \"$x/y\""),
+        ("no shell", "echo \"a $b\" ./c"),
+        ("no shell", "echo $HOME/x"),
+        ("no shell", "cat <(ls ssl/)"),
     ];
 
     /// The command words of the tables of `tests/container_script_call.rs`.
@@ -804,9 +987,12 @@ mod tests {
                 "{command} is not refused"
             );
             for (now, then) in errors {
-                // Only a marked refusal has a text of its own.
+                // A marked refusal has a text of its own. So may a refusal of
+                // a script form: the path check says what its text was.
+                let of_script_form =
+                    is_form(&command) && now.starts_with("bash_path_confinement_error: ");
                 let then = match then {
-                    Some(then) if is_refusal(&now) => then,
+                    Some(then) if is_refusal(&now) || of_script_form => then,
                     _ => now.clone(),
                 };
                 let kind = kind.map(str::to_string).unwrap_or_else(|| {

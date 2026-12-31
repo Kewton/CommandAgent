@@ -100,7 +100,11 @@ pub(super) fn apply_with_allowed_read_dirs(
         return decision;
     }
     match decision.bash_access.as_ref().map(|access| &access.answer) {
-        Some(BashAnswer::Refused(refusal)) => {
+        // A script call with a display placeholder goes on to the path check,
+        // which gives it the class and the record it had before.
+        Some(BashAnswer::Refused(refusal))
+            if !(refusal.of_script_call && crate::tools::placeholder_path::detected(command)) =>
+        {
             let (mut reason, violation_kind) =
                 (refusal.reason().to_string(), refusal.violation_kind);
             if refusal.of_script_call {
@@ -110,15 +114,11 @@ pub(super) fn apply_with_allowed_read_dirs(
                         root,
                         allowed_read_dirs,
                     );
-                reason = match rejection {
-                    // A display placeholder keeps its own text and count.
-                    Some(found) if found.operation == "placeholder path" => found.reason,
-                    found => script_call::refused_call(
-                        command,
-                        &reason,
-                        found.as_ref().map(|found| found.reason.as_str()),
-                    ),
-                };
+                reason = script_call::refused_call(
+                    command,
+                    &reason,
+                    rejection.as_ref().map(|found| found.reason.as_str()),
+                );
             }
             decision.verifier_policy_ok = !decision.verifier_policy_checked;
             decision.deterministic_verifier_evidence = false;
@@ -133,7 +133,7 @@ pub(super) fn apply_with_allowed_read_dirs(
             return decision;
         }
         Some(BashAnswer::Relaxed) => return reject_verifier_mutation(decision, command),
-        Some(BashAnswer::NotReadable { .. }) | None => {}
+        Some(BashAnswer::Refused(_) | BashAnswer::NotReadable { .. }) | None => {}
     }
     let Some(rejection) = crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
         command,

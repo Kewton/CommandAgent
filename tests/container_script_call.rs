@@ -1110,7 +1110,6 @@ fn the_reason_fits_the_form() {
         "shell form not relaxed: the shell text cannot be read as a call of a script.",
         "`bash FILE [ARGS]`",
         "`./FILE`",
-        "Or run one command with literal words at a time.",
     ] {
         assert!(unnamed.contains(part), "{part}: {unnamed}");
     }

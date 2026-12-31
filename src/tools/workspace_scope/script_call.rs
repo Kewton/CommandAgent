@@ -8,8 +8,8 @@
 use std::path::{Component, Path};
 
 use super::bash_grammar::{
-    Folder, Item, Operator, Script, Simple, Word, invocation, is_literal, is_shell, lex,
-    reads_as_stage, simple_is_readable, tokens_are_readable,
+    Folder, Item, Operator, Script, Simple, Word, first_program, invocation, is_literal, is_shell,
+    lex, reads_as_stage, simple_is_readable, tokens_are_readable,
 };
 use super::paths;
 use crate::tools::bash::BashPathConfinementRejection;
@@ -200,7 +200,7 @@ fn are_reading_stages(items: &[Item]) -> bool {
 
 /// The reason the model gets for a shell form that the path check refused under
 /// the container scope: a command with a shell in it, or a refusal of the shell
-/// text as a whole. It holds the word where there is one, the kind of reason,
+/// text as a whole for a command that runs `source`, `.`, `eval` or `alias`. It holds the word where there is one, the kind of reason,
 /// how to go on, and then the refusal of the check. Of the command, only the
 /// name of the shell goes into it. `earlier` is the text that the caller showed
 /// before, without the kind in front.
@@ -215,11 +215,9 @@ pub(crate) fn refusal_of(
     if rejection.operation == "placeholder path" {
         return None;
     }
-    let mut unnamed = false;
     let (word, kind, has_cd) = match shell_of(command) {
         Some(shell) => (format!(" (`{}`)", shell.name), shell.kind, shell.has_cd),
-        None if rejection.is_of_shell_text() => {
-            unnamed = true;
+        None if rejection.is_of_shell_text() && runs_shell_builtin(command) => {
             (String::new(), NOT_A_CALL, false)
         }
         None => return None,
@@ -245,13 +243,8 @@ pub(crate) fn refusal_of(
                 .to_string(),
         )
     };
-    let one_at_a_time = if unnamed {
-        " Or run one command with literal words at a time."
-    } else {
-        ""
-    };
     Some(format!(
-        "{SHELL_REFUSAL}{word}: {kind}. {advice}{one_at_a_time}{EARLIER}{earlier}"
+        "{SHELL_REFUSAL}{word}: {kind}. {advice}{EARLIER}{earlier}"
     ))
 }
 
@@ -262,11 +255,48 @@ pub(crate) fn refused_call(command: &str, reason: &str, earlier: Option<&str>) -
         .map(|shell| format!(" (`{}`)", shell.name))
         .unwrap_or_default();
     // The reason names a file, which must not move where the earlier text starts.
-    let reason = reason.replace(EARLIER, " Path check ");
+    // No part of the new word can join with its neighbours to form the mark.
+    let reason = reason.replace("Path check:", "Path-check:");
     let earlier = earlier
         .map(|earlier| format!("{EARLIER}{earlier}"))
         .unwrap_or_default();
     format!("{SHELL_REFUSAL}{word}: {reason}{earlier}")
+}
+
+/// The command words that run or name shell text without a shell of the list.
+const BUILTINS: &[&str] = &["source", ".", "eval", "alias"];
+
+/// Whether a command word of the text is one of [`BUILTINS`], also behind
+/// `builtin` or `command`.
+fn runs_shell_builtin(command: &str) -> bool {
+    fn in_item(item: &Item) -> bool {
+        let in_script = |script: &Script| script.items.iter().any(in_item);
+        match item {
+            Item::Command(command) => {
+                first_program(&command.words)
+                    .is_some_and(|at| BUILTINS.contains(&command.words[at].text().as_str()))
+                    || command
+                        .words
+                        .iter()
+                        .chain(&command.redirects)
+                        .flat_map(|word| &word.subs)
+                        .any(in_script)
+            }
+            Item::Group(group) => in_script(group),
+            Item::Operator(_) => false,
+        }
+    }
+    match lex(command) {
+        Ok(script) => script.items.iter().any(in_item),
+        // A text that cannot be read: the first piece of each of its parts.
+        Err(_) => command
+            .split(|ch: char| ";|&()`\n".contains(ch))
+            .any(|part| {
+                part.split_whitespace()
+                    .find(|piece| !matches!(*piece, "builtin" | "command") && !piece.contains('='))
+                    .is_some_and(|piece| BUILTINS.contains(&piece.trim_matches(['\'', '"'])))
+            }),
+    }
 }
 
 /// The first shell of a command, and why that command is not the call form.

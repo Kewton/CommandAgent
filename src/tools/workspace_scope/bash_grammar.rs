@@ -667,7 +667,7 @@ fn wrapper(name: &str) -> Option<(&'static [&'static str], &'static [&'static st
 }
 
 /// The first word after shell keywords and assignments.
-fn first_program(words: &[Word]) -> Option<usize> {
+pub(super) fn first_program(words: &[Word]) -> Option<usize> {
     const KEYWORDS: &[&str] = &[
         "!", "{", "if", "then", "else", "elif", "while", "until", "do", "time", "command",
         "builtin", "exec",
