@@ -839,14 +839,11 @@ fn the_note_stays_when_the_history_scrubbing_lengthens_the_text() {
     let session = session(&fixture);
     // Written directly, so the text is not scrubbed before the Read.
     let saved = session.bash_dir.join("plain.log");
-    let line = "password=a ".repeat(20);
+    let line = "sk-a ".repeat(20);
     std::fs::write(&saved, format!("{line}\n").repeat(400)).unwrap();
     let output = session.read(&saved).unwrap();
     let kept = kept(&output);
-    assert!(
-        !kept.contains("password=a "),
-        "the history scrubs this text"
-    );
+    assert!(!kept.contains("sk-a "), "the history scrubs this text");
     let (_, note) = text_and_note(&kept);
     assert!(note.contains("start_line="), "{note}");
 }
