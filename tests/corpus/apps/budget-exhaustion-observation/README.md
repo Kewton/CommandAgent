@@ -80,6 +80,11 @@ recorded again. Before this change it had:
   `max_length_no_tool_call_session_limit` in `base_loop_stop`. Every field it
   had is still there with its name and meaning.
 
+A repeated `Read` also no longer tells the model to finish. The text is part of
+the later requests of `other-site-post-write-read`, so its `request_digests` 4
+to 6 were recorded again; before this change they were `06ba9ac9da6fd002`,
+`e45c40955560d170`, and `6377c25b11eea4b7`. Nothing else in that row changed.
+
 ## Field contract
 
 Only the `loop_stop` emitted after the iteration budget is spent carries the
