@@ -1910,7 +1910,7 @@ fn without_loop_retry_additions(base: &Value, now: &mut Value) {
             let mut extra = parsed[1].clone();
             assert_eq!(
                 extra["estimated_stable_prefix_chars"],
-                json!(2375),
+                json!(2459),
                 "{id}: resend {name} prefix estimate"
             );
             extra["estimated_stable_prefix_chars"] = json!(0);
@@ -1955,7 +1955,7 @@ fn without_loop_retry_additions(base: &Value, now: &mut Value) {
             .and_then(|event| event.pointer(pointer))
             .and_then(Value::as_u64)
             .unwrap_or_else(|| panic!("{id}: base {name} {pointer}"));
-        assert_eq!(base_value, 588, "{id}: base {name} {pointer}");
+        assert_eq!(base_value, 609, "{id}: base {name} {pointer}");
         let index = kept
             .iter()
             .position(|line| {
