@@ -1325,3 +1325,29 @@ fn a_listing_stop_is_not_retried_by_automatic_recovery() {
         run.events()
     );
 }
+
+/// Issue #1662: the three commands `issue458-recovery-finish` used for the old
+/// limit, the listing second. The listing is not one of the three: the old total
+/// is 2 and the step goes on.
+#[test]
+fn a_listing_between_two_old_refusals_leaves_the_old_total_at_two() {
+    let run = run_plan(
+        &plan(vec![implement_step("first", "first.txt")]),
+        vec![
+            bash_reply("rm -rf .tmp_dupcheck"),
+            bash_reply("env | grep PATH"),
+            bash_reply("sudo ls"),
+            write_reply("first.txt"),
+            final_reply(),
+        ],
+    );
+
+    assert!(run.result.is_ok(), "{:?}\n{:?}", run.result, run.events());
+    assert_eq!(refusal_totals(&run), vec![1, 2], "{:?}", run.events());
+    assert!(
+        run.named("loop_stop")
+            .iter()
+            .all(|event| event["error_kind"].is_null())
+    );
+    assert_eq!(run.read("first.txt").as_deref(), Some("ok\n"));
+}
