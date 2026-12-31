@@ -1258,7 +1258,7 @@ fn the_folder_is_not_settled_beyond_what_a_substitution_allows() {
         &[
             // A folder change or an outward path inside the substitution.
             "cd src && echo $(cd .. && cat out/secret)",
-            "cd src && echo $(cat /etc/hosts)",
+            "cd src && echo $(cat /nosuch/x)",
             // Behind it.
             "cd src && echo $(date) && cd ../.. && ls",
             "cd src && ls $(date) ../..",
