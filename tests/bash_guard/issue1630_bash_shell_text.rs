@@ -602,6 +602,11 @@ const OPTION_FORMS: &[(&str, &str)] = &[
     // A name attached to `-D` holds no other option.
     ("tcsh", "tcsh -Dfoo -c 'cat out/secret'"),
     ("fish", "fish -p log.txt -c 'cat out/secret'"),
+    // `-D` of `zsh` is a flag, bundled here with `-c`.
+    ("zsh", "zsh -Dc 'cat out/secret'"),
+    // An option whose value can be left out.
+    ("parallel", "parallel --max-lines 'cat out/secret'"),
+    ("npx", "npx --color always -c 'cat out/secret'"),
 ];
 
 #[test]
@@ -828,4 +833,65 @@ fn a_text_behind_an_assignment_that_follows_a_prefix_is_read() {
         ALLOW,
         &["sudo X=1 sh -c 'cd sub && ls'".to_string()],
     );
+}
+
+#[test]
+fn a_quote_state_that_backticks_leave_changed_makes_the_text_unreadable() {
+    let fixture = fixture();
+    let odd = r#"echo "`echo "'"`""#;
+    for between in ["sh -c 'cat out/secret'", "cd \"$DIR\"; cat f"] {
+        let text = format!("{odd}; {between}; {odd}");
+        assert_all(
+            &fixture,
+            REFUSE,
+            &[
+                format!("eval {}", single(&text)),
+                format!("bash -c {}", single(&text)),
+            ],
+        );
+    }
+    assert_all(
+        &fixture,
+        ALLOW,
+        &["bash -c 'echo \"`date +%F`\"' # \"`".to_string()],
+    );
+}
+
+#[test]
+fn both_kinds_of_quote_inside_braces_make_the_text_unreadable() {
+    let fixture = fixture();
+    let text = r#"echo "${x#'a'"b"}""#;
+    assert_all(
+        &fixture,
+        REFUSE,
+        &[
+            format!("eval {}", single(text)),
+            format!("bash -c {}", single(text)),
+        ],
+    );
+}
+
+#[test]
+fn words_that_npx_runs_or_an_option_of_parallel_hands_on_are_read() {
+    let fixture = fixture();
+    let refused = [
+        "npx --verbose sh -c 'cat out/secret'",
+        "npx -L v sh -c 'cat out/secret'",
+        "npm exec --verbose -- sh -c 'cat out/secret'",
+        "npx --verbose 'cat out/secret'",
+        "npm exec -a 'cat out/secret'",
+        "npx --prefix -c 'cat out/secret'",
+        "npm exec --tag -c 'cat out/secret'",
+        "parallel -S 'cat out/secret'",
+        "parallel --sshlogin 'cat out/secret'",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, REFUSE, &refused);
+    let allowed = [
+        r#"npx -d echo "it's""#,
+        r#"npx --loglevel warn eslint "it's.js""#,
+        "npm exec -- eslint src",
+    ]
+    .map(str::to_string);
+    assert_all(&fixture, ALLOW, &allowed);
 }

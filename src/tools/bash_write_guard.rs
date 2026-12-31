@@ -106,7 +106,8 @@ pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<Stri
 }
 
 /// Whether the flat reading of quotes is inside double quotes again at the end
-/// of every `$( )` and `${ }` that stands inside double quotes.
+/// of every `$( )`, `${ }`, and pair of backticks that stands inside double
+/// quotes. A `${ }` there that holds both kinds of quote counts as not.
 fn quotes_stay_paired(command: &str) -> bool {
     let chars: Vec<char> = command.chars().collect();
     let mut quote = None;
@@ -127,11 +128,41 @@ fn quotes_stay_paired(command: &str) -> bool {
                 index = end;
                 continue;
             }
+            (Some('"'), '`') => {
+                let Some(end) = closing_backtick(&chars, index) else {
+                    return false;
+                };
+                if flat_quote_after(&chars[index..end]) != Some('"') {
+                    return false;
+                }
+                index = end;
+                continue;
+            }
+            // A comment holds no quote that opens anything.
+            (None, '#') if index == 0 || " \t\n;&|(".contains(chars[index - 1]) => {
+                while index + 1 < chars.len() && chars[index + 1] != '\n' {
+                    index += 1;
+                }
+            }
             _ => {}
         }
         index += 1;
     }
     true
+}
+
+/// The index after the next backtick that is not escaped.
+fn closing_backtick(chars: &[char], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 1,
+            '`' => return Some(index + 1),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 /// The quote that is open after `chars`, read without pairing expansions,
@@ -192,6 +223,10 @@ fn paired_end(chars: &[char], open: usize, depth: usize) -> Option<usize> {
             (None, _) if ch == closer => {
                 open_count -= 1;
                 if open_count == 0 {
+                    let region = &chars[open..index];
+                    if opener == '{' && region.contains(&'\'') && region.contains(&'"') {
+                        return None;
+                    }
                     return Some(index + 1);
                 }
             }
@@ -210,7 +245,10 @@ fn paired_end(chars: &[char], open: usize, depth: usize) -> Option<usize> {
 /// out.
 pub(super) fn named_write_targets(command: &str) -> Option<Vec<(String, String)>> {
     let view = shell_lexical::write_guard_view(command)?;
-    if (view.ambiguous_expansion && (view.text != command || !quotes_stay_paired(command)))
+    let backtick = command.contains('`');
+    if (view.ambiguous_expansion && view.text != command)
+        || ((view.ambiguous_expansion || backtick)
+            && !(quotes_stay_paired(command) && quotes_stay_paired(&view.text)))
         || lex_shell(&view.text, CrMode::WordChar).is_none()
     {
         return None;

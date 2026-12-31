@@ -175,7 +175,7 @@ shell, and checks the static paths in it:
 | --- | --- |
 | The text is always run by a shell | `eval`, the action of `trap`, `watch` |
 | Only the value of an option is | `-c` of the shells, of `su`, `flock` and `script`, and of `npx` and `npm exec` |
-| The following words are run as a command | `find -exec`, `xargs`, `parallel`, and prefixes such as `timeout` and `nice`; the two rules above apply to that command |
+| The following words are run as a command | `find -exec`, `xargs`, `parallel`, `npx`, `npm exec`, and prefixes such as `timeout` and `nice`; the two rules above apply to that command |
 
 - A path that leaves the workspace is refused. Relative paths are judged from
   every folder a `cd` before the tool or inside the text can lead to; after a

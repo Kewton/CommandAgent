@@ -124,8 +124,9 @@ command, and the static paths in it are checked:
 - text that is always run by a shell: `eval`, the action of `trap`, `watch`;
 - the value of a command option: `-c` of the shells, of `su`, `flock` and
   `script`, and of `npx` and `npm exec`;
-- the words that are run as a command by `find -exec`, `xargs`, `parallel`, and
-  prefixes such as `timeout` and `nice`; the two rules above apply to them.
+- the words that are run as a command by `find -exec`, `xargs`, `parallel`,
+  `npx`, `npm exec`, and prefixes such as `timeout` and `nice`; the two rules
+  above apply to them.
 
 At most 4 levels, 64 texts, and 1024 readings of a tool are read for one command;
 a command beyond that, or with a text that cannot be read, is refused. After an

@@ -40,6 +40,8 @@ enum Reader {
     Watch,
     // Kind 2: only the value of an option is.
     Shell,
+    /// `csh` and `tcsh`, which attach a name to `-D`.
+    CShell,
     Fish,
     Su,
     Flock,
@@ -61,6 +63,8 @@ struct Options {
     /// Some systems take the next word as the value of the bare letter and
     /// others do not.
     differs: &'static str,
+    /// A word that starts with `-` can be the value of an option.
+    takes_dash: bool,
     /// The value, if any, is attached to the letter.
     attached: &'static str,
     /// The value is a text.
@@ -74,6 +78,7 @@ const SU: Options = Options {
     flags: "lmpfPThV",
     valued: "sgGw",
     differs: "",
+    takes_dash: true,
     attached: "",
     command: "c",
     long_flags: &[
@@ -93,6 +98,7 @@ const FLOCK: Options = Options {
     flags: "sxenuoFhV",
     valued: "wE",
     differs: "",
+    takes_dash: true,
     attached: "",
     command: "c",
     long_flags: &[
@@ -116,6 +122,7 @@ const SCRIPT: Options = Options {
     flags: "aefFqdkprhV",
     valued: "EoIOBTm",
     differs: "t",
+    takes_dash: true,
     attached: "t",
     command: "c",
     long_flags: &[
@@ -162,7 +169,6 @@ const NPM_LONG_FLAGS: &[&str] = &[
     "package-lock",
     "no-package-lock",
     "no-update-notifier",
-    "color",
     "no-color",
     "json",
     "parseable",
@@ -198,6 +204,7 @@ const NPX: Options = Options {
     flags: "yqhHvdsgfalSBDEOP?",
     valued: "pnwCLm",
     differs: "",
+    takes_dash: false,
     attached: "",
     command: "c",
     long_flags: NPM_LONG_FLAGS,
@@ -209,6 +216,7 @@ const NPM: Options = Options {
     flags: "yqhHvdsgfalSBDEOP?pn",
     valued: "wCLm",
     differs: "",
+    takes_dash: false,
     attached: "",
     command: "c",
     long_flags: NPM_LONG_FLAGS,
@@ -220,6 +228,7 @@ const FISH: Options = Options {
     flags: "ilnNPvh",
     valued: "dofp",
     differs: "",
+    takes_dash: true,
     attached: "",
     command: "cC",
     long_flags: &[
@@ -245,6 +254,7 @@ const WATCH: Options = Options {
     flags: "gtbecCfwprhvx",
     valued: "nqs",
     differs: "",
+    takes_dash: true,
     attached: "d",
     command: "",
     long_flags: &[
@@ -272,6 +282,7 @@ const XARGS: Options = Options {
     flags: "0rtpox",
     valued: "adEIJLnPRsS",
     differs: "",
+    takes_dash: true,
     attached: "eil",
     command: "",
     long_flags: &[
@@ -301,8 +312,9 @@ const XARGS: Options = Options {
 
 const PARALLEL: Options = Options {
     flags: "kumXqr0gtvpxhV",
-    valued: "jPnNIaCdLESJsD",
+    valued: "jPnNIaCdLEJsD",
     differs: "",
+    takes_dash: true,
     attached: "eil",
     command: "",
     long_flags: &[
@@ -347,7 +359,6 @@ const PARALLEL: Options = Options {
         "jobs",
         "max-procs",
         "max-args",
-        "max-lines",
         "max-chars",
         "arg-file",
         "colsep",
@@ -360,7 +371,6 @@ const PARALLEL: Options = Options {
         "delay",
         "timeout",
         "retries",
-        "sshlogin",
         "sshloginfile",
         "sshdelay",
         "workdir",
@@ -433,8 +443,8 @@ const TOOLS: &[(&str, Reader)] = &[
     ("rbash", Reader::Shell),
     ("yash", Reader::Shell),
     ("posh", Reader::Shell),
-    ("csh", Reader::Shell),
-    ("tcsh", Reader::Shell),
+    ("csh", Reader::CShell),
+    ("tcsh", Reader::CShell),
     ("fish", Reader::Fish),
     ("su", Reader::Su),
     ("flock", Reader::Flock),
@@ -593,13 +603,28 @@ impl Texts {
             Reader::Trap => self.trap(arguments, depth),
             Reader::Watch => self.watch(arguments, depth),
             Reader::Shell => self.shell(arguments, depth),
-            Reader::Fish => self.scan(&FISH, arguments, depth),
-            Reader::Su => self.scan(&SU, arguments, depth),
+            Reader::CShell => {
+                // A name attached to `-D` holds no other option.
+                let words: Vec<String> = arguments
+                    .iter()
+                    .filter(|word| !(word.starts_with("-D") && word.len() > 2))
+                    .cloned()
+                    .collect();
+                self.shell(&words, depth);
+            }
+            Reader::Fish => {
+                self.scan(&FISH, arguments, depth);
+            }
+            Reader::Su => {
+                self.scan(&SU, arguments, depth);
+            }
             Reader::Flock => self.flock(&FLOCK, arguments, depth),
             // `script FILE command ...`: the words after the file are one.
             Reader::Script => self.flock(&SCRIPT, arguments, depth),
             Reader::Npx => {
-                self.leading_options(&NPX, arguments, depth);
+                if let Some(start) = self.leading_options(&NPX, arguments, depth) {
+                    self.run_words(arguments.get(start..).unwrap_or_default(), depth);
+                }
             }
             Reader::Npm => self.npm(arguments, depth),
             Reader::Find => self.find(arguments, depth),
@@ -644,6 +669,7 @@ impl Texts {
     ) -> OptionWord {
         let word = arguments[index].as_str();
         let next = arguments.get(index + 1);
+        let dash_next = !options.takes_dash && next.is_some_and(|next| next.starts_with('-'));
         if let Some(long) = word.strip_prefix("--") {
             let (name, value) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
@@ -657,7 +683,7 @@ impl Texts {
                 return OptionWord::Next(taken);
             }
             if options.long_valued.contains(&name) {
-                return OptionWord::Next(taken);
+                return OptionWord::Next(if dash_next { index + 1 } else { taken });
             }
             if name.is_empty() || options.long_flags.contains(&name) {
                 return OptionWord::Next(index + 1);
@@ -683,7 +709,8 @@ impl Texts {
                     return OptionWord::Next(taken);
                 }
                 if options.valued.contains(letter) {
-                    return OptionWord::Next(taken);
+                    let kept = dash_next && rest.is_empty();
+                    return OptionWord::Next(if kept { index + 1 } else { taken });
                 }
                 if rest.is_empty() && options.differs.contains(letter) {
                     break;
@@ -700,16 +727,22 @@ impl Texts {
         OptionWord::Unknown
     }
 
-    /// Reads the options of a tool wherever they stand.
-    fn scan(&mut self, options: &Options, arguments: &[String], depth: usize) {
+    /// Reads the options of a tool wherever they stand, and gives the indexes
+    /// of the operands.
+    fn scan(&mut self, options: &Options, arguments: &[String], depth: usize) -> Vec<usize> {
+        let mut operands = Vec::new();
         let mut index = 0;
         while index < arguments.len() && !self.overflow {
             index = match self.option(options, arguments, index, depth) {
-                OptionWord::Operand => index + 1,
+                OptionWord::Operand => {
+                    operands.push(index);
+                    index + 1
+                }
                 OptionWord::Next(next) => next,
-                OptionWord::Unknown => return,
+                OptionWord::Unknown => break,
             };
         }
+        operands
     }
 
     /// Reads the options in front of the first operand, and gives its index, or
@@ -758,14 +791,8 @@ impl Texts {
                 break;
             }
         }
-        // A name attached to `-D` (`csh`) holds no other option.
-        let words: Vec<String> = arguments
-            .iter()
-            .filter(|word| !(word.starts_with("-D") && word.len() > 2))
-            .cloned()
-            .collect();
-        if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(&words) {
-            self.push(words[index].clone());
+        if let ShellForm::Command(Some(index)) = bash_write_guard::shell_form(arguments) {
+            self.push(arguments[index].clone());
         }
     }
 
@@ -832,7 +859,26 @@ impl Texts {
             .iter()
             .position(|word| word == "--")
             .unwrap_or(arguments.len());
-        self.scan(&NPM, &arguments[..end], depth);
+        let operands = self.scan(&NPM, &arguments[..end], depth);
+        // The words that run: after `--`, or from the operand behind `exec`.
+        let start = operands
+            .iter()
+            .skip_while(|index| !matches!(arguments[**index].as_str(), "exec" | "x"))
+            .nth(1)
+            .copied()
+            .unwrap_or(end + 1);
+        self.run_words(arguments.get(start..).unwrap_or_default(), depth);
+    }
+
+    /// The words that `npx` and `npm exec` run. The first one reaches a shell
+    /// as it is written.
+    fn run_words(&mut self, words: &[String], depth: usize) {
+        if let Some(first) = words.first()
+            && reads_as_shell_text(first)
+        {
+            self.push(first.clone());
+        }
+        self.command(words, depth + 1);
     }
 
     fn find(&mut self, arguments: &[String], depth: usize) {
