@@ -506,7 +506,6 @@ fn fix6_trap_simple_command_and_arithmetic_subscript_rules() {
         "tr''ap '' TERM; echo src/f",
         "read x /usr/lib:/outside/secret",
         "read -r line src/f",
-        "echo x/read /usr/lib:/outside/secret",
         r#"echo "a[\$(id)]" src/f"#,
         r#"echo 'a[$(id)]' src/f"#,
         r#"echo "a[\`id\`]" src/f"#,
@@ -542,6 +541,8 @@ fn fix6_trap_simple_command_and_arithmetic_subscript_rules() {
         "test x = y src/f",
         "[ x = y ] src/f",
         "echo a[id] src/f",
+        // Issue #1675: `read` is a part of a path here, not the builtin.
+        "echo x/read /usr/lib:/outside/secret",
         "echo tmux[[1]] src/f",
         "printf '%s' x src/f",
         "trap '' TERM; echo src/f",

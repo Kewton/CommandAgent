@@ -577,7 +577,6 @@ const KNOWN_LIMIT_EVAL_QUOTED_NAME: &[&str] = &[
 // accepted new refusal (`read -p PATH line`).
 const PROBE_PINNED_REJECTIONS: &[&str] = &[
     "env FOO=1 PYTHONPATH=. python3 -m unittest tests/x.py",
-    "for p in a b; do echo $p; done",
     "read -p PATH line",
     "export PATH=\"$PATH:./bin\"",
     "env -i PATH=/usr/bin:/bin cmd",
@@ -610,8 +609,6 @@ const ORDINARY_ALREADY_REJECTED: &[&str] = &[
     r#"printf '%s\n' "$PATH""#,
     r#"source env/bin/activate"#,
     r#"for f in *.py; do python3 $f; done"#,
-    r#"for p in a b; do echo $p; done"#,
-    r#"while read -r line; do echo "$line"; done < list.txt"#,
     r#"eval "$(ssh-agent -s)""#,
 ];
 
@@ -702,7 +699,7 @@ fn probe_allows_stay_allowed_except_the_pinned_rejections() {
     let fixture = fixture();
     let root = &fixture.root;
     assert_eq!(PROBE_ALLOWS.len(), 91);
-    assert_eq!(PROBE_PINNED_REJECTIONS.len(), 15);
+    assert_eq!(PROBE_PINNED_REJECTIONS.len(), 14);
     for &input in PROBE_ALLOWS {
         let rejection = path_confinement_rejection(input, root);
         if PROBE_PINNED_REJECTIONS.contains(&input) {
@@ -730,7 +727,7 @@ fn ordinary_commands_stay_allowed() {
     let fixture = ordinary_fixture();
     let root = &fixture.root;
     assert_eq!(ORDINARY_COMMANDS.len(), 104);
-    assert_eq!(ORDINARY_ALREADY_REJECTED.len(), 16);
+    assert_eq!(ORDINARY_ALREADY_REJECTED.len(), 14);
     for &input in ORDINARY_COMMANDS {
         let rejection = path_confinement_rejection(input, root);
         if ORDINARY_ALREADY_REJECTED.contains(&input) {
