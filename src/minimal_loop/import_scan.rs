@@ -198,8 +198,22 @@ pub(crate) fn nextjs_route_bound_closure(root: &Path) -> BTreeSet<PathBuf> {
         return all_source_files;
     }
 
+    let closure = import_closure(root, &project_root, entrypoints);
+    if closure.is_empty() {
+        all_source_files
+    } else {
+        closure
+    }
+}
+
+/// `seeds` and every workspace file they reach through relative and `@/` imports.
+fn import_closure(
+    root: &Path,
+    project_root: &Path,
+    seeds: impl IntoIterator<Item = PathBuf>,
+) -> BTreeSet<PathBuf> {
     let mut closure = BTreeSet::new();
-    let mut stack = entrypoints;
+    let mut stack = seeds.into_iter().collect::<Vec<_>>();
     while let Some(rel) = stack.pop() {
         if !closure.insert(rel.clone()) {
             continue;
@@ -218,7 +232,7 @@ pub(crate) fn nextjs_route_bound_closure(root: &Path) -> BTreeSet<PathBuf> {
             let candidates = if is_relative_specifier(&specifier) {
                 resolve_route_import(parent, &specifier)
             } else if let Some(alias_path) = specifier.strip_prefix("@/") {
-                resolve_workspace_alias_import(&project_root, alias_path)
+                resolve_workspace_alias_import(project_root, alias_path)
             } else {
                 Vec::new()
             };
@@ -234,11 +248,82 @@ pub(crate) fn nextjs_route_bound_closure(root: &Path) -> BTreeSet<PathBuf> {
             }
         }
     }
-    if closure.is_empty() {
-        all_source_files
-    } else {
-        closure
+    closure
+}
+
+/// Files Next.js reads by name at a project's root or under its `src/`.
+fn nextjs_framework_files(project_root: &Path, prefix: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for folder in ["", "src"] {
+        for name in [
+            "middleware",
+            "proxy",
+            "instrumentation",
+            "instrumentation-client",
+        ] {
+            for extension in ["ts", "tsx", "js", "jsx"] {
+                let rel = Path::new(folder).join(format!("{name}.{extension}"));
+                if project_root.join(&rel).is_file() {
+                    out.push(normalize_pathbuf(&prefix.join(rel)));
+                }
+            }
+        }
     }
+    out
+}
+
+/// Scripts of a Next.js application under `root` that belong to no other
+/// program there: App Router entry files, the files Next.js reads by name,
+/// what only they import, and components no route reaches. The application may
+/// be `root` itself or a folder directly below it. Empty when there is no App
+/// Router entry file.
+pub(crate) fn nextjs_application_only_sources(
+    root: &Path,
+    is_test: impl Fn(&str) -> bool,
+) -> BTreeSet<PathBuf> {
+    let mut projects = vec![(root.to_path_buf(), PathBuf::new())];
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && !should_skip_entry(&name.to_string_lossy())
+        {
+            projects.push((entry.path(), PathBuf::from(name)));
+        }
+    }
+    let mut routes = BTreeSet::new();
+    let mut reached = BTreeSet::new();
+    for (project_root, prefix) in projects {
+        let entrypoints = nextjs_app_router_entrypoints(&project_root, &prefix);
+        if entrypoints.is_empty() {
+            continue;
+        }
+        routes.extend(entrypoints.iter().cloned());
+        let mut seeds = entrypoints;
+        seeds.extend(nextjs_framework_files(&project_root, &prefix));
+        reached.extend(import_closure(root, &project_root, seeds));
+    }
+    if routes.is_empty() {
+        return BTreeSet::new();
+    }
+    let has_extension = |rel: &Path, extensions: &[&str]| {
+        rel.extension()
+            .is_some_and(|ext| extensions.iter().any(|candidate| ext == *candidate))
+    };
+    let (components, others): (Vec<PathBuf>, Vec<PathBuf>) = all_route_source_files(root)
+        .into_iter()
+        .partition(|rel| has_extension(rel, &["tsx", "jsx"]));
+    let programs = others.into_iter().filter(|rel| {
+        has_extension(rel, &["js", "ts", "mjs", "cjs"])
+            && !reached.contains(rel)
+            && !is_test(&rel.to_string_lossy().replace('\\', "/"))
+    });
+    let shared = import_closure(root, root, programs);
+    reached
+        .into_iter()
+        .chain(components)
+        .filter(|rel| has_extension(rel, &["js", "jsx", "ts", "tsx", "mjs", "cjs"]))
+        .filter(|rel| routes.contains(rel) || !shared.contains(rel))
+        .collect()
 }
 
 pub fn route_bound_closure(root: &Path, profile: &str) -> BTreeSet<PathBuf> {

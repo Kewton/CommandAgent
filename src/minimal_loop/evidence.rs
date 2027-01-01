@@ -7,6 +7,11 @@ pub(crate) use verify_command_classification::import_check;
 pub(crate) use verify_command_classification::package_script_check;
 #[path = "evidence/command_diagnosis.rs"]
 pub(crate) mod command_diagnosis;
+mod name_links;
+pub(crate) mod run_attribution;
+mod source_paths;
+use source_paths::looks_like_source_or_test;
+pub(crate) use source_paths::looks_like_test_file;
 #[path = "evidence/weak_sources.rs"]
 mod weak_sources;
 pub use weak_sources::WeakEvidenceSource;
@@ -23,12 +28,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::minimal_loop::import_scan::{
-    nextjs_route_bound_closure, route_bound_unattached_ref_diagnostics,
-};
 use crate::minimal_loop::{behavior_evidence::FinalAcceptanceBrowserEvidence, evidence_knowledge};
 use crate::planner::adjudication::evaluate_requirements;
 use crate::planner::profile::resolve_profile_runtime;
+use crate::planner::profile_behavior::AcceptanceSources;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeAcceptanceReport {
@@ -216,6 +219,9 @@ struct WorkspaceEvidence {
     package_json: Option<String>,
     cargo_toml: bool,
     readme: bool,
+    sources: AcceptanceSources,
+    /// Sources the run did not change: never its implementation.
+    unchanged_files: Vec<SourceFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -1027,6 +1033,7 @@ pub fn verify_runtime_acceptance_with_browser_dirs_and_hints(
         deferred_verify_requirements,
         BrowserEvidenceSource::Dirs(browser_evidence_dirs),
         evidence_hint_tokens,
+        "",
     )
 }
 
@@ -1052,6 +1059,8 @@ pub(crate) fn verify_runtime_acceptance_with_browser_source_and_hints(
     deferred_verify_requirements: &[String],
     browser_source: BrowserEvidenceSource<'_>,
     evidence_hint_tokens: &[String],
+    // Empty when neither the contract nor the run names a profile.
+    run_profile: &str,
 ) -> RuntimeAcceptanceReport {
     if required_capabilities.is_empty()
         && required_evidence.is_empty()
@@ -1095,40 +1104,48 @@ pub(crate) fn verify_runtime_acceptance_with_browser_source_and_hints(
             }),
         ),
     };
-    let observations = runtime_verdict::Observations {
-        root,
-        workspace: collect_workspace_evidence(root),
-        investigation_fully_bound: investigation_acceptance.fully_bound,
-        investigation_reason: investigation_acceptance.reason,
-        artifact_obligations: artifact_obligation_evidence_with_hints_and_scan_text(
+    let requirements = runtime_verdict::Requirements {
+        paths: required_paths,
+        verify_commands,
+        capabilities: required_capabilities,
+        evidence: required_evidence,
+        obligations: required_obligations,
+        deferred_verify_requirements,
+        hint_tokens: evidence_hint_tokens,
+    };
+    let judge = |sources: AcceptanceSources| {
+        let route_diagnostics = sources.diagnostics(root);
+        let workspace = collect_scoped_evidence(root, sources);
+        let artifact_obligations = artifact_obligation_evidence_with_hints_and_scan_text(
             root,
             required_paths,
             required_capabilities,
             evidence_hint_tokens,
             &browser_state_dimension_scan_text,
-        ),
-        browser_state_dimension_scan_text,
-        browser_interaction,
-        route_diagnostics: route_bound_unattached_ref_diagnostics(
+            &workspace.sources.counted,
+        );
+        let observations = runtime_verdict::Observations {
             root,
-            resolve_profile_runtime("nextjs"),
-        )
-        .into_iter()
-        .map(|diagnostic| diagnostic.diagnostic)
-        .collect(),
+            investigation_fully_bound: investigation_acceptance.fully_bound,
+            investigation_reason: investigation_acceptance.reason.clone(),
+            artifact_obligations,
+            workspace,
+            browser_state_dimension_scan_text: browser_state_dimension_scan_text.clone(),
+            browser_interaction: browser_interaction.clone(),
+            route_diagnostics,
+        };
+        runtime_verdict::judge(&requirements, observations)
     };
-    runtime_verdict::judge(
-        &runtime_verdict::Requirements {
-            paths: required_paths,
-            verify_commands,
-            capabilities: required_capabilities,
-            evidence: required_evidence,
-            obligations: required_obligations,
-            deferred_verify_requirements,
-            hint_tokens: evidence_hint_tokens,
-        },
-        observations,
-    )
+    let sources =
+        AcceptanceSources::for_run(resolve_profile_runtime(run_profile), root, required_paths);
+    let attributed = sources.attributed();
+    let mut report = judge(sources);
+    if attributed {
+        run_attribution::note_already_satisfied(&mut report, || {
+            judge(AcceptanceSources::route_bound(root))
+        });
+    }
+    report
 }
 
 fn source_first_completion_authority_required(
@@ -1203,6 +1220,7 @@ pub fn artifact_obligation_evidence_with_hints(
         required_capabilities,
         evidence_hint_tokens,
         "",
+        &AcceptanceSources::route_bound(root).counted,
     )
 }
 
@@ -1212,9 +1230,9 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
     required_capabilities: &[String],
     evidence_hint_tokens: &[String],
     extra_scan_text: &str,
+    route_bound_files: &BTreeSet<PathBuf>,
 ) -> Vec<ArtifactObligationEvidence> {
     let mut out = Vec::new();
-    let route_bound_files = nextjs_route_bound_closure(root);
     let mut files = required_paths
         .iter()
         .filter_map(|path| {
@@ -1424,15 +1442,14 @@ fn implementation_repair_path(
             workspace
                 .source_files
                 .iter()
+                .chain(&workspace.unchanged_files)
                 .find(|file| looks_like_implementation_path(&file.rel))
                 .map(|file| file.rel.clone())
         })
         .unwrap_or_else(|| {
-            if workspace.package_json.is_some() {
-                "src/app/page.tsx".to_string()
-            } else {
-                "src/main.rs".to_string()
-            }
+            workspace
+                .sources
+                .repair_path(workspace.package_json.is_some())
         })
 }
 
@@ -1529,8 +1546,11 @@ fn evidence_kinds_for_capability(capability: &str) -> Vec<EvidenceKind> {
 }
 
 fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
+    collect_scoped_evidence(root, AcceptanceSources::route_bound(root))
+}
+
+fn collect_scoped_evidence(root: &Path, sources: AcceptanceSources) -> WorkspaceEvidence {
     let mut evidence = WorkspaceEvidence::default();
-    let route_bound_files = nextjs_route_bound_closure(root);
     for path in collect_candidate_files(root) {
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
@@ -1545,6 +1565,9 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         if rel.eq_ignore_ascii_case("README.md") {
             evidence.readme = true;
         }
+        if sources.ignored.contains(Path::new(&rel)) {
+            continue;
+        }
         if looks_like_test_file(&rel)
             && looks_like_source_or_test(&rel)
             && !looks_like_declaration_file_path(&rel.to_ascii_lowercase())
@@ -1556,7 +1579,7 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
             let file = SourceFile::new_with_route_bound_at_root(
                 rel.clone(),
                 content,
-                route_bound_files.contains(Path::new(&rel)),
+                sources.counted.contains(Path::new(&rel)),
                 root,
             );
             evidence.test_files.push(file.clone());
@@ -1571,11 +1594,16 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         let file = SourceFile::new_with_route_bound_at_root(
             rel.clone(),
             content,
-            route_bound_files.contains(Path::new(&rel)),
+            sources.counted.contains(Path::new(&rel)),
             root,
         );
-        evidence.source_files.push(file);
+        if sources.unchanged(&rel) {
+            evidence.unchanged_files.push(file);
+        } else {
+            evidence.source_files.push(file);
+        }
     }
+    evidence.sources = sources;
     python_scaffold_text::prime_workspace(&mut evidence, root);
     evidence
 }
@@ -1657,43 +1685,6 @@ fn should_skip_entry(name: &str) -> bool {
     )
 }
 
-fn looks_like_source_or_test(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.ends_with(".js")
-        || lower.ends_with(".jsx")
-        || lower.ends_with(".mjs")
-        || lower.ends_with(".cjs")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".tsx")
-        || lower.ends_with(".py")
-        || lower.ends_with(".rs")
-        || lower.ends_with(".html")
-        || lower.ends_with(".htm")
-        || lower.ends_with(".vue")
-        || lower.ends_with(".svelte")
-        || lower.ends_with(".lua")
-        || lower.ends_with(".rb")
-        || lower.ends_with(".php")
-        || lower.ends_with(".swift")
-        || lower.ends_with(".kt")
-        || lower.ends_with(".kts")
-        || lower.ends_with(".dart")
-        || lower.ends_with(".md")
-}
-
-fn looks_like_test_file(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.contains("/tests/")
-        || lower.starts_with("tests/")
-        || lower.contains("/test/")
-        || lower.starts_with("test/")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
-        || lower.starts_with("test_")
-        || lower.ends_with("_test.py")
-        || lower.ends_with("_test.rs")
-}
-
 fn has_implementation_artifact(
     root: &Path,
     required_paths: &[String],
@@ -1707,7 +1698,7 @@ fn has_implementation_artifact(
             .is_some_and(|file| {
                 file.route_bound && artifact_role_for_file(file).satisfies_implementation()
             })
-            || nextjs_route_bound_closure(root).contains(Path::new(path))
+            || workspace.sources.counted.contains(Path::new(path))
                 && root.join(path).is_file()
                 && python_scaffold_text::fallback_implementation(root, path, workspace)
     }) || route_bound_source_files(workspace)
@@ -1719,6 +1710,7 @@ fn has_test_artifact(workspace: &WorkspaceEvidence) -> bool {
         || workspace
             .source_files
             .iter()
+            .chain(&workspace.unchanged_files)
             .any(has_inline_test_or_self_test)
 }
 
@@ -1727,6 +1719,7 @@ fn has_assertion_or_test_evidence(workspace: &WorkspaceEvidence) -> bool {
         .source_files
         .iter()
         .chain(&workspace.test_files)
+        .chain(&workspace.unchanged_files)
         .any(|file| {
             has_inline_test_or_self_test(file)
                 || contains_assertion(&file.content)
@@ -1784,7 +1777,9 @@ fn has_build_command_or_dependency_boundary(
         || deferred_verify_requirements
             .iter()
             .any(|command| verify_command_kind(command, workspace).is_build())
-        || package_json_has_next_build_script(workspace)
+        || workspace
+            .sources
+            .next_build(workspace.package_json.as_deref())
 }
 
 fn collect_weak_verify_evidence(
@@ -2232,21 +2227,6 @@ fn has_nextjs_route_evidence(workspace: &WorkspaceEvidence) -> bool {
         crate::planner::profiles::nextjs::is_canonical_entrypoint_path(&file.rel)
             && !file.content.trim().is_empty()
     })
-}
-
-fn package_json_has_next_build_script(workspace: &WorkspaceEvidence) -> bool {
-    let Some(package_json) = workspace.package_json.as_ref() else {
-        return false;
-    };
-    let Ok(package): Result<serde_json::Value, _> = serde_json::from_str(package_json) else {
-        return false;
-    };
-    package
-        .get("scripts")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|scripts| scripts.get("build"))
-        .and_then(serde_json::Value::as_str)
-        == Some("next build")
 }
 
 fn artifact_role_for_file(file: &SourceFile) -> ArtifactRoleLite {
@@ -4012,8 +3992,13 @@ export default function Page(){
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/minimal_loop/evidence.rs");
         let source = std::fs::read_to_string(path).unwrap();
+        // The scan itself; `collect_workspace_evidence` only picks the sources.
+        assert!(
+            evidence_source_function_body(&source, "fn collect_workspace_evidence")
+                .contains("collect_scoped_evidence(")
+        );
         for marker in [
-            "fn collect_workspace_evidence",
+            "fn collect_scoped_evidence",
             "fn evidence_bearing_implementation_files",
             "fn route_unbound_source_files",
             "fn is_route_importable_source_path",

@@ -778,6 +778,10 @@ impl ProfileRuntime for crate::planner::profiles::python_cli::PythonCliProfile {
         ProfileId::PythonCli
     }
 
+    fn is_separate_from_web_application(&self) -> bool {
+        true
+    }
+
     fn required_checks(&self, intent: &str, request: &str) -> RequiredChecks {
         crate::planner::profiles::python_cli::manifest::required_checks(intent, request)
     }
@@ -915,6 +919,10 @@ impl ProfileRuntime for DataProfile {
         ProfileId::Data
     }
 
+    fn is_separate_from_web_application(&self) -> bool {
+        true
+    }
+
     fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
         if intent == "create" {
             RequiredChecks::new(["E1", "E2", "E3", "E4"])
@@ -1034,6 +1042,10 @@ impl ProfileRuntime for crate::planner::profiles::ingest::IngestProfile {
         ProfileId::Ingest
     }
 
+    fn is_separate_from_web_application(&self) -> bool {
+        true
+    }
+
     fn required_checks(&self, intent: &str, _request: &str) -> RequiredChecks {
         if intent == "create" {
             RequiredChecks::new(["N1", "N2", "N3", "N4", "N5"])
@@ -1096,6 +1108,10 @@ impl ProfileRuntime for crate::planner::profiles::ingest::IngestProfile {
 impl ProfileRuntime for GenericProfile {
     fn profile_id(&self) -> ProfileId {
         ProfileId::Generic
+    }
+
+    fn counts_only_run_changes(&self) -> bool {
+        true
     }
 
     fn assurance_for_completion(
