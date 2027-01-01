@@ -9,7 +9,9 @@ use crate::config::Config;
 use crate::minimal_loop::build_verifier::BuildVerifierStatus;
 use crate::minimal_loop::build_verifier::{self, BuildVerifierLifecycleObservation, CompileError};
 use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
-use crate::minimal_loop::evidence::{RuntimeAcceptanceReport, required_evidence_for_capability};
+use crate::minimal_loop::evidence::{
+    BrowserEvidenceSource, RuntimeAcceptanceReport, required_evidence_for_capability,
+};
 use crate::minimal_loop::import_scan::{
     ImportedDefinitionExcerpt, imported_symbol_definition_excerpt,
 };
@@ -249,6 +251,7 @@ impl CompletionContract {
             Path::new("npm"),
             offline,
             None,
+            "",
         );
         (report, lifecycles)
     }
@@ -257,6 +260,7 @@ impl CompletionContract {
         &self,
         root: &Path,
         fallback_goal: &str,
+        run_profile: &str,
     ) -> (VerificationReport, Vec<BuildVerifierLifecycleObservation>) {
         let (report, lifecycles, _) = self.verify_with_goal_observed_inner_with_source(
             root,
@@ -266,6 +270,7 @@ impl CompletionContract {
             false,
             None,
             true,
+            run_profile,
         );
         (report, lifecycles)
     }
@@ -286,10 +291,15 @@ impl CompletionContract {
             npm_program,
             offline,
             None,
+            "",
         );
         (report, lifecycles)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "contract verification inputs are explicit"
+    )]
     pub(crate) fn verify_with_goal_observed_inner(
         &self,
         root: &Path,
@@ -298,6 +308,7 @@ impl CompletionContract {
         npm_program: &Path,
         offline: bool,
         declared: Option<&[String]>,
+        run_profile: &str,
     ) -> (
         VerificationReport,
         Vec<BuildVerifierLifecycleObservation>,
@@ -311,6 +322,7 @@ impl CompletionContract {
             offline,
             declared,
             false,
+            run_profile,
         )
     }
 
@@ -327,6 +339,7 @@ impl CompletionContract {
         offline: bool,
         declared: Option<&[String]>,
         final_acceptance_browser_source: bool,
+        run_profile: &str,
     ) -> (
         VerificationReport,
         Vec<BuildVerifierLifecycleObservation>,
@@ -422,9 +435,9 @@ impl CompletionContract {
             report.push_profile_failure(self.deferred_requirement_blocking_reason(requirement));
         }
         let acceptance = if final_acceptance_browser_source {
-            self.final_acceptance_runtime_acceptance_report(root)
+            self.final_acceptance_runtime_acceptance_report(root, run_profile)
         } else {
-            self.runtime_acceptance_report(root)
+            self.runtime_acceptance_report_for_run(root, run_profile)
         };
         if !acceptance.passed {
             if !acceptance.missing_capabilities.is_empty() {
@@ -477,12 +490,22 @@ impl CompletionContract {
     }
 
     pub fn runtime_acceptance_report(&self, root: &Path) -> RuntimeAcceptanceReport {
+        self.runtime_acceptance_report_for_run(root, "")
+    }
+
+    /// `run_profile` is the profile of the run; the contract's own profile
+    /// takes precedence over it.
+    pub fn runtime_acceptance_report_for_run(
+        &self,
+        root: &Path,
+        run_profile: &str,
+    ) -> RuntimeAcceptanceReport {
         let deferred_commands = self
             .deferred_verify_requirements
             .iter()
             .map(|requirement| requirement.command.clone())
             .collect::<Vec<_>>();
-        crate::minimal_loop::evidence::verify_runtime_acceptance_with_hints(
+        crate::minimal_loop::evidence::verify_runtime_acceptance_with_browser_source_and_hints(
             root,
             &self.required_paths,
             &self.verify_commands,
@@ -490,17 +513,23 @@ impl CompletionContract {
             &self.required_evidence,
             &self.required_obligations,
             &deferred_commands,
+            BrowserEvidenceSource::Dirs(&[]),
             &self.evidence_hint_tokens,
+            self.profile.as_deref().unwrap_or(run_profile),
         )
     }
 
-    fn final_acceptance_runtime_acceptance_report(&self, root: &Path) -> RuntimeAcceptanceReport {
+    fn final_acceptance_runtime_acceptance_report(
+        &self,
+        root: &Path,
+        run_profile: &str,
+    ) -> RuntimeAcceptanceReport {
         let deferred_commands = self
             .deferred_verify_requirements
             .iter()
             .map(|requirement| requirement.command.clone())
             .collect::<Vec<_>>();
-        crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints(
+        crate::minimal_loop::evidence::verify_runtime_acceptance_with_browser_source_and_hints(
             root,
             &self.required_paths,
             &self.verify_commands,
@@ -508,8 +537,11 @@ impl CompletionContract {
             &self.required_evidence,
             &self.required_obligations,
             &deferred_commands,
-            crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
+            BrowserEvidenceSource::Explicit(
+                crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
+            ),
             &self.evidence_hint_tokens,
+            self.profile.as_deref().unwrap_or(run_profile),
         )
     }
 

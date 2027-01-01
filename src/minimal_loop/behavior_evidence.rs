@@ -47,6 +47,7 @@ pub fn verify_runtime_acceptance_with_explicit_browser_source_and_hints(
         deferred_verify_requirements,
         BrowserEvidenceSource::Explicit(explicit_browser_evidence),
         evidence_hint_tokens,
+        "",
     )
 }
 

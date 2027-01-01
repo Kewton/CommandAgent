@@ -183,12 +183,14 @@ fn nextjs_boundary_erosion_tripwire_keeps_dispatch_sites_audited() {
     let actual = nextjs_literal_counts_outside_profiles();
     let expected = BTreeMap::from([
         ("src/minimal_loop/browser_probe.rs".to_string(), 2),
-        ("src/minimal_loop/evidence.rs".to_string(), 1),
         (
             "src/minimal_loop/loop_run/runtime_bash_effects.rs".to_string(),
             2,
         ),
         ("src/planner/lint.rs".to_string(), 1),
+        // Issue #1634 moved the App Router diagnostics dispatch out of
+        // evidence.rs; acceptance sources choose it by the run's profile.
+        ("src/planner/profile_behavior.rs".to_string(), 1),
         ("src/planner/runner/acceptance.rs".to_string(), 5),
         ("src/planner/verify.rs".to_string(), 3),
         // Issue #73 renders reader-facing profile/check descriptions here.

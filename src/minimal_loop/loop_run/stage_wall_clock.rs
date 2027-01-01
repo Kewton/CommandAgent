@@ -651,6 +651,7 @@ pub(crate) fn verify_completion_contract_with_enforcement(
     had_edit: bool,
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
+    run_profile: &str,
     options: &RunSessionOptions,
     declared: Option<&[String]>,
     mut pre_terminal: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
@@ -664,12 +665,13 @@ pub(crate) fn verify_completion_contract_with_enforcement(
             setup_authority,
             offline,
             declared,
+            run_profile,
         );
     let build_verifier_observations = build_verifier_lifecycles
         .iter()
         .map(|lifecycle| lifecycle.final_observation().clone())
         .collect::<Vec<_>>();
-    let runtime_acceptance = contract.runtime_acceptance_report(root);
+    let runtime_acceptance = contract.runtime_acceptance_report_for_run(root, run_profile);
     let ok = report.is_pass();
     let (signature, verdict) = classify_repair_progress(previous_signature, &report, had_edit);
     let repair_target = classify_repair_target(&report);
@@ -1445,5 +1447,40 @@ mod tests {
         );
         assert_eq!(clock.current_stage_id(), Some("middle"));
         assert_eq!(clock.elapsed(now), Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod issue1634_tests {
+    /// The step capability check reads the program of the run's profile.
+    #[test]
+    fn step_capability_check_reads_the_program_of_the_run_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        std::fs::write(
+            dir.path().join("src/app/page.tsx"),
+            "export default function Page() {\n  return <main>hello</main>;\n}\n",
+        )
+        .unwrap();
+        let events = dir.path().join("events.jsonl");
+        let gate = super::super::StepCapabilityGate {
+            required_capabilities: vec!["user_input_or_action".to_string()],
+            required_evidence: vec!["implementation_artifact".to_string()],
+        };
+        let missing_implementation = || {
+            let _ = gate.maybe_feedback(dir.path(), Some(&events), &[], "python-cli");
+            let text = std::fs::read_to_string(&events).unwrap();
+            let event: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(event["event"], "step_capability_evidence_check", "{event}");
+            event["missing_evidence"]
+                .as_array()
+                .unwrap()
+                .contains(&"implementation_artifact".into())
+        };
+
+        assert!(missing_implementation());
+        std::fs::write(dir.path().join("main.py"), "print('ready')\n").unwrap();
+        assert!(!missing_implementation());
     }
 }

@@ -29,7 +29,9 @@ use super::{
     verify_runtime_acceptance_with_browser_dirs_and_hints,
 };
 use super::{ContractRequirements, ReleaseRecoveryHandoffSummary, contract_origin_for_acceptance};
-use crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
+use crate::minimal_loop::evidence::{
+    BrowserEvidenceSource, verify_runtime_acceptance_with_browser_source_and_hints,
+};
 use crate::planner::adjudication::{
     GateObservation, append_gate_observation, dedup_strings, disconnected_gate_observations_reason,
     execution_status_from_observed, final_outcome::final_acceptance_status_for_outcome,
@@ -514,7 +516,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
     if runtime.browser_release_gate_profile() {
         clear_final_acceptance_browser_probe_evidence(config);
     }
-    let mut acceptance = verify_runtime_acceptance_with_explicit_browser_source_and_hints(
+    let mut acceptance = verify_runtime_acceptance_with_browser_source_and_hints(
         &config.workspace_root,
         &required_paths,
         &verify_commands,
@@ -522,8 +524,11 @@ pub(super) fn ultra_final_acceptance_report_inner(
         &required_evidence,
         &required_obligations,
         &deferred_commands,
-        crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
+        BrowserEvidenceSource::Explicit(
+            crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
+        ),
         &evidence_hint_tokens,
+        &effective_profile,
     );
     let profile_invariant_report =
         runtime.verify_phase_invariant(&config.workspace_root, &plan.goal, &ProfileSnapshot::None);
@@ -549,7 +554,11 @@ pub(super) fn ultra_final_acceptance_report_inner(
     let mut external_report = bound_contract.as_ref().map(|bound| {
         let (report, lifecycles) = bound
             .contract
-            .verify_with_goal_observed_for_final_acceptance(&config.workspace_root, &plan.goal);
+            .verify_with_goal_observed_for_final_acceptance(
+                &config.workspace_root,
+                &plan.goal,
+                &effective_profile,
+            );
         external_build_lifecycles = lifecycles;
         report
     });
@@ -1203,7 +1212,23 @@ pub(super) fn ultra_contract_runtime_acceptance_report(
         &mut required_evidence,
         &runtime.required_evidence(&plan.goal, &required_capabilities),
     );
-    Ok(verify_runtime_acceptance_with_browser_dirs_and_hints(
+    // Only a program apart from the folder's web application changes the rule;
+    // every other profile keeps the entry point that applies the Next.js one.
+    let extra_dirs = release_evidence_extra_dirs(config);
+    if !runtime.is_separate_from_web_application() {
+        return Ok(verify_runtime_acceptance_with_browser_dirs_and_hints(
+            &config.workspace_root,
+            &required_paths,
+            &verify_commands,
+            &required_capabilities,
+            &required_evidence,
+            &required_obligations,
+            &deferred_commands,
+            &extra_dirs,
+            &evidence_hint_tokens,
+        ));
+    }
+    Ok(verify_runtime_acceptance_with_browser_source_and_hints(
         &config.workspace_root,
         &required_paths,
         &verify_commands,
@@ -1211,8 +1236,9 @@ pub(super) fn ultra_contract_runtime_acceptance_report(
         &required_evidence,
         &required_obligations,
         &deferred_commands,
-        &release_evidence_extra_dirs(config),
+        BrowserEvidenceSource::Dirs(&extra_dirs),
         &evidence_hint_tokens,
+        &effective_profile,
     ))
 }
 

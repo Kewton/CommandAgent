@@ -149,31 +149,22 @@ pub(crate) fn verify_contract(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     declared: Option<&[String]>,
+    run_profile: &str,
 ) -> (
     VerificationReport,
     Vec<crate::minimal_loop::build_verifier::BuildVerifierLifecycleObservation>,
     Vec<CommandResult>,
 ) {
     let declared = declared.filter(|commands| contract_covers_declaration(contract, commands));
-    match declared {
-        Some(commands) => contract.verify_with_goal_observed_inner(
-            root,
-            goal,
-            setup_authority,
-            Path::new("npm"),
-            offline,
-            Some(commands),
-        ),
-        None => {
-            let (report, lifecycles) = contract.verify_with_goal_observed_with_setup_authority(
-                root,
-                goal,
-                setup_authority,
-                offline,
-            );
-            (report, lifecycles, Vec::new())
-        }
-    }
+    contract.verify_with_goal_observed_inner(
+        root,
+        goal,
+        setup_authority,
+        Path::new("npm"),
+        offline,
+        declared,
+        run_profile,
+    )
 }
 
 /// Verifies one contract command, recording a declared result when the
