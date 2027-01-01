@@ -373,7 +373,14 @@ pub(crate) fn handle_command(
         _ => bail!("unknown command `{command}`"),
     };
     let new_execution = backend.build_client(&transition.config, false)?;
-    let new_planner = if transition.planner_changed {
+    // The planner's client, which the classifier shares, fixed at start-up
+    // whether it reads the model list for the built-in default. An executor-only
+    // switch can change that answer for a pinned planner; a kept client would
+    // then send another model than the one shown (Issue #1639).
+    let planner_origin_changed =
+        model_origin::role_is_builtin_default(config, ProviderRole::Planner)
+            != model_origin::role_is_builtin_default(&transition.config, ProviderRole::Planner);
+    let new_planner = if transition.planner_changed || planner_origin_changed {
         Some(backend.build_client(&transition.config, true)?)
     } else {
         None

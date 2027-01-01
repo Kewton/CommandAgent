@@ -1195,6 +1195,10 @@ mod repl_pty {
 
     impl ReplPty {
         pub(super) fn spawn(case: &CaseDirs, locale: &str) -> Self {
+            Self::spawn_with(case, locale, &[])
+        }
+
+        pub(super) fn spawn_with(case: &CaseDirs, locale: &str, extra: &[&str]) -> Self {
             let (master, slave) = open_pty();
             let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
             command
@@ -1211,6 +1215,7 @@ mod repl_pty {
                 .arg("--no-footer")
                 .arg("--lang")
                 .arg(locale)
+                .args(extra)
                 .stdin(Stdio::from(slave.try_clone().expect("pty slave stdin")))
                 .stdout(Stdio::from(slave.try_clone().expect("pty slave stdout")))
                 .stderr(Stdio::from(slave.try_clone().expect("pty slave stderr")));
@@ -1534,6 +1539,172 @@ mod repl_pty {
                 "{label}: a chosen model must not read the model list"
             );
         }
+    }
+
+    /// The two-server setup of Issue #1639: CommandInfer is not usable at
+    /// start-up and nothing is chosen; `/provider` then moves the executor alone
+    /// to the second server.
+    fn switched_executor_case(
+        label: &str,
+        unusable_reads: usize,
+    ) -> (CaseDirs, FakeProvider, FakeProvider, ReplPty) {
+        let case = case_dirs(&format!("issue1639-{label}-"));
+        let commandinfer = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+            kind: UnusableRead::NotFound,
+            unusable_reads,
+        });
+        let other = FakeProvider::start(ServerMode::Normal);
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(
+                &commandinfer.base_url(),
+                "planner_provider = \"commandinfer\"\ncold_start_timeout_secs = 2\n",
+            ),
+        );
+        let repl = ReplPty::spawn_with(
+            &case,
+            "en",
+            &["--summary-json", "--lm-studio-host", &other.base_url()],
+        );
+        (case, commandinfer, other, repl)
+    }
+
+    /// Send a request, confirm its Gate 1 card, and return the card.
+    fn run_confirmed_request(repl: &mut ReplPty, case: &CaseDirs) -> String {
+        let transcript = case.state.join("boundary-transcript.md");
+        let offset = file_len(&transcript);
+        let card = repl.run_line(
+            "Create a CLI --pattern filter command",
+            Duration::from_secs(20),
+        );
+        let hash = wait_for_gate_one_hash(&transcript, offset, Duration::from_secs(5));
+        confirm_and_wait_for_prompt(repl, &hash);
+        card
+    }
+
+    fn exit_summary(repl: &mut ReplPty) -> serde_json::Value {
+        let from = repl.text().len();
+        repl.send(b"/exit\r");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = repl.text();
+            // A terminal title sequence may precede the JSON on its line.
+            if let Some(summary) = text[from..]
+                .lines()
+                .filter_map(|line| line.find("{\"").map(|start| &line[start..]))
+                .filter_map(|json| serde_json::from_str::<serde_json::Value>(json.trim_end()).ok())
+                .find(|value| value.get("model_metadata").is_some())
+            {
+                return summary;
+            }
+            assert!(Instant::now() < deadline, "no exit summary:\n{text}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_all_sent(provider: &FakeProvider, from: usize, model: &str, label: &str) {
+        let sent = provider.post_models_since(from);
+        assert!(!sent.is_empty(), "{label}: nothing was sent");
+        assert!(
+            sent.iter().all(|sent| sent == model),
+            "{label}: expected {model}, sent {sent:?}"
+        );
+    }
+
+    #[test]
+    fn repl_executor_only_provider_switch_keeps_shown_and_sent_models_equal() {
+        // Two reads: the server becomes usable after `/provider`. Three: the
+        // first request still finds nothing, and the server is usable only later.
+        for (label, unusable_reads, request_before_switch) in [
+            ("usable-after-switch", 2, false),
+            ("settled-before-switch", 3, true),
+        ] {
+            let (case, commandinfer, other, mut repl) =
+                switched_executor_case(label, unusable_reads);
+            if request_before_switch {
+                let before = repl.run_line("/plan-steps first", Duration::from_secs(20));
+                assert!(before.contains(DEFAULT_MODEL), "{label}: {before}");
+                assert_all_sent(&commandinfer, 0, DEFAULT_MODEL, label);
+            }
+            repl.run_line("/provider lm-studio", Duration::from_secs(5));
+
+            // Planner.
+            let from = commandinfer.request_count();
+            let planned = repl.run_line("/plan-steps test", Duration::from_secs(20));
+            assert!(
+                planned.contains(DEFAULT_MODEL) && !planned.contains(FIRST_SERVED),
+                "{label}: shown planner model:\n{planned}"
+            );
+            assert_all_sent(&commandinfer, from, DEFAULT_MODEL, label);
+
+            // The card's classifier shares the planner's client; confirming it
+            // then drives the planner and, on the second server, the executor.
+            let from = commandinfer.request_count();
+            let other_from = other.request_count();
+            let card = run_confirmed_request(&mut repl, &case);
+            assert!(
+                card.contains(&format!(
+                    "Planner model: openai-compatible / {DEFAULT_MODEL}"
+                )) && card.contains(&format!("Executor model: lm-studio / {DEFAULT_MODEL}")),
+                "{label}: {card}"
+            );
+            assert_all_sent(&commandinfer, from, DEFAULT_MODEL, label);
+            assert_all_sent(&other, other_from, DEFAULT_MODEL, label);
+
+            let summary = exit_summary(&mut repl);
+            for role in ["executor_model", "planner_model"] {
+                assert_eq!(
+                    summary["model_metadata"][role], DEFAULT_MODEL,
+                    "{label}: {summary}"
+                );
+            }
+        }
+    }
+
+    /// The reverse mix: the executor is on CommandInfer with nothing chosen, and
+    /// the planner is pinned to the other server with its own model.
+    #[test]
+    fn repl_reverse_provider_mix_keeps_shown_and_sent_models_equal() {
+        let case = case_dirs("issue1639-reverse-");
+        let commandinfer = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+            kind: UnusableRead::NotFound,
+            unusable_reads: 2,
+        });
+        let other = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+            kind: UnusableRead::NotFound,
+            unusable_reads: 0,
+        });
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(
+                &commandinfer.base_url(),
+                "planner_provider = \"lm-studio\"\nplanner_model = \"chosen-planner\"\ncold_start_timeout_secs = 2\n",
+            ),
+        );
+        let mut repl = ReplPty::spawn_with(&case, "en", &["--lm-studio-host", &other.base_url()]);
+        repl.run_line("/provider lm-studio", Duration::from_secs(5));
+
+        let from = other.request_count();
+        let planned = repl.run_line("/plan-steps test", Duration::from_secs(20));
+        assert!(planned.contains("chosen-planner"), "{planned}");
+        assert_all_sent(&other, from, "chosen-planner", "reverse planner");
+
+        let from = other.request_count();
+        let card = run_confirmed_request(&mut repl, &case);
+        assert!(
+            card.contains("Planner model: lm-studio / chosen-planner")
+                && card.contains(&format!("Executor model: lm-studio / {DEFAULT_MODEL}")),
+            "{card}"
+        );
+        let sent = other.post_models_since(from);
+        assert!(
+            sent.iter().any(|model| model == DEFAULT_MODEL)
+                && sent
+                    .iter()
+                    .all(|model| model == DEFAULT_MODEL || model == "chosen-planner"),
+            "reverse: {sent:?}"
+        );
+        assert_eq!(commandinfer.post_count(), 0);
     }
 
     #[test]
