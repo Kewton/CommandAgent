@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::minimal_loop::evidence::run_attribution::{self, RunChanges};
 use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport, ProfileId};
 use crate::planner::required_checks::{RequiredChecks, default_required_checks};
 
@@ -25,6 +26,8 @@ pub(crate) struct AcceptanceSources {
     /// The run's program is not that application, so its App Router rules,
     /// package script and diagnostics say nothing about this run.
     separate_program: bool,
+    /// What the run created or changed, when only that is its implementation.
+    changes: Option<RunChanges>,
 }
 
 impl AcceptanceSources {
@@ -44,6 +47,11 @@ impl AcceptanceSources {
         root: &Path,
         required_paths: &[String],
     ) -> Self {
+        if runtime.counts_only_run_changes()
+            && let Some(changes) = run_attribution::changed_by_run(root)
+        {
+            return Self::run_changes(root, changes);
+        }
         if !runtime.is_separate_from_web_application() {
             return Self::route_bound(root);
         }
@@ -64,7 +72,39 @@ impl AcceptanceSources {
             counted,
             ignored,
             separate_program: true,
+            changes: None,
         }
+    }
+
+    /// The run's own files, without a component no App Router route reaches.
+    fn run_changes(root: &Path, changes: RunChanges) -> Self {
+        let reached = crate::minimal_loop::import_scan::nextjs_route_bound_closure(root);
+        let component = |rel: &PathBuf| {
+            rel.extension()
+                .is_some_and(|ext| ext == "tsx" || ext == "jsx")
+        };
+        Self {
+            counted: changes
+                .files
+                .iter()
+                .filter(|rel| !component(rel) || reached.contains(*rel))
+                .cloned()
+                .collect(),
+            changes: Some(changes),
+            ..Self::default()
+        }
+    }
+
+    /// Whether only the run's own changes count.
+    pub(crate) fn attributed(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    /// A source the run neither created nor changed.
+    pub(crate) fn unchanged(&self, rel: &str) -> bool {
+        self.changes
+            .as_ref()
+            .is_some_and(|changes| !changes.files.contains(Path::new(rel)))
     }
 
     /// Whether `package.json` declares a `next build` script for this run.
@@ -100,12 +140,22 @@ impl AcceptanceSources {
         if self.separate_program {
             return Vec::new();
         }
+        let unmeasured = self
+            .changes
+            .as_ref()
+            .and_then(|changes| changes.unmeasured.as_ref())
+            .map(|reason| {
+                format!(
+                    "workspace_changes_unmeasured: {reason}; only files written by the file tools count"
+                )
+            });
         crate::minimal_loop::import_scan::route_bound_unattached_ref_diagnostics(
             root,
             crate::planner::profile::resolve_profile_runtime("nextjs"),
         )
         .into_iter()
         .map(|diagnostic| diagnostic.diagnostic)
+        .chain(unmeasured)
         .collect()
     }
 }
@@ -327,8 +377,14 @@ pub trait ProfileRuntime: DomainProfile {
 
     /// True when a run of this profile never builds the Next.js application
     /// that may share its folder, so acceptance leaves that application out.
-    /// Other profiles keep the Next.js rule; generic moves with Issue #1635.
+    /// Other profiles keep the Next.js rule.
     fn is_separate_from_web_application(&self) -> bool {
+        false
+    }
+
+    /// The profile says nothing about which files a run is for, so only what
+    /// the run created or changed is its implementation (Issue #1635).
+    fn counts_only_run_changes(&self) -> bool {
         false
     }
 

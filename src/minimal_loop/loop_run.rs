@@ -597,6 +597,7 @@ fn run_session_planned(
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
+    super::evidence::run_attribution::begin(config);
     let mut edit_anchor_recovery_state = EditAnchorRecoveryState::default();
     let mut route_unbound_recovery_state =
         super::route_unbound_recovery::RouteUnboundRecoveryState::default();
@@ -1910,6 +1911,7 @@ fn run_session_planned(
                         write_or_edit_seen = true;
                         guard.reset();
                         workspace_progress.note_successful_write();
+                        super::evidence::run_attribution::record_write(config, &path);
                         post_write_completion_tracker.note_successful_write(&path);
                         kev_gate.note_successful_edit(
                             std::slice::from_ref(&path),
@@ -1955,6 +1957,7 @@ fn run_session_planned(
                         if let Some(path) =
                             changed_path_from_call(&config.workspace_root, &call.arguments)
                         {
+                            super::evidence::run_attribution::record_write(config, &path);
                             post_write_completion_tracker.note_successful_write(&path);
                             stagnation_carryover::record_successful_write_path(
                                 escalation_carryover,

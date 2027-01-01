@@ -673,6 +673,11 @@ pub(crate) fn verify_completion_contract_with_enforcement(
         .collect::<Vec<_>>();
     let runtime_acceptance = contract.runtime_acceptance_report_for_run(root, run_profile);
     let ok = report.is_pass();
+    if !ok && *verify_attempts == 1 {
+        crate::minimal_loop::evidence::run_attribution::warn_already_satisfied(
+            &runtime_acceptance.diagnostics,
+        );
+    }
     let (signature, verdict) = classify_repair_progress(previous_signature, &report, had_edit);
     let repair_target = classify_repair_target(&report);
     let repair_follow_through = previous_target

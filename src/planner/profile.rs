@@ -1110,6 +1110,10 @@ impl ProfileRuntime for GenericProfile {
         ProfileId::Generic
     }
 
+    fn counts_only_run_changes(&self) -> bool {
+        true
+    }
+
     fn assurance_for_completion(
         &self,
         profile_id: &ProfileId,

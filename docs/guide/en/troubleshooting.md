@@ -61,6 +61,24 @@ that session closes the open segment. `/directive` or `/pack` after cancelling
 a second card keeps the protected stream's recorded list and never adds the
 cancelled run directory.
 
+## `request_already_satisfied`: the folder already held what was asked for
+
+With the `generic` profile, a run is judged by the files it created or changed.
+Files that were in the folder before the run, and that it did not change, do not
+count, so a run that builds nothing is not reported as passed only because a
+matching page is already there. When those older files would satisfy the checks,
+the run says so with `warning: request_already_satisfied` and still ends as a
+failure. Ask for a change to the existing file, or check it yourself.
+
+To compare, the run takes a content digest of the folder when it starts. It does
+not read credential files such as `.env` or `*.pem`, does not follow links, and
+leaves out generated directories such as `node_modules` and `target` and log
+files (`*.log`, `*.jsonl`). In a folder
+with more than 20,000 files or 256 MiB, or when no digest could be taken, only
+the files written by the file tools count, and files written by a shell command
+are not counted. In a Git repository, ignored files count only when a file tool
+wrote them.
+
 ## `GEMINI_API_KEY is not set`
 
 This is the exact startup error when either selected provider role is Gemini

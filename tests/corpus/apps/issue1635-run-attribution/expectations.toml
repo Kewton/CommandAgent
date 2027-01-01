@@ -1,0 +1,28 @@
+case_id = "issue1635-run-attribution"
+source = "Issue #1635: synthetic record of the run attribution baseline"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/run-attribution-1.json = [
+  "\"version\": 1",
+  "\"prior_writes\""
+]

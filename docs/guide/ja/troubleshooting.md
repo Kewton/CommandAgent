@@ -52,6 +52,20 @@ git status の一覧です。終了済み run のファイルを `COMMANDAGENT_E
 （終了時には開いたままの区間を閉じます）。2 枚目のカードをキャンセルした後の `/directive` や
 `/pack` は保護された stream の記録済み一覧を使い、キャンセルした run のディレクトリを加えません。
 
+## `request_already_satisfied`: 依頼の内容が既に folder にあった
+
+`generic` profile の run は、その run が作った・変えた file で判定します。run の前から
+folder にあり、変えていない file は数えません。一致する page が既にあるだけで、何も
+作っていない run が合格になることはありません。以前からの file なら検査を満たす場合は
+`warning: request_already_satisfied` を表示し、run は失敗で終わります。既存の file の
+変更を依頼するか、その file を自分で確認してください。
+
+比較のため、run は開始時に folder の内容の digest を取ります。`.env` や `*.pem` などの
+資格情報 file は読まず、link はたどらず、`node_modules` や `target` などの生成
+directory と log file（`*.log`・`*.jsonl`）は除きます。20,000 file か 256 MiB を超える folder、または digest が取れない
+場合は、file tool が書いた file だけを数え、shell command が書いた file は数えません。
+Git の repository では、ignore された file は file tool が書いた場合だけ数えます。
+
 ## `GEMINI_API_KEY is not set`
 
 選択したいずれかのプロバイダ役割が Gemini で、プロセス環境とアクティブなワークスペースの

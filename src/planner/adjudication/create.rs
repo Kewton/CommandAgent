@@ -735,6 +735,12 @@ pub(super) fn ultra_final_acceptance_report_inner(
     }
     if !acceptance.passed {
         report.push_profile_failure(acceptance.primary_reason.clone());
+        // Issue #1635: the failure reasons name missing evidence only.
+        if cycle_index == 0 {
+            crate::minimal_loop::evidence::run_attribution::warn_already_satisfied(
+                &acceptance.diagnostics,
+            );
+        }
         for guidance in
             runtime_acceptance_repair_guidance(&effective_profile, &plan.goal, &acceptance)
         {

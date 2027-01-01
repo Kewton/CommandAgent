@@ -7,6 +7,10 @@ pub(crate) use verify_command_classification::import_check;
 pub(crate) use verify_command_classification::package_script_check;
 #[path = "evidence/command_diagnosis.rs"]
 pub(crate) mod command_diagnosis;
+pub(crate) mod run_attribution;
+mod source_paths;
+use source_paths::looks_like_source_or_test;
+pub(crate) use source_paths::looks_like_test_file;
 #[path = "evidence/weak_sources.rs"]
 mod weak_sources;
 pub use weak_sources::WeakEvidenceSource;
@@ -215,6 +219,8 @@ struct WorkspaceEvidence {
     cargo_toml: bool,
     readme: bool,
     sources: AcceptanceSources,
+    /// Sources the run did not change: never its implementation.
+    unchanged_files: Vec<SourceFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -1097,39 +1103,48 @@ pub(crate) fn verify_runtime_acceptance_with_browser_source_and_hints(
             }),
         ),
     };
-    let sources =
-        AcceptanceSources::for_run(resolve_profile_runtime(run_profile), root, required_paths);
-    let route_diagnostics = sources.diagnostics(root);
-    let workspace = collect_scoped_evidence(root, sources);
-    let observations = runtime_verdict::Observations {
-        root,
-        investigation_fully_bound: investigation_acceptance.fully_bound,
-        investigation_reason: investigation_acceptance.reason,
-        artifact_obligations: artifact_obligation_evidence_with_hints_and_scan_text(
+    let requirements = runtime_verdict::Requirements {
+        paths: required_paths,
+        verify_commands,
+        capabilities: required_capabilities,
+        evidence: required_evidence,
+        obligations: required_obligations,
+        deferred_verify_requirements,
+        hint_tokens: evidence_hint_tokens,
+    };
+    let judge = |sources: AcceptanceSources| {
+        let route_diagnostics = sources.diagnostics(root);
+        let workspace = collect_scoped_evidence(root, sources);
+        let artifact_obligations = artifact_obligation_evidence_with_hints_and_scan_text(
             root,
             required_paths,
             required_capabilities,
             evidence_hint_tokens,
             &browser_state_dimension_scan_text,
             &workspace.sources.counted,
-        ),
-        workspace,
-        browser_state_dimension_scan_text,
-        browser_interaction,
-        route_diagnostics,
+        );
+        let observations = runtime_verdict::Observations {
+            root,
+            investigation_fully_bound: investigation_acceptance.fully_bound,
+            investigation_reason: investigation_acceptance.reason.clone(),
+            artifact_obligations,
+            workspace,
+            browser_state_dimension_scan_text: browser_state_dimension_scan_text.clone(),
+            browser_interaction: browser_interaction.clone(),
+            route_diagnostics,
+        };
+        runtime_verdict::judge(&requirements, observations)
     };
-    runtime_verdict::judge(
-        &runtime_verdict::Requirements {
-            paths: required_paths,
-            verify_commands,
-            capabilities: required_capabilities,
-            evidence: required_evidence,
-            obligations: required_obligations,
-            deferred_verify_requirements,
-            hint_tokens: evidence_hint_tokens,
-        },
-        observations,
-    )
+    let sources =
+        AcceptanceSources::for_run(resolve_profile_runtime(run_profile), root, required_paths);
+    let attributed = sources.attributed();
+    let mut report = judge(sources);
+    if attributed {
+        run_attribution::note_already_satisfied(&mut report, || {
+            judge(AcceptanceSources::route_bound(root))
+        });
+    }
+    report
 }
 
 fn source_first_completion_authority_required(
@@ -1426,6 +1441,7 @@ fn implementation_repair_path(
             workspace
                 .source_files
                 .iter()
+                .chain(&workspace.unchanged_files)
                 .find(|file| looks_like_implementation_path(&file.rel))
                 .map(|file| file.rel.clone())
         })
@@ -1580,7 +1596,11 @@ fn collect_scoped_evidence(root: &Path, sources: AcceptanceSources) -> Workspace
             sources.counted.contains(Path::new(&rel)),
             root,
         );
-        evidence.source_files.push(file);
+        if sources.unchanged(&rel) {
+            evidence.unchanged_files.push(file);
+        } else {
+            evidence.source_files.push(file);
+        }
     }
     evidence.sources = sources;
     python_scaffold_text::prime_workspace(&mut evidence, root);
@@ -1664,43 +1684,6 @@ fn should_skip_entry(name: &str) -> bool {
     )
 }
 
-fn looks_like_source_or_test(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.ends_with(".js")
-        || lower.ends_with(".jsx")
-        || lower.ends_with(".mjs")
-        || lower.ends_with(".cjs")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".tsx")
-        || lower.ends_with(".py")
-        || lower.ends_with(".rs")
-        || lower.ends_with(".html")
-        || lower.ends_with(".htm")
-        || lower.ends_with(".vue")
-        || lower.ends_with(".svelte")
-        || lower.ends_with(".lua")
-        || lower.ends_with(".rb")
-        || lower.ends_with(".php")
-        || lower.ends_with(".swift")
-        || lower.ends_with(".kt")
-        || lower.ends_with(".kts")
-        || lower.ends_with(".dart")
-        || lower.ends_with(".md")
-}
-
-pub(crate) fn looks_like_test_file(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.contains("/tests/")
-        || lower.starts_with("tests/")
-        || lower.contains("/test/")
-        || lower.starts_with("test/")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
-        || lower.starts_with("test_")
-        || lower.ends_with("_test.py")
-        || lower.ends_with("_test.rs")
-}
-
 fn has_implementation_artifact(
     root: &Path,
     required_paths: &[String],
@@ -1726,6 +1709,7 @@ fn has_test_artifact(workspace: &WorkspaceEvidence) -> bool {
         || workspace
             .source_files
             .iter()
+            .chain(&workspace.unchanged_files)
             .any(has_inline_test_or_self_test)
 }
 
@@ -1734,6 +1718,7 @@ fn has_assertion_or_test_evidence(workspace: &WorkspaceEvidence) -> bool {
         .source_files
         .iter()
         .chain(&workspace.test_files)
+        .chain(&workspace.unchanged_files)
         .any(|file| {
             has_inline_test_or_self_test(file)
                 || contains_assertion(&file.content)
