@@ -84,6 +84,8 @@ pub(super) struct ReadVerdict {
     /// In the reading of a shell text: the static words that stand where a
     /// program takes an operand.
     pub(super) operand_words: Vec<String>,
+    /// A reading of Issue #1675 takes back a refusal of this command.
+    taken_back: bool,
 }
 
 /// Reads the read-path judgement for a command the write guard allowed.
@@ -110,12 +112,63 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
             verdict.unverifiable = Some(UNREADABLE_WORD.to_string());
             verdict.case_c = true;
         }
-        // Issue #1675: judged as the separate spelling of the option is.
-        verdict
-            .candidates
-            .extend(case_c.joined_paths.into_iter().map(ReadCandidate::Literal));
+        verdict.taken_back |= case_c.taken_back;
+    }
+    // Issue #1675: judged as the separate spelling of the option is.
+    if verdict.taken_back {
+        push_joined_paths(&mut verdict, text, CrMode::Separator);
+        if text.contains('\r') {
+            push_joined_paths(&mut verdict, text, CrMode::WordChar);
+        }
     }
     verdict
+}
+
+/// Judges each path joined to a one-letter option (`-L`, `-I`) as the word
+/// alone is judged. The option may be the whole word or stand inside a word
+/// that holds a text, such as a string of a program.
+fn push_joined_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
+    let Some(segments) = path_tokens::read_segments(text, cr_mode) else {
+        return;
+    };
+    for word in segments.iter().flat_map(|segment| &segment.words) {
+        let parts = word.text.split(is_text_separator);
+        for spelled in std::iter::once(word.text.as_str()).chain(parts) {
+            let Some(value) = joined_value(spelled) else {
+                continue;
+            };
+            // A value with a variable is left to the rule for such words.
+            if word.dynamic && value.contains(['$', '`']) {
+                continue;
+            }
+            let value = Word {
+                text: value.to_string(),
+                ..Word::default()
+            };
+            if word.glob && path_tokens::contains_glob_or_brace(&value.text) {
+                verdict
+                    .candidates
+                    .push(ReadCandidate::Expand(value.text.clone()));
+                extend_glob_embedded(&mut verdict.candidates, &value.text);
+            } else {
+                push_static(&mut verdict.candidates, &value, true, true);
+                collect_relative_targets(&mut verdict.relative_words, &value, true);
+            }
+        }
+    }
+}
+
+/// What follows a one-letter option in the same word.
+fn joined_value(word: &str) -> Option<&str> {
+    let value = word
+        .strip_prefix('-')?
+        .strip_prefix(|ch: char| ch.is_ascii_uppercase())?;
+    (!value.is_empty()).then_some(value)
+}
+
+/// What parts the words of a text that one shell word holds.
+fn is_text_separator(ch: char) -> bool {
+    ch.is_whitespace() || "\"'`()[]{}<>,;=|&".contains(ch)
 }
 
 /// The path words of a text that a tool hands to a shell (Issue #1630). Unlike
@@ -153,6 +206,7 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool, python_body: bool
             search_path_entries: Vec::new(),
             dynamic_words: Vec::new(),
             operand_words: Vec::new(),
+            taken_back: false,
         };
     };
     let search = super::search_path::inspect(&segments, text);
@@ -373,6 +427,7 @@ fn merge(into: &mut ReadVerdict, other: ReadVerdict) {
     into.search_path_entries.extend(other.search_path_entries);
     into.dynamic_words.extend(other.dynamic_words);
     into.operand_words.extend(other.operand_words);
+    into.taken_back |= other.taken_back;
 }
 
 /// Records the static operands of one segment: the words after its program that

@@ -133,6 +133,21 @@ fn a_protected_place_named_by_a_joined_path_with_a_builtin_name_stays_refused() 
 }
 
 #[test]
+fn a_joined_path_beside_a_builtin_name_in_a_path_is_judged_as_the_word_alone() {
+    check(
+        &[
+            format!("g++ -L{RECORD}/a@b -Lbuild/local/lib a.cpp"),
+            format!("g++ -L{RECORD}/a=b -Lbuild/local/lib a.cpp"),
+            format!("g++ -L{RECORD}/a,b -Lbuild/local/lib a.cpp"),
+            format!("g++ -L\"{RECORD}/a b\" -Lbuild/local/lib a.cpp"),
+            "g++ -Llink -Lbuild/local/lib a.cpp".to_string(),
+            "g++ -L.. -Lbuild/local/lib a.cpp".to_string(),
+        ],
+        true,
+    );
+}
+
+#[test]
 fn echo_behind_introducing_words_shows_a_simple_variable() {
     check(
         &[

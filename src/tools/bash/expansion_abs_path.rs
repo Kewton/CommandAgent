@@ -28,11 +28,9 @@ pub(super) fn input_command_refused(elided: Option<&str>) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct Judgement {
     pub(super) refused: bool,
-    /// Set only when the command passes because a builtin name was read as a
-    /// part of a path (Issue #1675): the paths joined to an option there. The
-    /// caller compares each with the protected places as it compares the
-    /// separate spelling.
-    pub(super) joined_paths: Vec<String>,
+    /// The strict reading refuses the command and the reading of Issue #1675
+    /// does not.
+    pub(super) taken_back: bool,
 }
 
 /// [`input_command_refused`] with what the caller still has to prove.
@@ -40,32 +38,26 @@ pub(super) struct Judgement {
 pub(super) fn input_command_judgement(elided: Option<&str>, python_body: bool) -> Judgement {
     let refusal = Judgement {
         refused: true,
-        joined_paths: Vec::new(),
+        taken_back: false,
     };
     let Some(text) = elided else {
         return refusal;
     };
     // The strict reading answers first, so the other one only ever takes a
     // refusal back.
-    if !judge(text, Reading::default()).0 {
+    if !judge(text, Reading::default()) {
         return Judgement::default();
     }
     let reading = Reading {
         path_parts: true,
         python_body,
     };
-    let (refused, words) = judge(text, reading);
-    if refused {
+    if judge(text, reading) {
         return refusal;
     }
     Judgement {
         refused: false,
-        joined_paths: words
-            .iter()
-            .filter(|word| word.starts_with('-'))
-            .filter_map(|word| plain_path(word))
-            .map(str::to_string)
-            .collect(),
+        taken_back: true,
     }
 }
 
@@ -79,15 +71,14 @@ struct Reading {
     python_body: bool,
 }
 
-/// Whether the rule refuses `text`, and the words it recorded.
-fn judge(text: &str, reading: Reading) -> (bool, Vec<String>) {
+/// Whether the rule refuses `text`.
+fn judge(text: &str, reading: Reading) -> bool {
     let variable_violation = raw_variable_side_violation(text, reading);
     let analysis = analyze_as(text, reading);
-    let refused = analysis.expansion.unreadable
+    analysis.expansion.unreadable
         || ((variable_violation || analysis.expansion.unclosed_subscript)
             && line_has_unexempt_slash(text))
-        || refused(text, &analysis);
-    (refused, analysis.words)
+        || refused(text, &analysis)
 }
 
 /// The path of a word that is a path and nothing else: no blank and no shell
@@ -202,7 +193,6 @@ enum Frame {
 struct Analysis {
     expansion: Expansion,
     slashes: Vec<usize>,
-    words: Vec<String>,
 }
 
 #[cfg(test)]
@@ -223,7 +213,6 @@ fn analyze_as(line: &str, reading: Reading) -> Analysis {
     Analysis {
         expansion: analyzer.expansion,
         slashes: analyzer.slashes,
-        words: analyzer.recorded_words,
     }
 }
 
