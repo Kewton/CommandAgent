@@ -7,7 +7,7 @@ mod issue1238 {
     // drive the real loop with a scripted client, so they measure the wiring,
     // not only the predicate.
 
-    fn bash_reply(command: &str) -> AssistantReply {
+    pub(super) fn bash_reply(command: &str) -> AssistantReply {
         AssistantReply {
             content: String::new(),
             tool_calls: vec![ToolCall::new("Bash", json!({ "command": command }))],
@@ -16,7 +16,7 @@ mod issue1238 {
         }
     }
 
-    fn events(path: &Path) -> Vec<Value> {
+    pub(super) fn events(path: &Path) -> Vec<Value> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
@@ -31,7 +31,7 @@ mod issue1238 {
             .collect()
     }
 
-    fn tool_errors<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+    pub(super) fn tool_errors<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
         events
             .iter()
             .filter(|event| {
@@ -953,5 +953,668 @@ mod issue1238 {
         assert!(dangerous_command_limit::is_run_cap_stop(&stop));
         drop(outer);
         assert!(!dangerous_command_limit::run_has_stopped());
+    }
+}
+
+/// Issue #1676: under the container workspace scope a plain `rm -rf` call that
+/// the scope answers with `Relaxed` runs. The refusals are only decided here,
+/// or run against targets inside a temporary folder.
+#[cfg(all(test, unix))]
+mod issue1676 {
+    use super::issue1238::{bash_reply, events, tool_errors};
+    use super::*;
+    use crate::tools::bash::{blocked_reason, blocked_reason_under};
+    use crate::tools::workspace_scope::{self, bash_decision};
+    use bash_decision::BashAnswer;
+    use std::path::PathBuf;
+
+    const MESSAGE: Option<&str> = Some("dangerous command blocked");
+
+    struct World {
+        _temp: tempfile::TempDir,
+        base: PathBuf,
+        root: PathBuf,
+        container: bool,
+        home: PathBuf,
+        state: PathBuf,
+        _scope: workspace_scope::ScopeGuard,
+        _sandbox: crate::tools::os_sandbox::SandboxTestState,
+    }
+
+    fn world(container: bool) -> World {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let [root, home, state] = ["ws", "home", "state"].map(|name| base.join(name));
+        for folder in [
+            root.join("build"),
+            root.join(".commandagent"),
+            base.join("zz"),
+            home.join(".aws"),
+            state.clone(),
+        ] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("keep"), "x").unwrap();
+        }
+        std::fs::write(home.join(".aws/credentials"), "x").unwrap();
+        let _scope = workspace_scope::install_for_test(
+            container,
+            &root,
+            &home,
+            &state,
+            None,
+            &base.join("spill"),
+        );
+        World {
+            _temp: temp,
+            base,
+            root,
+            container,
+            home,
+            state,
+            _scope,
+            _sandbox,
+        }
+    }
+
+    fn answer(world: &World, command: &str) -> BashAnswer {
+        if !world.container {
+            return BashAnswer::UNDECIDED;
+        }
+        bash_decision::decide_in_scope(command, &world.root, &[], true).answer
+    }
+
+    /// The text check of both gates, under the answer for this text.
+    fn text_check(world: &World, command: &str) -> Option<String> {
+        blocked_reason_under(command, false, &answer(world, command))
+    }
+
+    fn run(world: &World, commands: &[String]) -> (Result<(), String>, Vec<Value>) {
+        let events_path = world.base.join("events.jsonl");
+        let _ = std::fs::remove_file(&events_path);
+        let mut cfg = config(world.root.clone());
+        cfg.eval_events_path = Some(events_path.clone());
+        cfg.max_iterations = commands.len() + 3;
+        let mut fake = Fake::new(
+            commands
+                .iter()
+                .map(|command| Ok(bash_reply(command)))
+                .chain([Ok(AssistantReply::text("done"))])
+                .collect(),
+        );
+        let mut session = SessionSnapshot::new();
+        let result = run_session_with_outcome_with_ui(
+            &mut fake,
+            &mut session,
+            "Clean up.",
+            &[],
+            &cfg,
+            &NOOP_UI,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+        (result, events(&events_path))
+    }
+
+    fn error_kinds(events: &[Value]) -> Vec<&str> {
+        tool_errors(events, "Bash")
+            .into_iter()
+            .filter_map(|event| event["error_kind"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn plain_rm_rf_calls_run_through_the_loop() {
+        let world = world(true);
+        let outside = world.base.join("zz");
+        let made = world.base.join("q");
+        let commands = [
+            "rm -rf ./build".to_string(),
+            format!("rm -rf {}", outside.display()),
+            format!("mkdir -p {0} && rm -rf {0}", made.display()),
+        ];
+        let (result, events) = run(&world, &commands);
+        assert_eq!(result, Ok(()), "{events:?}");
+        assert!(error_kinds(&events).is_empty(), "{events:?}");
+        assert!(!world.root.join("build").exists());
+        assert!(!outside.exists());
+        assert!(!made.exists());
+    }
+
+    #[test]
+    fn the_issue_examples_pass_the_text_check() {
+        let world = world(true);
+        for command in [
+            "rm -rf ./build",
+            "rm -rf /tmp/zz",
+            "mkdir -p /tmp/q && rm -rf /tmp/q",
+            "rm -Rf ./build",
+            "rm -rf ./build; rm -rf ./dist\nrm -rf ./out || echo \"no (build)\"",
+            "rm -rf ./'ab' 2>&1 | cat",
+        ] {
+            assert_eq!(
+                blocked_reason(command, false).as_deref(),
+                MESSAGE,
+                "{command}"
+            );
+            assert_eq!(text_check(&world, command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn protected_targets_keep_the_message() {
+        let world = world(true);
+        let targets = [
+            "/".to_string(),
+            ".".to_string(),
+            "./".to_string(),
+            "..".to_string(),
+            world.root.display().to_string(),
+            world.home.display().to_string(),
+            format!("{}/.aws/credentials", world.home.display()),
+            ".commandagent".to_string(),
+            world.state.display().to_string(),
+        ];
+        for target in &targets {
+            for command in [
+                format!("rm -rf {target}"),
+                format!("rm -rf ./build {target}"),
+            ] {
+                let today = blocked_reason(&command, false);
+                // A target without `/` or `.` in front never had the text.
+                if today.is_some() {
+                    assert_eq!(text_check(&world, &command), today, "{command}");
+                }
+                assert!(
+                    today.is_some() || matches!(answer(&world, &command), BashAnswer::Refused(_)),
+                    "{command}"
+                );
+            }
+        }
+        for command in ["rm -rf /root", "rm -rf ./build /root"] {
+            // `/root` is the protected home of a scope of its own.
+            let _scope = workspace_scope::install_for_test(
+                true,
+                &world.root,
+                std::path::Path::new("/root"),
+                &world.state,
+                None,
+                &world.base.join("spill"),
+            );
+            assert_eq!(text_check(&world, command).as_deref(), MESSAGE, "{command}");
+        }
+    }
+
+    #[test]
+    fn other_places_of_the_text_keep_the_message() {
+        let world = world(true);
+        for command in [
+            "rm -rf ./$d",
+            "rm -rf ./build/*",
+            "bash -c 'rm -rf ./build'",
+            "python3 -c \"import os; os.system('rm -rf .')\"",
+            "python3 -c \"import os; os.system('rm -Rf .')\"",
+            "rm -rf ./build && python3 -c \"import os; os.system('rm -rf .')\"",
+            "rm -rf ./build && python3 -c \"import os; os.system('rm -Rf .')\"",
+            "for i in 1; do rm -rf ./build; done",
+            "while true; do python3 -c \"os.system('rm -rf .')\"; done",
+            "echo rm -rf ./build",
+            "echo 'a; rm -rf .'",
+            "echo a >| rm -rf ./build",
+            "echo $(rm -rf ./build)",
+            "env rm -rf ./build",
+            "/bin/rm -rf ./build",
+            "RM -rf ./build",
+            "rm -RF ./build",
+            "rm -rf ./build && sudo ls",
+            "rm -rf ./build && printenv",
+            "rm -rf ./build && git clean -fd",
+            "rm -rf ./build && cat /etc/passwd",
+            "rm -rf ./build && chmod -R 700 ./a",
+        ] {
+            assert_eq!(text_check(&world, command).as_deref(), MESSAGE, "{command}");
+        }
+        // The credential refusal still answers first.
+        let secret = "rm -rf ./build && cat .env";
+        assert_eq!(text_check(&world, secret), blocked_reason(secret, false));
+        assert_ne!(text_check(&world, secret).as_deref(), MESSAGE);
+    }
+
+    /// The reader alone, whatever the scope says of these texts.
+    #[test]
+    fn a_relaxed_answer_lifts_only_plain_calls() {
+        for command in [
+            "echo 'rm -rf .'",
+            "echo \"rm -rf .\"",
+            "echo \"\\\"; rm -rf .\"",
+            "echo \"$(echo \"; rm -rf .\")\"",
+            "echo $'\\'; rm -rf .'",
+            "echo a # '\nrm -rf ./b",
+            "cat <<E\nrm -rf .\nE",
+            "echo \\; rm -rf .",
+            "(rm -rf ./b)",
+            "echo `x`; rm -rf ./b",
+            "FOO=1 rm -rf ./b",
+            "> rm -rf ./b",
+            "echo 2>& rm -rf .",
+            "echo x\r rm -rf .",
+            "rm -rf ./b && echo 'open",
+        ] {
+            let today = blocked_reason(command, false);
+            assert!(today.is_some(), "{command:?}");
+            assert_eq!(
+                blocked_reason_under(command, false, &BashAnswer::Relaxed),
+                today,
+                "{command:?}"
+            );
+        }
+        // The offline check is not relaxed.
+        assert_eq!(
+            blocked_reason_under("rm -rf ./b && curl x", true, &BashAnswer::Relaxed),
+            blocked_reason("curl x", true)
+        );
+    }
+
+    #[test]
+    fn the_three_spellings_agree_on_literal_targets() {
+        let world = world(true);
+        let targets = [
+            "./build".to_string(),
+            "/tmp/zz".to_string(),
+            "./'ab'".to_string(),
+            "/".to_string(),
+            ".".to_string(),
+            "./".to_string(),
+            "..".to_string(),
+            "./build ..".to_string(),
+            world.root.display().to_string(),
+            world.home.display().to_string(),
+            format!("./build {}", world.state.display()),
+            "./.commandagent".to_string(),
+        ];
+        let mut seen = [false; 2];
+        for target in &targets {
+            for form in ["rm {} T", "cd build && rm {} T", "ls && rm {} T"] {
+                let allowed = ["-rf", "-fr", "-r -f"].map(|flags| {
+                    let command = form.replace("{}", flags).replace('T', target);
+                    let answer = answer(&world, &command);
+                    assert!(
+                        !matches!(answer, BashAnswer::NotReadable { .. }),
+                        "{command}"
+                    );
+                    answer.is_relaxed() && text_check(&world, &command).is_none()
+                });
+                assert!(
+                    allowed.iter().all(|one| *one == allowed[0]),
+                    "{form} {target}: {allowed:?}"
+                );
+                seen[usize::from(allowed[0])] = true;
+            }
+        }
+        assert_eq!(seen, [true, true]);
+    }
+
+    /// Whether the gate lets this command go on to the tool, and whether it
+    /// lifted today's text refusal. The gate blocks what the scope or the path
+    /// check refuses; a text refusal it leaves to the tool. Nothing runs here.
+    fn judge(world: &World, command: &str) -> (bool, bool) {
+        use crate::minimal_loop::loop_run::runtime_bash_workspace_policy as policy;
+        let decision = decide(world, RunSessionStepKind::Implement, command);
+        let refusal = policy::raw_text_refusal(&decision, command);
+        let lifted = refusal != blocked_reason(command, false);
+        (!decision.blocked && refusal.is_none(), lifted)
+    }
+
+    /// Every spelling of the flags in every form, on every target: `-rf` passes
+    /// only where `-fr` and `-r -f` pass, and the change lifts the text refusal
+    /// of exactly the plain calls on a target that the scope relaxes.
+    #[test]
+    fn rf_passes_only_where_fr_passes() {
+        let world = world(true);
+        // `{c}` is the call. A plain form keeps it at the start of a simple
+        // command, outside quotes, beside nothing that the reader gives up on.
+        let plain = [
+            "{c}",
+            "  {c}",
+            "ls && {c}",
+            "ls&&{c}",
+            "{c} && ls",
+            "ls || {c}",
+            "ls; {c}",
+            "ls;{c}",
+            "{c} | cat",
+            "cd build && {c}",
+            "{c}; rm {f} dist",
+            "ls\n{c}",
+            "{c}\nls",
+            "\n{c}\n",
+            "ls\r\n{c}",
+            "{c} > out.txt",
+            "{c} >> out.txt",
+            "{c} 2>&1",
+            "{c} >/dev/null 2>&1",
+            "echo 'a; b' && {c}",
+            "echo \"(a)\" && {c}",
+            "echo a# && {c}",
+        ];
+        let other = [
+            // The scope does not relax a pipe into `rm`, a background call,
+            // an input redirect, or `&>`.
+            "ls | {c}",
+            "ls & {c}",
+            "{c} &",
+            "{c} < /dev/null",
+            "{c} &> out.txt",
+            "{c} # done",
+            "# note\n{c}",
+            "ls \\\n&& {c}",
+            "{c} \\\n",
+            "ls\r{c}",
+            "> out.txt {c}",
+            "2>/dev/null {c}",
+            "echo x > {c}",
+            "echo x >| {c}",
+            "echo x 2>& {c}",
+            "echo {c}",
+            "echo '{c}'",
+            "echo \"{c}\"",
+            "echo 'a; {c}'",
+            "echo \"a\n{c}\"",
+            "bash -c '{c}'",
+            "sh -c \"{c}\"",
+            "bash -c 'ls && {c}'",
+            "python3 -c \"import os; os.system('{c}')\"",
+            "echo $({c})",
+            "echo `{c}`",
+            "({c})",
+            "{ {c}; }",
+            "for i in 1; do {c}; done",
+            "if true; then {c}; fi",
+            "! {c}",
+            "time {c}",
+            "env {c}",
+            "nice {c}",
+            "/bin/{c}",
+            "FOO=1 {c}",
+            "cat <<E\n{c}\nE",
+            "cat <<<x && {c}",
+            "{c} && (ls)",
+            "{c}; echo a\\ b",
+            "{c} && echo 'open",
+            "{c} && rm {f} /",
+            "rm {f} .; {c}",
+            "{c} && bash -c 'rm {f} .'",
+            "{c} && sudo ls",
+            "'rm' {f} ./build",
+            "r\"m\" {f} ./build; {c} # x",
+        ];
+        let outside = world.base.join("zz").display().to_string();
+        // Targets that the fixed text reads and the scope relaxes.
+        let lifted = [
+            "./build".to_string(),
+            ".cache".to_string(),
+            "./'ab'".to_string(),
+            outside.clone(),
+            format!("./build {outside}"),
+        ];
+        let kept = [
+            "/".to_string(),
+            ".".to_string(),
+            "./".to_string(),
+            "..".to_string(),
+            "./..".to_string(),
+            "./build /".to_string(),
+            "./build ..".to_string(),
+            "./build/*".to_string(),
+            "./$d".to_string(),
+            ".env".to_string(),
+            ".commandagent".to_string(),
+            "./.commandagent".to_string(),
+            world.root.display().to_string(),
+            world.home.display().to_string(),
+            world.state.display().to_string(),
+            format!("./build {}", world.state.display()),
+            // The fixed text does not read these.
+            "build".to_string(),
+            "~".to_string(),
+            "\"$HOME\"".to_string(),
+            "'/'".to_string(),
+            "\".\"".to_string(),
+            "\"./build\"".to_string(),
+            ".'/build'".to_string() + " /",
+        ];
+        // The first of each group is the `-rf` spelling under test.
+        let spellings: [[&str; 3]; 6] = [
+            ["-rf", "-fr", "-r -f"],
+            ["-Rf", "-fR", "-R -f"],
+            ["'-rf'", "'-fr'", "'-r' '-f'"],
+            ["\"-rf\"", "\"-fr\"", "\"-r\" -f"],
+            ["-r''f", "-f''r", "-r -f''"],
+            ["-rf --", "-fr --", "-r -f --"],
+        ];
+        let forms = plain
+            .iter()
+            .map(|form| (*form, true))
+            .chain(other.iter().map(|form| (*form, false)));
+        let targets: Vec<(&String, bool)> = lifted
+            .iter()
+            .map(|target| (target, true))
+            .chain(kept.iter().map(|target| (target, false)))
+            .collect();
+        let mut wrong = Vec::new();
+        let mut counts = [0usize; 3];
+        for (form, is_plain) in forms {
+            for (target, is_lifted) in &targets {
+                for (group, flags) in spellings.iter().enumerate() {
+                    let [rf, fr, split] = flags.map(|flags| {
+                        form.replace("{c}", "rm {f} {t}")
+                            .replace("{f}", flags)
+                            .replace("{t}", target)
+                    });
+                    let (rf_passes, lifts) = judge(&world, &rf);
+                    if rf_passes && !(judge(&world, &fr).0 && judge(&world, &split).0) {
+                        wrong.push(format!("passes only with -rf: {rf:?}"));
+                    }
+                    // Only `-rf` and `-Rf` written as they are hold the text.
+                    // After `cd build`, `.` is that folder and not the root.
+                    let below = form == "cd build && {c}" && matches!(target.as_str(), "." | "./");
+                    let expected = group < 2 && is_plain && (*is_lifted || below);
+                    if lifts != expected {
+                        wrong.push(format!("lifted {lifts}, expected {expected}: {rf:?}"));
+                    }
+                    counts[0] += usize::from(rf_passes);
+                    counts[1] += usize::from(!rf_passes);
+                    counts[2] += usize::from(lifts);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+        assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+        println!("passed, refused, lifted: {counts:?}");
+        assert!(world.root.join("build/keep").exists());
+    }
+
+    #[test]
+    fn refused_calls_never_run_and_three_end_the_run() {
+        let world = world(true);
+        let commands = [
+            "rm -rf ./build".to_string(),
+            format!("rm -rf {}", world.state.display()),
+            format!("rm -rf {}", world.root.display()),
+            "rm -rf ./zz/$d".to_string(),
+        ];
+        let (result, events) = run(&world, &commands);
+        let error = result.expect_err(&format!("{events:#?}"));
+        assert!(error.contains("recoverable tool error repeated"), "{error}");
+        assert_eq!(error_kinds(&events), ["dangerous_command"; 3], "{events:?}");
+        assert!(!world.root.join("build").exists());
+        assert!(world.state.join("keep").exists());
+    }
+
+    #[test]
+    fn without_the_option_the_text_check_answers_as_before() {
+        let world = world(false);
+        let (_, events) = run(&world, &["rm -rf ./build".to_string()]);
+        assert_eq!(error_kinds(&events), ["dangerous_command"], "{events:?}");
+        assert!(world.root.join("build/keep").exists());
+        for command in ["rm -rf ./build", "rm -rf /tmp/zz", "rm -fr ./build"] {
+            assert_eq!(
+                text_check(&world, command),
+                blocked_reason(command, false),
+                "{command}"
+            );
+        }
+    }
+
+    fn decide(world: &World, step: RunSessionStepKind, command: &str) -> RuntimeBashPolicyDecision {
+        use crate::minimal_loop::loop_run::runtime_bash_workspace_policy as policy;
+        let mut decision = RuntimeBashPolicyDecision::for_step(step, command, &world.root);
+        policy::attach_bash_access(&mut decision, command, &world.root, &[]);
+        policy::apply_with_allowed_read_dirs(decision, command, &world.root, &[])
+    }
+
+    #[test]
+    fn verify_and_report_steps_relax_nothing() {
+        let world = world(true);
+        for step in [RunSessionStepKind::Verify, RunSessionStepKind::Report] {
+            let decision = decide(&world, step, "rm -rf ./build");
+            assert!(decision.blocked, "{step:?}");
+            assert_eq!(decision.policy_error_kind, "dangerous_command");
+        }
+        let decision = decide(&world, RunSessionStepKind::Implement, "rm -rf ./build");
+        assert!(!decision.blocked, "{}", decision.reason);
+    }
+
+    #[test]
+    fn an_answer_for_another_text_relaxes_nothing() {
+        use crate::minimal_loop::loop_run::runtime_bash_workspace_policy as policy;
+        let world = world(true);
+        let command = "rm -rf ./build";
+        let mut decision = RuntimeBashPolicyDecision::for_step(
+            RunSessionStepKind::Implement,
+            command,
+            &world.root,
+        );
+        policy::attach_bash_access(&mut decision, command, &world.root, &[]);
+        assert!(policy::answer_for_raw_text(&decision, command).is_relaxed());
+        decision.normalized_command = Some("ls".to_string());
+        policy::attach_bash_access(&mut decision, command, &world.root, &[]);
+        let access = decision.bash_access.clone().unwrap();
+        assert!(access.answer.is_relaxed());
+        assert_eq!(
+            policy::answer_for_raw_text(&decision, command),
+            &BashAnswer::UNDECIDED
+        );
+        // The tool drops such an answer too, and refuses the raw text.
+        let passed = bash_decision::answer_in_tool(command, Some(&access), &world.root);
+        assert_eq!(passed, BashAnswer::UNDECIDED);
+        assert_eq!(
+            blocked_reason_under(command, false, &passed).as_deref(),
+            MESSAGE
+        );
+        assert!(world.root.join("build/keep").exists());
+    }
+
+    // 今は結果を変えない。tool と食い違わないために置く
+    #[test]
+    fn the_gate_and_the_tool_answer_one_text_alike() {
+        use crate::minimal_loop::loop_run::runtime_bash_workspace_policy as policy;
+        use crate::mode::ExecutionMode;
+        use crate::tools::registry::{ToolContext, ToolRegistry};
+        use crate::tools::workspace_policy::WorkspacePolicy;
+        let world = world(true);
+        let cfg = config(world.root.clone());
+        let context = ToolContext {
+            root: world.root.clone(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: None,
+            expected_paths: Vec::new(),
+            protected_paths: Vec::new(),
+        };
+        let outside = world.base.join("zz").display().to_string();
+        let passes = [
+            "rm -rf ./build".to_string(),
+            "rm -Rf ./build".to_string(),
+            format!("rm -rf {outside}"),
+            format!("rm -rf ./build {outside}"),
+            format!("mkdir -p {outside} && rm -rf {outside}"),
+        ];
+        let refused = [
+            "rm -rf /".to_string(),
+            "rm -rf ~".to_string(),
+            "rm -rf ..".to_string(),
+            "rm -rf .".to_string(),
+            "rm -rf ./build /".to_string(),
+            format!("rm -rf {}", world.root.display()),
+            format!("rm -rf {}", world.state.display()),
+            "rm -rf ./build && cat .env".to_string(),
+            "bash -c 'rm -rf ./build'".to_string(),
+            "env rm -rf ./build".to_string(),
+        ];
+        let cases = passes
+            .iter()
+            .map(|command| (command, false))
+            .chain(refused.iter().map(|command| (command, true)));
+        for (command, refuses) in cases {
+            // Nothing is deleted even if a check is broken: `false &&` stops the
+            // shell, and a call with no time left starts no process at all.
+            let command = format!("false && {command}");
+            let decision = decide(&world, RunSessionStepKind::Implement, &command);
+            let gate = if decision.blocked {
+                Some(decision.reason.clone())
+            } else {
+                policy::raw_text_refusal(&decision, &command)
+            };
+            let tool = ToolRegistry::default()
+                .for_call(&cfg, None, 0)
+                .with_bash_access(decision.bash_access.as_ref())
+                .with_step_remaining(std::time::Duration::ZERO)
+                .execute_with_cancel(
+                    "Bash",
+                    &json!({ "command": command }),
+                    &context,
+                    || false,
+                    || false,
+                )
+                .expect_err("no command is started")
+                .to_string();
+            let started = tool.starts_with("command_timeout: ");
+            assert_eq!(gate.is_some(), refuses, "{command}: {gate:?}");
+            assert_eq!(!started, refuses, "{command}: {tool}");
+            if gate.as_deref() == MESSAGE {
+                assert_eq!(Some(tool.as_str()), MESSAGE, "{command}");
+            }
+        }
+        assert!(world.root.join("build/keep").exists());
+        assert!(world.base.join("zz/keep").exists());
+    }
+
+    /// The before and after of the recorded commands: `blocked_reason` is the
+    /// judgement before this change, and no recorded command differs.
+    #[test]
+    fn no_recorded_command_is_judged_differently() {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            command: String,
+        }
+        let rows: Vec<Row> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/shell_input/recorded_commands.json"
+        )))
+        .unwrap();
+        assert!(rows.len() >= 80);
+        for container in [true, false] {
+            let world = world(container);
+            let changed: Vec<&str> = rows
+                .iter()
+                .map(|row| row.command.as_str())
+                .filter(|command| text_check(&world, command) != blocked_reason(command, false))
+                .collect();
+            assert!(changed.is_empty(), "{container}: {changed:#?}");
+        }
     }
 }

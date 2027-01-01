@@ -562,9 +562,16 @@ fn container_bash_refusal_emits_the_existing_confinement_event() {
     let mut context = context(&workspace);
     context.eval_events_path = Some(events.clone());
     let registry = ToolRegistry::default();
-    let error = registry
-        .execute("Bash", &json!({"command": "cat /proc/1/environ"}), &context)
-        .unwrap_err();
+    let refusal = |command: &str| {
+        registry
+            .execute("Bash", &json!({ "command": command }), &context)
+            .unwrap_err()
+    };
+    // The command check answers this one before the path check does; the
+    // confinement event is still recorded.
+    let error = refusal("cat /proc/1/environ");
+    assert!(commandagent::tools::bash::environment_listing_blocked_from_error(&error));
+    let error = refusal("cat /proc/1/mem");
     assert!(error.to_string().contains("bash_path_confinement_error"));
     let text = std::fs::read_to_string(&events).unwrap();
     assert!(
@@ -941,8 +948,8 @@ fn docs_cover_the_required_limits_and_the_passed_variables() {
     assert!(security.contains("Read resolves symlinks and checks the resolved path"));
     let environment_limit_en = "When you use this option, treat every environment variable of the CommandAgent process, including provider keys, as readable by commands started from Bash. The text checks refuse visible `/proc/<pid>/environ` paths, but they cannot stop a program that opens such a path itself or a pathless command such as `ps eww` or `ps auxe`. Use keys that you can revoke, and only in a disposable container.";
     let environment_limit_ja = "この選択を使う時は、provider の鍵を含む CommandAgent の process の環境変数を、Bash から起動した command が読めるものとして扱ってください。文字の検査は、見える `/proc/<pid>/environ` を断りますが、program が自分で開く場合や、`ps eww`・`ps auxe` のように path を書かないコマンドは止められません。取り消せる鍵を使い、使い捨て container の中だけで使ってください。";
-    let destructive_limit_en = "The destructive-command checks stay in force under this option: `rm -rf` followed by an absolute path is refused; write the two flags separately.";
-    let destructive_limit_ja = "この選択を付けても、壊すコマンドの検査はそのまま働きます。`rm -rf` に絶対パスを続けた形は断ります。2 つのフラグを分けて書いてください。";
+    let destructive_limit_en = r#"The destructive-command checks stay in force under this option. For `rm -rf`, the forms `rm -rf /...` and `rm -rf ./...` stay refused unless the command is relaxed and the text is a plain `rm` call: `rm` is the first word of a command, and the text is not inside quotes or the text of another program. A command with a backslash, parentheses, backticks, a comment, or a heredoc outside quotes stays refused too. The other texts of these checks are refused as before."#;
+    let destructive_limit_ja = r#"この選択を付けても、壊すコマンドの検査はそのまま働きます。`rm -rf` のうち、`rm -rf /...` と `rm -rf ./...` の形は、コマンドが緩められていて、その文字列が素の `rm` 呼び出しである場合のほかは、断ったままです。素の呼び出しとは、`rm` がコマンドの最初の語で、引用の中やほかのプログラムに渡す文字列の中ではないものです。引用の外に backslash・丸かっこ・backtick・コメント・heredoc があるコマンドも断ったままです。この検査のほかの文字列は、今までどおり断ります。"#;
     let panic_summary_en = "The summary line does not appear when the run ends with an internal error (panic). In that case, `run_start` in `events.jsonl` shows it.";
     let panic_summary_ja = "内部エラー（panic）で終わった時の summary には、この行は出ません。その時は `events.jsonl` の `run_start` で分かります。";
     for (label, text) in [("SECURITY.md", &security), ("en", &en)] {
