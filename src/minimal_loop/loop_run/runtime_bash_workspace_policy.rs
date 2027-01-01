@@ -35,6 +35,29 @@ pub(super) fn attach_bash_access(
     ));
 }
 
+/// Issue #1676: the container answer that the raw command's own refusal may
+/// read. It was made for the raw text only if no rewrite replaced it, and a
+/// Verify or Report step relaxes nothing.
+pub(super) fn answer_for_raw_text<'a>(
+    decision: &'a RuntimeBashPolicyDecision,
+    command: &str,
+) -> &'a BashAnswer {
+    decision
+        .bash_access
+        .as_ref()
+        .filter(|access| !decision.verifier_policy_checked && access.judged == command)
+        .map_or(&BashAnswer::UNDECIDED, |access| &access.answer)
+}
+
+/// Issue #1676: the raw command's own refusal, as this gate reads it.
+pub(super) fn raw_text_refusal(
+    decision: &RuntimeBashPolicyDecision,
+    command: &str,
+) -> Option<String> {
+    let answer = answer_for_raw_text(decision, command);
+    crate::tools::bash::blocked_reason_under(command, false, answer)
+}
+
 pub(super) fn apply_with_allowed_read_dirs(
     mut decision: RuntimeBashPolicyDecision,
     command: &str,
@@ -49,7 +72,7 @@ pub(super) fn apply_with_allowed_read_dirs(
     // normalized text for another reason. Nothing runs here.
     let placeholder = crate::tools::placeholder_path::detected(command);
     let raw_refusal = (!placeholder)
-        .then(|| crate::tools::bash::blocked_reason(command, false))
+        .then(|| raw_text_refusal(&decision, command))
         .flatten();
     let admitted = decision.verifier_policy_checked && !decision.blocked;
     let raw_structural =

@@ -261,14 +261,21 @@ cargo test --features gui --bin gui_server -- --exact \
 
 The sections above list sites in this repository's own code. This section is
 about commands a model sends to the `Bash` tool. `structural_refusal` in
-`src/tools/bash.rs` refuses them by pieces of the command text, before anything
-runs and before the `--offline` check. The refusal text is
+`src/tools/bash.rs` refuses them from the command text, before anything runs
+and before the `--offline` check. The refusal text is
 `dangerous command blocked` for both kinds.
+
+An environment listing is recognised in two ways. The two fixed pieces
+`printenv` and `env |` match anywhere in the text. In addition,
+`src/tools/bash/listing_words.rs` reads the words of the command, and of the
+command texts inside it, for other writings of the same request. A command
+nested more deeply than that reader's limit is refused as a listing. This
+reading only adds refusals.
 
 | `error_kind` | When | Limits |
 | --- | --- | --- |
-| `dangerous_command` | any rule other than the two environment-listing pieces matches, alone or together with a listing | 3 in one plan run, and the configurable identical-refusal limit |
-| `environment_listing` | only `printenv` or `env \|` matches | 3 in a row, and 8 in one plan run |
+| `dangerous_command` | any rule other than the environment-listing ones matches, alone or together with a listing | 3 in one plan run, and the configurable identical-refusal limit |
+| `environment_listing` | only an environment-listing rule matches: a fixed piece or the words of the command | 3 in a row, and 8 in one plan run |
 
 For `environment_listing`:
 
@@ -289,7 +296,8 @@ For `environment_listing`:
   `loop_stop`, `dangerous_command_stop_kind` is `listing_streak` or
   `listing_total`.
 
-The match is a piece of the text, so a command that only holds it is refused
-too, for example `ls .venv | head` or a search for the word `printenv`.
+A fixed piece matches anywhere in the text, so a command that only holds it is
+refused too, for example `ls .venv | head` or a search for the word
+`printenv`.
 `tests/issue673_dangerous_command_inventory.rs` holds a table of command texts
 and whether each is refused.
