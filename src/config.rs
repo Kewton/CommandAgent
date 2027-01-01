@@ -147,6 +147,8 @@ pub enum OllamaThink {
 }
 
 impl OllamaThink {
+    pub const ALL: [Self; 5] = [Self::True, Self::False, Self::Low, Self::Medium, Self::High];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::True => "true",
@@ -155,6 +157,11 @@ impl OllamaThink {
             Self::Medium => "medium",
             Self::High => "high",
         }
+    }
+
+    // Exact match: unlike its siblings, this value has never been trimmed.
+    fn from_config_value(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
     }
 }
 
@@ -186,6 +193,8 @@ pub enum OpenAiApi {
 }
 
 impl OpenAiApi {
+    pub const ALL: [Self; 2] = [Self::ChatCompletions, Self::Responses];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ChatCompletions => "chat_completions",
@@ -194,11 +203,8 @@ impl OpenAiApi {
     }
 
     fn from_config_value(value: &str) -> Option<Self> {
-        match value.trim() {
-            "chat_completions" => Some(Self::ChatCompletions),
-            "responses" => Some(Self::Responses),
-            _ => None,
-        }
+        let value = value.trim();
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
     }
 }
 
@@ -293,6 +299,8 @@ pub enum PromptLayout {
 }
 
 impl PromptLayout {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Legacy];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stable => "stable",
@@ -301,11 +309,8 @@ impl PromptLayout {
     }
 
     fn from_config_value(value: &str) -> Option<Self> {
-        match value.trim() {
-            "stable" => Some(Self::Stable),
-            "legacy" => Some(Self::Legacy),
-            _ => None,
-        }
+        let value = value.trim();
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
     }
 }
 
@@ -327,6 +332,8 @@ pub enum PlanPreset {
 }
 
 impl PlanPreset {
+    pub const ALL: [Self; 2] = [Self::None, Self::Profile];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -335,11 +342,8 @@ impl PlanPreset {
     }
 
     fn from_config_value(value: &str) -> Option<Self> {
-        match value.trim() {
-            "none" => Some(Self::None),
-            "profile" => Some(Self::Profile),
-            _ => None,
-        }
+        let value = value.trim();
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
     }
 }
 
@@ -1559,18 +1563,15 @@ fn parse_ollama_think_value(
     key: &str,
     value: &str,
 ) -> anyhow::Result<OllamaThink> {
-    match parse_string_value(path, line_no, key, value)?.as_str() {
-        "true" => Ok(OllamaThink::True),
-        "false" => Ok(OllamaThink::False),
-        "low" => Ok(OllamaThink::Low),
-        "medium" => Ok(OllamaThink::Medium),
-        "high" => Ok(OllamaThink::High),
-        _ => bail!(
-            "{}:{} {key} expects think true|false|low|medium|high",
+    let value = parse_string_value(path, line_no, key, value)?;
+    OllamaThink::from_config_value(&value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}:{} {key} expects think {}",
             path.display(),
-            line_no
-        ),
-    }
+            line_no,
+            OllamaThink::ALL.map(OllamaThink::as_str).join("|")
+        )
+    })
 }
 
 fn parse_narration_value(
@@ -1617,9 +1618,10 @@ fn parse_prompt_layout_value(
     let value = parse_string_value(path, line_no, key, value)?;
     PromptLayout::from_config_value(&value).ok_or_else(|| {
         anyhow::anyhow!(
-            "{}:{} {key} expects prompt_layout stable|legacy",
+            "{}:{} {key} expects prompt_layout {}",
             path.display(),
-            line_no
+            line_no,
+            PromptLayout::ALL.map(PromptLayout::as_str).join("|")
         )
     })
 }
@@ -1649,9 +1651,10 @@ fn parse_openai_api_value(
     let value = parse_string_value(path, line_no, key, value)?;
     OpenAiApi::from_config_value(&value).ok_or_else(|| {
         anyhow::anyhow!(
-            "{}:{} {key} expects api chat_completions|responses",
+            "{}:{} {key} expects api {}",
             path.display(),
-            line_no
+            line_no,
+            OpenAiApi::ALL.map(OpenAiApi::as_str).join("|")
         )
     })
 }
@@ -1665,9 +1668,10 @@ fn parse_plan_preset_value(
     let value = parse_string_value(path, line_no, key, value)?;
     PlanPreset::from_config_value(&value).ok_or_else(|| {
         anyhow::anyhow!(
-            "{}:{} {key} expects plan_preset none|profile",
+            "{}:{} {key} expects plan_preset {}",
             path.display(),
-            line_no
+            line_no,
+            PlanPreset::ALL.map(PlanPreset::as_str).join("|")
         )
     })
 }
@@ -1953,7 +1957,27 @@ pub fn redact(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{Parser, ValueEnum};
+
+    #[test]
+    #[rustfmt::skip]
+    fn config_enum_all_round_trips_and_names_every_value() {
+        macro_rules! check {
+            ($ty:ident, $arg:ident, $parse:ident, $label:literal) => {{
+                let parse = |text: &str| $parse(Path::new("c"), 1, "k", &format!("\"{text}\""));
+                let cli: Vec<$ty> = $arg::value_variants().iter().map(|&arg| arg.into()).collect();
+                assert!(cli.len() == $ty::ALL.len() && cli.iter().all(|v| $ty::ALL.contains(v)));
+                for value in $ty::ALL { assert_eq!(parse(value.as_str()).unwrap(), value); }
+                let expected = format!("c:1 k expects {} {}", $label, $ty::ALL.map($ty::as_str).join("|"));
+                assert_eq!(parse("?").unwrap_err().to_string(), expected);
+            }};
+        }
+        assert!(OllamaThink::from_config_value(" low ").is_none());
+        check!(OllamaThink, OllamaThinkArg, parse_ollama_think_value, "think");
+        check!(OpenAiApi, OpenAiApiArg, parse_openai_api_value, "api");
+        check!(PromptLayout, PromptLayoutArg, parse_prompt_layout_value, "prompt_layout");
+        check!(PlanPreset, PlanPresetArg, parse_plan_preset_value, "plan_preset");
+    }
 
     #[test]
     fn recovery_auto_run_limit_is_retained_in_shared_config() {
