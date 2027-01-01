@@ -7,8 +7,11 @@
 //! `run_start` or `tui_command_start` of that stream, so the phases and
 //! recovery segments of one execution share a baseline.
 //!
-//! Without a usable baseline only the writes of the file tools count. Nothing
-//! here widens what counts. Only a command line session keeps a record.
+//! When the execution changed a file that was already there, the files joined
+//! to it by name count with it (`name_links`). A new file joins nothing.
+//!
+//! Without a usable baseline only the writes of the file tools count. Only a
+//! command line session keeps a record.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -267,9 +270,9 @@ pub(crate) fn changed_by_run(root: &Path) -> Option<RunChanges> {
     let (mut files, unmeasured) = match measured {
         Ok((before, now)) => {
             let mut changed = now
-                .into_iter()
-                .filter(|(path, digest)| before.get(path) != Some(digest))
-                .map(|(path, _)| path)
+                .iter()
+                .filter(|(path, digest)| before.get(*path) != Some(*digest))
+                .map(|(path, _)| path.clone())
                 .collect::<BTreeSet<_>>();
             // `git status` does not show ignored files, so a difference there
             // counts only when a file tool wrote it.
@@ -277,6 +280,8 @@ pub(crate) fn changed_by_run(root: &Path) -> Option<RunChanges> {
             for path in ignored(root, &unwritten) {
                 changed.remove(&path);
             }
+            let joined = joined_to_changed(root, &before, &now, &changed);
+            changed.extend(joined);
             (changed, None)
         }
         Err(reason) => (writes, Some(reason)),
@@ -289,6 +294,48 @@ pub(crate) fn changed_by_run(root: &Path) -> Option<RunChanges> {
         files: files.into_iter().map(PathBuf::from).collect(),
         unmeasured,
     })
+}
+
+/// The unchanged files that belong with an implementation the run changed.
+fn joined_to_changed(
+    root: &Path,
+    before: &BTreeMap<String, String>,
+    now: &BTreeMap<String, String>,
+    changed: &BTreeSet<String>,
+) -> Vec<String> {
+    let implementation = |path: &&String| {
+        super::looks_like_source_or_test(path)
+            && !super::looks_like_test_file(path)
+            && !path.to_ascii_lowercase().ends_with(".md")
+            && !path_is_excluded(root, path)
+    };
+    let seeds = changed
+        .iter()
+        .filter(|path| before.contains_key(*path))
+        .filter(implementation)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = now
+        .keys()
+        .filter(implementation)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    loop {
+        let joined = super::name_links::connected(root, &seeds, &candidates);
+        // A built or generated file that Git ignores lends no evidence, and
+        // joins nothing. Only the joined files are asked about.
+        let unchanged = joined.difference(changed).collect::<Vec<_>>();
+        let generated = ignored(root, &unchanged);
+        if generated.is_empty() {
+            return joined.into_iter().collect();
+        }
+        for path in generated {
+            candidates.remove(&path);
+        }
+    }
 }
 
 /// Logs are never an implementation, and the product writes its own into the
@@ -318,28 +365,40 @@ fn digests(root: &Path, events_path: &Path) -> anyhow::Result<BTreeMap<String, S
 }
 
 fn ignored(root: &Path, paths: &[&String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for chunk in paths.chunks(256) {
-        let mut command = Command::new("git");
-        command
-            .arg("-C")
-            .arg(root)
-            .args(["--no-optional-locks", "--literal-pathspecs", "ls-files"])
-            .args(["--others", "--ignored", "--exclude-standard", "-z", "--"])
-            .args(chunk);
-        // Tracked files are never listed; outside Git nothing is.
-        command.stdout(Stdio::piped()).stderr(Stdio::null());
-        if let Ok(outcome) = crate::bounded_process::run_with_timeout(&mut command, GIT_TIMEOUT) {
-            out.extend(
-                outcome
-                    .stdout
-                    .split(|byte| *byte == 0)
-                    .filter(|path| !path.is_empty())
-                    .map(|path| String::from_utf8_lossy(path).into_owned()),
-            );
-        }
+    if paths.is_empty() {
+        return Vec::new();
     }
-    out
+    // One listing of what Git ignores below the root, however many paths are
+    // asked about. Tracked files are never listed; outside Git nothing is.
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--no-optional-locks", "ls-files", "--others", "--ignored"])
+        .args(["--exclude-standard", "--directory", "-z"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(outcome) = crate::bounded_process::run_with_timeout(&mut command, GIT_TIMEOUT) else {
+        return Vec::new();
+    };
+    let listed = outcome
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect::<BTreeSet<_>>();
+    paths
+        .iter()
+        .filter(|path| {
+            // A folder is listed once, with a trailing slash; `./` is the
+            // root itself.
+            listed.contains(path.as_str())
+                || listed.contains("./")
+                || path
+                    .match_indices('/')
+                    .any(|(at, _)| listed.contains(&path[..=at]))
+        })
+        .map(|path| path.to_string())
+        .collect()
 }
 
 /// Says that unchanged files already satisfy a request this run did not.
@@ -599,6 +658,37 @@ export default function Form() {
         assert_eq!((files, unmeasured), (expected, false));
         let baseline = std::fs::read_to_string(record(root, "run-attribution-1.json")).unwrap();
         assert!(!baseline.contains("KEY=fake"), "{baseline}");
+    }
+
+    #[test]
+    fn a_changed_file_joins_what_names_it_but_no_new_or_ignored_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        put(root, ".gitignore", "dist/\n");
+        put(
+            root,
+            "index.html",
+            "<script src=\"app.js\"></script>\n<script src=\"dist/built.js\"></script>\n",
+        );
+        put(root, "app.js", "const items = [];\n");
+        put(root, "dist/built.js", "const built = 1;\n");
+        put(root, "other.js", "const other = 1;\n");
+        let config = run_config(root, "r1");
+        let _scope = SessionScope::enter(&config);
+        command(&config);
+        // A new file does not bring in the page it names.
+        put(root, "stub.js", "// see index.html\n");
+        assert_eq!(changed(root).0, ["stub.js"]);
+
+        put(root, "app.js", "const items = [1];\n");
+        assert_eq!(changed(root).0, ["app.js", "index.html", "stub.js"]);
     }
 
     #[test]

@@ -377,19 +377,30 @@ enum Entrance {
 fn run_row(entrance: Entrance, existing: &str, action: &str) -> Option<Run> {
     let writes = writes(existing, action)?;
     let root = workspace(existing);
+    Some(run_in(entrance, &root, GOAL, writes, &[]))
+}
+
+fn run_in(
+    entrance: Entrance,
+    root: &tempfile::TempDir,
+    goal: &str,
+    writes: Vec<(String, String)>,
+    extra: &[&str],
+) -> Run {
     let contract = root.path().join(".commandagent/contract.json");
     std::fs::write(&contract, CONTRACT).unwrap();
-    let args = match entrance {
-        Entrance::UltraPlanRun => vec!["--ultra-plan-run", GOAL],
-        Entrance::PlanRun => vec!["--plan-run", GOAL],
+    let mut args = extra.to_vec();
+    args.extend(match entrance {
+        Entrance::UltraPlanRun => vec!["--ultra-plan-run", goal],
+        Entrance::PlanRun => vec!["--plan-run", goal],
         Entrance::PromptWithContract => vec![
             "--completion-contract-json",
             contract.to_str().unwrap(),
             "--prompt",
-            GOAL,
+            goal,
         ],
-    };
-    Some(run_binary(root.path(), server(writes), &args))
+    });
+    run_binary(root.path(), server(writes), &args)
 }
 
 fn assert_table(entrance: Entrance) {
@@ -453,6 +464,228 @@ fn plan_run_counts_only_what_the_run_changed() {
 #[test]
 fn prompt_with_a_contract_counts_only_what_the_run_changed() {
     assert_table(Entrance::PromptWithContract);
+}
+
+const SPLIT_PAGE: &str = r#"import { useState } from "react";
+import TodoList from "../components/TodoList";
+
+export default function Page() {
+  const [items, setItems] = useState([]);
+  const [text, setText] = useState("");
+  const add = (event) => { event.preventDefault(); setItems([...items, text]); setText(""); };
+  const remove = (item) => setItems(items.filter((other) => other !== item));
+  return (
+    <main>
+      <form onSubmit={add}>
+        <input value={text} onChange={(event) => setText(event.target.value)} />
+        <button type="submit">Add</button>
+      </form>
+      <TodoList items={items} onRemove={remove} />
+    </main>
+  );
+}
+"#;
+const SPLIT_LIST: &str = r#"export default function TodoList({ items, onRemove }) {
+  return (
+    <ul>
+      {items.map((item) => (
+        <li key={item}>{item}<button onClick={() => onRemove(item)}>Done</button></li>
+      ))}
+    </ul>
+  );
+}
+"#;
+const SPLIT_HTML: &str = r#"<!doctype html>
+<html>
+  <body>
+    <form id="entry"><input id="text"><button type="submit">Add</button></form>
+    <ul id="list"></ul>
+    <script src="app.js"></script>
+  </body>
+</html>
+"#;
+const SPLIT_SCRIPT: &str = r#"let state = { items: [] };
+
+function setState(next) {
+  state = next;
+  document.getElementById("list").innerHTML = state.items.map((item) => `<li>${item}</li>`).join("");
+}
+
+document.getElementById("entry").addEventListener("submit", (event) => {
+  event.preventDefault();
+  setState({ items: [...state.items, document.getElementById("text").value] });
+});
+"#;
+const SPLIT_MAIN: &str = "import store\n\nwhile True:\n    line = input(\"add <text> or quit> \")\n    if line == \"quit\":\n        break\n    store.add(line)\n    for index, item in enumerate(store.items):\n        print(index, item)\n";
+const SPLIT_STORE: &str = "items = []\n\n\ndef add(item):\n    items.append(item)\n";
+
+type Files = Vec<(&'static str, String)>;
+
+fn workspace_of(files: &Files) -> tempfile::TempDir {
+    let root = workspace("none");
+    for (rel, content) in files {
+        let path = root.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    root
+}
+
+/// Applications kept in two files, and a correct change to each of them alone.
+fn split_applications() -> Vec<(Files, [(&'static str, String); 2])> {
+    let two = |first: (&'static str, &str), second: (&'static str, &str)| {
+        vec![
+            (first.0, first.1.to_string()),
+            (second.0, second.1.to_string()),
+        ]
+    };
+    let page = SPLIT_PAGE.replace("../components/TodoList", "./TodoList");
+    let guarded = "if (text) setItems([...items, text]);";
+    let labelled = SPLIT_LIST.replace("<ul>", "<ul aria-label={`${items.length} items`}>");
+    vec![
+        (
+            two(("src/App.jsx", &page), ("src/TodoList.jsx", SPLIT_LIST)),
+            [
+                (
+                    "src/App.jsx",
+                    page.replace("setItems([...items, text]);", guarded),
+                ),
+                ("src/TodoList.jsx", labelled.clone()),
+            ],
+        ),
+        (
+            two(
+                ("src/app/page.tsx", SPLIT_PAGE),
+                ("src/components/TodoList.tsx", SPLIT_LIST),
+            ),
+            [
+                (
+                    "src/app/page.tsx",
+                    SPLIT_PAGE.replace("setItems([...items, text]);", guarded),
+                ),
+                ("src/components/TodoList.tsx", labelled),
+            ],
+        ),
+        (
+            two(("src/index.html", SPLIT_HTML), ("src/app.js", SPLIT_SCRIPT)),
+            [
+                (
+                    "src/index.html",
+                    SPLIT_HTML.replace("<body>", "<body>\n    <h1>Entries</h1>"),
+                ),
+                (
+                    "src/app.js",
+                    SPLIT_SCRIPT.replace("  setState({", "  if (!event) return;\n  setState({"),
+                ),
+            ],
+        ),
+        (
+            two(("main.py", SPLIT_MAIN), ("store.py", SPLIT_STORE)),
+            [
+                (
+                    "main.py",
+                    SPLIT_MAIN.replace("    store.add(line)\n", "    store.add(line.strip())\n"),
+                ),
+                (
+                    "store.py",
+                    SPLIT_STORE.replace(
+                        "    items.append(item)",
+                        "    if item not in items:\n        items.append(item)",
+                    ),
+                ),
+            ],
+        ),
+    ]
+}
+
+fn assert_split_applications(entrance: Entrance) {
+    for (files, changes) in split_applications() {
+        // The contract of this file asks for a screen, which a terminal
+        // program does not have: these rows failed before the change too.
+        if entrance == Entrance::PromptWithContract && files[0].0 == "main.py" {
+            continue;
+        }
+        for (path, content) in changes {
+            let root = workspace_of(&files);
+            let writes = vec![(path.to_string(), content)];
+            let run = run_in(entrance, &root, GOAL, writes, &["--profile", "generic"]);
+            assert_eq!(run.code, Some(0), "{path}\n{}", run.output);
+            assert!(
+                !run.output.contains("request_already_satisfied"),
+                "{path}\n{}",
+                run.output
+            );
+        }
+    }
+}
+
+#[test]
+fn ultra_plan_run_passes_a_change_to_one_file_of_a_split_application() {
+    assert_split_applications(Entrance::UltraPlanRun);
+}
+
+#[test]
+fn plan_run_passes_a_change_to_one_file_of_a_split_application() {
+    assert_split_applications(Entrance::PlanRun);
+}
+
+#[test]
+fn prompt_with_a_contract_passes_a_change_to_one_file_of_a_split_application() {
+    assert_split_applications(Entrance::PromptWithContract);
+}
+
+/// Changes that belong to no application in the folder lend it nothing.
+#[test]
+fn a_change_that_joins_nothing_does_not_pass_on_the_pages_beside_it() {
+    const SCRIPT: &str =
+        "const fs = require(\"fs\");\nconsole.log(fs.readFileSync(0, \"utf8\").length);\n";
+    const TOOL: &str =
+        "from collections import Counter\nimport sys\n\nprint(Counter(sys.stdin.read().split()))\n";
+    let files = vec![
+        ("src/Form.jsx", FORM.to_string()),
+        ("src/Counter.jsx", COUNTER.to_string()),
+        ("tool.js", SCRIPT.to_string()),
+        ("tool.py", TOOL.to_string()),
+    ];
+    let changes = [
+        ("tool.js", SCRIPT.replace(".length", ".trim().length")),
+        (
+            "stub.js",
+            "import \"./src/Form\";\n// not implemented\n".to_string(),
+        ),
+        ("README.md", "# project\n\nA todo list.\n".to_string()),
+        (
+            "tool.py",
+            TOOL.replace("print(Counter", "print(len(Counter")
+                .replace("()))", "())))"),
+        ),
+    ];
+    for entrance in [
+        Entrance::UltraPlanRun,
+        Entrance::PlanRun,
+        Entrance::PromptWithContract,
+    ] {
+        for (path, content) in &changes {
+            // Without a contract, the ultra and plan gates accept the words of
+            // a Python program on their own, in an empty folder as well.
+            if *path == "tool.py" && entrance != Entrance::PromptWithContract {
+                continue;
+            }
+            let root = workspace_of(&files);
+            let writes = vec![(path.to_string(), content.clone())];
+            // A goal that names no language, so that the run is asked for a
+            // screen and its handlers.
+            let run = run_in(entrance, &root, "Create a todo list app", writes, &[]);
+            assert_ne!(run.code, Some(0), "{path}\n{}", run.output);
+            assert!(
+                run.events
+                    .iter()
+                    .all(|event| event["final_acceptance_status"] != "full_success"),
+                "{path}\n{}",
+                run.output
+            );
+        }
+    }
 }
 
 #[test]

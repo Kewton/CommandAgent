@@ -7,6 +7,7 @@ pub(crate) use verify_command_classification::import_check;
 pub(crate) use verify_command_classification::package_script_check;
 #[path = "evidence/command_diagnosis.rs"]
 pub(crate) mod command_diagnosis;
+mod name_links;
 pub(crate) mod run_attribution;
 mod source_paths;
 use source_paths::looks_like_source_or_test;

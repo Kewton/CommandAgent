@@ -60,6 +60,14 @@ folder にあり、変えていない file は数えません。一致する pag
 `warning: request_already_satisfied` を表示し、run は失敗で終わります。既存の file の
 変更を依頼するか、その file を自分で確認してください。
 
+複数の file に分かれた app は、まとめて判定します。run の前からあった source file を
+run が変えた場合、名前でつながる source file も一緒に数えます。file 名（`app.js`）、
+引用符で囲んだ path（`"./TodoForm"`）、`import`・`from`・`use`・`mod`・`include`・
+`using`・`require` の行に書かれた名前（拡張子のない名前は同じ拡張子の file）を参照とみなし、どちら向きにも、何段でもたどります。
+run が新しく作った file、文書、test からはつながりません。1 MiB を超える file は名前を
+読みません。folder 名だけで参照される file（folder として import する `index.js` など）は
+つながりません。
+
 比較のため、run は開始時に folder の内容の digest を取ります。`.env` や `*.pem` などの
 資格情報 file は読まず、link はたどらず、`node_modules` や `target` などの生成
 directory と log file（`*.log`・`*.jsonl`）は除きます。20,000 file か 256 MiB を超える folder、または digest が取れない
