@@ -656,12 +656,22 @@ mod boot {
     }
 
     /// Whether `path` and `started` are one file, by the device and inode the same call gives for
-    /// each. What cannot be read is not.
+    /// each. What cannot be read is not. The call is `stat` itself: where the program runs through
+    /// a translator, the standard library's own call does not answer for the started program.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn leads_to_the_same_file(path: &Path, started: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let file = |path: &Path| std::fs::metadata(path).map(|found| (found.dev(), found.ino()));
-        matches!((file(path), file(started)), (Ok(one), Ok(other)) if one == other)
+        let file = |path: &Path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+            let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `path` ends in a NUL, and `found` is writable for one `stat`.
+            if unsafe { libc::stat(path.as_ptr(), found.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: a call that returned zero filled all of it.
+            let found = unsafe { found.assume_init() };
+            Some((found.st_dev, found.st_ino))
+        };
+        matches!((file(path), file(started)), (Some(one), Some(other)) if one == other)
     }
 
     /// Whether `areas`, Linux's list of a process's mapped areas, says the one holding `address`
