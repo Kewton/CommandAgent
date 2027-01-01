@@ -519,6 +519,9 @@ document.getElementById("entry").addEventListener("submit", (event) => {
 const SPLIT_MAIN: &str = "import store\n\nwhile True:\n    line = input(\"add <text> or quit> \")\n    if line == \"quit\":\n        break\n    store.add(line)\n    for index, item in enumerate(store.items):\n        print(index, item)\n";
 const SPLIT_STORE: &str = "items = []\n\n\ndef add(item):\n    items.append(item)\n";
 
+const SPLIT_SWIFT: &str = "func onSubmit(_ s: Store, _ line: String) {\n    s.dispatch(line)\n}\n\nlet s = Store()\nwhile let line = readLine() {\n    onSubmit(s, line)\n}\n";
+const SPLIT_SWIFT_STORE: &str = "class Store {\n    private var items: [String] = []\n\n    func dispatch(_ line: String) {\n        items.append(line)\n        print(items)\n    }\n}\n";
+
 type Files = Vec<(&'static str, String)>;
 
 fn workspace_of(files: &Files) -> tempfile::TempDir {
@@ -563,7 +566,43 @@ fn split_applications() -> Vec<(Files, [(&'static str, String); 2])> {
                     "src/app/page.tsx",
                     SPLIT_PAGE.replace("setItems([...items, text]);", guarded),
                 ),
-                ("src/components/TodoList.tsx", labelled),
+                ("src/components/TodoList.tsx", labelled.clone()),
+            ],
+        ),
+        (
+            two(
+                (
+                    "src/App.jsx",
+                    &page.replace("./TodoList", "./components/TodoList"),
+                ),
+                ("src/components/TodoList/index.jsx", SPLIT_LIST),
+            ),
+            [
+                (
+                    "src/App.jsx",
+                    page.replace("./TodoList", "./components/TodoList")
+                        .replace("setItems([...items, text]);", guarded),
+                ),
+                ("src/components/TodoList/index.jsx", labelled.clone()),
+            ],
+        ),
+        (
+            two(
+                ("main.swift", SPLIT_SWIFT),
+                ("Store.swift", SPLIT_SWIFT_STORE),
+            ),
+            [
+                (
+                    "main.swift",
+                    SPLIT_SWIFT.replace(
+                        "    onSubmit(s, line)\n}\n",
+                        "    if !line.isEmpty { onSubmit(s, line) }\n}\n",
+                    ),
+                ),
+                (
+                    "Store.swift",
+                    SPLIT_SWIFT_STORE.replace("print(items)", "print(items.count, items)"),
+                ),
             ],
         ),
         (
@@ -602,7 +641,9 @@ fn assert_split_applications(entrance: Entrance) {
     for (files, changes) in split_applications() {
         // The contract of this file asks for a screen, which a terminal
         // program does not have: these rows failed before the change too.
-        if entrance == Entrance::PromptWithContract && files[0].0 == "main.py" {
+        if entrance == Entrance::PromptWithContract
+            && ["main.py", "main.swift"].contains(&files[0].0)
+        {
             continue;
         }
         for (path, content) in changes {
@@ -666,8 +707,7 @@ fn a_change_that_joins_nothing_does_not_pass_on_the_pages_beside_it() {
         Entrance::PromptWithContract,
     ] {
         for (path, content) in &changes {
-            // Without a contract, the ultra and plan gates accept the words of
-            // a Python program on their own, in an empty folder as well.
+            // The Python row is judged against the contract's requirements.
             if *path == "tool.py" && entrance != Entrance::PromptWithContract {
                 continue;
             }

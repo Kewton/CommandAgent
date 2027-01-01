@@ -65,8 +65,8 @@ run が変えた場合、名前でつながる source file も一緒に数えま
 引用符で囲んだ path（`"./TodoForm"`）、`import`・`from`・`use`・`mod`・`include`・
 `using`・`require` の行に書かれた名前（拡張子のない名前は同じ拡張子の file）を参照とみなし、どちら向きにも、何段でもたどります。
 run が新しく作った file、文書、test からはつながりません。1 MiB を超える file は名前を
-読みません。folder 名だけで参照される file（folder として import する `index.js` など）は
-つながりません。
+読みません。`index.*`・`__init__.py`・`mod.rs` は親 folder の名前でも参照できます。同じ folder の
+Kotlin（`.kt`）・Swift（`.swift`）の file は、import がなくてもつながります。
 
 比較のため、run は開始時に folder の内容の digest を取ります。`.env` や `*.pem` などの
 資格情報 file は読まず、link はたどらず、`node_modules` や `target` などの生成

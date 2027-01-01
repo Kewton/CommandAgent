@@ -76,8 +76,9 @@ with it: a file names another by its file name (`app.js`), by a quoted path
 (`"./TodoForm"`), or on an `import`, `from`, `use`, `mod`, `include`, `using` or
 `require` line (there a bare name means a file of the same kind), in either direction and over any number of steps. A file the run
 creates, a document, and a test join nothing, and a file over 1 MiB is not read
-for names. A part that is reached only by a folder name, such as an `index.js`
-imported as its folder, is not joined.
+for names. An `index.*`, `__init__.py` or `mod.rs` file also goes by the name of
+its folder. Kotlin (`.kt`) and Swift (`.swift`) files of one folder are joined
+to each other without an import.
 
 To compare, the run takes a content digest of the folder when it starts. It does
 not read credential files such as `.env` or `*.pem`, does not follow links, and

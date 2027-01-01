@@ -5,7 +5,9 @@
 //! A reference is a name that can only mean a file or a module: the file name
 //! with its extension, the last part of a quoted path, or a word of a line that
 //! names modules. A bare word of ordinary code is not one, so a variable called
-//! `index` does not join `index.html`.
+//! `index` does not join `index.html`. A file that is imported as its folder
+//! also goes by the folder's name, and the files of one folder are joined
+//! where the language lets them use each other without an import.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -21,6 +23,15 @@ const CALLS: &[&str] = &[
     "require_once",
     "include_once",
 ];
+
+/// Files imported by the name of the folder that holds them.
+const FOLDER_FILES: &[(&str, Option<&str>)] = &[
+    ("index", None),
+    ("__init__", Some("py")),
+    ("mod", Some("rs")),
+];
+/// Extensions whose files in one folder use each other without an import.
+const FOLDER_SCOPED: &[&str] = &["kt", "swift"];
 
 /// How a name was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,8 +76,14 @@ pub(super) fn connected(
             referrers.entry(reference).or_default().push(path);
         }
     }
-    // Each name is followed once in each direction, so the walk stays linear
-    // when many files share a name.
+    let mut folders: BTreeMap<(&Path, &str), Vec<&str>> = BTreeMap::new();
+    for path in candidates {
+        if FOLDER_SCOPED.contains(&extension(path)) {
+            folders.entry(folder(path)).or_default().push(path);
+        }
+    }
+    // Each name and folder is followed once in each direction, so the walk
+    // stays linear when many files share one.
     let mut joined = seeds.clone();
     let mut pending = seeds.iter().map(String::as_str).collect::<Vec<_>>();
     let mut followed = BTreeSet::new();
@@ -78,6 +95,7 @@ pub(super) fn connected(
                 next.extend(targets.filter(|it| kind.is_none_or(|kind| extension(it) == kind)));
             }
         }
+        next.extend(folders.remove(&folder(path)).unwrap_or_default());
         for word in names(path) {
             for kind in [None, Some(extension(path))] {
                 next.extend(referrers.remove(&(word, kind)).unwrap_or_default());
@@ -95,13 +113,24 @@ pub(super) fn connected(
 /// A name, and for a bare module name the extension it stays within.
 type Reference<'a> = (&'a str, Option<&'a str>);
 
-/// The file name and, when it differs, the name without its extension.
+/// The names `path` goes by: its file name, the name without its extension
+/// and, for a file imported as its folder, the folder's name.
 fn names(path: &str) -> impl Iterator<Item = &str> {
     let file = Path::new(path);
     let name = file.file_name().and_then(|name| name.to_str());
     let stem = file.file_stem().and_then(|stem| stem.to_str());
+    let as_folder = FOLDER_FILES.iter().any(|(folder_file, only)| {
+        stem == Some(*folder_file) && only.is_none_or(|only| extension(path) == only)
+    });
+    let parent = file.parent().and_then(Path::file_name);
     name.into_iter()
         .chain(stem.filter(|stem| name != Some(stem)))
+        .chain(parent.and_then(|it| it.to_str()).filter(|_| as_folder))
+}
+
+fn folder(path: &str) -> (&Path, &str) {
+    let parent = Path::new(path).parent().unwrap_or(Path::new(""));
+    (parent, extension(path))
 }
 
 fn extension(path: &str) -> &str {
@@ -200,7 +229,52 @@ mod tests {
             ("main.lua", "local store = require(\"store\")\n"),
             ("store.lua", "return {}\n"),
         ];
-        for files in [react, html, python, lua] {
+        let folder_index: &[(&str, &str)] = &[
+            (
+                "src/App.jsx",
+                "import TodoList from \"./components/TodoList\";\n",
+            ),
+            ("src/components/TodoList/index.tsx", "export default 1;\n"),
+        ];
+        let package: &[(&str, &str)] = &[
+            ("app/__init__.py", "\n"),
+            ("app/store.py", "items = []\n"),
+            ("main.py", "from app import store\n"),
+        ];
+        let relative: &[(&str, &str)] = &[
+            ("app/__init__.py", "from . import cli\n"),
+            ("app/cli.py", "from . import store\n"),
+            ("app/store.py", "items = []\n"),
+        ];
+        let initial: &[(&str, &str)] = &[
+            ("main.py", "import store\n"),
+            ("store/__init__.py", "items = []\n"),
+        ];
+        let module: &[(&str, &str)] = &[
+            ("src/main.rs", "mod store;\n"),
+            ("src/store/mod.rs", "pub struct Store;\n"),
+        ];
+        let kotlin: &[(&str, &str)] = &[
+            ("app/Main.kt", "fun main() { Store() }\n"),
+            ("app/Store.kt", "class Store\n"),
+        ];
+        let swift: &[(&str, &str)] = &[
+            ("Store.swift", "class Store {}\n"),
+            ("main.swift", "let store = Store()\n"),
+        ];
+        for files in [
+            react,
+            html,
+            python,
+            lua,
+            folder_index,
+            package,
+            relative,
+            initial,
+            module,
+            kotlin,
+            swift,
+        ] {
             let mut all = files
                 .iter()
                 .map(|(path, _)| path.to_string())
@@ -220,6 +294,18 @@ mod tests {
             ("lib/store.js", "export function add() {}\n"),
         ];
         assert_eq!(joined(&files, "lib/store.js").len(), 3);
+    }
+
+    #[test]
+    fn a_folder_joins_only_its_own_files_of_a_scoped_language() {
+        let files = [
+            ("app/Store.kt", "class Store\n"),
+            ("app/notes.py", "print(1)\n"),
+            ("app/tool.py", "print(2)\n"),
+            ("other/Tool.kt", "fun main() {}\n"),
+        ];
+        assert_eq!(joined(&files, "app/Store.kt"), ["app/Store.kt"]);
+        assert_eq!(joined(&files, "app/tool.py"), ["app/tool.py"]);
     }
 
     #[test]
