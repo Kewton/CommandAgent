@@ -160,6 +160,16 @@ fn judge_spelled_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
         judge_parts(verdict, &word.text, word.glob, snapshot, &mut checked);
     }
     judge_parts(verdict, text, false, snapshot, &mut checked);
+    // An escape in a string of a program spells a character that is not
+    // written. A character named by `\N{..}` cannot be read here.
+    if text.contains("\\N{") {
+        verdict
+            .unverifiable
+            .get_or_insert_with(|| UNREADABLE_WORD.to_string());
+    }
+    if text.contains('\\') {
+        judge_parts(verdict, &unescaped(text), false, snapshot, &mut checked);
+    }
     let mut seen = HashSet::new();
     verdict
         .candidates
@@ -168,6 +178,48 @@ fn judge_spelled_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
     verdict
         .relative_words
         .retain(|word| seen.insert(word.clone()));
+}
+
+/// The text with its numbered escapes (`\x2f`, `\057`, `\u002f`) and its
+/// continued lines read as a program reads them.
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let (skip, digits, radix) = match rest.chars().next() {
+            Some('x') => (1, 2, 16),
+            Some('u') => (1, 4, 16),
+            Some('U') => (1, 8, 16),
+            Some('0'..='7') => (0, 3, 8),
+            Some('\n') => {
+                rest = &rest[1..];
+                continue;
+            }
+            _ => {
+                out.push('\\');
+                continue;
+            }
+        };
+        let length: usize = rest[skip..]
+            .chars()
+            .take(digits)
+            .take_while(|ch| ch.is_digit(radix))
+            .count();
+        let decoded = u32::from_str_radix(&rest[skip..skip + length], radix)
+            .ok()
+            .and_then(char::from_u32);
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[skip + length..];
+            }
+            None => out.push('\\'),
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Judges the parts of a text that holds more than one path: strings of a

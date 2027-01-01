@@ -306,6 +306,10 @@ fn a_protected_place_stays_refused_in_one_python_heredoc_with_brackets() {
             "y=[1, '.commandagent/x']",
             "y=[1,2]\nglob.glob('/proc/*/environ')",
             "y=[1,2]\nopen(x[/proc/1/environ])",
+            r"open('\x2fproc/1/environ')",
+            r"open('\057proc/1/environ')",
+            r"open('\u002fproc/1/environ')",
+            r"open('\N{SOLIDUS}proc/1/environ')",
         ]
         .map(String::from),
     );
