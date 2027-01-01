@@ -21,6 +21,7 @@
 //! or runs a substitution to resolve a word, and it is never used to prove a
 //! later variable reference safe.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::argument_roles;
@@ -137,6 +138,8 @@ fn judge_spelled_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
     };
     let snapshot = crate::tools::workspace_scope::snapshot();
     let snapshot = snapshot.as_deref();
+    // The same spelling stands in many places of a long program.
+    let mut checked = HashSet::new();
     for word in segments.iter().flat_map(|segment| &segment.words) {
         // An unquoted brace spells more paths than it shows, and one with a
         // `.`, `/` or `~` can spell a protected one.
@@ -154,9 +157,17 @@ fn judge_spelled_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
         if !word.dynamic {
             judge_option_value(verdict, &word.text, word.glob);
         }
-        judge_parts(verdict, &word.text, word.glob, snapshot);
+        judge_parts(verdict, &word.text, word.glob, snapshot, &mut checked);
     }
-    judge_parts(verdict, text, false, snapshot);
+    judge_parts(verdict, text, false, snapshot, &mut checked);
+    let mut seen = HashSet::new();
+    verdict
+        .candidates
+        .retain(|candidate| seen.insert((candidate.expands(), candidate.path().to_string())));
+    let mut seen = HashSet::new();
+    verdict
+        .relative_words
+        .retain(|word| seen.insert(word.clone()));
 }
 
 /// Judges the parts of a text that holds more than one path: strings of a
@@ -166,9 +177,12 @@ fn judge_parts(
     text: &str,
     glob: bool,
     snapshot: Option<&crate::tools::workspace_scope::RecordSnapshot>,
+    checked: &mut HashSet<(bool, String)>,
 ) {
-    let refuse_protected = |verdict: &mut ReadVerdict, spelled: &str| {
-        if names_protected_place(spelled, glob, snapshot) {
+    let mut refuse_protected = |verdict: &mut ReadVerdict, spelled: &str| {
+        if checked.insert((glob, spelled.to_string()))
+            && names_protected_place(spelled, glob, snapshot)
+        {
             verdict
                 .unverifiable
                 .get_or_insert_with(|| spelled.to_string());
@@ -448,6 +462,7 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool, python_body: bool
                 );
                 collect_relative_targets(&mut verdict.relative_words, word, index >= leading);
                 push_bracket_pieces(&mut verdict, &word.text);
+                verdict.taken_back = true;
                 continue;
             }
             if word.glob && shell_text {

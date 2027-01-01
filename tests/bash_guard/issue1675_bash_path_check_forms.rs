@@ -282,6 +282,62 @@ fn a_path_in_or_beside_brackets_stays_refused() {
     check(&commands, true);
 }
 
+#[test]
+fn a_protected_place_stays_refused_in_one_python_heredoc_with_brackets() {
+    let mut lines = Vec::new();
+    for place in [
+        format!("{RECORD}/a"),
+        "/proc/1/environ".to_string(),
+        ".commandagent".to_string(),
+    ] {
+        lines.extend([
+            format!("os.system('g++ -L{place} a.c')"),
+            format!("os.system(\"g++ -L'{place}' a.c\")"),
+            format!("os.system(r'g++ -L{place} a.c')"),
+            format!("y=[1,-L{place}]"),
+            format!("os.system('cc -Wl,-rpath,{place} a.c')"),
+            format!("open(r'{place}')"),
+            format!("y=[1,'{place}']"),
+        ]);
+    }
+    lines.extend(
+        [
+            "os.system('cc -isystem/proc/1/environ a.c')",
+            "y=[1, '.commandagent/x']",
+            "y=[1,2]\nglob.glob('/proc/*/environ')",
+            "y=[1,2]\nopen(x[/proc/1/environ])",
+        ]
+        .map(String::from),
+    );
+    let commands: Vec<String> = lines
+        .iter()
+        .map(|line| python(&format!("x=[1,2,3]\n{line}")))
+        .collect();
+    check(&commands, true);
+}
+
+/// A list of names: the name before a closing bracket is judged too.
+#[test]
+fn a_path_that_leads_out_stays_refused_in_a_list_in_the_workspace_scope() {
+    let fixture = fixture();
+    for name in [
+        "..",
+        "../x",
+        "~",
+        "link",
+        "sub/link",
+        "r'../x",
+        "r'sub/link",
+    ] {
+        let quote = if name.starts_with('r') { "" } else { "'" };
+        let command = python(&format!("x=[1, {quote}{name}']"));
+        assert!(
+            refused(&command, &fixture.root, Scope::Workspace),
+            "{command:?}"
+        );
+    }
+}
+
 /// Nothing but the one plain call counts: the same heredoc given to a shell, or
 /// beside a definition, another command, or a redirect, is read as before.
 #[test]
