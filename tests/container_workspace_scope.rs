@@ -562,9 +562,16 @@ fn container_bash_refusal_emits_the_existing_confinement_event() {
     let mut context = context(&workspace);
     context.eval_events_path = Some(events.clone());
     let registry = ToolRegistry::default();
-    let error = registry
-        .execute("Bash", &json!({"command": "cat /proc/1/environ"}), &context)
-        .unwrap_err();
+    let refusal = |command: &str| {
+        registry
+            .execute("Bash", &json!({ "command": command }), &context)
+            .unwrap_err()
+    };
+    // The command check answers this one before the path check does; the
+    // confinement event is still recorded.
+    let error = refusal("cat /proc/1/environ");
+    assert!(commandagent::tools::bash::environment_listing_blocked_from_error(&error));
+    let error = refusal("cat /proc/1/mem");
     assert!(error.to_string().contains("bash_path_confinement_error"));
     let text = std::fs::read_to_string(&events).unwrap();
     assert!(
