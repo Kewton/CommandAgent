@@ -486,11 +486,15 @@ cold_start_timeout_secs = 120
   解決します。headless では run guard と preflight の後、dispatch の前に、REPL では model を
   使う各 request の開始時に（ルーティングと Gate 1 card の前に）行います。card、progress
   表示、結果、`--summary-json` は実際に送る model を表示します。preset、flag、`/model` で
-  選んだ model とそれを継承する role はこの再読込みを行いません。待機中、REPL は
+  選んだ model とそれを継承する role はこの再読込みを行いません。`--run-plan` と
+  `--run-ultra-plan` は保存した plan を先に読んで検査します。使えない file はすぐに報告し、
+  `report` step だけ（`expected_paths` と `verify` なし）の step plan は待たずに実行します。待機中、REPL は
   CommandInfer サーバーの model 一覧を待っていることと Ctrl-C で待機を止めることを表示し、
   待機が上限に達したときは prompt に戻って次の手順（サーバーを起動するか `/model` で model を
   選ぶ）を表示します。この再読込みは model ID だけを補正し、その `max_model_len` は
-  `context_budget` の変更に使いません。
+  `context_budget` の変更に使いません。`/provider` で executor だけが移る場合も、固定された
+  planner に model が選ばれていなければこの状態のままで、配信中の model を解決して表示します
+  （model source は `default:planner` になります）。
 
 ## Ollama のホストとモデル
 

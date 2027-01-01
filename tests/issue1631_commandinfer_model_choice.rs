@@ -49,6 +49,11 @@ enum ServerMode {
     ProbeNotFoundThenOkPlan,
     ColdStartBusyThenReady,
     Always503,
+    /// Unready for the first `unusable_reads` model-list reads, and refuses a
+    /// chat request for a model it does not serve with 404.
+    ServedModelsOnly {
+        unusable_reads: usize,
+    },
     /// The first `unusable_reads` `/v1/models` reads fail as `kind`; later reads
     /// succeed, so a client that reads again sees the first served model.
     UnusableReadsThenOkPlan {
@@ -300,6 +305,17 @@ fn reply_for(
                 vec![("Retry-After", "10".to_string())],
                 r#"{"error":"warming"}"#.to_string(),
             ),
+            ServerMode::ServedModelsOnly { unusable_reads } => {
+                if read <= unusable_reads {
+                    (
+                        "404 Not Found",
+                        Vec::new(),
+                        r#"{"error":"not ready"}"#.to_string(),
+                    )
+                } else {
+                    ("200 OK", Vec::new(), models_body())
+                }
+            }
             ServerMode::UnusableReadsThenOkPlan {
                 kind,
                 unusable_reads,
@@ -329,10 +345,19 @@ fn reply_for(
         };
     }
     if request.starts_with("POST /v1/chat/completions ") {
+        if matches!(mode, ServerMode::ServedModelsOnly { .. })
+            && post_model(request).is_none_or(|model| !models_body().contains(&model))
+        {
+            return (
+                "404 Not Found",
+                Vec::new(),
+                r#"{"error":"model not found"}"#.to_string(),
+            );
+        }
         let content = match mode {
-            ServerMode::ProbeNotFoundThenOkPlan | ServerMode::UnusableReadsThenOkPlan { .. } => {
-                step_plan_json()
-            }
+            ServerMode::ProbeNotFoundThenOkPlan
+            | ServerMode::ServedModelsOnly { .. }
+            | ServerMode::UnusableReadsThenOkPlan { .. } => step_plan_json(),
             _ => "ok",
         };
         return ("200 OK", Vec::new(), chat_reply(content));
@@ -1195,6 +1220,10 @@ mod repl_pty {
 
     impl ReplPty {
         pub(super) fn spawn(case: &CaseDirs, locale: &str) -> Self {
+            Self::spawn_with(case, locale, &[])
+        }
+
+        pub(super) fn spawn_with(case: &CaseDirs, locale: &str, extra: &[&str]) -> Self {
             let (master, slave) = open_pty();
             let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
             command
@@ -1211,6 +1240,7 @@ mod repl_pty {
                 .arg("--no-footer")
                 .arg("--lang")
                 .arg(locale)
+                .args(extra)
                 .stdin(Stdio::from(slave.try_clone().expect("pty slave stdin")))
                 .stdout(Stdio::from(slave.try_clone().expect("pty slave stdout")))
                 .stderr(Stdio::from(slave.try_clone().expect("pty slave stderr")));
@@ -1536,6 +1566,199 @@ mod repl_pty {
         }
     }
 
+    /// The two-server setup of Issue #1639: CommandInfer is not usable at
+    /// start-up and nothing is chosen; `/provider` then moves the executor alone
+    /// to the second server.
+    fn switched_executor_case(
+        label: &str,
+        unusable_reads: usize,
+        preset_extra: &str,
+    ) -> (CaseDirs, FakeProvider, FakeProvider, ReplPty) {
+        let case = case_dirs(&format!("issue1639-{label}-"));
+        let commandinfer = FakeProvider::start(ServerMode::ServedModelsOnly { unusable_reads });
+        let other = FakeProvider::start(ServerMode::Normal);
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(
+                &commandinfer.base_url(),
+                &format!(
+                    "planner_provider = \"commandinfer\"\ncold_start_timeout_secs = 2\n{preset_extra}"
+                ),
+            ),
+        );
+        let repl = ReplPty::spawn_with(
+            &case,
+            "en",
+            &["--summary-json", "--lm-studio-host", &other.base_url()],
+        );
+        (case, commandinfer, other, repl)
+    }
+
+    /// Send a request, confirm its Gate 1 card, and return the card.
+    fn run_confirmed_request(repl: &mut ReplPty, case: &CaseDirs) -> String {
+        let transcript = case.state.join("boundary-transcript.md");
+        let offset = file_len(&transcript);
+        let card = repl.run_line(
+            "Create a CLI --pattern filter command",
+            Duration::from_secs(20),
+        );
+        let hash = wait_for_gate_one_hash(&transcript, offset, Duration::from_secs(5));
+        confirm_and_wait_for_prompt(repl, &hash);
+        card
+    }
+
+    fn exit_summary(repl: &mut ReplPty) -> serde_json::Value {
+        let from = repl.text().len();
+        repl.send(b"/exit\r");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = repl.text();
+            // A terminal title sequence may precede the JSON on its line.
+            if let Some(summary) = text[from..]
+                .lines()
+                .filter_map(|line| line.find("{\"").map(|start| &line[start..]))
+                .filter_map(|json| serde_json::from_str::<serde_json::Value>(json.trim_end()).ok())
+                .find(|value| value.get("model_metadata").is_some())
+            {
+                return summary;
+            }
+            assert!(Instant::now() < deadline, "no exit summary:\n{text}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_all_sent(provider: &FakeProvider, from: usize, model: &str, label: &str) {
+        let sent = provider.post_models_since(from);
+        assert!(!sent.is_empty(), "{label}: nothing was sent");
+        assert!(
+            sent.iter().all(|sent| sent == model),
+            "{label}: expected {model}, sent {sent:?}"
+        );
+    }
+
+    #[test]
+    fn repl_executor_only_provider_switch_keeps_shown_and_sent_models_equal() {
+        // Two reads: the server becomes usable after `/provider`. Three: the
+        // first request still finds nothing, and the server is usable only later.
+        for (label, unusable_reads, request_before_switch) in [
+            ("usable-after-switch", 2, false),
+            ("settled-before-switch", 3, true),
+        ] {
+            let (case, commandinfer, other, mut repl) =
+                switched_executor_case(label, unusable_reads, "");
+            if request_before_switch {
+                // While the server is unusable, the shown default is what is sent.
+                let before = repl.run_line("/plan-steps first", Duration::from_secs(20));
+                assert!(before.contains(DEFAULT_MODEL), "{label}: {before}");
+                assert_all_sent(&commandinfer, 0, DEFAULT_MODEL, label);
+            }
+            repl.run_line("/provider lm-studio", Duration::from_secs(5));
+
+            // Planner: the request succeeds with the first served model.
+            let from = commandinfer.request_count();
+            let planned = repl.run_line("/plan-steps test", Duration::from_secs(20));
+            assert!(
+                planned.contains(FIRST_SERVED)
+                    && !planned.contains(DEFAULT_MODEL)
+                    && planned.contains("/plans/"),
+                "{label}: planner request:\n{planned}"
+            );
+            assert_all_sent(&commandinfer, from, FIRST_SERVED, label);
+
+            // The card's classifier shares the planner's client; confirming it
+            // then drives the planner and, on the second server, the executor.
+            let from = commandinfer.request_count();
+            let other_from = other.request_count();
+            let card = run_confirmed_request(&mut repl, &case);
+            assert!(
+                card.contains(&format!(
+                    "Planner model: openai-compatible / {FIRST_SERVED}"
+                )) && card.contains(&format!("Executor model: lm-studio / {DEFAULT_MODEL}")),
+                "{label}: {card}"
+            );
+            assert_all_sent(&commandinfer, from, FIRST_SERVED, label);
+            assert_all_sent(&other, other_from, DEFAULT_MODEL, label);
+
+            let summary = exit_summary(&mut repl);
+            assert_eq!(
+                summary["model_metadata"]["planner_model"], FIRST_SERVED,
+                "{label}: {summary}"
+            );
+            assert_eq!(
+                summary["model_metadata"]["executor_model"], DEFAULT_MODEL,
+                "{label}: {summary}"
+            );
+        }
+    }
+
+    /// The executor is on the default and the planner and classifier have a
+    /// chosen model: the switch keeps it.
+    #[test]
+    fn repl_executor_only_provider_switch_keeps_a_chosen_planner_model() {
+        let (case, commandinfer, other, mut repl) =
+            switched_executor_case("chosen", 2, "planner_model = \"chosen-planner\"\n");
+        repl.run_line("/provider lm-studio", Duration::from_secs(5));
+        let from = commandinfer.request_count();
+        let card = run_confirmed_request(&mut repl, &case);
+        assert!(
+            card.contains("Planner model: openai-compatible / chosen-planner"),
+            "{card}"
+        );
+        assert_all_sent(&commandinfer, from, "chosen-planner", "chosen planner");
+        assert_all_sent(&other, 0, DEFAULT_MODEL, "chosen executor side");
+        let summary = exit_summary(&mut repl);
+        assert_eq!(
+            summary["model_metadata"]["planner_model"], "chosen-planner",
+            "{summary}"
+        );
+    }
+
+    /// The reverse mix: the executor is on CommandInfer with nothing chosen, and
+    /// the planner is pinned to the other server with its own model.
+    #[test]
+    fn repl_reverse_provider_mix_keeps_shown_and_sent_models_equal() {
+        let case = case_dirs("issue1639-reverse-");
+        let commandinfer = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+            kind: UnusableRead::NotFound,
+            unusable_reads: 2,
+        });
+        let other = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
+            kind: UnusableRead::NotFound,
+            unusable_reads: 0,
+        });
+        write_preset(
+            &case.workspace,
+            &commandinfer_preset(
+                &commandinfer.base_url(),
+                "planner_provider = \"lm-studio\"\nplanner_model = \"chosen-planner\"\ncold_start_timeout_secs = 2\n",
+            ),
+        );
+        let mut repl = ReplPty::spawn_with(&case, "en", &["--lm-studio-host", &other.base_url()]);
+        repl.run_line("/provider lm-studio", Duration::from_secs(5));
+
+        let from = other.request_count();
+        let planned = repl.run_line("/plan-steps test", Duration::from_secs(20));
+        assert!(planned.contains("chosen-planner"), "{planned}");
+        assert_all_sent(&other, from, "chosen-planner", "reverse planner");
+
+        let from = other.request_count();
+        let card = run_confirmed_request(&mut repl, &case);
+        assert!(
+            card.contains("Planner model: lm-studio / chosen-planner")
+                && card.contains(&format!("Executor model: lm-studio / {DEFAULT_MODEL}")),
+            "{card}"
+        );
+        let sent = other.post_models_since(from);
+        assert!(
+            sent.iter().any(|model| model == DEFAULT_MODEL)
+                && sent
+                    .iter()
+                    .all(|model| model == DEFAULT_MODEL || model == "chosen-planner"),
+            "reverse: {sent:?}"
+        );
+        assert_eq!(commandinfer.post_count(), 0);
+    }
+
     #[test]
     fn repl_goal_less_ultra_plan_refuses_without_reading_the_model_list() {
         let case = case_dirs("issue1631-repl-goal-less-");
@@ -1599,4 +1822,162 @@ mod repl_pty {
 #[test]
 fn repl_pty_tests_require_unix() {
     panic!("the REPL PTY screen tests require a POSIX pseudo-terminal");
+}
+
+const REPORT_ONLY_PLAN: &str = "goal: \"Report the result\"\nsteps:\n  - id: \"s1\"\n    kind: \"report\"\n    instruction: \"say done\"\n";
+
+fn run_saved_plan(
+    label: &str,
+    mode: ServerMode,
+    flag: &str,
+    plan: &str,
+    preset_extra: &str,
+) -> (
+    CaseDirs,
+    FakeProvider,
+    std::process::Output,
+    serde_json::Value,
+) {
+    let case = case_dirs(&format!("issue1638-{label}-"));
+    let provider = FakeProvider::start(mode);
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), preset_extra),
+    );
+    std::fs::write(case.workspace.join("plan.yaml"), plan).expect("saved plan");
+    let output = commandagent(&case, &["--summary-json", flag, "plan.yaml"])
+        .output()
+        .expect("run saved plan");
+    let summary = last_json_line(&String::from_utf8_lossy(&output.stdout));
+    (case, provider, output, summary)
+}
+
+/// A saved plan that sends nothing ends the same way whether the server ever
+/// becomes usable or not (Issue #1638).
+fn assert_no_wait_and_same_as_ready(label: &str, flag: &str, plan: &str, exit: i32) {
+    const WAIT: &str = "cold_start_timeout_secs = 1\n";
+    let (never_case, never, never_output, never_summary) = run_saved_plan(
+        &format!("{label}-never"),
+        ServerMode::Always503,
+        flag,
+        plan,
+        WAIT,
+    );
+    let (ready_case, ready, ready_output, ready_summary) = run_saved_plan(
+        &format!("{label}-ready"),
+        ServerMode::ServingDefaultModel,
+        flag,
+        plan,
+        WAIT,
+    );
+    let never_stderr = String::from_utf8_lossy(&never_output.stderr);
+    let ready_stderr = String::from_utf8_lossy(&ready_output.stderr);
+    assert_eq!(
+        never.get_count(),
+        1,
+        "{label}: only the start read; no model wait\n{never_stderr}"
+    );
+    assert_eq!(ready.get_count(), 1, "{label}");
+    assert_eq!((never.post_count(), ready.post_count()), (0, 0), "{label}");
+    assert_eq!(
+        never_output.status.code(),
+        Some(exit),
+        "{label}: {never_stderr}"
+    );
+    assert_eq!(
+        ready_output.status.code(),
+        Some(exit),
+        "{label}: {ready_stderr}"
+    );
+    if exit != 0 {
+        assert_eq!(
+            error_line(&never_stderr),
+            error_line(&ready_stderr),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        event_names(&read_events(&never_case.events)),
+        event_names(&read_events(&ready_case.events)),
+        "{label}: event names in order"
+    );
+    assert_eq!(
+        summary_without_run_identity(never_summary),
+        summary_without_run_identity(ready_summary),
+        "{label}: summary"
+    );
+}
+
+#[test]
+fn headless_report_only_saved_plan_does_not_wait_for_a_model() {
+    assert_no_wait_and_same_as_ready("report-only", "--run-plan", REPORT_ONLY_PLAN, 0);
+}
+
+#[test]
+fn headless_saved_plan_with_wrong_content_reports_it_without_waiting() {
+    for (label, flag, plan) in [
+        ("step-no-goal", "--run-plan", "steps:\n  - id: \"s1\"\n"),
+        ("step-no-steps", "--run-plan", "goal: \"x\"\n"),
+        ("ultra-no-goal", "--run-ultra-plan", "not an ultra plan\n"),
+        ("ultra-no-phases", "--run-ultra-plan", "goal: \"x\"\n"),
+    ] {
+        assert_no_wait_and_same_as_ready(label, flag, plan, 1);
+    }
+}
+
+#[test]
+fn headless_saved_plan_that_needs_a_model_still_waits() {
+    for (label, flag, plan) in [
+        (
+            "implement",
+            "--run-plan",
+            "goal: \"x\"\nsteps:\n  - id: \"s1\"\n    kind: \"report\"\n    instruction: \"say\"\n  - id: \"s2\"\n    instruction: \"write a file\"\n    expected_paths:\n      - \"out.txt\"\n",
+        ),
+        (
+            "report-with-verify",
+            "--run-plan",
+            "goal: \"x\"\nsteps:\n  - id: \"s1\"\n    kind: \"Report\"\n    instruction: \"say\"\n    verify:\n      - \"true\"\n",
+        ),
+        (
+            "ultra",
+            "--run-ultra-plan",
+            "goal: \"x\"\nphases:\n  - id: \"first\"\n    prompt: \"Do the work\"\n",
+        ),
+    ] {
+        let (case, provider, output, _) = run_saved_plan(
+            &format!("needs-model-{label}"),
+            ServerMode::Always503,
+            flag,
+            plan,
+            "cold_start_timeout_secs = 1\n",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+        assert!(provider.get_count() >= 2, "{label}: no model wait");
+        assert_eq!(provider.post_count(), 0, "{label}");
+        let names = event_names(&read_events(&case.events));
+        assert!(
+            names.contains(&"provider_cold_start_exhausted".to_string()),
+            "{label}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn headless_saved_plan_that_needs_a_model_shows_the_model_it_sends() {
+    let (_case, provider, output, summary) = run_saved_plan(
+        "sent-model",
+        ServerMode::ProbeNotFoundThenOk,
+        "--run-plan",
+        "goal: \"x\"\nsteps:\n  - id: \"s1\"\n    instruction: \"say done\"\n    expected_paths:\n      - \"out.txt\"\n",
+        "cold_start_timeout_secs = 2\n",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let sent = provider.post_models_since(0);
+    assert!(!sent.is_empty(), "no chat request: {stderr}");
+    assert!(sent.iter().all(|model| model == FIRST_SERVED), "{sent:?}");
+    assert_eq!(
+        summary["model_metadata"]["executor_model"], FIRST_SERVED,
+        "{summary}"
+    );
 }

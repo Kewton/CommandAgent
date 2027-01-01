@@ -209,6 +209,7 @@ fn transition_provider(config: &Config, value: &str) -> anyhow::Result<Transitio
     {
         candidate.openai_compatible = None;
     }
+    keep_planner_on_default(config, &mut candidate, planner_changed);
     validate_openai_roles(&candidate)?;
     crate::config::provider_compat::reject_anthropic_responses_api(
         [
@@ -223,6 +224,25 @@ fn transition_provider(config: &Config, value: &str) -> anyhow::Result<Transitio
         planner_changed,
         canonical_value: provider.as_str().to_string(),
     })
+}
+
+/// A pinned planner that nothing was chosen for stays on the built-in default
+/// when only the executor moves away (Issue #1639). Its source `default` means
+/// "follows the executor", which no longer holds, so it is recorded as the
+/// planner's own default. Its model list is then still read before display, and
+/// the shown model is the one sent. A classifier sharing its provider follows.
+fn keep_planner_on_default(config: &Config, candidate: &mut Config, planner_changed: bool) {
+    let compatible = candidate
+        .openai_compatible
+        .as_ref()
+        .is_some_and(|compatible| compatible.applies_to(ProviderRole::Planner));
+    if !planner_changed
+        && compatible
+        && model_origin::role_is_builtin_default(config, ProviderRole::Planner)
+        && !model_origin::role_is_builtin_default(candidate, ProviderRole::Planner)
+    {
+        candidate.field_sources.planner_model = "default:planner".to_string();
+    }
 }
 
 #[cfg(test)]
