@@ -36,7 +36,7 @@ pub(crate) mod stream_timeouts;
 mod toml_comment;
 mod top_level_keys;
 mod validation;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use default_preset::preset_api_key_env;
 pub(crate) use default_preset::{config_paths, selected_preset_pack};
 pub use preset_keys::{

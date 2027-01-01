@@ -18,13 +18,20 @@
 //! The marker is not proof of anything. It names an input from outside this process, judged
 //! like one, and a marker beside a credential that is still in the environment is refused.
 //!
-//! A library caller and every other operating system never reach this: [`var`] is then the
-//! plain environment read it always was. A failure stops the start. Nothing here continues
-//! with a credential still in the exec-time environment.
+//! A library caller and every operating system other than macOS and Linux never reach this:
+//! [`var`] is then the plain environment read it always was. A failure stops the start. Nothing
+//! here continues with a credential still in the exec-time environment.
 //!
-//! On Linux there is no handoff. The start instead marks this process as not dumpable, once,
-//! and goes on with one warning line if the kernel refuses. An exec resets the mark, so it is
-//! made by the image that runs, and a child this process starts has it only until its exec.
+//! Linux takes the same start. Before it, each image of the process marks itself as not
+//! dumpable, and goes on with one warning line if the kernel refuses. An exec resets the mark,
+//! so every image makes it first, and a child this process starts has it only until its exec.
+//! Starting again there needs `/proc`, and a process the system started from this program's own
+//! file; where either is missing, a start with a credential stops. So does one from a path with
+//! a backslash or a newline in it.
+//!
+//! Limits on Linux: the mark does not hold off a reader that has `CAP_SYS_PTRACE`, as root in a
+//! privileged container does, and what the launching process keeps in its own environment is
+//! outside this program.
 
 use std::collections::BTreeMap;
 use std::env::VarError;
@@ -283,20 +290,20 @@ where
 
 /// Step 0 or 1 for the command-line binary. Call this first in `main`, while one thread runs.
 pub fn bootstrap_cli() {
-    #[cfg(target_os = "macos")]
-    boot::run(cli_api_key_env);
     #[cfg(target_os = "linux")]
     start_flag::apply();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    boot::run(cli_api_key_env);
 }
 
 /// The same for the GUI server, which has no provider arguments. Call this before its async
 /// runtime starts. The operator-pinned openai-compatible key variable named by the startup
 /// arguments is included in the handoff.
 pub fn bootstrap_gui() {
-    #[cfg(target_os = "macos")]
-    boot::run(gui_api_key_env);
     #[cfg(target_os = "linux")]
     start_flag::apply();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    boot::run(gui_api_key_env);
 }
 
 #[cfg(target_os = "linux")]
@@ -327,7 +334,7 @@ mod start_flag {
 /// The openai-compatible key variable named on the GUI server's own command line. A value
 /// that does not parse ends the start right after this with no server started, so it adds
 /// no name.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn gui_api_key_env() -> Option<String> {
     let mut arguments = std::env::args_os().skip(1);
     let mut name = None;
@@ -351,7 +358,7 @@ fn gui_api_key_env() -> Option<String> {
 
 /// The compatible provider's key name, by the same resolution a run uses. A command line that
 /// does not parse ends the process right after this with no tool started, so it adds no name.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn cli_api_key_env() -> Option<String> {
     let parsed = crate::provider_cli::parse_from(std::env::args_os()).ok()?;
     let root = parsed
@@ -372,7 +379,7 @@ pub(crate) fn cli_api_key_env() -> Option<String> {
 
 /// The bytes on the pipe. Every length is checked against what is left, so nothing is read past
 /// the end and no sum can overflow.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod frame {
     use std::collections::BTreeMap;
 
@@ -442,13 +449,16 @@ mod frame {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod boot {
     use std::collections::BTreeSet;
     use std::ffi::{OsStr, OsString};
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
+    #[cfg(any(target_os = "linux", test))]
+    use std::path::Path;
+    use std::path::PathBuf;
 
     use super::{Held, frame};
 
@@ -572,12 +582,10 @@ mod boot {
     /// The same binary, argv, working directory, and streams, and the same pid. This returns
     /// only by not returning.
     fn exec_self(names: &BTreeSet<String>, reader: i32) -> ! {
-        let Ok(executable) = std::env::current_exe() else {
-            stop("this executable could not be found");
-        };
+        let executable = own_executable().unwrap_or_else(|reason| stop(reason));
         let mut arguments = std::env::args_os();
         let first = arguments.next();
-        let mut command = std::process::Command::new(executable);
+        let mut command = std::process::Command::new(&executable);
         if let Some(first) = first {
             command.arg0(first);
         }
@@ -595,8 +603,96 @@ mod boot {
             command.env(TAKEN_OUT_ENV, THE_WORD);
         }
         set_flag(reader, libc::F_SETFD, 0);
+        // Last before the exec, so as little as possible can change between the two.
+        #[cfg(target_os = "linux")]
+        if !leads_to_the_same_file(&executable, Path::new("/proc/self/exe")) {
+            stop(
+                "this executable's path does not lead to the started file; on Linux this needs /proc",
+            );
+        }
         let _failure = command.exec();
         stop("this executable could not be started again")
+    }
+
+    /// The path that starts this program again, or why there is none.
+    #[cfg(not(target_os = "linux"))]
+    fn own_executable() -> Result<PathBuf, &'static str> {
+        std::env::current_exe().map_err(|_| "this executable could not be found")
+    }
+
+    /// The same on Linux, where the system answers with the file it started. That answer is
+    /// used only when this code runs from that file, and the file is still there.
+    #[cfg(target_os = "linux")]
+    fn own_executable() -> Result<PathBuf, &'static str> {
+        const NEEDS_PROC: &str = "this executable could not be found; Linux needs /proc for this";
+        let path = std::env::current_exe().map_err(|_| NEEDS_PROC)?;
+        let file = path.as_os_str().as_bytes();
+        if file.ends_with(b" (deleted)") {
+            return Err("this executable could not be found");
+        }
+        let areas = std::fs::read("/proc/self/maps").map_err(|_| NEEDS_PROC)?;
+        let here = own_executable as *const () as usize;
+        is_this_program(&areas, here, file)?;
+        Ok(path)
+    }
+
+    /// Whether `areas` says the code at `address` is of `file`, or why this start ends.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn is_this_program(
+        areas: &[u8],
+        address: usize,
+        file: &[u8],
+    ) -> Result<(), &'static str> {
+        // The list is not sure to write these two as a name has them.
+        if file.iter().any(|byte| matches!(byte, b'\\' | b'\n')) {
+            return Err(
+                "this executable's path has a backslash or a newline; on Linux, use one without",
+            );
+        }
+        if !area_is_of(areas, address, file) {
+            return Err("the started file is not this program; on Linux, start it directly");
+        }
+        Ok(())
+    }
+
+    /// Whether `path` and `started` are one file, by the device and inode the same call gives for
+    /// each. What cannot be read is not. The call is `stat` itself: where the program runs through
+    /// a translator, the standard library's own call does not answer for the started program.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn leads_to_the_same_file(path: &Path, started: &Path) -> bool {
+        let file = |path: &Path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+            let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `path` ends in a NUL, and `found` is writable for one `stat`.
+            if unsafe { libc::stat(path.as_ptr(), found.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: a call that returned zero filled all of it.
+            let found = unsafe { found.assume_init() };
+            Some((found.st_dev, found.st_ino))
+        };
+        matches!((file(path), file(started)), (Some(one), Some(other)) if one == other)
+    }
+
+    /// Whether `areas`, Linux's list of a process's mapped areas, says the one holding `address`
+    /// is of `file`. A list that does not say so, for any reason, says no.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn area_is_of(areas: &[u8], address: usize, file: &[u8]) -> bool {
+        let holds = |range: &[u8]| {
+            let (start, end) = std::str::from_utf8(range).ok()?.split_once('-')?;
+            let start = usize::from_str_radix(start, 16).ok()?;
+            let end = usize::from_str_radix(end, 16).ok()?;
+            Some((start..end).contains(&address))
+        };
+        areas
+            .split(|byte| *byte == b'\n')
+            .find_map(|line| {
+                // The range, four more fields, then the name, padded and with its own spaces.
+                let mut fields = line.splitn(6, |byte| *byte == b' ');
+                let range = fields.next()?;
+                holds(range)?.then(|| fields.nth(4).map_or(&[][..], <[u8]>::trim_ascii_start))
+            })
+            .is_some_and(|name| !name.is_empty() && name == file)
     }
 
     /// `3` or above, in plain digits with no sign or leading zero.
@@ -740,14 +836,23 @@ mod tests {
             scenario();
             return;
         }
+        assert_passes(&mut own_process(test));
+    }
+
+    /// This test binary, to be started again for `test` alone, from a cleared environment.
+    fn own_process(test: &str) -> std::process::Command {
         let (_, module) = module_path!().split_once("::").unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
             .env_clear()
             .env(OWN_PROCESS, "1")
-            .env("TMPDIR", std::env::temp_dir())
-            .output()
-            .unwrap();
+            .env("TMPDIR", std::env::temp_dir());
+        command
+    }
+
+    fn assert_passes(command: &mut std::process::Command) {
+        let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
@@ -994,7 +1099,231 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "macos")]
+    /// What a start under test is given beside its credentials: each comes through as it was.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn kept_variables() -> [(&'static str, std::ffi::OsString); 4] {
+        use std::os::unix::ffi::OsStringExt as _;
+        [
+            ("KEPT_PLAIN", "kept-value".into()),
+            ("KEPT_EMPTY", "".into()),
+            ("KEPT_SHAPE", "a=b=\n c ".into()),
+            (
+                "KEPT_BYTES",
+                std::ffi::OsString::from_vec(vec![b'k', 0xff, 0xfe]),
+            ),
+        ]
+    }
+
+    /// One start of this test binary with a credential of each kind in its environment. The
+    /// scenario's `start` does not return in the first image, so what follows it is judged in the
+    /// image that stays. `arguments` are given after the harness's own.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn assert_the_start_holds(test: &str, start: fn(), arguments: &[&str], named: Option<&str>) {
+        use std::os::unix::ffi::OsStringExt as _;
+        use std::os::unix::process::CommandExt as _;
+        const ARGV0: &str = "renamed-start";
+        if std::env::var_os(OWN_PROCESS).is_none() {
+            let mut command = own_process(test);
+            command
+                .arg0(ARGV0)
+                .args(arguments)
+                .envs(kept_variables())
+                .env("OPENAI_API_KEY", DUMMY)
+                .env("GEMINI_API_KEY", "")
+                .env(
+                    "JEV_API_KEY",
+                    std::ffi::OsString::from_vec(vec![b'j', 0xff]),
+                )
+                .env("GATEWAY_KEY_NAME", DUMMY);
+            assert_passes(&mut command);
+            return;
+        }
+        let given = std::env::args_os().collect::<Vec<_>>();
+        start();
+        assert_eq!(std::env::args_os().collect::<Vec<_>>(), given);
+        assert_eq!(given[0], ARGV0);
+        for (name, value) in kept_variables() {
+            assert_eq!(std::env::var_os(name), Some(value), "{name}");
+        }
+        for name in super::BUILT_IN_CREDENTIAL_NAMES {
+            assert!(std::env::var_os(name).is_none(), "{name} is set");
+        }
+        assert!(super::var("OPENAI_API_KEY").as_deref() == Ok(DUMMY));
+        assert!(super::is_present("OPENAI_API_KEY"));
+        for name in ["GEMINI_API_KEY", "JEV_API_KEY"] {
+            assert!(!super::is_present(name), "{name}");
+        }
+        assert!(super::var("GATEWAY_KEY_NAME").as_deref() == Ok(DUMMY));
+        assert_eq!(
+            std::env::var_os("GATEWAY_KEY_NAME").is_none(),
+            named == Some("GATEWAY_KEY_NAME")
+        );
+        assert_eq!(super::held_values().len(), 1 + usize::from(named.is_some()));
+        for marker in [
+            super::boot::BOOT_FD_ENV_FOR_TEST,
+            super::boot::TAKEN_OUT_ENV_FOR_TEST,
+        ] {
+            assert!(std::env::var_os(marker).is_none(), "{marker} is set");
+        }
+        #[cfg(target_os = "linux")]
+        assert_the_image_is_marked_and_clean();
+    }
+
+    /// The mark is on, and what the system keeps of this image's start holds no built-in
+    /// credential. That area is read with the mark lifted, in this test's own process only.
+    #[cfg(target_os = "linux")]
+    fn assert_the_image_is_marked_and_clean() {
+        assert_eq!(process_setting(), 0);
+        let on: libc::c_ulong = 1;
+        let off: libc::c_ulong = 0;
+        // SAFETY: this option sets one flag of this process and takes no pointer.
+        let lifted = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, on, off, off, off) };
+        assert_eq!(lifted, 0);
+        let area = std::fs::read("/proc/self/environ").unwrap();
+        let area = String::from_utf8_lossy(&area);
+        assert!(area.contains("KEPT_PLAIN=kept-value"), "the witness");
+        for name in super::BUILT_IN_CREDENTIAL_NAMES {
+            assert!(!area.contains(name), "{name}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_command_line_start_holds_what_it_received() {
+        assert_the_start_holds(
+            "the_command_line_start_holds_what_it_received",
+            super::bootstrap_cli,
+            &[],
+            None,
+        );
+    }
+
+    /// The name the server is given on its command line is taken too. The harness reads it as the
+    /// text of a test to skip, which no test has.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_server_start_holds_what_it_received() {
+        assert_the_start_holds(
+            "the_server_start_holds_what_it_received",
+            super::bootstrap_gui,
+            &["--skip", "--openai-compatible-api-key-env=GATEWAY_KEY_NAME"],
+            Some("GATEWAY_KEY_NAME"),
+        );
+    }
+
+    /// The first image already has the mark when it does its part: this start ends inside that
+    /// part, over the bound, and says at its exit what the mark was then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_process_setting_comes_before_the_handoff() {
+        const TEST: &str = "the_process_setting_comes_before_the_handoff";
+        extern "C" fn say_the_setting() {
+            let text: &[u8] = if process_setting() == 0 {
+                b"setting-at-exit=0\n"
+            } else {
+                b"setting-at-exit=other\n"
+            };
+            // SAFETY: `text` is readable for its length, and standard error is open.
+            unsafe { libc::write(2, text.as_ptr().cast(), text.len()) };
+        }
+        if std::env::var_os(OWN_PROCESS).is_some() {
+            // SAFETY: the function takes nothing and returns nothing, and lives with the program.
+            assert_eq!(unsafe { libc::atexit(say_the_setting) }, 0);
+            super::bootstrap_cli();
+            return;
+        }
+        let output = own_process(TEST)
+            .env("OPENAI_API_KEY", "x".repeat(frame::MAX_BYTES))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("the credentials exceed the bound"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("setting-at-exit=0"), "{stderr}");
+    }
+
+    /// A name and the same bytes do not make one file.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn two_paths_are_one_file_only_by_device_and_inode() {
+        use super::boot::leads_to_the_same_file as same;
+        let directory = tempfile::tempdir().unwrap();
+        let [one, twin, linked, pointed, missing] =
+            ["one", "twin", "linked", "pointed", "missing"].map(|name| directory.path().join(name));
+        std::fs::write(&one, "the same bytes").unwrap();
+        std::fs::write(&twin, "the same bytes").unwrap();
+        std::fs::hard_link(&one, &linked).unwrap();
+        std::os::unix::fs::symlink(&one, &pointed).unwrap();
+        for path in [&one, &linked, &pointed] {
+            assert!(same(path, &one), "{path:?}");
+        }
+        assert!(!same(&twin, &one));
+        assert!(!same(&missing, &one));
+        assert!(!same(&one, &missing));
+        assert!(!same(&missing, &missing));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_file_of_an_area_is_the_one_the_systems_list_names() {
+        use super::boot::area_is_of as of;
+        const AREAS: &[u8] = b"00400000-00452000 r--p 00000000 08:02 17     /opt/app/program\n\
+            00452000-00460000 r-xp 00052000 08:02 17                  /opt/app/program\n\
+            7f0000000000-7f0000001000 r-xp 00000000 08:02 9 /opt/other dir/tool\n\
+            7ffd00000000-7ffd00001000 rw-p 00000000 00:00 0 \n";
+        let program: &[u8] = b"/opt/app/program";
+        let tool: &[u8] = b"/opt/other dir/tool";
+        assert!(of(AREAS, 0x452000, program));
+        assert!(of(AREAS, 0x45ffff, program));
+        assert!(of(AREAS, 0x7f00_0000_0000, tool));
+        for (label, address, file) in [
+            ("another file was started", 0x452000, tool),
+            ("a name that only begins it", 0x452000, &program[..8]),
+            ("the end of an area", 0x460000, program),
+            ("no area", 0x10, program),
+            ("an area of no file", 0x7ffd_0000_0000, &b""[..]),
+        ] {
+            assert!(!of(AREAS, address, file), "{label}");
+        }
+        assert!(!of(b"", 0x452000, program));
+        assert!(!of(b"not a list\n", 0x452000, program));
+    }
+
+    /// Spaces and other scripts are taken as they are. Each case is listed as its path has it,
+    /// so only the path can be what refuses one.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_path_is_matched_by_name_only_without_two_characters() {
+        use super::boot::is_this_program as judge;
+        const REFUSED: &str =
+            "this executable's path has a backslash or a newline; on Linux, use one without";
+        let area = |name: &str| format!("00400000-00452000 r-xp 00000000 08:02 17      {name}\n");
+        for path in [
+            "/opt/app/program",
+            "/opt/two words/program",
+            "/opt/道具 置き場/プログラム",
+        ] {
+            let listed = area(path);
+            assert_eq!(
+                judge(listed.as_bytes(), 0x400000, path.as_bytes()),
+                Ok(()),
+                "{path}"
+            );
+        }
+        for path in ["/opt/a\\b/program", "/opt/a\nb/program"] {
+            let listed = area(path);
+            assert_eq!(
+                judge(listed.as_bytes(), 0x400000, path.as_bytes()),
+                Err(REFUSED),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_marker_is_a_plain_number_above_the_standard_streams_and_no_credential_name() {
         use super::boot::{BOOT_FD_ENV_FOR_TEST, parse_descriptor_for_test as parse};
@@ -1023,7 +1352,7 @@ mod tests {
 
     /// The marker's name is no credential name, and its one value is a word of this source that
     /// is no name either: no variable can be named by it, so no value can stand in its place.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_marker_says_one_fixed_word_that_is_no_name() {
         use super::boot::{TAKEN_OUT_ENV_FOR_TEST, THE_WORD_FOR_TEST};
@@ -1037,7 +1366,7 @@ mod tests {
     /// A tool's child is started with the names its allowlist gives it, and the marker of the names
     /// taken out is none of them: from this process's environment or set on the command, it does
     /// not reach the child. `PATH`, on the same list, does: the child's environment was read.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_tool_child_does_not_inherit_the_names_taken_out() {
         const TEST: &str = "a_tool_child_does_not_inherit_the_names_taken_out";
@@ -1069,7 +1398,7 @@ mod tests {
     /// Nothing reads this pipe until after the exec, so a write that waited would never end. It
     /// runs in a process of its own with a limit, because that wait is what this looks for, and
     /// it would otherwise be a wait in the test binary with both ends of a pipe open.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_pipe_that_is_full_ends_the_write_instead_of_making_it_wait() {
         use std::io::Read as _;
