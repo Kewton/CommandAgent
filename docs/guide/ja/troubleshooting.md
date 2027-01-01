@@ -52,6 +52,20 @@ git status の一覧です。終了済み run のファイルを `COMMANDAGENT_E
 （終了時には開いたままの区間を閉じます）。2 枚目のカードをキャンセルした後の `/directive` や
 `/pack` は保護された stream の記録済み一覧を使い、キャンセルした run のディレクトリを加えません。
 
+## Bash command が `unreadable shell text` として拒否される
+
+CommandAgent は Bash command を実行前に読み、最後まで読めないものは拒否します。
+次の大きさを超える command も同じように拒否します。
+
+- heredoc 本文を除いた command が 256 KiB を超える。
+- プログラムや shell に渡る heredoc 本文が、読むたびに数えて 128 KiB を超える
+  （`cat` が file へ書くだけの本文は数えません）。
+- heredoc の中の heredoc が 128 段を超える。
+
+展開される brace の組が 1 語に 256 を超える場合も拒否します。長い内容は `Write`
+ツールか引用符付きの `cat` heredoc で file に書いてから、その file を実行して
+ください。
+
 ## `GEMINI_API_KEY is not set`
 
 選択したいずれかのプロバイダ役割が Gemini で、プロセス環境とアクティブなワークスペースの

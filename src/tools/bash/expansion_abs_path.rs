@@ -10,6 +10,7 @@
 //! space/tab/newline-delimited token is a plain allowlisted system prefix. A
 //! slash inside single quotes is a known limit and is not counted.
 
+use std::ops::Range;
 use std::path::Path;
 
 /// Guidance included only in the case C rejection message. The existing
@@ -109,10 +110,11 @@ fn refused(line: &str, analysis: &Analysis) -> bool {
     if !analysis.expansion.has_e() {
         return false;
     }
+    let mut exempt = ExemptTokens::default();
     analysis
         .slashes
         .iter()
-        .any(|position| !slash_exempt(line, *position))
+        .any(|position| !exempt.covers(line, *position))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1691,6 +1693,9 @@ fn raw_variable_side_violation(line: &str, reading: Reading) -> bool {
         }
     }
     let mut index = 0usize;
+    // Where the last list that was read ended: every word before it passed, and
+    // a later list that starts inside it ends there too (Issue #1674).
+    let mut list_read_to = 0usize;
     while index < tokens.len() {
         let RawToken::Word(word) = tokens[index] else {
             index += 1;
@@ -1716,7 +1721,7 @@ fn raw_variable_side_violation(line: &str, reading: Reading) -> bool {
             Some(RawToken::Word(in_word)) if *in_word == "in"
         );
         if has_in {
-            let mut cursor = in_cursor + 1;
+            let mut cursor = (in_cursor + 1).max(list_read_to);
             while let Some(token) = tokens.get(cursor) {
                 match token {
                     RawToken::Word(word) => {
@@ -1728,6 +1733,7 @@ fn raw_variable_side_violation(line: &str, reading: Reading) -> bool {
                 }
                 cursor += 1;
             }
+            list_read_to = cursor;
         } else {
             let mut do_cursor = index + 2;
             while matches!(
@@ -1808,11 +1814,16 @@ fn identifier_candidates(word: &str) -> Vec<&str> {
     out
 }
 
+// Every candidate is a part of the word, so a word without the name needs none
+// of them to be listed (Issue #1674).
 fn word_matches_identifier(word: &str, target: &str) -> bool {
-    identifier_candidates(word).contains(&target)
+    word.contains(target) && identifier_candidates(word).contains(&target)
 }
 
 fn word_matches_any_identifier(word: &str, targets: &[&str]) -> bool {
+    if !targets.iter().any(|target| word.contains(target)) {
+        return false;
+    }
     let candidates = identifier_candidates(word);
     candidates
         .iter()
@@ -1835,79 +1846,63 @@ fn has_literal_expansion_text(word: &str) -> bool {
     word.contains("$(") || word.contains('`')
 }
 
+/// For each `[`, the position of the `]` that closes it. Found in one pass, so
+/// that a word of many brackets is not read once for each (Issue #1674).
+fn closing_brackets(chars: &[char]) -> Vec<Option<usize>> {
+    let mut closing = vec![None; chars.len()];
+    let mut open = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        match ch {
+            '[' => open.push(index),
+            ']' => {
+                if let Some(start) = open.pop() {
+                    closing[start] = Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    closing
+}
+
 fn has_evaluated_subscript(word: &str) -> bool {
     let chars: Vec<char> = word.chars().collect();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] == '['
-            && index > 0
+    let closing = closing_brackets(&chars);
+    // The first expansion at or after each position.
+    let mut expansion = vec![chars.len(); chars.len() + 1];
+    for index in (0..chars.len()).rev() {
+        expansion[index] = if matches!(chars[index], '$' | '`') {
+            index
+        } else {
+            expansion[index + 1]
+        };
+    }
+    (1..chars.len()).any(|index| {
+        chars[index] == '['
             && (chars[index - 1].is_ascii_alphanumeric()
                 || chars[index - 1] == '_'
                 || chars[index - 1] == ']')
-        {
-            let mut depth = 1usize;
-            let mut cursor = index + 1;
-            let mut dangerous = false;
-            while cursor < chars.len() && depth > 0 {
-                match chars[cursor] {
-                    '[' => depth += 1,
-                    ']' => depth -= 1,
-                    '$' | '`' => dangerous = true,
-                    '\\' if chars.get(cursor + 1) == Some(&'$') => {
-                        dangerous = true;
-                    }
-                    _ => {}
-                }
-                if depth == 0 {
-                    break;
-                }
-                cursor += 1;
-            }
-            if dangerous {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
+            && expansion[index + 1] < closing[index].unwrap_or(chars.len())
+    })
 }
 
 fn has_subscript_assignment(word: &str) -> bool {
     let chars: Vec<char> = word.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '['
+    let closing = closing_brackets(&chars);
+    (0..chars.len()).any(|index| {
+        let opens = chars[index] == '['
             && (index == 0
                 || chars[index - 1].is_ascii_alphanumeric()
                 || chars[index - 1] == '_'
-                || matches!(chars[index - 1], '(' | '=' | ']'))
-        {
-            let mut depth = 1usize;
-            let mut cursor = index + 1;
-            while cursor < chars.len() && depth > 0 {
-                match chars[cursor] {
-                    '[' => depth += 1,
-                    ']' => depth -= 1,
-                    _ => {}
-                }
-                if depth == 0 {
-                    break;
-                }
-                cursor += 1;
-            }
-            if depth == 0 {
-                let after = cursor + 1;
-                let assigned = chars.get(after) == Some(&'=');
-                let assigned_plus =
-                    chars.get(after) == Some(&'+') && chars.get(after + 1) == Some(&'=');
-                if assigned || assigned_plus {
-                    return true;
-                }
-            }
-        }
-        index += 1;
-    }
-    false
+                || matches!(chars[index - 1], '(' | '=' | ']'));
+        let Some(cursor) = closing[index].filter(|_| opens) else {
+            return false;
+        };
+        let after = cursor + 1;
+        let assigned = chars.get(after) == Some(&'=');
+        let assigned_plus = chars.get(after) == Some(&'+') && chars.get(after + 1) == Some(&'=');
+        assigned || assigned_plus
+    })
 }
 
 fn is_integer_special_variable_assignment(word: &str) -> bool {
@@ -2100,32 +2095,47 @@ fn is_redirect_ampersand_at(line: &str, position: usize) -> bool {
 }
 
 fn line_has_unexempt_slash(line: &str) -> bool {
+    let mut exempt = ExemptTokens::default();
     line.char_indices()
-        .any(|(position, ch)| ch == '/' && !slash_exempt(line, position))
+        .any(|(position, ch)| ch == '/' && !exempt.covers(line, position))
 }
 
-fn slash_exempt(line: &str, position: usize) -> bool {
-    let Some(prefix) = line.get(..position) else {
-        return false;
-    };
+/// The exempt token found last, so that a token of many slashes is read once
+/// (Issue #1674).
+#[derive(Default)]
+struct ExemptTokens(Range<usize>);
+
+impl ExemptTokens {
+    fn covers(&mut self, line: &str, position: usize) -> bool {
+        if self.0.contains(&position) {
+            return true;
+        }
+        let Some(token) = exempt_token(line, position) else {
+            return false;
+        };
+        self.0 = token;
+        true
+    }
+}
+
+/// The blank-delimited token around `position`, when all of it is exempt.
+fn exempt_token(line: &str, position: usize) -> Option<Range<usize>> {
+    let prefix = line.get(..position)?;
     let token_start = prefix
         .char_indices()
         .rev()
         .find(|(_, ch)| is_bash_break(*ch))
         .map(|(index, ch)| index + ch.len_utf8())
         .unwrap_or(0);
-    let Some(rest) = line.get(position..) else {
-        return false;
-    };
+    let rest = line.get(position..)?;
     let token_end = rest
         .char_indices()
         .find(|(_, ch)| is_bash_break(*ch))
         .map(|(offset, _)| position + offset)
         .unwrap_or(line.len());
-    let Some(token) = line.get(token_start..token_end) else {
-        return false;
-    };
-    plain_system_token(token) && super::is_system_prefix_allowed(Path::new(token))
+    let token = line.get(token_start..token_end)?;
+    (plain_system_token(token) && super::is_system_prefix_allowed(Path::new(token)))
+        .then_some(token_start..token_end)
 }
 
 pub(super) fn plain_system_token(token: &str) -> bool {
