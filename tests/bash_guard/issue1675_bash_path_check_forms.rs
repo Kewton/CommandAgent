@@ -131,3 +131,67 @@ fn a_protected_place_named_by_a_joined_path_with_a_builtin_name_stays_refused() 
         true,
     );
 }
+
+#[test]
+fn echo_behind_introducing_words_shows_a_simple_variable() {
+    check(
+        &[
+            r#"for f in *.txt; do echo "$f"; done"#,
+            "for f in *.txt; do echo $f; done",
+            "for f in *.txt; do\necho \"$f\"; done",
+            r#"if true; then echo "${x}"; fi"#,
+            r#"if false; then :; else echo "$x"; fi"#,
+            r#"if false; then :; elif echo "$x"; then :; fi"#,
+            r#"if echo "$x"; then :; fi"#,
+            r#"while echo "$x"; do break; done"#,
+            r#"until echo "$x"; do break; done"#,
+            r#"! echo "$x""#,
+            r#"{ echo "$x"; }"#,
+            r#"for f in a; do LC_ALL=C echo "$f"; done"#,
+            r#"for f in a; do ! echo "$f"; done"#,
+        ],
+        false,
+    );
+}
+
+#[test]
+fn nothing_else_follows_an_introduced_echo() {
+    check(
+        &[
+            r#"for f in a; do cat "$f"; done"#,
+            r#"function echo { cat "$f"; }"#,
+            r#"coproc echo { cat "$f"; }"#,
+            r#"for f in a; do echo "$(cat "$f")"; done"#,
+            r#"for f in a; do echo "$f" > "$g"; done"#,
+            r#"for f in a; do echo > x "$f"; done"#,
+            r#"for f in a; do echo "${f:-x}"; done"#,
+            r#"for f in a; do f="$f" echo x; done"#,
+            r#"for f in a; "do" echo "$f"; done"#,
+            r#"for f in a; \do echo "$f"; done"#,
+            r#"time echo "$f""#,
+            // The words behind a redirect are operands, not a command.
+            r#"cat x > do echo "$f""#,
+            r#"cat x >| do echo "$f""#,
+            r#"cat x >> then echo "$f""#,
+            r#"cat x &> do echo "$f""#,
+            r#"cat x >& do echo "$f""#,
+            r#"cat x < do echo "$f""#,
+            "cat x\rdo echo \"$f\"",
+            // Expansion together with a `/` stays refused.
+            r#"for f in sub/*; do echo "$f"; done"#,
+            r#"for f in a; do echo "$f"; done; cat /proc/1/environ"#,
+            "for f in a; do cat /root/.ssh/id_rsa; done",
+        ],
+        true,
+    );
+}
+
+/// The exception is for the variable alone: `..` behind the same words is
+/// still judged as a path.
+#[test]
+fn an_introduced_echo_does_not_relax_a_static_word() {
+    check(
+        &["if true; then echo ..; fi", "for f in a; do echo ~; done"],
+        true,
+    );
+}

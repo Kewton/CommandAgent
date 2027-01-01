@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 
 use super::argument_roles;
-use super::path_tokens::{self, CrMode, Word};
+use super::path_tokens::{self, CrMode, Opener, Segment, Word};
 
 /// The word of a refusal that is about the shell text as a whole.
 pub(crate) const UNREADABLE_WORD: &str = "<shell text>";
@@ -177,6 +177,9 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
         let echo = segment
             .get(leading)
             .is_some_and(|word| word.text == "echo" && !word.dynamic && !word.glob);
+        // Issue #1675: the display exception alone also holds behind words
+        // that only introduce a command; nothing else follows that `echo`.
+        let introduced_echo = introduced_echo_at(&segments, segment_index);
         if shell_text {
             collect_operands(&mut verdict.operand_words, segment, |index| {
                 roles.is_data(segment_index, index)
@@ -191,7 +194,8 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
                 continue;
             }
             if word.dynamic {
-                let allowed = word.simple_variable && (index < leading || echo);
+                let shown = echo || introduced_echo.is_some_and(|at| index > at);
+                let allowed = word.simple_variable && (index < leading || shown);
                 if !allowed && verdict.unverifiable.is_none() {
                     verdict.unverifiable = Some(word.text.clone());
                 }
@@ -254,6 +258,52 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
         }
     }
     verdict
+}
+
+/// Words after which the next word is still a command. `function` and `coproc`
+/// are not among them: the word behind them can be a name.
+const COMMAND_ONLY_INTRODUCERS: [&str; 9] = [
+    "do", "then", "else", "elif", "if", "while", "until", "!", "{",
+];
+
+/// Where `echo` stands when only introducing words, then assignments, are in
+/// front of it in a segment that starts a command.
+fn introduced_echo_at(segments: &[Segment], index: usize) -> Option<usize> {
+    let segment = &segments[index];
+    match segment.opener {
+        Opener::Start | Opener::List | Opener::Background => {}
+        // `>|` redirects: the words behind it are no command.
+        Opener::Pipe => {
+            let clobber = index.checked_sub(1).is_some_and(|previous| {
+                let previous = &segments[previous];
+                previous.words.is_empty() && previous.opener == Opener::Output
+            });
+            if clobber {
+                return None;
+            }
+        }
+        Opener::Input | Opener::Output | Opener::Duplicate | Opener::Group => return None,
+    }
+    let words = &segment.words;
+    let introducers = words
+        .iter()
+        .take_while(|word| {
+            // A quoted spelling is a program name. `{` is marked as a brace.
+            !word.quoted && !word.dynamic && COMMAND_ONLY_INTRODUCERS.contains(&word.text.as_str())
+        })
+        .count();
+    if introducers == 0 {
+        return None;
+    }
+    let at = introducers
+        + words[introducers..]
+            .iter()
+            .take_while(|word| is_assignment(&word.text))
+            .count();
+    words
+        .get(at)
+        .is_some_and(|word| word.text == "echo" && !word.dynamic && !word.glob)
+        .then_some(at)
 }
 
 /// Unions another carriage-return reading into `into`. An unverifiable word in
