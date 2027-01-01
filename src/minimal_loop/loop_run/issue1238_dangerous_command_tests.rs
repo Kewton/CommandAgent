@@ -7,7 +7,7 @@ mod issue1238 {
     // drive the real loop with a scripted client, so they measure the wiring,
     // not only the predicate.
 
-    fn bash_reply(command: &str) -> AssistantReply {
+    pub(super) fn bash_reply(command: &str) -> AssistantReply {
         AssistantReply {
             content: String::new(),
             tool_calls: vec![ToolCall::new("Bash", json!({ "command": command }))],
@@ -16,7 +16,7 @@ mod issue1238 {
         }
     }
 
-    fn events(path: &Path) -> Vec<Value> {
+    pub(super) fn events(path: &Path) -> Vec<Value> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
@@ -31,7 +31,7 @@ mod issue1238 {
             .collect()
     }
 
-    fn tool_errors<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+    pub(super) fn tool_errors<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
         events
             .iter()
             .filter(|event| {
@@ -954,12 +954,14 @@ mod issue1238 {
         drop(outer);
         assert!(!dangerous_command_limit::run_has_stopped());
     }
+}
 
 /// Issue #1676: under the container workspace scope a plain `rm -rf` call that
 /// the scope answers with `Relaxed` runs. The refusals are only decided here,
 /// or run against targets inside a temporary folder.
 #[cfg(all(test, unix))]
 mod issue1676 {
+    use super::issue1238::{bash_reply, events, tool_errors};
     use super::*;
     use crate::tools::bash::{blocked_reason, blocked_reason_under};
     use crate::tools::workspace_scope::{self, bash_decision};
@@ -1090,7 +1092,11 @@ mod issue1676 {
             "rm -rf ./build; rm -rf ./dist\nrm -rf ./out || echo \"no (build)\"",
             "rm -rf ./'ab' 2>&1 | cat",
         ] {
-            assert_eq!(blocked_reason(command, false).as_deref(), MESSAGE, "{command}");
+            assert_eq!(
+                blocked_reason(command, false).as_deref(),
+                MESSAGE,
+                "{command}"
+            );
             assert_eq!(text_check(&world, command), None, "{command}");
         }
     }
@@ -1353,5 +1359,4 @@ mod issue1676 {
             assert!(changed.is_empty(), "{container}: {changed:#?}");
         }
     }
-}
 }
