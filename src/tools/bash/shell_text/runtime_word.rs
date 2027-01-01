@@ -11,6 +11,7 @@
 //! It runs only after that reading found nothing, so it can only add refusals.
 //! A command without `$` or a backtick is not looked at here.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::{
@@ -21,6 +22,8 @@ use super::{
 
 /// The deepest substitution or default inside another that is followed.
 const MAX_NESTING: usize = 32;
+/// The most names that one word of several values is spelled with.
+const MAX_ROUNDS: usize = 4;
 /// The most characters of candidate commands built for one command line.
 const MAX_BUILT: usize = 1 << 20;
 /// The most openers without an end that are looked behind, so that the reading
@@ -67,6 +70,8 @@ struct Named {
     assigned: HashMap<String, BTreeSet<String>>,
     /// The here-documents that `cat` reads in a substitution, by delimiter.
     bodies: HashMap<String, BTreeSet<String>>,
+    /// The work of putting those values into words, which is bounded.
+    spent: Cell<usize>,
 }
 
 impl Named {
@@ -97,6 +102,78 @@ impl Named {
                 _ => return,
             }
         }
+    }
+
+    /// Records the literal values that `text` gives a variable in another way
+    /// than an assignment word: `${name:=value}`, and an array.
+    fn assigned_in(&mut self, text: &str) {
+        let is_name = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        // The text up to `end`, when nothing in it expands.
+        let literal = |rest: &str, end: char| {
+            let stop = rest.find([end, '$', '`', '{', '(', '\n'])?;
+            rest[stop..]
+                .starts_with(end)
+                .then(|| rest[..stop].to_string())
+        };
+        let mut found = Vec::new();
+        for (at, _) in text.match_indices("${") {
+            let rest = &text[at + 2..];
+            let name = &rest[..rest.find(|ch| !is_name(ch)).unwrap_or(rest.len())];
+            let behind = &rest[name.len()..];
+            let behind = behind.strip_prefix(':').unwrap_or(behind);
+            if let Some(value) = behind
+                .strip_prefix('=')
+                .and_then(|value| literal(value, '}'))
+            {
+                found.push((name.to_string(), plain(&value)));
+            }
+        }
+        for (at, _) in text.match_indices("=(") {
+            let start = text[..at]
+                .rfind(|ch| !is_name(ch))
+                .map_or(0, |before| before + 1);
+            let Some(content) = literal(&text[at + 2..], ')') else {
+                continue;
+            };
+            let elements: Vec<String> = content.split_whitespace().map(plain).collect();
+            if let Some(first) = elements.first() {
+                found.push((text[start..at].to_string(), first.clone()));
+                found.push((format!("{}[@]", &text[start..at]), elements.join(" ")));
+            }
+        }
+        for (name, value) in found {
+            if !value.is_empty() {
+                self.assigned.entry(name).or_default().insert(value);
+            }
+        }
+    }
+
+    /// The value that the command writes away from `expansion`, for one round of
+    /// the words that hold several, with the values that it holds in turn.
+    fn elsewhere(&self, expansion: &[char], round: usize, depth: usize) -> Option<String> {
+        if depth >= MAX_NESTING || self.spent.get() > MAX_BUILT {
+            return None;
+        }
+        let word: String = expansion.iter().collect();
+        let values = self.of(&word);
+        let written: usize = values.iter().map(|value| value.len() + 1).sum();
+        self.spent.set(self.spent.get() + word.len() + written);
+        let value: Vec<char> = values.get(round).or(values.last())?.chars().collect();
+        Some(spelled(&value, depth + 1, Some((self, round))))
+    }
+
+    /// The names that `word` spells with every value that the command writes put
+    /// where its expansion stands.
+    fn composed(&self, word: &[char]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for round in 0..MAX_ROUNDS {
+            let name = spelled(word, 0, Some((self, round)));
+            if names.contains(&name) {
+                break;
+            }
+            names.push(name);
+        }
+        names
     }
 
     /// Records the here-documents that `cat` is given in `text`, in one pass
@@ -133,7 +210,7 @@ impl Named {
                 continue;
             }
             for given in cats_of(line, false).into_iter().flatten() {
-                if let Given::Document(delimiter, tabs) = given {
+                if let Given::Document(delimiter, tabs, _) = given {
                     open.push_back((delimiter, tabs, Vec::new()));
                 }
             }
@@ -160,18 +237,16 @@ impl Named {
         };
         let values = match inner {
             None => self.values(word).unwrap_or_default(),
-            // The last redirection of a `cat` is the one that it reads. Each
-            // value counts once, however often the word asks for it.
+            // The last redirection of its input is the one that a `cat` reads.
+            // Each value counts once, however often the word asks for it.
             Some(inner) => {
                 let mut texts = BTreeSet::new();
                 let mut delimiters = BTreeSet::new();
-                for given in cats_of(inner, true)
-                    .into_iter()
-                    .filter_map(|mut given| given.pop())
-                {
-                    match given {
-                        Given::Text(text) => texts.insert(text),
-                        Given::Document(delimiter, _) => delimiters.insert(delimiter),
+                for given in cats_of(inner, true) {
+                    match given.into_iter().rev().find(Given::is_input) {
+                        Some(Given::Text(text, _)) => texts.insert(text),
+                        Some(Given::Document(delimiter, ..)) => delimiters.insert(delimiter),
+                        None => false,
                     };
                 }
                 let bodies = delimiters
@@ -196,7 +271,12 @@ impl Named {
             .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
             .unwrap_or(rest.len());
         let (name, operator) = rest.split_at(end);
+        if braced && matches!(operator, "[@]" | "[*]") {
+            let values = self.assigned.get(&format!("{name}[@]"))?;
+            return Some(values.iter().cloned().collect());
+        }
         let gives_the_value = operator.is_empty()
+            || braced && operator == "[0]"
             || braced
                 && operator
                     .strip_prefix(':')
@@ -209,11 +289,20 @@ impl Named {
     }
 }
 
-/// A here-document or a here-string of a `cat` command.
+/// A here-document or a here-string of a `cat` command, and whether it is its
+/// input: without a number in front of it, or with 0.
 enum Given {
     /// Its delimiter, and whether tabs in front of a line are dropped.
-    Document(String, bool),
-    Text(String),
+    Document(String, bool, bool),
+    Text(String, bool),
+}
+
+impl Given {
+    fn is_input(&self) -> bool {
+        match self {
+            Given::Document(.., input) | Given::Text(_, input) => *input,
+        }
+    }
 }
 
 /// What each `cat` of `text` is given by here-documents and here-strings, in
@@ -254,11 +343,15 @@ fn given_to_cat(command: &str) -> (Vec<Given>, usize) {
     loop {
         // A newline ends the command only once it has its program.
         rest = rest.trim_start_matches(|ch: char| ch == ' ' || ch == '\t' || !cat && ch == '\n');
-        if let Some(behind) = rest.strip_prefix("<<<") {
-            let (text, length) = first_word(behind.trim_start_matches([' ', '\t']));
-            given.push(Given::Text(text));
-            rest = &behind.trim_start_matches([' ', '\t'])[length..];
-        } else if let Some(behind) = rest.strip_prefix("<<") {
+        // A redirection can have the number of its descriptor in front.
+        let target = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        let input = matches!(&rest[..rest.len() - target.len()], "" | "0");
+        if let Some(behind) = target.strip_prefix("<<<") {
+            let behind = behind.trim_start_matches([' ', '\t']);
+            let (text, length) = first_word(behind);
+            given.push(Given::Text(text, input));
+            rest = &behind[length..];
+        } else if let Some(behind) = target.strip_prefix("<<") {
             let (tabs, behind) = match behind.strip_prefix('-') {
                 Some(behind) => (true, behind),
                 None => (false, behind),
@@ -269,13 +362,13 @@ fn given_to_cat(command: &str) -> (Vec<Given>, usize) {
             if length == 0 {
                 break;
             }
-            given.push(Given::Document(delimiter, tabs));
+            given.push(Given::Document(delimiter, tabs, input));
             rest = &behind[length..];
-        } else if let Some(behind) = rest
-            .trim_start_matches(|ch: char| ch.is_ascii_digit())
-            .strip_prefix('>')
+        } else if let Some(behind) = target
+            .strip_prefix(['<', '>'])
+            .or_else(|| rest.strip_prefix("&>"))
         {
-            let behind = behind.trim_start_matches(['>', '&', '|', ' ', '\t']);
+            let behind = behind.trim_start_matches(['<', '>', '&', '|', ' ', '\t']);
             rest = &behind[first_word(behind).1..];
         } else {
             let (word, length) = first_word(rest);
@@ -320,7 +413,25 @@ fn first_word(text: &str) -> (String, usize) {
             },
             (Some(_), _) => word.push(ch),
             (None, '\'' | '"') => quote = Some(ch),
-            (None, '$') if matches!(chars.peek(), Some((_, '\'' | '"'))) => {}
+            (None, '$') if matches!(chars.peek(), Some((_, '\''))) => {
+                chars.next();
+                while let Some((_, ch)) = chars.next() {
+                    match ch {
+                        '\'' => break,
+                        '\\' => match chars.next() {
+                            Some((_, 'n')) => word.push('\n'),
+                            Some((_, 't')) => word.push('\t'),
+                            Some((_, next @ ('\\' | '\'' | '"'))) => word.push(next),
+                            next => {
+                                word.push(ch);
+                                word.extend(next.map(|(_, next)| next));
+                            }
+                        },
+                        _ => word.push(ch),
+                    }
+                }
+            }
+            (None, '$') if matches!(chars.peek(), Some((_, '"'))) => {}
             (None, '\\') => word.extend(chars.next().map(|(_, next)| next)),
             (None, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`') => {
                 return (word, at);
@@ -516,7 +627,11 @@ fn plain(spelled: &str) -> String {
 
 /// The value that an expansion writes in the command itself: a default, or the
 /// words that a printing substitution names.
-fn written_value(expansion: &[char], depth: usize) -> Option<String> {
+fn written_value(
+    expansion: &[char],
+    depth: usize,
+    named: Option<(&Named, usize)>,
+) -> Option<String> {
     if depth >= MAX_NESTING {
         return None;
     }
@@ -543,7 +658,7 @@ fn written_value(expansion: &[char], depth: usize) -> Option<String> {
         if !matches!(body.get(at), Some('-' | '=' | '+')) {
             return None;
         }
-        return Some(spelled(&body[at + 1..], depth + 1));
+        return Some(spelled(&body[at + 1..], depth + 1, named));
     }
     let open = if expansion.first() == Some(&'`') {
         1
@@ -555,7 +670,7 @@ fn written_value(expansion: &[char], depth: usize) -> Option<String> {
     }
     let inner: String = expansion[open..expansion.len() - 1].iter().collect();
     let rest: Vec<char> = printed_words(&inner)?.chars().collect();
-    Some(spelled(&rest, depth + 1))
+    Some(spelled(&rest, depth + 1, named))
 }
 
 /// The words that a substitution prints when one of its commands names them:
@@ -568,10 +683,11 @@ fn printed_words(substitution: &str) -> Option<String> {
     )?;
     let mut first = None;
     for segment in tokens.split(|token| *token == bash_write_guard::ShellToken::SegmentEnd) {
-        let words: Vec<&str> = bash_write_guard::command_word_tokens(segment)
+        let mut words: Vec<&str> = bash_write_guard::command_word_tokens(segment)
             .into_iter()
             .map(|word| word.text.as_str())
             .collect();
+        as_the_program(&mut words);
         let Some(printed) = printed_by(&words) else {
             continue;
         };
@@ -589,6 +705,25 @@ fn printed_words(substitution: &str) -> Option<String> {
         first.get_or_insert(joined);
     }
     first
+}
+
+/// The words of a printing command with its program by name: `command`,
+/// `builtin`, and the folder in front of it do not change what it prints.
+fn as_the_program(words: &mut Vec<&str>) {
+    while matches!(words.first(), Some(&("command" | "builtin")))
+        && !matches!(words.get(1), Some(&("-v" | "-V")))
+    {
+        words.remove(0);
+        while matches!(words.first(), Some(&("-p" | "--"))) {
+            words.remove(0);
+        }
+    }
+    if let Some(program) = words.first_mut() {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        if matches!(name, "echo" | "printf" | "which") {
+            *program = name;
+        }
+    }
 }
 
 /// Whether the printing command turns escapes into characters.
@@ -630,7 +765,7 @@ fn printed_by<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
 /// A word with each expansion replaced by the value it writes, and removed when
 /// it writes none. An expansion that a `/` follows stays: it is the folder of a
 /// path.
-fn spelled(word: &[char], depth: usize) -> String {
+fn spelled(word: &[char], depth: usize, named: Option<(&Named, usize)>) -> String {
     let mut out = String::new();
     let mut quote = None;
     let mut index = 0;
@@ -642,7 +777,7 @@ fn spelled(word: &[char], depth: usize) -> String {
             (_, '`', _) | (_, '$', Some('(' | '{')) if unpaired < MAX_UNPAIRED => {
                 let end = bash_write_guard::expansion_end(word, index);
                 unpaired += usize::from(end.is_none());
-                end.map(|end| (end, written_value(&word[index..end], depth)))
+                end.map(|end| (end, written_value(&word[index..end], depth, named)))
             }
             (_, '$', Some(next)) if next.is_ascii_alphabetic() || *next == '_' => {
                 let name = word[index + 1..]
@@ -657,6 +792,15 @@ fn spelled(word: &[char], depth: usize) -> String {
             _ => None,
         };
         if let Some((end, value)) = expansion {
+            let folder = word[end..].iter().find(|ch| !matches!(ch, '"' | '\'')) == Some(&'/');
+            // A value that the command writes elsewhere comes first; not for
+            // the folder of a path, which the reading by name looks up.
+            let value = match named {
+                Some((named, round)) if !folder => {
+                    named.elsewhere(&word[index..end], round, depth).or(value)
+                }
+                _ => value,
+            };
             // What a substitution prints outside quotes is split again, and
             // the quotes of its own words are gone by then.
             let prints = ch == '`' || word.get(index + 1) == Some(&'(');
@@ -669,9 +813,7 @@ fn spelled(word: &[char], depth: usize) -> String {
             };
             match value {
                 Some(value) => out.push_str(&value),
-                None if word[end..].iter().find(|ch| !matches!(ch, '"' | '\'')) == Some(&'/') => {
-                    out.extend(&word[index..end])
-                }
+                None if folder => out.extend(&word[index..end]),
                 None => {}
             }
             index = end;
@@ -963,7 +1105,7 @@ fn readings(
     // to the reading by name, which looks up its last part.
     let name_of = |index: usize| {
         let word = command.words[index];
-        let name = spelled(&chars[word.start..word.end], 0);
+        let name = spelled(&chars[word.start..word.end], 0, None);
         (name != spellings[index]).then_some(name)
     };
     let candidates: Vec<usize> = match program {
@@ -993,7 +1135,8 @@ fn readings(
             let word = command.words[*index];
             *index != head
                 && word.run_time
-                && !spelled(&chars[word.start..word.end], MAX_NESTING).contains([' ', '\t', '\n'])
+                && !spelled(&chars[word.start..word.end], MAX_NESTING, None)
+                    .contains([' ', '\t', '\n'])
         }))
         .collect();
     let joined = |parts: &[&[String]]| {
@@ -1017,6 +1160,20 @@ fn readings(
             && !of_word.contains(&name)
         {
             of_word.push(name);
+        }
+        // Several values and other characters can make up one name.
+        let word = command.words[*index];
+        for name in named_by.composed(&chars[word.start..word.end]) {
+            if name != spellings[*index]
+                && !plain(&name).trim().is_empty()
+                && !of_word.contains(&name)
+            {
+                of_word.push(name);
+            }
+        }
+        if named_by.spent.get() > MAX_BUILT {
+            *built = MAX_BUILT + 1;
+            return;
         }
         count += of_word.len();
         // Many words with many values each pass the bound before they are
@@ -1177,6 +1334,7 @@ fn readings_of(text: &str, named: &mut Named, built: &mut usize) -> Vec<Reading>
         views.push(view.text);
     }
     named.here_documents(text);
+    named.assigned_in(text);
     // Every view is scanned before any is read, so that an assignment counts
     // wherever the command writes it.
     let scanned: Vec<(Vec<char>, Vec<Command>)> = views

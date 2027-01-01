@@ -137,6 +137,65 @@ const FORMS: &[(&str, &str, &str)] = &[
         "echo \"; cat <<Z\"\n$(true; cat <<X\neval\nX\n) P",
         r"eval P",
     ),
+    (
+        r"here-document of cat",
+        "\"$(cat 3<<A <<B\nls\nA\neval\nB\n)\" P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(cat 0<<X\neval\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(cat </dev/null <<X\neval\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-string of cat",
+        "\"$(cat <<<$'eval\\n\\n')\" P",
+        r"eval P",
+    ),
+    (
+        r"printed in a substitution",
+        r"$(/bin/echo eval) P",
+        r"eval P",
+    ),
+    (
+        r"printed in a substitution",
+        r"$(command echo eval) P",
+        r"eval P",
+    ),
+    (
+        r"printed in a substitution",
+        r"$(builtin printf eval) P",
+        r"eval P",
+    ),
+    (
+        r"default that assigns",
+        r": ${X:=eval}; $X P",
+        r": ; eval P",
+    ),
+    (
+        r"value inside a value",
+        "$(cat <<X\n${x:-eval}\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"value inside a value",
+        r"$(cat <<<${x:-eval}) P",
+        r"eval P",
+    ),
+    (
+        r"value inside a value",
+        "${x:-$(cat <<X\neval\n\nX\n)} P",
+        r"eval P",
+    ),
+    (r"values put together", r"X=ev; ${X}al P", r"eval P"),
+    (r"values put together", r"X=ev; Y=al; $X$Y P", r"eval P"),
+    (r"values put together", r"a=(eval); ${a[0]} P", r"eval P"),
+    (r"values put together", r"a=(sh -c); ${a[@]} P", r"sh -c P"),
     (r"here-string of cat", r"$(cat <<<eval) P", r"eval P"),
     (r"here-string of cat", "$(cat -u <<<'eval\n') P", r"eval P"),
     (
@@ -564,6 +623,11 @@ fn unusual_run_time_words_get_an_answer() {
         format!("$X\n{}", "(cat \"".repeat(5_000)),
         format!("$X\n{}", "cat <<a ".repeat(5_000)),
         format!("$X\n{}", "cat - ".repeat(10_000)),
+        // Values that hold the variable again, and many values put together.
+        format!("M='{}'; {} x", "$M".repeat(50), "$M".repeat(5_000)),
+        format!("{}{} x", assignments(3_000, "v"), "$M".repeat(3_000)),
+        "${x:=".repeat(20_000),
+        "a=(".repeat(20_000),
         format!(
             "{}$({}) x",
             (0..2_000)
