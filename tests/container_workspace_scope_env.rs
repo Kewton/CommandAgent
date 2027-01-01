@@ -130,10 +130,14 @@ fn call(name: &str, arguments: Value) -> Value {
     json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": arguments}}]})
 }
 
+/// A program of the fixture that writes the environment it was started with.
+const DUMP_SCRIPT: &str = "import os\nopen('dump.txt', 'w').write(''.join(f'{k}={v}\\n' for k, v in os.environ.items()))\n";
+const DUMP_AND_SHOW: &str = "python3 dump.py && cat dump.txt";
+
 /// Print the environment, read the file it was written to, and end.
 fn print_the_environment(at: usize, _request: &str) -> Value {
     match at {
-        0 => call("Bash", json!({"command": "env > dump.txt && cat dump.txt"})),
+        0 => call("Bash", json!({"command": DUMP_AND_SHOW})),
         1 => call("Read", json!({"path": "dump.txt"})),
         _ => text("Printed the environment."),
     }
@@ -162,6 +166,7 @@ impl Fixture {
             std::fs::create_dir_all(temp.path().join(directory)).unwrap();
         }
         let work = temp.path().canonicalize().unwrap().join("workspace");
+        std::fs::write(work.join("dump.py"), DUMP_SCRIPT).unwrap();
         Self { temp, work }
     }
 
@@ -495,6 +500,7 @@ fn a_workflow_node_in_another_folder_shows_no_password() {
         "version: 1\n",
     )
     .unwrap();
+    std::fs::write(origin.join("dump.py"), DUMP_SCRIPT).unwrap();
     let workflow = fixture.temp.path().join("workflow.yaml");
     std::fs::write(
         &workflow,
@@ -511,7 +517,7 @@ fn a_workflow_node_in_another_folder_shows_no_password() {
         } else if request.contains("PIP_INDEX_URL=") {
             text("Printed the environment.")
         } else {
-            call("Bash", json!({"command": "env > dump.txt && cat dump.txt"}))
+            call("Bash", json!({"command": DUMP_AND_SHOW}))
         }
     });
     let (workflow, origin) = (workflow.to_str().unwrap(), origin.to_str().unwrap());
@@ -546,7 +552,7 @@ fn a_secret_that_cannot_be_hidden_gives_one_line() {
         for (language, line) in ["en", "ja"].into_iter().zip(lines) {
             let fixture = Fixture::new();
             let server = Server::start(|at, _| match at {
-                0 => call("Bash", json!({"command": "env > dump.txt"})),
+                0 => call("Bash", json!({"command": "python3 dump.py"})),
                 _ => text("Printed the environment."),
             });
             let mut arguments = with(&CONTAINER, &PROMPT);
