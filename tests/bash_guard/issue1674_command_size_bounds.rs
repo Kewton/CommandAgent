@@ -270,9 +270,24 @@ fn time_of(command: &str, root: &Path) -> Duration {
     taken
 }
 
-/// Twice the text takes about twice the time. The limits leave room for a
-/// loaded machine; a reading that grew with the square of the length is far
-/// over them.
+/// The least of three times of `quarter` and of `whole`, taken in turn. Load
+/// that comes or goes on the machine reaches one measurement and not the other,
+/// so one of each is not compared. `whole` is measured first and last: a single
+/// rise or fall of the load leaves it a measurement as quiet as any of
+/// `quarter`.
+fn least_times(quarter: &str, whole: &str, root: &Path) -> (Duration, Duration) {
+    let mut least = [Duration::MAX; 2];
+    for is_whole in [true, false, true, false, false, true] {
+        let command = if is_whole { whole } else { quarter };
+        let slot = &mut least[usize::from(is_whole)];
+        *slot = (*slot).min(time_of(command, root));
+    }
+    (least[0], least[1])
+}
+
+/// Four times the text takes about four times the time, and sixteen times for a
+/// reading that grows with the square of the length. The limit of eight lies
+/// between them and leaves room for a loaded machine.
 #[test]
 fn the_check_of_a_long_command_grows_with_its_length() {
     let fixture = fixture();
@@ -288,18 +303,20 @@ fn the_check_of_a_long_command_grows_with_its_length() {
     };
     let unclosed: fn(usize) -> String = |lines| with_operators("python3 -", shift_line, lines);
     for (name, make, size) in [
-        ("program body", program as fn(usize) -> String, 1000),
-        ("joined options", options, 1000),
-        ("unclosed operators", unclosed, 1000),
+        ("program body", program as fn(usize) -> String, 2000),
+        ("joined options", options, 2000),
+        ("unclosed operators", unclosed, 2000),
     ] {
-        let half = time_of(&make(size), &fixture.root);
-        let whole = time_of(&make(size * 2), &fixture.root);
-        println!("MEASURED {name}: {size} {half:?}, {} {whole:?}", size * 2);
+        let (quarter, whole) = least_times(&make(size / 4), &make(size), &fixture.root);
+        println!(
+            "MEASURED {name}: {} {quarter:?}, {size} {whole:?}",
+            size / 4
+        );
         assert!(whole < Duration::from_secs(15), "{name}: {whole:?}");
         let floor = Duration::from_millis(200);
         assert!(
-            whole < half.max(floor) * 4,
-            "{name}: {half:?} then {whole:?}"
+            whole < quarter.max(floor) * 8,
+            "{name}: {quarter:?} then {whole:?}"
         );
     }
 }
