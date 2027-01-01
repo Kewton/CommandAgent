@@ -217,6 +217,20 @@ shell, and checks the static paths in it:
   command. A command beyond that, or with a text that cannot be read, is refused.
 - After an option that the check does not know, the later words are read as text
   too.
+- Where a variable, a default value or a command substitution stands before or
+  in place of the first word of a command, the words that a shell could still
+  run are read as well, within that one command: the words behind it; the name
+  that a default value, or `echo`, `printf`, `which`, `command -v` or `type -p`
+  in a substitution, writes, judged as the command with that name written out;
+  and the value of a `-c` right behind it, read as shell text unless a name in
+  the run-time word points to Python, `jq`, a search tool or an SQL client, or
+  the variable is named `GIT` or `GIT_BIN`, or its default or printing
+  substitution writes `git`. A variable named `SSH`, `DOCKER`, `PODMAN` or `KUBECTL` is taken for
+  that program: its `-c` is not read, and no word is looked for behind the value
+  of an option that stands right behind it. So a `-c` value that another program takes can be
+  refused when, read as a shell reads it, it names a path that leaves the
+  workspace. A command that passes the bounds of this reading (1 MiB of
+  candidates in all, or 4,096 command words) is refused.
 - The refusal names the path.
 
 Remaining limits, by kind:
@@ -229,12 +243,17 @@ Remaining limits, by kind:
 - words with a variable or a command substitution, unless their fixed part
   already leaves the workspace. Such words include a path that a command inside
   a substitution reads;
-- a program named by a variable, and matching changed by shell options. A
-  command whose first word is known only at run time (a variable, a default
-  value or a command substitution before or in place of its name) is not looked
-  up, so a text given to it is not read by this check; the present checks still
-  apply to it. A folder that such a command changes is not used when the later
-  commands are judged;
+- matching changed by shell options;
+- of a command whose first word is known only at run time: a text that a program
+  named only by the run-time value takes in another way than right behind it with
+  `-c` (as `eval` or `trap` take it, or behind an operand); a tool, an option or
+  further words that only that value holds (a variable that holds `sh -c`, or
+  `"$@"`); a value that a substitution prints by another command than those named
+  above; a `-c` value behind a word whose name points to Python, `jq`, a search
+  tool or an SQL client, or behind a word that stands for `git` as above; with a variable named `SSH`, `DOCKER`, `PODMAN`
+  or `KUBECTL`, its `-c` value and a tool behind an option and its value; and a
+  folder that such a command changes, which is not used when the later commands
+  are judged;
 - tools that are not in the table: they get the other checks only;
 - a tool that starts the text in another folder by itself (a login shell of
   `su`, `find -execdir`) is judged from the folder of the command;

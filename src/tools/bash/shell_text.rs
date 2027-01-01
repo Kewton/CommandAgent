@@ -8,13 +8,19 @@
 //! refusals. A command that uses no tool of the table is not judged here.
 //! Only words without a variable or a substitution are judged; another word is
 //! refused only if its fixed part already leaves the workspace.
+//!
+//! Where a variable, a default value, or a substitution stands before or in
+//! place of a tool's name, [`runtime_word`] reads that one command further
+//! (Issue #1667).
 
 use std::path::{Component, Path, PathBuf};
 
 use super::super::bash_write_guard::{self, Inspection, ShellForm};
 use super::super::{path_guard, shell_lexical};
-use super::path_tokens::CrMode;
+use super::path_tokens::{self, CrMode};
 use super::{BashPathConfinementRejection, read_guard};
+
+mod runtime_word;
 
 /// The deepest text that is read: a text inside a text inside a text inside a
 /// text.
@@ -1522,7 +1528,9 @@ impl Judge<'_> {
 }
 
 /// The refusal of the first text of `command` that names a path outside the
-/// workspace, that cannot be read, or that passes the bounds.
+/// workspace, that cannot be read, or that passes the bounds. The texts of
+/// commands with a run-time first word are read last, so that the reasons of
+/// the refusals by name stay.
 pub(super) fn rejection(
     command: &str,
     root: &Path,
@@ -1535,11 +1543,22 @@ pub(super) fn rejection(
         raw_root,
         allowed_read_dirs,
     };
+    let outer = Folders::outer(inspection, command, root);
+    named_rejection(command, &judge, &outer)
+        .or_else(|| runtime_word::rejection(command, &judge, outer))
+}
+
+/// The refusal by the texts of the tools that `command` names.
+fn named_rejection(
+    command: &str,
+    judge: &Judge<'_>,
+    outer: &Folders,
+) -> Option<BashPathConfinementRejection> {
+    let root = judge.root;
     // A command line that cannot be read is refused by the checks before this.
     let first = texts_in(command, 0)?;
     let mut readings = first.readings;
     let mut overflow = first.overflow;
-    let outer = Folders::outer(inspection, command, root);
     let mut pending: std::collections::VecDeque<(String, usize, Folders)> = first
         .found
         .into_iter()

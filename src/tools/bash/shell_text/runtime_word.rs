@@ -1,0 +1,971 @@
+//! Commands whose first word is known only at run time (Issue #1667).
+//!
+//! The reading of [`super`] looks a tool up by name, so a variable, a default
+//! value, or a command substitution before or in place of a name hides the
+//! text given to it. This module reads, for one such command at a time, the
+//! words that a shell could still run: the words behind the run-time word, the
+//! name that a default value or a printing substitution writes, and the value
+//! of a `-c` that stands right behind a word whose program is not known.
+//!
+//! It runs only after that reading found nothing, so it can only add refusals.
+//! A command without `$` or a backtick is not looked at here.
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+
+use super::{
+    BashPathConfinementRejection, Folders, Judge, MAX_LEVELS, MAX_READINGS, MAX_TEXTS, Reader,
+    bash_write_guard, is_assignment, path_tokens, reader_of, reads_as_shell_text, refusal,
+    shell_lexical, texts_in, unread,
+};
+
+/// The deepest substitution or default inside another that is followed.
+const MAX_NESTING: usize = 32;
+/// The most characters of candidate commands built for one command line.
+const MAX_BUILT: usize = 1 << 20;
+/// The most openers without an end that are looked behind, so that the reading
+/// of a text stays linear.
+const MAX_UNPAIRED: usize = 64;
+/// The most tool words and run-time words of one command that are looked at as
+/// a command word.
+const MAX_PLACES: usize = 4096;
+/// The most words passed over to find those places in one command.
+const MAX_PLACE_STEPS: usize = 1 << 22;
+
+/// One word of a command, as positions in the text it was read from.
+#[derive(Debug, Clone, Copy)]
+struct Word {
+    start: usize,
+    end: usize,
+    /// A `$` or a backtick that a shell expands stands in the word.
+    run_time: bool,
+}
+
+/// One command of a text: its words without the redirections.
+#[derive(Debug, Default)]
+struct Command {
+    words: Vec<Word>,
+}
+
+/// What the run-time words of one command add.
+enum Reading {
+    /// A command with a name written for the run-time word: judged as the
+    /// command with that name written out, its texts included.
+    Command(String),
+    /// Words behind a run-time word: only the texts that a tool among them
+    /// hands to a shell.
+    Tools(String),
+    /// The value of a `-c` that the unknown program may hand to a shell.
+    Option(String),
+}
+
+/// Finds the commands of a text, those inside its substitutions included.
+struct Scanner<'a> {
+    chars: &'a [char],
+    commands: Vec<Command>,
+    /// The openers without an end seen so far.
+    unpaired: usize,
+}
+
+impl Scanner<'_> {
+    /// The index after the expansion that opens at `index`, which holds `$(`,
+    /// `${`, or a backtick.
+    fn end_of_expansion(&mut self, index: usize, limit: usize) -> Option<usize> {
+        let opens = self.chars[index] == '`'
+            || (self.chars[index] == '$' && matches!(self.chars.get(index + 1), Some('(' | '{')));
+        if !opens || self.unpaired >= MAX_UNPAIRED {
+            return None;
+        }
+        match bash_write_guard::expansion_end(&self.chars[..limit], index) {
+            Some(end) => Some(end),
+            None => {
+                self.unpaired += 1;
+                None
+            }
+        }
+    }
+
+    /// Reads the commands inside one expansion.
+    fn inside(&mut self, start: usize, end: usize, depth: usize) {
+        if depth >= MAX_NESTING {
+            return;
+        }
+        match (self.chars[start], self.chars.get(start + 1)) {
+            ('`', _) => self.scan(start + 1, end - 1, depth + 1),
+            // Arithmetic: only the substitutions in it run commands.
+            ('$', Some('(')) if self.chars.get(start + 2) != Some(&'(') => {
+                self.scan(start + 2, end - 1, depth + 1)
+            }
+            _ => {
+                let mut index = start + 2;
+                while index < end - 1 {
+                    if self.chars[index] == '\\' {
+                        index += 2;
+                    } else if let Some(inner) = self.end_of_expansion(index, end - 1) {
+                        self.inside(index, inner, depth + 1);
+                        index = inner;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Splits `from..to` into commands at the separators a shell knows, with
+    /// every expansion kept inside its word.
+    fn scan(&mut self, from: usize, to: usize, depth: usize) {
+        let mut command = Command::default();
+        let mut word: Option<Word> = None;
+        let mut quote = None;
+        // The next word is the target of a redirection.
+        let mut redirect = false;
+        let mut index = from;
+        while index < to {
+            let ch = self.chars[index];
+            if quote == Some('\'') {
+                if ch == '\'' {
+                    quote = None;
+                }
+                index += 1;
+                continue;
+            }
+            let open = |word: &mut Option<Word>| {
+                word.get_or_insert(Word {
+                    start: index,
+                    end: index,
+                    run_time: false,
+                });
+            };
+            if let Some(end) = self.end_of_expansion(index, to) {
+                open(&mut word);
+                if let Some(word) = &mut word {
+                    word.run_time = true;
+                }
+                self.inside(index, end, depth);
+                index = end;
+                continue;
+            }
+            match (quote, ch) {
+                (Some('"'), '"') => quote = None,
+                (_, '\\') => {
+                    if self.chars.get(index + 1) != Some(&'\n') {
+                        open(&mut word);
+                    }
+                    index += 2;
+                    continue;
+                }
+                (_, '$') => {
+                    open(&mut word);
+                    let named = self.chars.get(index + 1).is_some_and(|next| {
+                        next.is_ascii_alphanumeric() || "_@*#?-$!".contains(*next)
+                    });
+                    if let Some(word) = &mut word {
+                        word.run_time |= named;
+                    }
+                }
+                (Some(_), _) => {}
+                (None, '\'' | '"') => {
+                    open(&mut word);
+                    quote = Some(ch);
+                }
+                (None, ' ' | '\t' | '<' | '>' | ';' | '|' | '&' | '(' | ')' | '\n' | '\r') => {
+                    let redirection = matches!(ch, '<' | '>');
+                    if let Some(mut done) = word.take() {
+                        done.end = index;
+                        let descriptor = redirection
+                            && self.chars[done.start..done.end]
+                                .iter()
+                                .all(char::is_ascii_digit);
+                        if !redirect && !descriptor {
+                            command.words.push(done);
+                        }
+                        redirect = false;
+                    }
+                    if redirection {
+                        redirect = true;
+                    } else if !(matches!(ch, ' ' | '\t') || redirect && matches!(ch, '&' | '|')) {
+                        self.push(std::mem::take(&mut command));
+                        redirect = false;
+                    }
+                }
+                (None, '#') if word.is_none() => {
+                    while index + 1 < to && self.chars[index + 1] != '\n' {
+                        index += 1;
+                    }
+                }
+                (None, _) => open(&mut word),
+            }
+            index += 1;
+        }
+        if let Some(mut done) = word.take() {
+            done.end = to;
+            if !redirect {
+                command.words.push(done);
+            }
+        }
+        self.push(command);
+    }
+
+    fn push(&mut self, command: Command) {
+        if command.words.iter().any(|word| word.run_time) {
+            self.commands.push(command);
+        }
+    }
+}
+
+/// The word as a shell would take it after quote removal, by the reader of the
+/// command line; the spelling itself when that reader parts it.
+fn plain(spelled: &str) -> String {
+    let tokens =
+        bash_write_guard::shell_tokens_keeping_backslashes(spelled, path_tokens::CrMode::WordChar);
+    match tokens.as_deref() {
+        Some([bash_write_guard::ShellToken::Word(word)]) => word.text.clone(),
+        _ => spelled.to_string(),
+    }
+}
+
+/// The value that an expansion writes in the command itself: a default, or the
+/// words that a printing substitution names.
+fn written_value(expansion: &[char], depth: usize) -> Option<String> {
+    if depth >= MAX_NESTING {
+        return None;
+    }
+    if expansion.starts_with(&['$', '{']) {
+        let body = &expansion[2..expansion.len() - 1];
+        let mut at = usize::from(body.first() == Some(&'!'));
+        if body
+            .get(at)
+            .is_some_and(|ch| "@*#?-$".contains(*ch) && body.len() > at + 1)
+        {
+            at += 1;
+        } else {
+            while body
+                .get(at)
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            {
+                at += 1;
+            }
+        }
+        if body.get(at) == Some(&'[') {
+            at += body[at..].iter().position(|ch| *ch == ']')? + 1;
+        }
+        at += usize::from(body.get(at) == Some(&':'));
+        if !matches!(body.get(at), Some('-' | '=' | '+')) {
+            return None;
+        }
+        return Some(spelled(&body[at + 1..], depth + 1));
+    }
+    let open = if expansion.first() == Some(&'`') {
+        1
+    } else {
+        2
+    };
+    if expansion.starts_with(&['$', '(', '(']) {
+        return None;
+    }
+    let inner: String = expansion[open..expansion.len() - 1].iter().collect();
+    let rest: Vec<char> = printed_words(&inner)?.chars().collect();
+    Some(spelled(&rest, depth + 1))
+}
+
+/// The words that a substitution prints when one of its commands names them:
+/// `echo`, `printf`, `which`, `command -v`, and `type -p`. Of several such
+/// commands, the first that prints the name of a tool counts, else the first.
+fn printed_words(substitution: &str) -> Option<String> {
+    let tokens = bash_write_guard::shell_tokens_keeping_backslashes(
+        substitution,
+        path_tokens::CrMode::WordChar,
+    )?;
+    let mut first = None;
+    for segment in tokens.split(|token| *token == bash_write_guard::ShellToken::SegmentEnd) {
+        let words: Vec<&str> = bash_write_guard::command_word_tokens(segment)
+            .into_iter()
+            .map(|word| word.text.as_str())
+            .collect();
+        let Some(printed) = printed_by(&words) else {
+            continue;
+        };
+        let joined = printed.join(" ");
+        if joined
+            .split_whitespace()
+            .any(|word| reader_of(word).is_some())
+        {
+            return Some(joined);
+        }
+        first.get_or_insert(joined);
+    }
+    first
+}
+
+/// The words that one printing command prints.
+fn printed_by<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let (program, mut rest) = words.split_first()?;
+    let mut names_a_path = matches!(*program, "echo" | "printf" | "which");
+    if !names_a_path && !matches!(*program, "command" | "type") {
+        return None;
+    }
+    while let Some((option, behind)) = rest.split_first()
+        && option.starts_with('-')
+    {
+        names_a_path |= match *program {
+            "command" => matches!(*option, "-v" | "-V"),
+            "type" => matches!(*option, "-p" | "-P"),
+            _ => false,
+        };
+        rest = behind;
+    }
+    // The format of `printf` is not what it prints.
+    if *program == "printf" && rest.first().is_some_and(|word| word.contains('%')) {
+        rest = &rest[1..];
+    }
+    (names_a_path && !rest.is_empty()).then_some(rest)
+}
+
+/// A word with each expansion replaced by the value it writes, and removed when
+/// it writes none. An expansion that a `/` follows stays: it is the folder of a
+/// path.
+fn spelled(word: &[char], depth: usize) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut index = 0;
+    let mut unpaired = 0;
+    while index < word.len() {
+        let ch = word[index];
+        let expansion = match (quote, ch, word.get(index + 1)) {
+            (Some('\''), _, _) => None,
+            (_, '`', _) | (_, '$', Some('(' | '{')) if unpaired < MAX_UNPAIRED => {
+                let end = bash_write_guard::expansion_end(word, index);
+                unpaired += usize::from(end.is_none());
+                end.map(|end| (end, written_value(&word[index..end], depth)))
+            }
+            (_, '$', Some(next)) if next.is_ascii_alphabetic() || *next == '_' => {
+                let name = word[index + 1..]
+                    .iter()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
+                    .count();
+                Some((index + 1 + name, None))
+            }
+            (_, '$', Some(next)) if next.is_ascii_digit() || "@*#?-$!".contains(*next) => {
+                Some((index + 2, None))
+            }
+            _ => None,
+        };
+        if let Some((end, value)) = expansion {
+            // What a substitution prints outside quotes is split again, and
+            // the quotes of its own words are gone by then.
+            let prints = ch == '`' || word.get(index + 1) == Some(&'(');
+            let value = match value {
+                Some(value) if prints && quote.is_none() => Some(value.replace(['"', '\''], "")),
+                value => value,
+            };
+            match value {
+                Some(value) => out.push_str(&value),
+                None if word[end..].iter().find(|ch| !matches!(ch, '"' | '\'')) == Some(&'/') => {
+                    out.extend(&word[index..end])
+                }
+                None => {}
+            }
+            index = end;
+            continue;
+        }
+        match (quote, ch) {
+            (Some(open), _) if ch == open => {
+                quote = None;
+                // A pair of quotes that held only an expansion is dropped.
+                if out.ends_with(open) {
+                    out.pop();
+                    index += 1;
+                    continue;
+                }
+            }
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                out.push(ch);
+                index += 1;
+                if let Some(next) = word.get(index) {
+                    out.push(*next);
+                    index += 1;
+                }
+                continue;
+            }
+            (None, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+/// Whether the name of the run-time word says that its program is not a
+/// shell: Python, `jq`, and database clients read another language behind
+/// `-c`, `-c` of the search tools counts, and `-c` of `git` is a setting. Only
+/// a whole name says the last, as `GIT_BASH` names a shell; `written` is the
+/// name that a default value or a printing substitution writes.
+fn names_no_shell(word: &str, written: Option<&str>) -> bool {
+    is_named(word, &["GIT", "GIT_BIN"])
+        || written.is_some_and(|name| plain(name).rsplit('/').next() == Some("git"))
+        || word
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .map(str::to_ascii_uppercase)
+            .any(|part| {
+                part.starts_with("PY")
+                    || part.ends_with("SQL")
+                    || matches!(part.as_str(), "JQ" | "GREP" | "EGREP" | "FGREP" | "RG")
+            })
+}
+
+/// Whether the run-time word is the variable of one of these names alone.
+fn is_named(word: &str, names: &[&str]) -> bool {
+    let name = word.trim_matches(['"', '$', '{', '}']);
+    names
+        .iter()
+        .any(|program| name.eq_ignore_ascii_case(program))
+}
+
+/// Whether the run-time word is named after a program that runs its words on
+/// another machine or in a container, so a word behind its options is not taken
+/// for the value of one of them.
+fn names_elsewhere(word: &str) -> bool {
+    is_named(word, &["SSH", "DOCKER", "PODMAN", "KUBECTL"])
+}
+
+/// Which of the words behind a run-time word a shell could run: the first one,
+/// also behind options, numbers, assignments, and further run-time words, and,
+/// where `options_take_values`, behind the value of an option.
+fn positions(words: &[(String, bool)], options_take_values: bool) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut value_may_follow = false;
+    for (index, (word, run_time)) in words.iter().enumerate() {
+        if word.len() > 1 && word.starts_with('-') {
+            value_may_follow = options_take_values && !word.contains('=');
+            continue;
+        }
+        let number = word.starts_with(|ch: char| ch.is_ascii_digit());
+        if !number && !is_assignment(word) {
+            found.push(index);
+            if !run_time && !value_may_follow {
+                break;
+            }
+        }
+        value_may_follow = false;
+    }
+    found
+}
+
+/// The text of a `-c` that stands among the options right behind the run-time
+/// word, as a shell would take it.
+fn command_option_values(words: &[(String, bool)]) -> Vec<String> {
+    let arguments: Vec<String> = words.iter().map(|(word, _)| word.clone()).collect();
+    let mut values = Vec::new();
+    if let bash_write_guard::ShellForm::Command(Some(index)) =
+        bash_write_guard::shell_form(&arguments)
+    {
+        values.extend(arguments.get(index).cloned());
+    }
+    // `su`, `flock`, and `npx` also spell it out, or attach the text.
+    if let Some(first) = arguments.first() {
+        if first == "--command" {
+            values.extend(arguments.get(1).cloned());
+        } else if let Some(value) = first.strip_prefix("--command=") {
+            values.push(value.to_string());
+        } else if let Some(value) = first.strip_prefix("-c") {
+            values.push(value.to_string());
+        }
+    }
+    values.retain(|value| reads_as_shell_text(value));
+    values
+}
+
+/// Whether these words are a builtin with an option it does not take, such as
+/// `exec -it`, which runs nothing: it is the subcommand of another program.
+fn is_a_subcommand(words: &[(String, bool)]) -> bool {
+    let Some((first, _)) = words.first() else {
+        return false;
+    };
+    let letters = match first.as_str() {
+        "exec" => "cla",
+        "command" => "pvV",
+        _ => return false,
+    };
+    words.get(1).is_some_and(|(next, _)| {
+        next != "--"
+            && next.strip_prefix('-').is_some_and(|options| {
+                // Behind `-a` of `exec`, the rest of the word is its value.
+                let options = match first.as_str() {
+                    "exec" => options.split('a').next().unwrap_or_default(),
+                    _ => options,
+                };
+                !options.chars().all(|letter| letters.contains(letter))
+            })
+    })
+}
+
+/// Whether an option of `find` that runs the words behind it.
+fn runs_words_behind(word: &str) -> bool {
+    matches!(word, "-exec" | "-execdir" | "-ok" | "-okdir")
+}
+
+/// Whether a word names a tool that hands words or a text to a shell by itself,
+/// not only as a prefix of another command.
+fn names_a_tool(word: &str) -> bool {
+    reader_of(word).is_some_and(|reader| reader != Reader::Prefix)
+}
+
+/// The places of the words that a tool at `at` runs as a command: the ones a
+/// shell could run behind it, behind the file of `flock` and `script`, behind
+/// `exec` of `npm`, and behind an `-exec`. A tool that only hands a text to a
+/// shell runs no word of its command line.
+fn run_places(words: &[(String, bool)], at: usize, options_take_values: bool) -> Vec<usize> {
+    let Some(reader) = reader_of(&words[at].0) else {
+        return Vec::new();
+    };
+    if matches!(
+        reader,
+        Reader::Eval | Reader::Trap | Reader::Shell | Reader::CShell | Reader::Fish | Reader::Su
+    ) {
+        return Vec::new();
+    }
+    let behind = |from: usize| {
+        positions(&words[from..], options_take_values)
+            .into_iter()
+            .map(move |index| from + index)
+    };
+    let mut places: Vec<usize> = behind(at + 1).collect();
+    let later = match reader {
+        Reader::Flock | Reader::Script => places.iter().find(|index| !words[**index].1).copied(),
+        Reader::Npm => words[at + 1..]
+            .iter()
+            .position(|(word, _)| super::is_npm_exec(word))
+            .map(|index| at + 1 + index),
+        _ => None,
+    };
+    if let Some(later) = later {
+        places.extend(behind(later + 1));
+    }
+    if reader == Reader::Find {
+        places.extend((at + 1..words.len()).filter(|index| runs_words_behind(&words[index - 1].0)));
+    }
+    places
+}
+
+/// The tool words and run-time words behind the run-time word at `head` that
+/// stand where a shell could run them as a command, through the tools found on
+/// the way; `None` past a bound. Another word there hands no text on.
+/// `options_take_values` is about the words right behind `head`: a tool further
+/// on takes its own options.
+fn places(
+    words: &[(String, bool)],
+    head: usize,
+    options_take_values: bool,
+) -> Option<BTreeSet<usize>> {
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    let mut steps = 0;
+    // A word is queued once.
+    let queue = |places: Vec<usize>, seen: &mut HashSet<usize>, pending: &mut Vec<usize>| {
+        pending.extend(places.into_iter().filter(|place| seen.insert(*place)));
+    };
+    for start in head + 1..words.len() {
+        // The word behind `head`, and behind an `-exec` that no earlier walk
+        // has passed.
+        if start == head + 1 || (runs_words_behind(&words[start - 1].0) && !seen.contains(&start)) {
+            steps += words.len() - start;
+            if steps > MAX_PLACE_STEPS {
+                return None;
+            }
+            let found = positions(&words[start..], options_take_values)
+                .into_iter()
+                .map(|index| start + index)
+                .collect();
+            queue(found, &mut seen, &mut pending);
+        }
+    }
+    let mut found = BTreeSet::new();
+    while let Some(at) = pending.pop() {
+        let (word, run_time) = &words[at];
+        // A path below a folder that a variable names can still be a tool.
+        let tool = reader_of(word).is_some();
+        if !tool && !run_time {
+            continue;
+        }
+        found.insert(at);
+        if found.len() > MAX_PLACES {
+            return None;
+        }
+        // `exec -it` is the subcommand of another program, and runs no word.
+        if tool && !is_a_subcommand(&words[at..]) {
+            steps += words.len() - at;
+            if steps > MAX_PLACE_STEPS {
+                return None;
+            }
+            queue(run_places(words, at, true), &mut seen, &mut pending);
+        }
+    }
+    Some(found)
+}
+
+/// What the run-time words of one command add. Each candidate holds the words
+/// as they are written, so no candidate is read for further run-time words
+/// here, and the work grows with what is built.
+fn readings(chars: &[char], command: &Command, out: &mut Vec<Reading>, built: &mut usize) {
+    if *built > MAX_BUILT {
+        return;
+    }
+    let raw = |word: &Word| chars[word.start..word.end].iter().collect::<String>();
+    let spellings: Vec<String> = command.words.iter().map(raw).collect();
+    // Every word as the resolver of prefixes and the tool table see it.
+    let words: Vec<(String, bool)> = command
+        .words
+        .iter()
+        .zip(&spellings)
+        .map(|(word, spelling)| {
+            let text = if word.run_time {
+                spelling.clone()
+            } else {
+                plain(spelling)
+            };
+            (text, word.run_time)
+        })
+        .collect();
+    let assignments = |from: usize| {
+        words[from..]
+            .iter()
+            .take_while(|(word, _)| is_assignment(word))
+            .count()
+    };
+    let start = assignments(0);
+    let rest: Vec<&str> = words[start..]
+        .iter()
+        .map(|(word, _)| word.as_str())
+        .collect();
+    // The word in the program's place, behind the prefixes.
+    let program = bash_write_guard::program_after_prefixes(&rest).map(|(_, arguments)| {
+        let at = words.len().saturating_sub(arguments.len() + 1);
+        at + assignments(at)
+    });
+    // What a word writes; a path below a folder that a variable names is left
+    // to the reading by name, which looks up its last part.
+    let name_of = |index: usize| {
+        let word = command.words[index];
+        let name = spelled(&chars[word.start..word.end], 0);
+        (name != spellings[index]).then_some(name)
+    };
+    let candidates: Vec<usize> = match program {
+        Some(at) if words.get(at).is_some_and(|word| word.1) && name_of(at).is_some() => vec![at],
+        Some(at) if at < words.len() => run_places(&words, at, true),
+        // A chain of prefixes that cannot be resolved can run any later word.
+        _ => (start..words.len()).collect(),
+    };
+    let Some(head) = candidates
+        .into_iter()
+        .filter(|index| words[*index].1 && name_of(*index).is_some())
+        .min()
+    else {
+        return;
+    };
+    let options_take_values = !names_elsewhere(&spellings[head]);
+    let Some(places) = places(&words, head, options_take_values) else {
+        *built = MAX_BUILT + 1;
+        return;
+    };
+    let in_program_place =
+        program == Some(head) || (head > 0 && runs_words_behind(&words[head - 1].0));
+    // The run-time words that stand where a command can: the first, and those
+    // behind it whose own spelling holds no blank.
+    let heads: Vec<usize> = std::iter::once(head)
+        .chain(places.iter().copied().filter(|index| {
+            let word = command.words[*index];
+            *index != head
+                && word.run_time
+                && !spelled(&chars[word.start..word.end], MAX_NESTING).contains([' ', '\t', '\n'])
+        }))
+        .collect();
+    let mut add = |reading: Reading, length: usize| {
+        *built += length + 1;
+        out.push(reading);
+        *built <= MAX_BUILT
+    };
+    let joined = |parts: &[&[String]]| {
+        parts
+            .iter()
+            .flat_map(|part| part.iter())
+            .filter(|word| !word.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // The command with the name written for each of these words, and without a
+    // word that writes none.
+    let mut written = spellings.clone();
+    let mut named = false;
+    for index in &heads {
+        if let Some(name) = name_of(*index) {
+            let writes = !plain(&name).trim().is_empty();
+            named |= writes;
+            written[*index] = if writes { name } else { String::new() };
+        }
+    }
+    if named {
+        let text = joined(&[&written]);
+        let length = text.len();
+        let reading = if in_program_place {
+            Reading::Command(text)
+        } else {
+            Reading::Tools(text)
+        };
+        if !add(reading, length) {
+            return;
+        }
+    }
+
+    // The words behind a run-time word. A suffix is built only where a tool
+    // can take a text from it, so ordinary words build nothing.
+    let prefix = &spellings[..head];
+    // A later run-time word can also be the command itself, whatever the words
+    // in front of it are: the name that it writes, and what follows.
+    for index in heads.iter().copied().skip(1) {
+        if plain(&written[index])
+            .split_whitespace()
+            .any(|word| reader_of(word).is_some())
+        {
+            let text = joined(&[prefix, &written[index..]]);
+            let length = text.len();
+            if !add(Reading::Tools(text), length) {
+                return;
+            }
+        }
+    }
+    let prefix_holds_a_tool = words[..head].iter().any(|(word, _)| names_a_tool(word));
+    let last_tool = words.iter().rposition(|(word, _)| names_a_tool(word));
+    let tail = &words[head + 1..];
+    // The word right behind is the command when the run-time word is empty: it
+    // is judged with its words.
+    if let Some((first, false)) = tail.first()
+        && in_program_place
+        && !first.starts_with('-')
+        && !first.starts_with(|ch: char| ch.is_ascii_digit())
+        && !is_assignment(first)
+        && !reads_as_shell_text(first)
+        && !is_a_subcommand(tail)
+    {
+        let text = joined(&[prefix, &spellings[head + 1..]]);
+        let length = text.len();
+        if !add(Reading::Command(text), length) {
+            return;
+        }
+    }
+    if prefix_holds_a_tool && !tail.is_empty() && !is_a_subcommand(tail) {
+        let text = joined(&[prefix, &spellings[head + 1..]]);
+        let length = text.len();
+        if !add(Reading::Tools(text), length) {
+            return;
+        }
+    }
+    let mut behind_exec = head + 1;
+    let mut exec = false;
+    for at in places.iter().copied() {
+        exec |= words[behind_exec - 1..at]
+            .iter()
+            .any(|(word, _)| runs_words_behind(word));
+        behind_exec = at + 1;
+        let (first, _) = &words[at];
+        let useful = prefix_holds_a_tool || last_tool.is_some_and(|last| at <= last);
+        if reader_of(first).is_none() || !useful || is_a_subcommand(&words[at..]) {
+            continue;
+        }
+        let text = joined(&[prefix, &spellings[at..]]);
+        let length = text.len();
+        if !add(Reading::Tools(text), length) {
+            return;
+        }
+        if exec {
+            let text = format!("find -exec {}", joined(&[&spellings[at..]]));
+            let length = text.len();
+            if !add(Reading::Tools(text), length) {
+                return;
+            }
+        }
+    }
+
+    // The value of a `-c` right behind a word whose program may not be known. A
+    // value that a default writes does not say what the variable holds.
+    for index in heads {
+        if names_no_shell(&spellings[index], name_of(index).as_deref())
+            || names_elsewhere(&spellings[index])
+        {
+            continue;
+        }
+        for value in command_option_values(&words[index + 1..]) {
+            let length = value.len();
+            if !add(Reading::Option(value), length) {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether the reader of the command line can part the text into words.
+fn is_readable(text: &str) -> bool {
+    bash_write_guard::shell_tokens_keeping_backslashes(text, path_tokens::CrMode::WordChar)
+        .is_some()
+}
+
+/// What the commands of `text` with a run-time word add.
+fn readings_of(text: &str, built: &mut usize) -> Vec<Reading> {
+    let mut out = Vec::new();
+    if !text.contains(['$', '`']) {
+        return out;
+    }
+    // The text as the checks read it, and without the here-document bodies, so
+    // that a quote in a body does not hide a command behind it.
+    let mut views = vec![shell_lexical::join_lines_without_bodies(text)];
+    if let Some(view) = shell_lexical::write_guard_view(text)
+        && view.text != views[0]
+    {
+        views.push(view.text);
+    }
+    for view in views {
+        let chars: Vec<char> = view.chars().collect();
+        let mut scanner = Scanner {
+            chars: &chars,
+            commands: Vec::new(),
+            unpaired: 0,
+        };
+        scanner.scan(0, chars.len(), 0);
+        for command in &scanner.commands {
+            readings(&chars, command, &mut out, built);
+        }
+    }
+    out
+}
+
+/// One text that is still to be read.
+struct Item {
+    text: String,
+    level: usize,
+    /// The folders of the place where it stands.
+    folders: Folders,
+}
+
+/// A text, its level, and the folders it was read with.
+type Seen = (String, usize, Option<String>, Vec<String>, bool);
+
+/// The texts read so far and the ones still to read.
+#[derive(Default)]
+struct Queue {
+    pending: VecDeque<Item>,
+    seen: HashSet<Seen>,
+}
+
+impl Queue {
+    fn push(&mut self, text: String, level: usize, folders: &Folders) {
+        let key = (
+            text.clone(),
+            level,
+            folders.certain.clone(),
+            folders.bases.clone(),
+            folders.unknown,
+        );
+        if self.seen.insert(key) {
+            self.pending.push_back(Item {
+                text,
+                level,
+                folders: folders.clone(),
+            });
+        }
+    }
+}
+
+/// The refusal of the first path that a command with a run-time first word
+/// hands to a shell and that leaves the workspace. `outer` holds the folders of
+/// the command line.
+pub(super) fn rejection(
+    command: &str,
+    judge: &Judge<'_>,
+    outer: Folders,
+) -> Option<BashPathConfinementRejection> {
+    // Without an expansion there is no word that is known only at run time.
+    if !command.contains(['$', '`']) {
+        return None;
+    }
+    let root = judge.root;
+    let mut queue = Queue::default();
+    queue.push(command.to_string(), 0, &outer);
+    let mut readings = 0;
+    let mut built = 0;
+    let past_the_bounds = || {
+        Some(unread(
+            root,
+            format!(
+                "shell text behind words known only at run time passes the limit of {MAX_LEVELS} levels, {MAX_TEXTS} texts, or {MAX_READINGS} tool readings for one command, so it cannot be proven to remain in the workspace"
+            ),
+        ))
+    };
+    let mut texts = 0;
+    while let Some(item) = queue.pending.pop_front() {
+        if item.level > MAX_LEVELS || texts > MAX_TEXTS {
+            return past_the_bounds();
+        }
+        // The texts that the reading by name finds in this one, each judged
+        // from here; then those behind a run-time word.
+        let Some(found) = texts_in(&item.text, readings) else {
+            continue;
+        };
+        readings = found.readings;
+        if found.overflow {
+            return past_the_bounds();
+        }
+        let mut inner: Vec<(String, Folders)> = found
+            .found
+            .into_iter()
+            .map(|text| (text, item.folders.clone()))
+            .collect();
+        let candidates = readings_of(&item.text, &mut built);
+        if built > MAX_BUILT {
+            return past_the_bounds();
+        }
+        let mut read = HashSet::new();
+        for reading in candidates {
+            let (candidate, folders) = match reading {
+                Reading::Command(candidate) => match judge.text(&candidate, &item.folders) {
+                    Ok(folders) => (candidate, folders),
+                    Err(finding) => return Some(refusal(finding, root)),
+                },
+                Reading::Tools(candidate) => (candidate, item.folders.clone()),
+                // One line with an open quote runs nothing in a shell, and the
+                // program here may well be no shell.
+                Reading::Option(value) => {
+                    if value.contains('\n') || is_readable(&value) {
+                        inner.push((value, item.folders.clone()));
+                    }
+                    continue;
+                }
+            };
+            if !read.insert(candidate.clone()) {
+                continue;
+            }
+            // A built command that cannot be read is judged no further; the
+            // text it was built from is.
+            let Some(found) = texts_in(&candidate, readings) else {
+                continue;
+            };
+            readings = found.readings;
+            if found.overflow {
+                return past_the_bounds();
+            }
+            inner.extend(found.found.into_iter().map(|text| (text, folders.clone())));
+        }
+        for (text, from) in inner {
+            let folders = match judge.text(&text, &from) {
+                Ok(folders) => folders,
+                Err(finding) => return Some(refusal(finding, root)),
+            };
+            let before = queue.seen.len();
+            queue.push(text, item.level + 1, &folders);
+            texts += queue.seen.len() - before;
+        }
+    }
+    None
+}
