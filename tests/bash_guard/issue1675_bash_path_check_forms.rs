@@ -195,3 +195,85 @@ fn an_introduced_echo_does_not_relax_a_static_word() {
         true,
     );
 }
+
+fn python(body: &str) -> String {
+    format!("python3 - <<'EOF'\n{body}\nEOF")
+}
+
+#[test]
+fn brackets_in_one_python_heredoc_are_not_a_shell_pattern() {
+    let bodies = [
+        "x=[1,2,3]\nprint(x[:2])",
+        "x = [1, 2, 3]\nprint(x[-1], x[1:])",
+        "x = [\n    [1, 2],\n]\nprint(x[0][1])",
+        "x = [[\n1]]",
+        "d['k']=[1,2]\nprint(d['k'])",
+        "a[0]=1\nprint(a[0]/2)",
+    ];
+    let mut commands: Vec<String> = bodies.iter().map(|body| python(body)).collect();
+    commands.push("python3 <<'EOF'\nx=[1,2,3]\nprint(x[:2])\nEOF\n".to_string());
+    commands.push("python3 - <<\\EOF\nx=[1,2,3]\nEOF".to_string());
+    check(&commands, false);
+}
+
+#[test]
+fn a_path_in_or_beside_brackets_stays_refused() {
+    let bodies = [
+        "open('/proc/1/environ')".to_string(),
+        "open(x['/proc/1/environ'])".to_string(),
+        format!("open(x['{RECORD}/a'])"),
+        "open(x['/root/.ssh/id_rsa'])".to_string(),
+        "open(['../x'])".to_string(),
+        "open(x['..'])".to_string(),
+        "open(x[..])".to_string(),
+        "x[1,..]".to_string(),
+        "open(['~'])".to_string(),
+        "x[1,~]".to_string(),
+        "open(['sub/link'])".to_string(),
+        "open(['link'])".to_string(),
+        "x[0,'link']".to_string(),
+        "x[0,link]".to_string(),
+        "x=[1,link]".to_string(),
+        "open(x[0]+'/../a')".to_string(),
+        "x=[1,2]\nopen('/proc/1/environ')".to_string(),
+        "x=[1,2]\nopen('../x')".to_string(),
+        "x=[1,2]\nopen('~/x')".to_string(),
+        "x=[1,2]\nopen('link')".to_string(),
+    ];
+    let commands: Vec<String> = bodies.iter().map(|body| python(body)).collect();
+    check(&commands, true);
+}
+
+/// Nothing but the one plain call counts: the same heredoc given to a shell, or
+/// beside a definition, another command, or a redirect, is read as before.
+#[test]
+fn any_other_command_shape_reads_the_brackets_as_before() {
+    let body = "x=[1,2,3]\nprint(x[:2])\nEOF";
+    let heads = [
+        "bash <<'EOF'",
+        "sh <<'EOF'",
+        "python3 - <<EOF",
+        "python3 -c x <<'EOF'",
+        "python3 -u - <<'EOF'",
+        "/usr/bin/python3 - <<'EOF'",
+        "python <<'EOF'",
+        "'python3' - <<'EOF'",
+        "X=1 python3 - <<'EOF'",
+        "python3() { sh; }; python3 - <<'EOF'",
+        "python3 - <<'EOF' | sh",
+        "python3 - <<'EOF' > a.txt",
+        "python3 - <<'EOF' <<'B'",
+        "cd sub\npython3 - <<'EOF'",
+        "true && python3 - <<'EOF'",
+        "python3 - <<'EOF",
+        "python3 - <<\"EOF",
+        "python3 - <<'EOF'; true",
+    ];
+    let mut commands: Vec<String> = heads.iter().map(|head| format!("{head}\n{body}")).collect();
+    commands.push(format!("python3 - <<'EOF'\n{body}\ncat x[:2]"));
+    commands.push(format!(
+        "function python3 {{ sh; }}\npython3 - <<'EOF'\n{body}"
+    ));
+    commands.push("python3 - <<'EOF'\nx=[1,2,3]".to_string());
+    check(&commands, true);
+}

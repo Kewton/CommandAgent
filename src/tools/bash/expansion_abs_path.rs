@@ -21,7 +21,7 @@ pub(super) const CASE_C_GUIDANCE: &str = "use a workspace-relative path such as 
 /// output of `strip_comments_and_heredocs`; `None` fails closed.
 #[cfg(test)]
 pub(super) fn input_command_refused(elided: Option<&str>) -> bool {
-    input_command_judgement(elided).refused
+    input_command_judgement(elided, false).refused
 }
 
 /// The case C answer for one command.
@@ -36,7 +36,8 @@ pub(super) struct Judgement {
 }
 
 /// [`input_command_refused`] with what the caller still has to prove.
-pub(super) fn input_command_judgement(elided: Option<&str>) -> Judgement {
+/// `python_body` says that the command is one `python3` heredoc.
+pub(super) fn input_command_judgement(elided: Option<&str>, python_body: bool) -> Judgement {
     let refusal = Judgement {
         refused: true,
         joined_paths: Vec::new(),
@@ -49,7 +50,11 @@ pub(super) fn input_command_judgement(elided: Option<&str>) -> Judgement {
     if !judge(text, Reading::default()).0 {
         return Judgement::default();
     }
-    let (refused, words) = judge(text, Reading { path_parts: true });
+    let reading = Reading {
+        path_parts: true,
+        python_body,
+    };
+    let (refused, words) = judge(text, reading);
     if refused {
         return refusal;
     }
@@ -69,6 +74,9 @@ pub(super) fn input_command_judgement(elided: Option<&str>) -> Judgement {
 struct Reading {
     /// A builtin name that is only a part of a plain path is no use of it.
     path_parts: bool,
+    /// The brackets are those of a `python3` program (Issue #1675): no shell
+    /// subscript and no `[` command.
+    python_body: bool,
 }
 
 /// Whether the rule refuses `text`, and the words it recorded.
@@ -375,16 +383,19 @@ impl<'a> Analyzer<'a> {
             self.expansion.unreadable = true;
         }
         self.recorded_words.push(word.to_string());
-        if has_evaluated_subscript(word) {
+        let shell_brackets = !self.reading.python_body;
+        if shell_brackets && has_evaluated_subscript(word) {
             self.expansion.nested_shell = true;
         }
         if self.simple.arithmetic_word_seen && has_literal_expansion_text(word) {
             self.expansion.nested_shell = true;
         }
-        if has_subscript_assignment(word) || is_integer_special_variable_assignment(word) {
+        if (shell_brackets && has_subscript_assignment(word))
+            || is_integer_special_variable_assignment(word)
+        {
             self.expansion.nested_shell = true;
         }
-        if has_unclosed_subscript_word(word) {
+        if shell_brackets && has_unclosed_subscript_word(word) {
             self.expansion.nested_shell = true;
             self.expansion.unclosed_subscript = true;
         }
@@ -405,7 +416,9 @@ impl<'a> Analyzer<'a> {
             self.simple.arithmetic_compare = true;
             self.simple.arithmetic_word_seen = true;
         }
-        if !self.is_path_only(word) && word_is_arithmetic_word(word) {
+        if !(self.is_path_only(word) || self.is_python_bracket(word))
+            && word_is_arithmetic_word(word)
+        {
             self.simple.arithmetic_word_seen = true;
         }
         let basename = word.rsplit('/').next().unwrap_or(word);
@@ -461,7 +474,9 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
-        if !self.is_path_only(word) && word_matches_any_identifier(word, &UNCONDITIONAL_BUILTINS) {
+        if !(self.is_path_only(word) || self.is_python_bracket(word))
+            && word_matches_any_identifier(word, &UNCONDITIONAL_BUILTINS)
+        {
             self.expansion.nested_shell = true;
         }
         if word_contains_long_name(word) {
@@ -483,7 +498,13 @@ impl<'a> Analyzer<'a> {
     }
 
     fn names_builtin(&self, word: &str, name: &str) -> bool {
-        !self.is_path_only(word) && word_matches_identifier(word, name)
+        !(self.is_path_only(word) || self.is_python_bracket(name))
+            && word_matches_identifier(word, name)
+    }
+
+    /// `[` or `[[` in a Python program is no shell command.
+    fn is_python_bracket(&self, word: &str) -> bool {
+        self.reading.python_body && matches!(word, "[" | "[[")
     }
 
     fn finish_simple_command(&mut self, end: usize) {

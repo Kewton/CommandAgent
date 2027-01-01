@@ -92,16 +92,20 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
     // has readable text, so the raw fallback is only a belt-and-braces guard.
     let elided = super::super::shell_lexical::strip_comments_and_heredocs(command);
     let text = elided.as_deref().unwrap_or(command);
-    let mut verdict = inspect_text(text, CrMode::Separator, false);
+    // Issue #1675: in one `python3` heredoc, brackets are Python's.
+    let python_body = super::super::shell_lexical::is_one_python_heredoc(command);
+    let mut verdict = inspect_text(text, CrMode::Separator, false, python_body);
     // Issue #613: Bash keeps a carriage return inside the word. Read the text
     // that way too and union the verdicts, so an outward path whose spelling
     // holds a `\r` is refused when either reading sees it. The two readings
     // coincide when the text has no `\r`.
     if text.contains('\r') {
-        merge(&mut verdict, inspect_text(text, CrMode::WordChar, false));
+        let other = inspect_text(text, CrMode::WordChar, false, python_body);
+        merge(&mut verdict, other);
     }
     if verdict.unverifiable.is_none() {
-        let case_c = super::expansion_abs_path::input_command_judgement(elided.as_deref());
+        let case_c =
+            super::expansion_abs_path::input_command_judgement(elided.as_deref(), python_body);
         if case_c.refused {
             verdict.unverifiable = Some(UNREADABLE_WORD.to_string());
             verdict.case_c = true;
@@ -126,15 +130,18 @@ pub(super) fn inspect_shell_text(command: &str) -> ReadVerdict {
         super::ends_for_the_word_reader,
     );
     let text = text.as_str();
-    let mut verdict = inspect_text(text, CrMode::Separator, true);
+    let mut verdict = inspect_text(text, CrMode::Separator, true, false);
     if text.contains('\r') {
-        merge(&mut verdict, inspect_text(text, CrMode::WordChar, true));
+        merge(
+            &mut verdict,
+            inspect_text(text, CrMode::WordChar, true, false),
+        );
     }
     verdict
 }
 
 /// The read-path judgement of one carriage-return reading of the elided text.
-fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
+fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool, python_body: bool) -> ReadVerdict {
     let Some(segments) = path_tokens::read_segments(text, cr_mode) else {
         return ReadVerdict {
             unverifiable: Some(UNREADABLE_WORD.to_string()),
@@ -202,6 +209,19 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
                 extend_embedded(&mut verdict.candidates, &word.text);
                 continue;
             }
+            if python_body && is_python_bracket_word(word) {
+                // Read by its spelling, and what stands between the brackets
+                // and commas is judged too, so neither hides a path.
+                push_static(
+                    &mut verdict.candidates,
+                    word,
+                    index >= leading,
+                    index >= leading,
+                );
+                collect_relative_targets(&mut verdict.relative_words, word, index >= leading);
+                push_bracket_pieces(&mut verdict, &word.text);
+                continue;
+            }
             if word.glob && shell_text {
                 // Both the spelled path and what it can match are proven.
                 push_static(&mut verdict.candidates, word, index >= leading, false);
@@ -258,6 +278,37 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool) -> ReadVerdict {
         }
     }
     verdict
+}
+
+/// A word of a Python program whose brackets the shell reading would refuse
+/// whatever the file system holds: a `,`, a `\`, or a POSIX class opener beside
+/// a `[` cannot be proven as a file name pattern. No word with a `/` or with
+/// another pattern character counts, so every other bracket word is read as
+/// before and nothing accepted before is judged again.
+fn is_python_bracket_word(word: &Word) -> bool {
+    let text = word.text.as_str();
+    word.glob
+        && !word.dynamic
+        && text.contains('[')
+        && !text.contains(['/', '*', '?', '{', '}'])
+        && (text.contains([',', '\\'])
+            || ["[:", "[=", "[."].iter().any(|class| text.contains(class)))
+}
+
+/// The parts of a bracket word, each judged as a word of its own: a parent or
+/// home spelling, and a name that may be a link leading out.
+fn push_bracket_pieces(verdict: &mut ReadVerdict, text: &str) {
+    for piece in text.split(['[', ']', ',', ':', '=', '+', '\\']) {
+        let piece = Word {
+            text: piece.to_string(),
+            ..Word::default()
+        };
+        if is_parent_or_home_literal(&piece.text) {
+            push_static(&mut verdict.candidates, &piece, true, true);
+        } else {
+            collect_relative_targets(&mut verdict.relative_words, &piece, true);
+        }
+    }
 }
 
 /// Words after which the next word is still a command. `function` and `coproc`
