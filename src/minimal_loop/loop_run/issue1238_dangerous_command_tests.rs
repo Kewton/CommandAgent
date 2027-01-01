@@ -1335,6 +1335,84 @@ mod issue1676 {
         assert!(world.root.join("build/keep").exists());
     }
 
+    // 今は結果を変えない。tool と食い違わないために置く
+    #[test]
+    fn the_gate_and_the_tool_answer_one_text_alike() {
+        use crate::minimal_loop::loop_run::runtime_bash_workspace_policy as policy;
+        use crate::mode::ExecutionMode;
+        use crate::tools::registry::{ToolContext, ToolRegistry};
+        use crate::tools::workspace_policy::WorkspacePolicy;
+        let world = world(true);
+        let cfg = config(world.root.clone());
+        let context = ToolContext {
+            root: world.root.clone(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: None,
+            expected_paths: Vec::new(),
+            protected_paths: Vec::new(),
+        };
+        let outside = world.base.join("zz").display().to_string();
+        let passes = [
+            "rm -rf ./build".to_string(),
+            "rm -Rf ./build".to_string(),
+            format!("rm -rf {outside}"),
+            format!("rm -rf ./build {outside}"),
+            format!("mkdir -p {outside} && rm -rf {outside}"),
+        ];
+        let refused = [
+            "rm -rf /".to_string(),
+            "rm -rf ~".to_string(),
+            "rm -rf ..".to_string(),
+            "rm -rf .".to_string(),
+            "rm -rf ./build /".to_string(),
+            format!("rm -rf {}", world.root.display()),
+            format!("rm -rf {}", world.state.display()),
+            "rm -rf ./build && cat .env".to_string(),
+            "bash -c 'rm -rf ./build'".to_string(),
+            "env rm -rf ./build".to_string(),
+        ];
+        let cases = passes
+            .iter()
+            .map(|command| (command, false))
+            .chain(refused.iter().map(|command| (command, true)));
+        for (command, refuses) in cases {
+            // Nothing is deleted even if a check is broken: `false &&` stops the
+            // shell, and a call with no time left starts no process at all.
+            let command = format!("false && {command}");
+            let decision = decide(&world, RunSessionStepKind::Implement, &command);
+            let gate = if decision.blocked {
+                Some(decision.reason.clone())
+            } else {
+                policy::raw_text_refusal(&decision, &command)
+            };
+            let tool = ToolRegistry::default()
+                .for_call(&cfg, None, 0)
+                .with_bash_access(decision.bash_access.as_ref())
+                .with_step_remaining(std::time::Duration::ZERO)
+                .execute_with_cancel(
+                    "Bash",
+                    &json!({ "command": command }),
+                    &context,
+                    || false,
+                    || false,
+                )
+                .expect_err("no command is started")
+                .to_string();
+            let started = tool.starts_with("command_timeout: ");
+            assert_eq!(gate.is_some(), refuses, "{command}: {gate:?}");
+            assert_eq!(!started, refuses, "{command}: {tool}");
+            if gate.as_deref() == MESSAGE {
+                assert_eq!(Some(tool.as_str()), MESSAGE, "{command}");
+            }
+        }
+        assert!(world.root.join("build/keep").exists());
+        assert!(world.base.join("zz/keep").exists());
+    }
+
     /// The before and after of the recorded commands: `blocked_reason` is the
     /// judgement before this change, and no recorded command differs.
     #[test]
