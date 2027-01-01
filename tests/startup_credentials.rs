@@ -1674,6 +1674,9 @@ mod an_unavailable_executable {
 
     use super::*;
 
+    const NOT_THE_STARTED_FILE: &str =
+        "this executable's path does not lead to the started file; on Linux this needs /proc";
+
     fn second_name() -> (tempfile::TempDir, PathBuf, File) {
         let built = Path::new(env!("CARGO_BIN_EXE_commandagent"));
         let directory = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
@@ -1733,6 +1736,114 @@ mod an_unavailable_executable {
         assert_ends_with(&output, "this executable could not be found", &provider);
     }
 
+    /// The descriptor number the program is held at in the child of the test below.
+    const HELD_AT: i32 = 40;
+
+    /// Writes `text` to a file of the child's own, before its exec.
+    ///
+    /// # Safety
+    /// For the new child: `open`, `write`, and `close` are async-signal-safe.
+    unsafe fn put(path: &std::ffi::CStr, text: &[u8]) -> bool {
+        // SAFETY: `path` ends in a NUL, and `text` is readable for its length.
+        unsafe {
+            let file = libc::open(path.as_ptr(), libc::O_WRONLY);
+            let written = libc::write(file, text.as_ptr().cast(), text.len());
+            file >= 0 && libc::close(file) == 0 && usize::try_from(written) == Ok(text.len())
+        }
+    }
+
+    /// The name the program was started under now leads to another file. Showing that takes a
+    /// mount, in a namespace of the child's own. Where the host gives none, nothing is judged,
+    /// unless `COMMANDAGENT_TEST_MOUNTS` is `required`.
+    #[test]
+    fn a_name_that_leads_to_another_file_ends_the_start_and_runs_nothing_else() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let (directory, program, open) = second_name();
+        let ran = directory.path().join("ran");
+        let other = directory.path().join("other");
+        exec_fixture::stage(
+            &other,
+            Some(&format!("#!/bin/sh\n: > '{}'\n", ran.display())),
+            "755",
+        );
+
+        // As before while the name leads to the program.
+        let provider = FakeProvider::holding();
+        let child = through(&open, workspace.path())
+            .args(lm_studio_arguments(&provider.url))
+            .env("OPENAI_API_KEY", DUMMY)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        provider.wait_for_request();
+        stop(child);
+
+        let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let (program, other) = (path(&program), path(&other));
+        // SAFETY: these only read this process's own identifiers.
+        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let users = format!("{user} {user} 1").into_bytes();
+        let groups = format!("{group} {group} 1").into_bytes();
+        let provider = FakeProvider::start();
+        let mut command = Command::new(format!("/proc/self/fd/{HELD_AT}"));
+        command
+            .current_dir(workspace.path())
+            .env_clear()
+            .env("HOME", workspace.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("OPENAI_API_KEY", DUMMY)
+            .args(lm_studio_arguments(&provider.url))
+            .stdin(Stdio::null());
+        // SAFETY: only `unshare`, `mount`, `open`, `write`, `close`, and `dup2` run in the
+        // child, and everything they read was made before the fork. Nothing here allocates.
+        // Every mount is made private to the child's namespace before the one it adds.
+        unsafe {
+            command.pre_exec(move || {
+                let none = std::ptr::null();
+                let refused = || std::io::Error::from_raw_os_error(libc::ENOTSUP);
+                if libc::unshare(libc::CLONE_NEWNS) != 0
+                    && (libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0
+                        || !put(c"/proc/self/setgroups", b"deny")
+                        || !put(c"/proc/self/uid_map", &users)
+                        || !put(c"/proc/self/gid_map", &groups))
+                {
+                    return Err(refused());
+                }
+                let private = libc::MS_REC | libc::MS_PRIVATE;
+                if libc::mount(none, c"/".as_ptr(), none, private, none.cast()) != 0 {
+                    return Err(refused());
+                }
+                // Opened before the name is covered: this is the file that starts.
+                let held = libc::open(program.as_ptr(), libc::O_RDONLY);
+                if held < 0 || libc::dup2(held, HELD_AT) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let bind = libc::MS_BIND;
+                if libc::mount(other.as_ptr(), program.as_ptr(), none, bind, none.cast()) != 0 {
+                    return Err(refused());
+                }
+                Ok(())
+            });
+        }
+        let output = match command.output() {
+            Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => {
+                assert_ne!(
+                    std::env::var("COMMANDAGENT_TEST_MOUNTS").as_deref(),
+                    Ok("required"),
+                    "this host gave the child no mount"
+                );
+                return;
+            }
+            output => output.unwrap(),
+        };
+        assert!(!ran.exists(), "another file was run");
+        assert_ends_with(&output, NOT_THE_STARTED_FILE, &provider);
+    }
+
     #[test]
     fn an_executable_that_cannot_be_started_again_ends_the_start() {
         let workspace = tempfile::tempdir().unwrap();
@@ -1752,11 +1863,7 @@ mod an_unavailable_executable {
         });
         std::fs::set_permissions(directory.path(), opened).unwrap();
         if let Some(output) = output {
-            assert_ends_with(
-                &output.unwrap(),
-                "this executable could not be started again",
-                &provider,
-            );
+            assert_ends_with(&output.unwrap(), NOT_THE_STARTED_FILE, &provider);
         }
     }
 }

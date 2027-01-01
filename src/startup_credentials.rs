@@ -455,6 +455,8 @@ mod boot {
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
+    #[cfg(any(target_os = "linux", test))]
+    use std::path::Path;
     use std::path::PathBuf;
 
     use super::{Held, frame};
@@ -582,7 +584,7 @@ mod boot {
         let executable = own_executable().unwrap_or_else(|reason| stop(reason));
         let mut arguments = std::env::args_os();
         let first = arguments.next();
-        let mut command = std::process::Command::new(executable);
+        let mut command = std::process::Command::new(&executable);
         if let Some(first) = first {
             command.arg0(first);
         }
@@ -600,6 +602,13 @@ mod boot {
             command.env(TAKEN_OUT_ENV, THE_WORD);
         }
         set_flag(reader, libc::F_SETFD, 0);
+        // Last before the exec, so as little as possible can change between the two.
+        #[cfg(target_os = "linux")]
+        if !leads_to_the_same_file(&executable, Path::new("/proc/self/exe")) {
+            stop(
+                "this executable's path does not lead to the started file; on Linux this needs /proc",
+            );
+        }
         let _failure = command.exec();
         stop("this executable could not be started again")
     }
@@ -626,6 +635,15 @@ mod boot {
             return Err("the started file is not this program; on Linux, start it directly");
         }
         Ok(path)
+    }
+
+    /// Whether `path` and `started` are one file, by the device and inode the same call gives for
+    /// each. What cannot be read is not.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn leads_to_the_same_file(path: &Path, started: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let file = |path: &Path| std::fs::metadata(path).map(|found| (found.dev(), found.ino()));
+        matches!((file(path), file(started)), (Ok(one), Ok(other)) if one == other)
     }
 
     /// Whether `areas`, Linux's list of a process's mapped areas, says the one holding `address`
@@ -1199,6 +1217,27 @@ mod tests {
             "{stderr}"
         );
         assert!(stderr.contains("setting-at-exit=0"), "{stderr}");
+    }
+
+    /// A name and the same bytes do not make one file.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn two_paths_are_one_file_only_by_device_and_inode() {
+        use super::boot::leads_to_the_same_file as same;
+        let directory = tempfile::tempdir().unwrap();
+        let [one, twin, linked, pointed, missing] =
+            ["one", "twin", "linked", "pointed", "missing"].map(|name| directory.path().join(name));
+        std::fs::write(&one, "the same bytes").unwrap();
+        std::fs::write(&twin, "the same bytes").unwrap();
+        std::fs::hard_link(&one, &linked).unwrap();
+        std::os::unix::fs::symlink(&one, &pointed).unwrap();
+        for path in [&one, &linked, &pointed] {
+            assert!(same(path, &one), "{path:?}");
+        }
+        assert!(!same(&twin, &one));
+        assert!(!same(&missing, &one));
+        assert!(!same(&one, &missing));
+        assert!(!same(&missing, &missing));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
