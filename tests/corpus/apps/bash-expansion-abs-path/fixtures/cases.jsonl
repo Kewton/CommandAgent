@@ -222,7 +222,7 @@
 {"id": "FIX4-46", "command": "echo BASH_ALIASES /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-47", "command": "echo x=ENV /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-48", "command": "echo PATH=/tmp:ENV /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
-{"id": "FIX4-49", "command": "echo x/read /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-49", "command": "echo x/read /usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-50", "command": "printf -v x=y /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-51", "command": "set -o pipefail /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-52", "command": "set +o nounset /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
@@ -235,7 +235,7 @@
 {"id": "FIX5-04", "command": "export FOO=/usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-05", "command": "builtin echo /usr/lib:/opt/x", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-06", "command": "coproc echo /usr/lib:/opt/x", "expect": "allow", "known_limit": false, "group": "fix5"}
-{"id": "FIX5-07", "command": "echo x/read /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix5"}
+{"id": "FIX5-07", "command": "echo x/read /usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-08", "command": "trap '' TERM; echo /usr/lib:/opt/x", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-09", "command": "trap \"\" TERM; echo /usr/lib:/opt/x", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-10", "command": "trap - TERM; echo /usr/lib:/opt/x", "expect": "allow", "known_limit": false, "group": "fix5"}

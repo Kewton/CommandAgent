@@ -100,11 +100,16 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
     if text.contains('\r') {
         merge(&mut verdict, inspect_text(text, CrMode::WordChar, false));
     }
-    if verdict.unverifiable.is_none()
-        && super::expansion_abs_path::input_command_refused(elided.as_deref())
-    {
-        verdict.unverifiable = Some(UNREADABLE_WORD.to_string());
-        verdict.case_c = true;
+    if verdict.unverifiable.is_none() {
+        let case_c = super::expansion_abs_path::input_command_judgement(elided.as_deref());
+        if case_c.refused {
+            verdict.unverifiable = Some(UNREADABLE_WORD.to_string());
+            verdict.case_c = true;
+        }
+        // Issue #1675: judged as the separate spelling of the option is.
+        verdict
+            .candidates
+            .extend(case_c.joined_paths.into_iter().map(ReadCandidate::Literal));
     }
     verdict
 }
