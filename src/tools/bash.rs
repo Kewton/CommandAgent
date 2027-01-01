@@ -13,6 +13,7 @@ use crate::tools::workspace_scope::bash_decision::BashAnswer;
 
 pub(crate) mod argument_roles;
 mod expansion_abs_path;
+mod listing_words;
 pub(crate) mod path_tokens;
 mod read_guard;
 
@@ -1284,7 +1285,8 @@ pub(crate) fn structural_refusal(command: &str) -> Option<StructuralRefusal> {
     {
         return Some(StructuralRefusal::Dangerous);
     }
-    (lower.contains("printenv") || lower.contains("env |"))
+    // The fixed pieces stay: the word reader only adds to them.
+    (lower.contains("printenv") || lower.contains("env |") || listing_words::matches(command))
         .then_some(StructuralRefusal::EnvironmentListing)
 }
 
@@ -1294,7 +1296,9 @@ pub(crate) fn structural_refusal(command: &str) -> Option<StructuralRefusal> {
 fn only_plain_rm_calls_match(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     // Without the flags of those calls, no other text of the class may remain.
-    if structural_refusal(&lower.replace("rm -rf ", "rm ")).is_some() {
+    // The words are read as written, so their case is kept.
+    let rest = command.replace("rm -rf ", "rm ").replace("rm -Rf ", "rm ");
+    if structural_refusal(&rest).is_some() {
         return false;
     }
     let Some(calls) = plain_command_starts(command) else {
@@ -2837,7 +2841,7 @@ mod tests {
                 assert_eq!(structural_refusal(&command), Some(Dangerous), "{command}");
             }
         }
-        assert_eq!(structural_refusal("env|sort"), None);
+        assert_eq!(structural_refusal("env|sort"), Some(EnvironmentListing));
     }
 
     /// Issue #1662: every entry that refuses keeps the class in the error type.
