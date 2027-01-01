@@ -520,8 +520,22 @@ api_key_env = "VLLM_API_KEY"
 ```
 
 The `/v1/models` probe sends no credentials, so a server that requires
-authentication (401) is never negotiated; `api_key_env` applies only to later
-chat requests. The written `base_url = "${COMMANDINFER_BASE_URL}"` is a
+authentication (401/403) is never negotiated; `api_key_env` applies only to later
+chat requests. No probe is sent, and no warning is printed, when all three hold:
+
+- the variable named by `api_key_env` has a non-blank value (process environment
+  or credentials store);
+- no role on this connection takes the first model the probe would report (each
+  model is set by a preset or flag, or inherited from one that is);
+- `context_budget` is configured (flag or preset).
+
+`--doctor` then reports CommandInfer negotiation as `probe skipped` (pass, with
+`details.probe_skipped: true` in JSON). Models and budget resolve as they do
+after a refused probe. Without the probe, a `context_budget` above the server's
+`max_model_len` is not refused at start; this also applies to a server that
+needs no authentication when a key is configured and all three hold.
+
+The written `base_url = "${COMMANDINFER_BASE_URL}"` is a
 reference, not a stored URL: a later start still needs `COMMANDINFER_BASE_URL`
 in the environment, and without it config resolution stops because
 `COMMANDINFER_BASE_URL` is not set.

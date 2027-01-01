@@ -6,7 +6,9 @@
 //! from `COMMANDINFER_BASE_URL`. URL shape and model names never decide it.
 //! Negotiation probes `/v1/models` once per process with a short bound, never
 //! fails the run on a probe failure, never prints the URL, and skips a
-//! non-loopback host under `--offline`.
+//! non-loopback host under `--offline`. The probe sends no credential, so it is
+//! also not sent when a key is configured and it has nothing left to decide
+//! (Issue #1677).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -52,6 +54,10 @@ pub enum Outcome {
         reason: String,
     },
     OfflineSkipped,
+    /// No probe was sent (Issue #1677): the connection's key variable holds a
+    /// value, no role on it takes the first served model, and the context
+    /// budget is configured. This is not a failed negotiation.
+    ProbeSkippedConfigured,
 }
 
 /// The resolved CommandInfer declaration and negotiation result for one run,
@@ -237,6 +243,40 @@ fn probe(base_url: &str) -> Result<Vec<crate::providers::lm_studio::ModelMetadat
     Ok(entries)
 }
 
+/// Which of the executor, planner, and classifier take the first served model:
+/// the role uses this connection and its inheritance chain ends at the built-in
+/// default.
+fn first_served_followers(
+    applies: [bool; 3],
+    model: &Sourced<String>,
+    planner_model: &Sourced<String>,
+    classifier_model: &Sourced<String>,
+) -> [bool; 3] {
+    let provider = |index: usize, role: &'static str| {
+        if applies[index] {
+            "openai-compatible"
+        } else {
+            role
+        }
+    };
+    let executor = RoleModelFact::new(&model.source, &model.value, provider(0, "executor"));
+    let planner = RoleModelFact::new(
+        &planner_model.source,
+        &planner_model.value,
+        provider(1, "planner"),
+    );
+    let classifier = RoleModelFact::new(
+        &classifier_model.source,
+        &classifier_model.value,
+        provider(2, "classifier"),
+    );
+    [
+        applies[0] && model_origin::executor_is_builtin_default(executor),
+        applies[1] && model_origin::planner_is_builtin_default(planner, executor),
+        applies[2] && model_origin::classifier_is_builtin_default(classifier, planner, executor),
+    ]
+}
+
 /// Applies CommandInfer defaults and negotiation to a resolved configuration.
 /// Probe failures keep today's resolution and only warn (once per process).
 #[allow(clippy::too_many_arguments, reason = "wires resolved config fields")]
@@ -290,6 +330,31 @@ pub(super) fn apply(
         compatible.commandinfer = status;
         return Ok(());
     }
+    // Judge the true origin from the pre-replacement snapshot: a role only
+    // follows the automatic first-served model when its whole inheritance chain
+    // ends at the built-in default. A model chosen by the preset/flag, or
+    // inherited from one, keeps its own model.
+    let applies = [
+        compatible.applies_to(ProviderRole::Executor),
+        compatible.applies_to(ProviderRole::Planner),
+        compatible.applies_to(ProviderRole::Classifier),
+    ];
+    let follows_first_served =
+        first_served_followers(applies, model, planner_model, classifier_model);
+    // The probe carries no key, so a server that requires one refuses it on
+    // every start. Do not send it when the run would take nothing from it.
+    // The key is looked up the way the chat request looks it up.
+    if context_budget.source != "default"
+        && !follows_first_served.contains(&true)
+        && compatible
+            .api_key_env
+            .as_deref()
+            .is_some_and(|name| super::load_process_api_key(name).is_ok())
+    {
+        status.outcome = Outcome::ProbeSkippedConfigured;
+        compatible.commandinfer = status;
+        return Ok(());
+    }
     match cached_probe(&normalized, kind) {
         Ok(entries) => {
             let first_writable = entries
@@ -306,46 +371,7 @@ pub(super) fn apply(
                 planner_model.source.clone(),
                 classifier_model.source.clone(),
             ];
-            let applies = [
-                compatible.applies_to(ProviderRole::Executor),
-                compatible.applies_to(ProviderRole::Planner),
-                compatible.applies_to(ProviderRole::Classifier),
-            ];
-            // Judge the true origin from the pre-replacement snapshot: a role
-            // only follows the automatic first-served model when its whole
-            // inheritance chain ends at the built-in default. A model chosen by
-            // the preset/flag, or inherited from one, keeps its own model.
-            let role_provider = |index: usize, fallback: &'static str| {
-                if applies[index] {
-                    "openai-compatible"
-                } else {
-                    fallback
-                }
-            };
-            let executor_fact = RoleModelFact::new(
-                &final_sources[0],
-                &final_models[0],
-                role_provider(0, "executor"),
-            );
-            let planner_fact = RoleModelFact::new(
-                &final_sources[1],
-                &final_models[1],
-                role_provider(1, "planner"),
-            );
-            let classifier_fact = RoleModelFact::new(
-                &final_sources[2],
-                &final_models[2],
-                role_provider(2, "classifier"),
-            );
-            let executor_origin_default = model_origin::executor_is_builtin_default(executor_fact);
-            let planner_origin_default =
-                model_origin::planner_is_builtin_default(planner_fact, executor_fact);
-            let classifier_origin_default = model_origin::classifier_is_builtin_default(
-                classifier_fact,
-                planner_fact,
-                executor_fact,
-            );
-            if applies[0] && executor_origin_default {
+            if follows_first_served[0] {
                 let Some(first) = first_writable else {
                     status.outcome = Outcome::NotNegotiated {
                         reason: "no usable model reported".to_string(),
@@ -358,11 +384,11 @@ pub(super) fn apply(
                     final_sources[0] = "commandinfer:negotiated".to_string();
                 }
             }
-            if applies[1] && planner_origin_default && final_models[1] != final_models[0] {
+            if follows_first_served[1] && final_models[1] != final_models[0] {
                 final_models[1] = final_models[0].clone();
                 final_sources[1] = final_sources[0].clone();
             }
-            if applies[2] && classifier_origin_default && final_models[2] != final_models[1] {
+            if follows_first_served[2] && final_models[2] != final_models[1] {
                 final_models[2] = final_models[1].clone();
                 final_sources[2] = final_sources[1].clone();
             }

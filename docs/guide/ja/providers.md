@@ -443,8 +443,19 @@ base_url = "${COMMANDINFER_BASE_URL}"
 api_key_env = "VLLM_API_KEY"
 ```
 
-`/v1/models` の probe は認証情報を送らないため、認証を要求する server（401）は交渉されません。
-`api_key_env` は後続の chat request にだけ適用されます。書き込まれた
+`/v1/models` の probe は認証情報を送らないため、認証を要求する server（401/403）は交渉されません。
+`api_key_env` は後続の chat request にだけ適用されます。次の 3 条件がすべて揃う場合は、probe を
+送らず、警告も出しません。
+
+- `api_key_env` が指す変数に空白でない値がある（プロセス環境、または credentials store）
+- この接続を使う role のどれも、probe が返す最初の model に従わない（model が preset や flag で
+  指定されているか、指定された model を継承している）
+- `context_budget` が設定されている（flag または preset）
+
+このとき `--doctor` は CommandInfer negotiation を `probe skipped`（pass、JSON の
+`details.probe_skipped: true`）と報告します。model と budget は、probe が拒否された場合と同じです。
+probe を送らないため、`context_budget` が server の `max_model_len` を超えていても起動時の error
+にはなりません。認証が不要な server でも、鍵を設定して 3 条件が揃えば同じです。書き込まれた
 `base_url = "${COMMANDINFER_BASE_URL}"` は URL そのものではなく参照であり、次の起動でも
 環境に `COMMANDINFER_BASE_URL` が必要です。ない場合、`COMMANDINFER_BASE_URL` が設定されて
 いないため config の解決が停止します。
