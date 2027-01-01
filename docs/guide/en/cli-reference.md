@@ -433,8 +433,13 @@ When a command that was not relaxed is refused by the path check or fails under 
 
 Documented limits of `--workspace-scope container`:
 
-- The destructive-command checks stay in force under this option: `rm -rf`
-  followed by an absolute path is refused; write the two flags separately.
+- The destructive-command checks stay in force under this option. For `rm -rf`,
+  the forms `rm -rf /...` and `rm -rf ./...` stay refused unless the command is
+  relaxed and the text is a plain `rm` call: `rm` is the first word of a
+  command, and the text is not inside quotes or the text of another program. A
+  command with a backslash, parentheses, backticks, a comment, or a heredoc
+  outside quotes stays refused too. The other texts of these checks are refused
+  as before.
 - The summary line does not appear when the run ends with an internal error
   (panic). In that case, `run_start` in `events.jsonl` shows it.
 - When you use this option, treat every environment variable of the
