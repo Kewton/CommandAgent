@@ -148,7 +148,8 @@ command, what a shell could still run:
 - the value of a `-c` right behind that word, as shell text. It is not read when
   a name in the word points to Python, `jq`, a search tool or an SQL client,
   when the word stands for `git` (a variable named `GIT` or `GIT_BIN`, or a
-  default or printed value of `git`), or when the variable is named `SSH`,
+  default or printed value of `git`), when every value that the command writes
+  for the word names one of these programs, or when the variable is named `SSH`,
   `DOCKER`, `PODMAN` or `KUBECTL`. Behind those four names, no word is looked
   for behind the value of an option either.
 
@@ -171,8 +172,9 @@ Of a command whose first word is known only at run time, these stay unread:
 - a value that the command makes only as it runs: from a loop, `read`, `+=`,
   positional parameters, or another variable or a substitution in an assignment;
 - a name made by changing a value or building it another way (`${X#…}`,
-  `${X%…}`, `${X/…}`, a `printf` format or other escapes, another printing
-  command, `cat` with a file besides), or a later element of an array; where
+  `${X%…}`, `${X/…}`, a `${X:0}` slice, `${!V}` indirection, `printf -v`, a
+  `printf` format or other escapes, another printing command, `cat` with a file
+  besides), or a later element of an array; where
   variables with several values are joined, not every combination is tried;
 - what only the run-time value holds: a tool, an option or further words (a
   variable that holds `sh -c`), and a text that the program takes in another way

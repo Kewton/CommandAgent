@@ -196,6 +196,31 @@ const FORMS: &[(&str, &str, &str)] = &[
     (r"values put together", r"X=ev; Y=al; $X$Y P", r"eval P"),
     (r"values put together", r"a=(eval); ${a[0]} P", r"eval P"),
     (r"values put together", r"a=(sh -c); ${a[@]} P", r"sh -c P"),
+    (
+        r"assigned in the command",
+        r"a[0]=eval; ${a[0]} P",
+        r"eval P",
+    ),
+    (
+        r"assigned in the command",
+        "a=( # c\n  eval\n  x\n)\n${a[0]} P",
+        r"eval P",
+    ),
+    (
+        r"assigned in the command",
+        r"J=jq; J=sh; $J -c P",
+        r"sh -c P",
+    ),
+    (
+        r"printed in a substitution",
+        r"$(if true; then echo eval; fi) P",
+        r"eval P",
+    ),
+    (
+        r"printed in a substitution",
+        r"$({ printf eval; }) P",
+        r"eval P",
+    ),
     (r"here-string of cat", r"$(cat <<<eval) P", r"eval P"),
     (r"here-string of cat", "$(cat -u <<<'eval\n') P", r"eval P"),
     (
@@ -666,6 +691,37 @@ const REFUSE: bool = false;
 /// answers recorded before such a command was read: behind `eval`, behind
 /// `sh -c`, and as they are.
 const ORDINARY: &[(bool, bool, bool, &str)] = &[
+    (ALLOW, ALLOW, REFUSE, r##"P=python3; $P -c 'print(1)'"##),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r##"PY=python3; "$PY" -c 'import sys; print(sys.argv)' a.txt"##,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r##"export PY=python3; $PY -c 'print("../x")'"##,
+    ),
+    (ALLOW, ALLOW, REFUSE, r##"J=jq; $J -c '.a["../x"]' a.json"##),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r##"J=(jq); ${J[0]} -c '.a["../x"]' a.json"##,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r##": ${J:=jq}; $J -c '.a["../x"]' a.json"##,
+    ),
+    (ALLOW, ALLOW, REFUSE, r##"G=git; $G -C sub status"##),
+    (ALLOW, ALLOW, REFUSE, r##"G=git; $G -c core.pager=cat log"##),
+    (ALLOW, ALLOW, REFUSE, r##"G=grep; $G -c 'a (b)' a.txt"##),
+    (ALLOW, ALLOW, REFUSE, r##"P=psql; $P -c 'select 1 from t'"##),
+    (ALLOW, ALLOW, REFUSE, r##"A=j; ${A}q -c '.a' a.json"##),
     (ALLOW, ALLOW, REFUSE, r"$CC -o sub/a a.txt"),
     (ALLOW, ALLOW, REFUSE, r"$CC -c src/main.c -o sub/main.o"),
     (ALLOW, ALLOW, REFUSE, r"$CXX -std=c++17 -O2 src/main.cc"),

@@ -70,6 +70,8 @@ struct Named {
     assigned: HashMap<String, BTreeSet<String>>,
     /// The here-documents that `cat` reads in a substitution, by delimiter.
     bodies: HashMap<String, BTreeSet<String>>,
+    /// The command line as it was given.
+    source: String,
     /// The work of putting those values into words, which is bounded.
     spent: Cell<usize>,
 }
@@ -132,7 +134,7 @@ impl Named {
             let start = text[..at]
                 .rfind(|ch| !is_name(ch))
                 .map_or(0, |before| before + 1);
-            let Some(content) = literal(&text[at + 2..], ')') else {
+            let Some(content) = array_content(&text[at + 2..]) else {
                 continue;
             };
             let elements: Vec<String> = content.split_whitespace().map(plain).collect();
@@ -141,11 +143,124 @@ impl Named {
                 found.push((format!("{}[@]", &text[start..at]), elements.join(" ")));
             }
         }
+        // The first element, assigned by its index.
+        for (at, assignment) in text.match_indices("[0]=") {
+            let start = text[..at]
+                .rfind(|ch| !is_name(ch))
+                .map_or(0, |before| before + 1);
+            let rest = &text[at + assignment.len()..];
+            let (value, length) = first_word(rest);
+            if !rest[..length].contains('`') && !value.contains('$') {
+                found.push((text[start..at].to_string(), value.clone()));
+                found.push((format!("{}[@]", &text[start..at]), value));
+            }
+        }
         for (name, value) in found {
             if !value.is_empty() {
                 self.assigned.entry(name).or_default().insert(value);
             }
         }
+    }
+
+    /// Whether every value that the command writes for the run-time word `word`
+    /// names a program that reads no shell text behind `-c`. One value that may
+    /// be a shell, or that the command does not say, makes it false.
+    fn writes_no_shell(&self, word: &str) -> bool {
+        if !word.contains(['$', '`']) {
+            return false;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        let mut names = self.of(word);
+        names.extend(self.composed(&chars));
+        let mut some = false;
+        for name in names.iter().map(|name| plain(name)) {
+            if name.trim().is_empty() {
+                continue;
+            }
+            if !reads_no_shell(&name) {
+                return false;
+            }
+            some = true;
+        }
+        // A word that is one variable has that variable's values as they are.
+        let inner = word.trim_matches('"');
+        let whole = inner.matches('$').count() == 1
+            && inner.starts_with('$')
+            && (inner.ends_with('}')
+                || inner[1..]
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+        some && word.match_indices('$').all(|(at, _)| {
+            let rest = &word[at + 1..];
+            let rest = rest.strip_prefix('{').unwrap_or(rest);
+            let end = rest
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            // A substitution; its text is among the names.
+            name.is_empty() && rest.starts_with('(')
+                || self.assigned.get(name).is_some_and(|values| {
+                    (whole || values.len() == 1) && !self.set_otherwise(name, whole)
+                })
+        })
+    }
+
+    /// Whether the command line can give `name` another value than the literal
+    /// ones: by `read`, `for` and their like, by a value that expands, or from
+    /// outside, when it is used before it is assigned. With `whole`, a literal
+    /// value that names another program counts too.
+    fn set_otherwise(&self, name: &str, whole: bool) -> bool {
+        let is_name = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let mut assigned = false;
+        for (at, _) in self.source.match_indices(name) {
+            let before = &self.source[..at];
+            let after = &self.source[at + name.len()..];
+            if before.ends_with(is_name) || after.starts_with(is_name) {
+                continue;
+            }
+            let expanded = before.ends_with('$') || before.ends_with("${");
+            let after = after.strip_prefix("[0]").unwrap_or(after);
+            // `${name:=value}` assigns as `name=value` does.
+            let after = match after.strip_prefix(':') {
+                Some(behind) if expanded && behind.starts_with('=') => behind,
+                _ => after,
+            };
+            if after.starts_with("+=") {
+                return true;
+            }
+            if let Some(value) = after.strip_prefix('=') {
+                let value = value.strip_prefix('(').unwrap_or(value);
+                let value = value.trim_start_matches([' ', '\t', '\n']);
+                let (value, _) = first_word(value);
+                let value = value.trim_end_matches('}');
+                if value.contains(['$', '`'])
+                    || whole && !value.is_empty() && !reads_no_shell(value)
+                {
+                    return true;
+                }
+                assigned = true;
+                continue;
+            }
+            if expanded {
+                if !assigned {
+                    return true;
+                }
+                continue;
+            }
+            // A word by itself, as `read`, `for` and `printf -v` take a name.
+            let quotes = ['"', '\''];
+            let (before, after) = (
+                before.trim_end_matches(quotes),
+                after.trim_start_matches(quotes),
+            );
+            if before.ends_with([' ', '\t'])
+                && (after.is_empty()
+                    || after.starts_with([' ', '\t', '\n', ';', '&', '|', ')', '<', '>']))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// The value that the command writes away from `expansion`, for one round of
@@ -289,6 +404,51 @@ impl Named {
     }
 }
 
+/// The words of a shell behind which a command starts.
+const BEFORE_A_COMMAND: &[&str] = &[
+    "if", "then", "elif", "else", "while", "until", "do", "{", "!", "time",
+];
+
+/// Whether a program of this name reads no shell text behind `-c`.
+fn reads_no_shell(value: &str) -> bool {
+    let program = value.split_whitespace().next().unwrap_or_default();
+    let name = program
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    name.starts_with("PY")
+        || name.ends_with("SQL")
+        || matches!(
+            name.as_str(),
+            "JQ" | "GREP" | "EGREP" | "FGREP" | "RG" | "GIT"
+        )
+}
+
+/// What stands between the parentheses of an array, without its comments;
+/// nothing when an element expands.
+fn array_content(text: &str) -> Option<String> {
+    let mut content = String::new();
+    for line in text.split('\n') {
+        let comment = line
+            .match_indices('#')
+            .map(|(at, _)| at)
+            .find(|at| line[..*at].is_empty() || line[..*at].ends_with([' ', '\t']));
+        let line = &line[..comment.unwrap_or(line.len())];
+        match line.find([')', '$', '`', '{', '(']) {
+            Some(end) => {
+                content.push_str(&line[..end]);
+                return line[end..].starts_with(')').then_some(content);
+            }
+            None => {
+                content.push_str(line);
+                content.push(' ');
+            }
+        }
+    }
+    None
+}
+
 /// A here-document or a here-string of a `cat` command, and whether it is its
 /// input: without a number in front of it, or with 0.
 enum Given {
@@ -374,10 +534,9 @@ fn given_to_cat(command: &str) -> (Vec<Given>, usize) {
             let (word, length) = first_word(rest);
             if !cat {
                 cat = word.rsplit('/').next() == Some("cat");
-                let prefix = matches!(
-                    word.as_str(),
-                    "command" | "then" | "do" | "else" | "{" | "!" | "time"
-                ) || word.starts_with('-')
+                let prefix = word == "command"
+                    || BEFORE_A_COMMAND.contains(&word.as_str())
+                    || word.starts_with('-')
                     || is_assignment(&word);
                 if length == 0 || !(cat || prefix) {
                     break;
@@ -707,9 +866,16 @@ fn printed_words(substitution: &str) -> Option<String> {
     first
 }
 
-/// The words of a printing command with its program by name: `command`,
-/// `builtin`, and the folder in front of it do not change what it prints.
+/// The words of a printing command with its program by name: a word of the
+/// shell, `command`, `builtin`, and the folder in front of it do not change what
+/// it prints.
 fn as_the_program(words: &mut Vec<&str>) {
+    while words
+        .first()
+        .is_some_and(|word| BEFORE_A_COMMAND.contains(word))
+    {
+        words.remove(0);
+    }
     while matches!(words.first(), Some(&("command" | "builtin")))
         && !matches!(words.get(1), Some(&("-v" | "-V")))
     {
@@ -1301,6 +1467,7 @@ fn readings(
     for index in heads {
         if names_no_shell(&spellings[index], name_of(index).as_deref())
             || names_elsewhere(&spellings[index])
+            || named_by.writes_no_shell(&spellings[index])
         {
             continue;
         }
@@ -1416,7 +1583,10 @@ pub(super) fn rejection(
     let mut readings = 0;
     let mut built = 0;
     // What the texts read so far write for run-time words.
-    let mut named = Named::default();
+    let mut named = Named {
+        source: command.to_string(),
+        ..Named::default()
+    };
     let past_the_bounds = || {
         Some(unread(
             root,
