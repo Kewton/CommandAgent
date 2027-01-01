@@ -9,6 +9,7 @@ mod issue1390_bash_unclosed_expansion;
 mod issue1425_bash_search_path_entries;
 mod issue1630_bash_shell_text;
 mod issue1667_bash_runtime_word;
+mod issue1674_command_size_bounds;
 mod issue1675_bash_path_check_forms;
 mod issue501_sensitive_paths;
 mod issue536_path_guard_lints;

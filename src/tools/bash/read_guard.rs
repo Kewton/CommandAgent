@@ -429,9 +429,24 @@ pub(super) fn inspect_shell_text(command: &str) -> ReadVerdict {
     verdict
 }
 
+/// The most brace openers in one word that the shell may expand.
+const MAX_WORD_BRACES: usize = 256;
+
+/// A word is expanded one brace group inside another, by a function that calls
+/// itself, so the groups of one word are bounded before that (Issue #1674).
+fn words_are_within_bounds(segments: &[path_tokens::Segment]) -> bool {
+    segments
+        .iter()
+        .flat_map(|segment| &segment.words)
+        .all(|word| !word.glob || word.text.matches('{').count() <= MAX_WORD_BRACES)
+}
+
 /// The read-path judgement of one carriage-return reading of the elided text.
 fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool, python_body: bool) -> ReadVerdict {
-    let Some(segments) = path_tokens::read_segments(text, cr_mode) else {
+    // A word over the bound is not read on: it is refused as unreadable text is.
+    let Some(segments) =
+        path_tokens::read_segments(text, cr_mode).filter(|read| words_are_within_bounds(read))
+    else {
         return ReadVerdict {
             unverifiable: Some(UNREADABLE_WORD.to_string()),
             candidates: Vec::new(),

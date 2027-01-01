@@ -1268,7 +1268,7 @@ pub fn offline_command_blocked_from_error(error: &anyhow::Error) -> bool {
 
 fn sensitive_bash_rejection(command: &str) -> Option<String> {
     let reference = super::sensitive_path::command_references_secret(command)?;
-    Some(super::sensitive_path::SensitivePathRefusal::new(reference, "bash_reference").to_string())
+    Some(super::sensitive_path::bash_refusal(command, reference).to_string())
 }
 
 /// The structural class of a command text, before the offline check.
