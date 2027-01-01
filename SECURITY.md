@@ -665,11 +665,17 @@ allowlist such as `PATH`, `HOME`, locale variables, `TERM`, `RUSTUP_HOME` and
 settings, and explicit verifier/dev-server variables. Provider API keys and
 unrelated parent environment variables must not be inherited by child commands.
 
-On Linux the launch sets `dumpable = 0`, which stops a same-user, unprivileged reader from reading
-the process's `/proc/<pid>/environ` and `/proc/<pid>/mem` and suppresses the process's core dump. A
-privileged reader holding `CAP_SYS_PTRACE` (for example under `--privileged`) can still read both the
-environment and the memory, and a key left in the parent shell's environment stays readable because
-the parent is a separate process.
+On macOS and Linux, when the command line or the GUI server starts with a provider key in its
+environment (a built-in key name or the selected `api_key_env`), it starts itself once more without
+the key and keeps the value in memory only, so the process that goes on does not have it in its
+exec-time environment. A start that cannot do this stops with an error; on Linux this needs `/proc`
+and the program started directly from its own file. On Linux the start also sets
+`dumpable = 0`, which stops a same-user, unprivileged reader from reading the process's
+`/proc/<pid>/environ` and `/proc/<pid>/mem` and suppresses the process's core dump. A short interval
+remains at the start before this is in place; it does not widen who can read the value or what they
+can do. A privileged reader holding `CAP_SYS_PTRACE` (for example under `--privileged`) can
+still read the memory, where the value is held, and a key left in the parent shell's environment
+stays readable because the parent is a separate process.
 
 ## Symlink Policy
 

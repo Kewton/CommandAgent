@@ -141,7 +141,7 @@ pub(crate) fn selected_preset_pack(
     Ok(load(root, cli_preset, no_preset)?.and_then(|preset| preset.pack.map(|value| value.value)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn preset_api_key_env(
     root: &Path,
     cli_preset: Option<&str>,
@@ -534,7 +534,7 @@ pack = "data-assist@1.0.0"
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn default_preset_api_key_env_applies_and_no_preset_skips_lookup() {
         let dir = tempfile::tempdir().unwrap();
