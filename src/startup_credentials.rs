@@ -1149,10 +1149,8 @@ mod tests {
         let on: libc::c_ulong = 1;
         let off: libc::c_ulong = 0;
         // SAFETY: this option sets one flag of this process and takes no pointer.
-        assert_eq!(
-            unsafe { libc::prctl(libc::PR_SET_DUMPABLE, on, off, off, off) },
-            0
-        );
+        let lifted = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, on, off, off, off) };
+        assert_eq!(lifted, 0);
         let area = std::fs::read("/proc/self/environ").unwrap();
         let area = String::from_utf8_lossy(&area);
         assert!(area.contains("KEPT_PLAIN=kept-value"), "the witness");
