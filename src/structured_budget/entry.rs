@@ -106,8 +106,9 @@ const CONTROL_NAMES: [&str; 2] = [
 ];
 
 /// The provider key's variable may not be a control of the run budget, or the legacy spelling of
-/// one, whether a wallet is selected or not: on macOS a selection under that name is taken out of
-/// the environment before anything here could see it. Only names are compared; nothing is read.
+/// one, whether a wallet is selected or not: on macOS and Linux a selection under that name is
+/// taken out of the environment before anything here could see it. Only names are compared;
+/// nothing is read.
 /// Off, a run is refused only when its key is named so.
 pub(crate) fn refuse_a_control_named_as_key(config: &Config) -> Result<(), EntryRefusal> {
     refuse_a_control_named(
@@ -122,8 +123,8 @@ pub(crate) fn refuse_a_control_named_as_key(config: &Config) -> Result<(), Entry
 /// budget either. When the start says it took one, kept once when it took it, that is refused,
 /// and no configuration read again later can answer otherwise: a preset's `api_key_env` is taken
 /// even when no role of the run uses it, and the configuration then keeps no name at all. When it
-/// says nothing (it took none, it took nothing out, or elsewhere than macOS), the name it would
-/// take is found again and judged as before. Only names are read; no value is.
+/// says nothing (it took none, it took nothing out, or elsewhere than macOS and Linux), the name
+/// it would take is found again and judged as before. Only names are read; no value is.
 pub(crate) fn refuse_a_control_the_start_takes() -> Result<(), EntryRefusal> {
     refuse_a_control_taken_or_named(
         crate::startup_credentials::the_start_took_a_control(),
@@ -152,13 +153,13 @@ pub(crate) fn is_a_control(name: &str) -> bool {
 }
 
 /// The provider key's variable the command line's start takes out of the environment.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn the_name_the_start_takes() -> Option<String> {
     crate::startup_credentials::cli_api_key_env()
 }
 
 /// Elsewhere the start takes no variable out of the environment.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn the_name_the_start_takes() -> Option<String> {
     None
 }
