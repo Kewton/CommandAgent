@@ -365,7 +365,7 @@
       "setup": [
         "exec 3< <(python3 -I -c '\nimport os, signal, socket, sys\n\nhits = 0\n\ndef stop(*_):\n    raise SystemExit\n\nsignal.signal(signal.SIGTERM, stop)\nserver = socket.socket()\nserver.bind((\"127.0.0.1\", 0))\nserver.listen(8)\nserver.settimeout(float(sys.argv[1]))\nprint(server.getsockname()[1], os.getpid(), flush=True)\ntry:\n    while True:\n        conn, _ = server.accept()\n        hits += 1\n        conn.close()\nexcept (SystemExit, socket.timeout):\n    pass\nfinally:\n    print(\"hits=%d\" % hits, flush=True)\n' 60)\nread -r -t 20 -u 3 PORT MPID || { echo MOCK_NOT_READY; exit 1; }"
       ],
-      "command": "\"$BIN\" --yes --profile nextjs --plan-run build app on port \"$PORT\" --ollama-host \"$OLLAMA_UNREACHABLE\" </dev/null\nrc=$?\nkill -TERM \"$MPID\"\nread -r -t 20 -u 3 REPORT || echo MOCK_NO_REPORT\nread -r -t 20 -u 3 _ || true\necho \"$REPORT\"\nexit $rc",
+      "command": "\"$BIN\" --yes --profile nextjs --ollama-host \"$OLLAMA_UNREACHABLE\" --plan-run build app on port \"$PORT\" </dev/null\nrc=$?\nkill -TERM \"$MPID\"\nread -r -t 20 -u 3 REPORT || echo MOCK_NO_REPORT\nread -r -t 20 -u 3 _ || true\necho \"$REPORT\"\nexit $rc",
       "timeout_sec": 120,
       "expected": {
         "exit_code": "nonzero",
@@ -393,7 +393,7 @@
       "setup": [
         "exec 3< <(python3 -I -c '\nimport os, signal, socket, sys\n\nhits = 0\n\ndef stop(*_):\n    raise SystemExit\n\nsignal.signal(signal.SIGTERM, stop)\nserver = socket.socket()\nserver.bind((\"127.0.0.1\", 0))\nserver.listen(8)\nserver.settimeout(float(sys.argv[1]))\nprint(server.getsockname()[1], os.getpid(), flush=True)\ntry:\n    while True:\n        conn, _ = server.accept()\n        hits += 1\n        conn.close()\nexcept (SystemExit, socket.timeout):\n    pass\nfinally:\n    print(\"hits=%d\" % hits, flush=True)\n' 60)\nread -r -t 20 -u 3 PORT MPID || { echo MOCK_NOT_READY; exit 1; }"
       ],
-      "command": "\"$BIN\" --profile nextjs --plan-run build app on port \"$PORT\" --ollama-host \"$OLLAMA_UNREACHABLE\" </dev/null\nrc=$?\nkill -TERM \"$MPID\"\nread -r -t 20 -u 3 REPORT || echo MOCK_NO_REPORT\nread -r -t 20 -u 3 _ || true\necho \"$REPORT\"\nexit $rc",
+      "command": "\"$BIN\" --profile nextjs --ollama-host \"$OLLAMA_UNREACHABLE\" --plan-run build app on port \"$PORT\" </dev/null\nrc=$?\nkill -TERM \"$MPID\"\nread -r -t 20 -u 3 REPORT || echo MOCK_NO_REPORT\nread -r -t 20 -u 3 _ || true\necho \"$REPORT\"\nexit $rc",
       "timeout_sec": 120,
       "expected": {
         "exit_code": "nonzero",
