@@ -25,6 +25,8 @@
 //! Linux takes the same start. Before it, each image of the process marks itself as not
 //! dumpable, and goes on with one warning line if the kernel refuses. An exec resets the mark,
 //! so every image makes it first, and a child this process starts has it only until its exec.
+//! Starting again there needs `/proc`, and a process the system started from this program's own
+//! file; where either is missing, a start with a credential stops.
 //!
 //! Limits on Linux: the mark does not hold off a reader that has `CAP_SYS_PTRACE`, as root in a
 //! privileged container does, and what the launching process keeps in its own environment is
@@ -577,9 +579,7 @@ mod boot {
     /// The same binary, argv, working directory, and streams, and the same pid. This returns
     /// only by not returning.
     fn exec_self(names: &BTreeSet<String>, reader: i32) -> ! {
-        let Some(executable) = own_executable() else {
-            stop("this executable could not be found");
-        };
+        let executable = own_executable().unwrap_or_else(|reason| stop(reason));
         let mut arguments = std::env::args_os();
         let first = arguments.next();
         let mut command = std::process::Command::new(executable);
@@ -604,15 +604,49 @@ mod boot {
         stop("this executable could not be started again")
     }
 
-    /// The path that starts this program again. Linux still answers for a removed executable,
-    /// with a path that is not this program's, so that answer counts as none.
-    fn own_executable() -> Option<PathBuf> {
-        let path = std::env::current_exe().ok()?;
-        #[cfg(target_os = "linux")]
-        if path.as_os_str().as_bytes().ends_with(b" (deleted)") {
-            return None;
+    /// The path that starts this program again, or why there is none.
+    #[cfg(not(target_os = "linux"))]
+    fn own_executable() -> Result<PathBuf, &'static str> {
+        std::env::current_exe().map_err(|_| "this executable could not be found")
+    }
+
+    /// The same on Linux, where the system answers with the file it started. That answer is
+    /// used only when this code runs from that file, and the file is still there.
+    #[cfg(target_os = "linux")]
+    fn own_executable() -> Result<PathBuf, &'static str> {
+        const NEEDS_PROC: &str = "this executable could not be found; Linux needs /proc for this";
+        let path = std::env::current_exe().map_err(|_| NEEDS_PROC)?;
+        let file = path.as_os_str().as_bytes();
+        if file.ends_with(b" (deleted)") {
+            return Err("this executable could not be found");
         }
-        Some(path)
+        let areas = std::fs::read("/proc/self/maps").map_err(|_| NEEDS_PROC)?;
+        let here = own_executable as *const () as usize;
+        if !area_is_of(&areas, here, file) {
+            return Err("the started file is not this program; on Linux, start it directly");
+        }
+        Ok(path)
+    }
+
+    /// Whether `areas`, Linux's list of a process's mapped areas, says the one holding `address`
+    /// is of `file`. A list that does not say so, for any reason, says no.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn area_is_of(areas: &[u8], address: usize, file: &[u8]) -> bool {
+        let holds = |range: &[u8]| {
+            let (start, end) = std::str::from_utf8(range).ok()?.split_once('-')?;
+            let start = usize::from_str_radix(start, 16).ok()?;
+            let end = usize::from_str_radix(end, 16).ok()?;
+            Some((start..end).contains(&address))
+        };
+        areas
+            .split(|byte| *byte == b'\n')
+            .find_map(|line| {
+                // The range, four more fields, then the name, padded and with its own spaces.
+                let mut fields = line.splitn(6, |byte| *byte == b' ');
+                let range = fields.next()?;
+                holds(range)?.then(|| fields.nth(4).map_or(&[][..], <[u8]>::trim_ascii_start))
+            })
+            .is_some_and(|name| !name.is_empty() && name == file)
     }
 
     /// `3` or above, in plain digits with no sign or leading zero.
@@ -1165,6 +1199,32 @@ mod tests {
             "{stderr}"
         );
         assert!(stderr.contains("setting-at-exit=0"), "{stderr}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_file_of_an_area_is_the_one_the_systems_list_names() {
+        use super::boot::area_is_of as of;
+        const AREAS: &[u8] = b"00400000-00452000 r--p 00000000 08:02 17     /opt/app/program\n\
+            00452000-00460000 r-xp 00052000 08:02 17                  /opt/app/program\n\
+            7f0000000000-7f0000001000 r-xp 00000000 08:02 9 /opt/other dir/tool\n\
+            7ffd00000000-7ffd00001000 rw-p 00000000 00:00 0 \n";
+        let program: &[u8] = b"/opt/app/program";
+        let tool: &[u8] = b"/opt/other dir/tool";
+        assert!(of(AREAS, 0x452000, program));
+        assert!(of(AREAS, 0x45ffff, program));
+        assert!(of(AREAS, 0x7f00_0000_0000, tool));
+        for (label, address, file) in [
+            ("another file was started", 0x452000, tool),
+            ("a name that only begins it", 0x452000, &program[..8]),
+            ("the end of an area", 0x460000, program),
+            ("no area", 0x10, program),
+            ("an area of no file", 0x7ffd_0000_0000, &b""[..]),
+        ] {
+            assert!(!of(AREAS, address, file), "{label}");
+        }
+        assert!(!of(b"", 0x452000, program));
+        assert!(!of(b"not a list\n", 0x452000, program));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

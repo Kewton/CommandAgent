@@ -1023,7 +1023,8 @@ Decided with the project manager's approval. The issue body is not edited.
   the value or what they can do. The mark does not hold off a reader with `CAP_SYS_PTRACE`, as root in
   a privileged container has.
 - **What the start covers.** The command-line binary and the GUI server, on macOS and Linux. A start
-  that cannot hand the value over stops with an error. A library caller, an embedding
+  that cannot hand the value over stops with an error; on Linux the hand-over needs `/proc` and the
+  program started directly from its own file. A library caller, an embedding
   host, and a test harness do not exec themselves: their exec-time area is whatever started them, and a
   caller that wants this calls `startup_credentials::bootstrap_cli` first in its own `main`. The protected
   names are the four built-in provider keys and the compatible provider's selected key name. Any other

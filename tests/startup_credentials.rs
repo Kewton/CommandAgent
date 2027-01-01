@@ -1761,6 +1761,62 @@ mod an_unavailable_executable {
     }
 }
 
+/// A start the system makes from the loader's file, not the program's: with a key it ends with
+/// the fixed sentence and runs nothing, and with none it is as before. A build with no loader
+/// has no such start to show.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_indirect_start_with_a_key_ends_and_runs_nothing() {
+    let areas = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let Some(loader) = areas
+        .lines()
+        .filter_map(|line| line.find('/').map(|at| Path::new(&line[at..])))
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("ld-") || name.starts_with("ld64"))
+        })
+    else {
+        return;
+    };
+    let workspace = tempfile::tempdir().unwrap();
+    let through = |arguments: &[&str]| {
+        let mut command = Command::new(loader);
+        command
+            .arg(env!("CARGO_BIN_EXE_commandagent"))
+            .args(arguments)
+            .current_dir(workspace.path())
+            .env_clear()
+            .env("HOME", workspace.path())
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null());
+        command
+    };
+
+    let plain = through(&["--version"]).output().unwrap();
+    let direct = run_to_end(workspace.path(), |command| {
+        command.arg("--version");
+    });
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert_eq!(plain.stdout, direct.stdout);
+
+    let output = through(&["/bin/echo", "ran-by-another"])
+        .env("OPENAI_API_KEY", DUMMY)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: the startup credential handoff failed: \
+         the started file is not this program; on Linux, start it directly\n"
+    );
+    assert!(!output.status.success());
+}
+
 #[test]
 fn a_command_line_that_does_not_parse_still_says_only_what_it_said() {
     let workspace = tempfile::tempdir().unwrap();
