@@ -1254,6 +1254,186 @@ mod issue1676 {
         assert_eq!(seen, [true, true]);
     }
 
+    /// Whether the gate lets this command go on to the tool, and whether it
+    /// lifted today's text refusal. The gate blocks what the scope or the path
+    /// check refuses; a text refusal it leaves to the tool. Nothing runs here.
+    fn judge(world: &World, command: &str) -> (bool, bool) {
+        use crate::minimal_loop::loop_run::runtime_bash_workspace_policy as policy;
+        let decision = decide(world, RunSessionStepKind::Implement, command);
+        let refusal = policy::raw_text_refusal(&decision, command);
+        let lifted = refusal != blocked_reason(command, false);
+        (!decision.blocked && refusal.is_none(), lifted)
+    }
+
+    /// Every spelling of the flags in every form, on every target: `-rf` passes
+    /// only where `-fr` and `-r -f` pass, and the change lifts the text refusal
+    /// of exactly the plain calls on a target that the scope relaxes.
+    #[test]
+    fn rf_passes_only_where_fr_passes() {
+        let world = world(true);
+        // `{c}` is the call. A plain form keeps it at the start of a simple
+        // command, outside quotes, beside nothing that the reader gives up on.
+        let plain = [
+            "{c}",
+            "  {c}",
+            "ls && {c}",
+            "ls&&{c}",
+            "{c} && ls",
+            "ls || {c}",
+            "ls; {c}",
+            "ls;{c}",
+            "{c} | cat",
+            "cd build && {c}",
+            "{c}; rm {f} dist",
+            "ls\n{c}",
+            "{c}\nls",
+            "\n{c}\n",
+            "ls\r\n{c}",
+            "{c} > out.txt",
+            "{c} >> out.txt",
+            "{c} 2>&1",
+            "{c} >/dev/null 2>&1",
+            "echo 'a; b' && {c}",
+            "echo \"(a)\" && {c}",
+            "echo a# && {c}",
+        ];
+        let other = [
+            // The scope does not relax a pipe into `rm`, a background call,
+            // an input redirect, or `&>`.
+            "ls | {c}",
+            "ls & {c}",
+            "{c} &",
+            "{c} < /dev/null",
+            "{c} &> out.txt",
+            "{c} # done",
+            "# note\n{c}",
+            "ls \\\n&& {c}",
+            "{c} \\\n",
+            "ls\r{c}",
+            "> out.txt {c}",
+            "2>/dev/null {c}",
+            "echo x > {c}",
+            "echo x >| {c}",
+            "echo x 2>& {c}",
+            "echo {c}",
+            "echo '{c}'",
+            "echo \"{c}\"",
+            "echo 'a; {c}'",
+            "echo \"a\n{c}\"",
+            "bash -c '{c}'",
+            "sh -c \"{c}\"",
+            "bash -c 'ls && {c}'",
+            "python3 -c \"import os; os.system('{c}')\"",
+            "echo $({c})",
+            "echo `{c}`",
+            "({c})",
+            "{ {c}; }",
+            "for i in 1; do {c}; done",
+            "if true; then {c}; fi",
+            "! {c}",
+            "time {c}",
+            "env {c}",
+            "nice {c}",
+            "/bin/{c}",
+            "FOO=1 {c}",
+            "cat <<E\n{c}\nE",
+            "cat <<<x && {c}",
+            "{c} && (ls)",
+            "{c}; echo a\\ b",
+            "{c} && echo 'open",
+            "{c} && rm {f} /",
+            "rm {f} .; {c}",
+            "{c} && bash -c 'rm {f} .'",
+            "{c} && sudo ls",
+            "'rm' {f} ./build",
+            "r\"m\" {f} ./build; {c} # x",
+        ];
+        let outside = world.base.join("zz").display().to_string();
+        // Targets that the fixed text reads and the scope relaxes.
+        let lifted = [
+            "./build".to_string(),
+            ".cache".to_string(),
+            "./'ab'".to_string(),
+            outside.clone(),
+            format!("./build {outside}"),
+        ];
+        let kept = [
+            "/".to_string(),
+            ".".to_string(),
+            "./".to_string(),
+            "..".to_string(),
+            "./..".to_string(),
+            "./build /".to_string(),
+            "./build ..".to_string(),
+            "./build/*".to_string(),
+            "./$d".to_string(),
+            ".env".to_string(),
+            ".commandagent".to_string(),
+            "./.commandagent".to_string(),
+            world.root.display().to_string(),
+            world.home.display().to_string(),
+            world.state.display().to_string(),
+            format!("./build {}", world.state.display()),
+            // The fixed text does not read these.
+            "build".to_string(),
+            "~".to_string(),
+            "\"$HOME\"".to_string(),
+            "'/'".to_string(),
+            "\".\"".to_string(),
+            "\"./build\"".to_string(),
+            ".'/build'".to_string() + " /",
+        ];
+        // The first of each group is the `-rf` spelling under test.
+        let spellings: [[&str; 3]; 6] = [
+            ["-rf", "-fr", "-r -f"],
+            ["-Rf", "-fR", "-R -f"],
+            ["'-rf'", "'-fr'", "'-r' '-f'"],
+            ["\"-rf\"", "\"-fr\"", "\"-r\" -f"],
+            ["-r''f", "-f''r", "-r -f''"],
+            ["-rf --", "-fr --", "-r -f --"],
+        ];
+        let forms = plain
+            .iter()
+            .map(|form| (*form, true))
+            .chain(other.iter().map(|form| (*form, false)));
+        let targets: Vec<(&String, bool)> = lifted
+            .iter()
+            .map(|target| (target, true))
+            .chain(kept.iter().map(|target| (target, false)))
+            .collect();
+        let mut wrong = Vec::new();
+        let mut counts = [0usize; 3];
+        for (form, is_plain) in forms {
+            for (target, is_lifted) in &targets {
+                for (group, flags) in spellings.iter().enumerate() {
+                    let [rf, fr, split] = flags.map(|flags| {
+                        form.replace("{c}", "rm {f} {t}")
+                            .replace("{f}", flags)
+                            .replace("{t}", target)
+                    });
+                    let (rf_passes, lifts) = judge(&world, &rf);
+                    if rf_passes && !(judge(&world, &fr).0 && judge(&world, &split).0) {
+                        wrong.push(format!("passes only with -rf: {rf:?}"));
+                    }
+                    // Only `-rf` and `-Rf` written as they are hold the text.
+                    // After `cd build`, `.` is that folder and not the root.
+                    let below = form == "cd build && {c}" && matches!(target.as_str(), "." | "./");
+                    let expected = group < 2 && is_plain && (*is_lifted || below);
+                    if lifts != expected {
+                        wrong.push(format!("lifted {lifts}, expected {expected}: {rf:?}"));
+                    }
+                    counts[0] += usize::from(rf_passes);
+                    counts[1] += usize::from(!rf_passes);
+                    counts[2] += usize::from(lifts);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+        assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+        println!("passed, refused, lifted: {counts:?}");
+        assert!(world.root.join("build/keep").exists());
+    }
+
     #[test]
     fn refused_calls_never_run_and_three_end_the_run() {
         let world = world(true);
