@@ -251,7 +251,9 @@ Remaining limits, by kind:
   `-c` (as `eval` or `trap` take it, or behind an operand); a tool, an option or
   further words that only that value holds (a variable that holds `sh -c`, or
   `"$@"`); a value that a substitution prints by another command than those named
-  above; a value that a loop, `read`, `+=` or another variable gives; a value
+  above, builds from a format or from other escapes, or takes from `cat` with a
+  file besides; a value that a loop, `read`, `+=`, a substitution or another
+  variable gives to an assignment; a value
   that comes from outside the command, such as an environment variable, which
   cannot be read from the command; a `-c` value behind a word whose name points to Python, `jq`, a search
   tool or an SQL client, or behind a word that stands for `git` as above; with a variable named `SSH`, `DOCKER`, `PODMAN`

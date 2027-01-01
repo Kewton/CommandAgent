@@ -164,9 +164,11 @@ run time: a text that a program named only by the run-time value takes in
 another way than right behind it with `-c` (as `eval` or `trap` take it, or
 behind an operand); a tool, an option or further words that only that value
 holds (a variable that holds `sh -c`, or `"$@"`); a value that a substitution
-prints by another command than those above; a value that a loop, `read`, `+=` or
-another variable gives; a value that comes from outside the command, such as an
-environment variable, which cannot be read from the command; a `-c` value behind a word whose
+prints by another command than those above, builds from a format or from other
+escapes, or takes from `cat` with a file besides; a value that a loop, `read`,
+`+=`, a substitution or another variable gives to an assignment; a value that
+comes from outside the command, such as an environment variable, which cannot
+be read from the command; a `-c` value behind a word whose
 name points to one of the programs above; and, for the four variables above, a
 tool behind an option and its value. A folder that such a command
 changes is not used when the later commands are judged. A script file

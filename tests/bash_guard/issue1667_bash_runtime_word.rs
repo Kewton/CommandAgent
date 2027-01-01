@@ -102,7 +102,54 @@ const FORMS: &[(&str, &str, &str)] = &[
         "\"$(cat <<-X\n\ttrap\n\tX\n)\" P EXIT",
         r"trap P EXIT",
     ),
+    (
+        r"here-document of cat",
+        "$(cat <<X\neval\n\n\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "\"$(cat <<'A B'\neval\nA B\n)\" P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(cat <<E\\ F\ntrap\nE F\n) P EXIT",
+        r"trap P EXIT",
+    ),
+    (
+        r"here-document of cat",
+        "$(/bin/cat - <<X\neval\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(cat <<A <<'B;C'\nls\nA\neval\nB;C\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(<<X cat\neval\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "echo \"; cat <<Z\"\n$(true; cat <<X\neval\nX\n) P",
+        r"eval P",
+    ),
     (r"here-string of cat", r"$(cat <<<eval) P", r"eval P"),
+    (r"here-string of cat", "$(cat -u <<<'eval\n') P", r"eval P"),
+    (
+        r"printed in a substitution",
+        r"$(printf 'eval\n') P",
+        r"eval P",
+    ),
+    (
+        r"printed in a substitution",
+        "$(echo 'eval\n') P",
+        r"eval P",
+    ),
+    (r"assigned in the command", "M='eval\n'; $M P", r"eval P"),
     (r"here-string of cat", r#"$(cat <<< "sh -c") P"#, r"sh -c P"),
     ("variable before", "$X sh -c P", "sh -c P"),
     ("variable before", "\"$X\" eval P", "eval P"),
@@ -513,6 +560,17 @@ fn unusual_run_time_words_get_an_answer() {
         format!("{}$M x", assignments(3_000, " ")),
         "$(cat <<X\n".repeat(5_000),
         "$(cat <<<eval) ".repeat(5_000),
+        format!("$X {}", "$(cat <<'".repeat(5_000)),
+        format!("$X\n{}", "(cat \"".repeat(5_000)),
+        format!("$X\n{}", "cat <<a ".repeat(5_000)),
+        format!("$X\n{}", "cat - ".repeat(10_000)),
+        format!(
+            "{}$({}) x",
+            (0..2_000)
+                .map(|n| format!("$(cat <<a\n{n}\na\n)\n"))
+                .collect::<String>(),
+            "cat <<a;".repeat(3_000),
+        ),
     ] {
         let _ = refused(&evaluated(&text), &fixture.root);
     }

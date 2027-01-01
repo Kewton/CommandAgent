@@ -99,8 +99,8 @@ impl Named {
         }
     }
 
-    /// Records the here-documents of the `cat` substitutions of `text`, in one
-    /// pass over its lines.
+    /// Records the here-documents that `cat` is given in `text`, in one pass
+    /// over its lines.
     fn here_documents(&mut self, text: &str) {
         if !text.contains("<<") {
             return;
@@ -115,7 +115,11 @@ impl Named {
                 } else {
                     line
                 };
-                if read == delimiter {
+                // The end of the substitution can stand right behind it.
+                let closes = read
+                    .strip_prefix(delimiter.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([')', '`']));
+                if closes {
                     let body = body.join("\n");
                     let delimiter = std::mem::take(delimiter);
                     self.bodies.entry(delimiter).or_default().insert(body);
@@ -125,21 +129,12 @@ impl Named {
                 }
                 continue;
             }
-            for (at, _) in line.match_indices("<<") {
-                let Some(before) = line[..at].trim_end().strip_suffix("cat") else {
-                    continue;
-                };
-                let before = before.trim_end();
-                if !(before.ends_with("$(") || before.ends_with('`')) {
-                    continue;
-                }
-                let rest = &line[at + 2..];
-                if rest.starts_with('<') {
-                    continue;
-                }
-                let delimiter = here_delimiter(rest);
-                if !delimiter.is_empty() {
-                    open.push_back((delimiter, rest.starts_with('-'), Vec::new()));
+            if !line.contains("<<") {
+                continue;
+            }
+            for given in cats_of(line, false).into_iter().flatten() {
+                if let Given::Document(delimiter, tabs) = given {
+                    open.push_back((delimiter, tabs, Vec::new()));
                 }
             }
         }
@@ -147,33 +142,46 @@ impl Named {
 
     /// The names that the command writes for `word` away from it: the values
     /// assigned to the variable that the word is, or what the `cat` that the
-    /// word is a substitution of is given.
+    /// word is a substitution of is given, as the shell makes words of them.
     fn of(&self, word: &str) -> Vec<String> {
-        let word = word
+        let inside = word
             .strip_prefix('"')
-            .and_then(|word| word.strip_suffix('"'))
-            .unwrap_or(word);
+            .and_then(|word| word.strip_suffix('"'));
+        let quoted = inside.is_some();
+        let word = inside.unwrap_or(word);
         let chars: Vec<char> = word.chars().collect();
         let whole = || bash_write_guard::expansion_end(&chars, 0) == Some(chars.len());
         let inner = if word.starts_with("$(") && whole() {
-            &word[2..word.len() - 1]
+            Some(&word[2..word.len() - 1])
         } else if word.starts_with('`') && whole() {
-            &word[1..word.len() - 1]
+            Some(&word[1..word.len() - 1])
         } else {
-            return self.values(word).unwrap_or_default();
+            None
         };
-        let Some(given) = inner.trim().strip_prefix("cat") else {
-            return Vec::new();
+        let values = match inner {
+            None => self.values(word).unwrap_or_default(),
+            // The last redirection of a `cat` is the one that it reads. Each
+            // value counts once, however often the word asks for it.
+            Some(inner) => {
+                let mut texts = BTreeSet::new();
+                let mut delimiters = BTreeSet::new();
+                for given in cats_of(inner, true)
+                    .into_iter()
+                    .filter_map(|mut given| given.pop())
+                {
+                    match given {
+                        Given::Text(text) => texts.insert(text),
+                        Given::Document(delimiter, _) => delimiters.insert(delimiter),
+                    };
+                }
+                let bodies = delimiters
+                    .iter()
+                    .filter_map(|delimiter| self.bodies.get(delimiter))
+                    .flatten();
+                texts.iter().chain(bodies).cloned().collect()
+            }
         };
-        let given = given.trim_start();
-        if let Some(text) = given.strip_prefix("<<<") {
-            return vec![plain(text.trim())];
-        }
-        given
-            .strip_prefix("<<")
-            .and_then(|rest| self.bodies.get(&here_delimiter(rest)))
-            .map(|bodies| bodies.iter().cloned().collect())
-            .unwrap_or_default()
+        values.iter().map(|value| as_words(value, quoted)).collect()
     }
 
     /// The values assigned to the variable that `word` is: `$name`, `${name}`,
@@ -201,15 +209,141 @@ impl Named {
     }
 }
 
-/// The delimiter of a here-document, from what stands behind `<<`.
-fn here_delimiter(rest: &str) -> String {
-    rest.strip_prefix('-')
-        .unwrap_or(rest)
-        .trim_start()
-        .chars()
-        .take_while(|ch| !(ch.is_whitespace() || ";|&<>()`".contains(*ch)))
-        .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
-        .collect()
+/// A here-document or a here-string of a `cat` command.
+enum Given {
+    /// Its delimiter, and whether tabs in front of a line are dropped.
+    Document(String, bool),
+    Text(String),
+}
+
+/// What each `cat` of `text` is given by here-documents and here-strings, in
+/// one reading from each place where a command can start. `nested` says that
+/// `text` stands inside a substitution; on a line of a command, `;` and its like
+/// count only behind the start of one, so that a quoted string opens nothing.
+fn cats_of(text: &str, nested: bool) -> Vec<Vec<Given>> {
+    let from = match text.find("$(").into_iter().chain(text.find('`')).min() {
+        _ if nested => 0,
+        Some(substitution) => substitution,
+        None => text.len(),
+    };
+    let starts = text
+        .match_indices(['(', '`', ';', '|', '&', '\n'])
+        .map(|(at, _)| at + 1)
+        .filter(|start| *start > from);
+    let mut cats = Vec::new();
+    let mut read = 0;
+    for start in std::iter::once(0).chain(starts) {
+        if start < read {
+            continue;
+        }
+        let (given, length) = given_to_cat(&text[start..]);
+        read = start + length;
+        if !given.is_empty() {
+            cats.push(given);
+        }
+    }
+    cats
+}
+
+/// What the command that `command` starts with is given by here-documents and
+/// here-strings, when it is `cat` with no file, and how far that was read.
+fn given_to_cat(command: &str) -> (Vec<Given>, usize) {
+    let mut given = Vec::new();
+    let mut cat = false;
+    let mut rest = command;
+    loop {
+        // A newline ends the command only once it has its program.
+        rest = rest.trim_start_matches(|ch: char| ch == ' ' || ch == '\t' || !cat && ch == '\n');
+        if let Some(behind) = rest.strip_prefix("<<<") {
+            let (text, length) = first_word(behind.trim_start_matches([' ', '\t']));
+            given.push(Given::Text(text));
+            rest = &behind.trim_start_matches([' ', '\t'])[length..];
+        } else if let Some(behind) = rest.strip_prefix("<<") {
+            let (tabs, behind) = match behind.strip_prefix('-') {
+                Some(behind) => (true, behind),
+                None => (false, behind),
+            };
+            let behind = behind.trim_start_matches([' ', '\t']);
+            // `<<''` has an empty delimiter; no word at all is none.
+            let (delimiter, length) = first_word(behind);
+            if length == 0 {
+                break;
+            }
+            given.push(Given::Document(delimiter, tabs));
+            rest = &behind[length..];
+        } else if let Some(behind) = rest
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .strip_prefix('>')
+        {
+            let behind = behind.trim_start_matches(['>', '&', '|', ' ', '\t']);
+            rest = &behind[first_word(behind).1..];
+        } else {
+            let (word, length) = first_word(rest);
+            if !cat {
+                cat = word.rsplit('/').next() == Some("cat");
+                let prefix = matches!(
+                    word.as_str(),
+                    "command" | "then" | "do" | "else" | "{" | "!" | "time"
+                ) || word.starts_with('-')
+                    || is_assignment(&word);
+                if length == 0 || !(cat || prefix) {
+                    break;
+                }
+            } else if !word.starts_with('-') {
+                break;
+            }
+            rest = &rest[length..];
+        }
+    }
+    if !cat {
+        given.clear();
+    }
+    (given, command.len() - rest.len())
+}
+
+/// The first word of `text` after quote removal, as the shell reads the
+/// delimiter of a here-document, and the length it takes. Blanks and operators
+/// inside quotes belong to it.
+fn first_word(text: &str) -> (String, usize) {
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some('"'), '\\') => match chars.peek() {
+                Some(&(_, next)) if matches!(next, '$' | '`' | '"' | '\\') => {
+                    word.push(next);
+                    chars.next();
+                }
+                _ => word.push(ch),
+            },
+            (Some(_), _) => word.push(ch),
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '$') if matches!(chars.peek(), Some((_, '\'' | '"'))) => {}
+            (None, '\\') => word.extend(chars.next().map(|(_, next)| next)),
+            (None, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`') => {
+                return (word, at);
+            }
+            (None, _) => word.push(ch),
+        }
+    }
+    (word, text.len())
+}
+
+/// What the shell makes of `value` where it stands for words: a substitution
+/// drops the newlines at its end, and outside quotes the rest is parted at
+/// blanks and newlines.
+fn as_words(value: &str, quoted: bool) -> String {
+    let value = value.trim_end_matches('\n');
+    if quoted {
+        return value.to_string();
+    }
+    value
+        .split([' ', '\t', '\n'])
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Finds the commands of a text, those inside its substitutions included.
@@ -441,7 +575,11 @@ fn printed_words(substitution: &str) -> Option<String> {
         let Some(printed) = printed_by(&words) else {
             continue;
         };
-        let joined = printed.join(" ");
+        let mut joined = printed.join(" ");
+        // `printf`, and `echo -e`, write a newline or a tab for its escape.
+        if reads_escapes(&words) {
+            joined = joined.replace("\\n", "\n").replace("\\t", "\t");
+        }
         if joined
             .split_whitespace()
             .any(|word| reader_of(word).is_some())
@@ -451,6 +589,18 @@ fn printed_words(substitution: &str) -> Option<String> {
         first.get_or_insert(joined);
     }
     first
+}
+
+/// Whether the printing command turns escapes into characters.
+fn reads_escapes(words: &[&str]) -> bool {
+    match words.split_first() {
+        Some((&"printf", _)) => true,
+        Some((&"echo", rest)) => rest
+            .iter()
+            .take_while(|word| word.starts_with('-'))
+            .any(|option| option.contains('e')),
+        _ => false,
+    }
 }
 
 /// The words that one printing command prints.
@@ -511,7 +661,10 @@ fn spelled(word: &[char], depth: usize) -> String {
             // the quotes of its own words are gone by then.
             let prints = ch == '`' || word.get(index + 1) == Some(&'(');
             let value = match value {
-                Some(value) if prints && quote.is_none() => Some(value.replace(['"', '\''], "")),
+                Some(value) if prints => Some(match quote {
+                    None => as_words(&value.replace(['"', '\''], ""), false),
+                    Some(_) => as_words(&value, true),
+                }),
                 value => value,
             };
             match value {
