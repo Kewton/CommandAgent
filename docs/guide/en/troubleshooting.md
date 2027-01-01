@@ -64,18 +64,23 @@ cancelled run directory.
 ## A Bash command is refused as `unreadable shell text`
 
 CommandAgent reads a Bash command before it runs it, and refuses one that it
-cannot read to the end. A command over one of these sizes is refused the same
-way:
+cannot read to the end. A command over one of these sizes is refused too, as
+`unreadable shell text` or as `the command is too long or nests too deeply to be
+checked`:
 
-- more than 256 KiB of command outside heredoc bodies;
-- more than 128 KiB of heredoc bodies that a program or shell receives, each
-  counted every time it is read (a body that `cat` only writes to a file is not
+- more than 384 KiB of command outside heredoc bodies;
+- more than 128 KiB of heredoc bodies that a program or shell receives, a body
+  inside another counted again (a body that `cat` only writes to a file is not
   counted);
 - more than 128 heredocs read one inside another.
 
 A word with more than 256 brace groups to expand is refused too. Write long
 content to a file with the `Write` tool, or with a quoted `cat` heredoc, and run
-the file.
+the file. Close every heredoc with its delimiter line.
+
+Under the container scope, a command with more than 128 `cd` that can also
+delete, move, or change the rights of a file is refused, since the folders are
+not followed that far. Split it into shorter commands.
 
 ## `GEMINI_API_KEY is not set`
 

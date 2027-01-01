@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use commandagent::tools::bash::{blocked_reason, path_confinement_rejection};
+use commandagent::tools::sensitive_path::argument_reference_rejection;
 use commandagent::tools::workspace_scope;
 
 const SMALL_STACK: usize = 2 * 1024 * 1024;
@@ -17,8 +18,11 @@ const SMALL_STACK: usize = 2 * 1024 * 1024;
 /// The bounds of `shell_lexical::limits` and of the word reader.
 const MAX_BODY_DEPTH: usize = 128;
 const MAX_BODY_BYTES: usize = 128 * 1024;
-const MAX_COMMAND_BYTES: usize = 256 * 1024;
+const MAX_COMMAND_BYTES: usize = 384 * 1024;
 const MAX_WORD_BRACES: usize = 256;
+/// The folder changes the container follows to relax, and to check a delete.
+const MAX_JUDGED_FOLDER_CHANGES: usize = 32;
+const MAX_FOLDER_CHANGES: usize = 128;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -70,6 +74,37 @@ fn container_answer(command: &str, root: &Path) -> String {
     })
 }
 
+/// What the refusal of a command over the scan's bounds says.
+const OVER_BOUNDS: &str = "too long or nests too deeply";
+
+/// Text with `lines` lines that each hold the `<<` operator, such as stream
+/// output or a shift, which no line of the text closes.
+fn with_operators(head: &str, line: fn(usize) -> String, lines: usize) -> String {
+    let mut command = format!("{head} <<'EOF'\n");
+    for index in 0..lines {
+        command.push_str(&line(index));
+        command.push('\n');
+    }
+    command.push_str("EOF");
+    command
+}
+
+fn stream_line(index: usize) -> String {
+    match index % 3 {
+        0 => format!("    std::cout << \"value {index}\" << x << std::endl;"),
+        1 => format!("    y = y << {index};"),
+        _ => format!("    out << 'c' << v{index};"),
+    }
+}
+
+fn shift_line(index: usize) -> String {
+    match index % 3 {
+        0 => format!("x{index} = y << {index}"),
+        1 => format!("v = (a << b) | {index}"),
+        _ => format!("print(\"<< item {index}\")"),
+    }
+}
+
 /// `depth` heredocs, each closed, each inside the one before.
 fn nested_bodies(depth: usize) -> String {
     let mut command = String::new();
@@ -114,23 +149,114 @@ fn a_command_within_the_bounds_keeps_its_answer() {
     }
 }
 
+/// The command with one more line in the middle of its heredoc body.
+fn with_line(command: &str, line: &str) -> String {
+    let mut lines: Vec<&str> = command.lines().collect();
+    lines.insert(lines.len() / 2, line);
+    lines.join("\n")
+}
+
+#[test]
+fn many_lines_with_the_heredoc_operator_keep_their_answer() {
+    let fixture = fixture();
+    for lines in [5, 50, 100, 500, 2000] {
+        for (command, string) in [
+            (
+                with_operators("tee main.cpp", stream_line, lines),
+                "    const char* s = \"cd build\";",
+            ),
+            (
+                with_operators("python3 -", shift_line, lines),
+                "s = \"cd build\"",
+            ),
+        ] {
+            // A folder change that only a comment or a string names is none.
+            for command in [
+                command.clone(),
+                with_line(&command, "# cd build"),
+                with_line(&command, string),
+            ] {
+                let found = refusal(&command, &fixture.root);
+                assert_eq!(found, None, "{lines} lines, {} bytes", command.len());
+            }
+        }
+    }
+}
+
+/// A folder change the write guard does count is still counted once for every
+/// line with the operator before it, as when each rest was read on its own.
+#[test]
+fn a_counted_folder_change_is_still_repeated() {
+    let fixture = fixture();
+    let command = with_operators("tee main.cpp", stream_line, 500);
+    let found = refusal(&with_line(&command, "cd build"), &fixture.root);
+    let found = found.expect("refused");
+    assert!(found.contains("working directory change"), "{found}");
+}
+
+/// Past the bounds on folder changes the container relaxes nothing, and does
+/// not clear a delete.
+#[test]
+fn a_command_with_very_many_folder_changes_is_not_relaxed() {
+    let fixture = fixture();
+    let changes = |count: usize, last: &str| format!("{}{last}", "cd d && ".repeat(count));
+    let within = container_answer(&changes(4, "ls"), &fixture.root);
+    assert_eq!(within, "relaxed");
+    for count in [MAX_JUDGED_FOLDER_CHANGES + 1, 5_000] {
+        let answer = container_answer(&changes(count, "ls"), &fixture.root);
+        assert_eq!(answer, "not relaxed", "{count}");
+    }
+    let kept = container_answer(&changes(MAX_FOLDER_CHANGES, "rm -f x"), &fixture.root);
+    assert_eq!(kept, "not relaxed");
+    let start = Instant::now();
+    for count in [MAX_FOLDER_CHANGES + 1, 5_000] {
+        let answer = container_answer(&changes(count, "rm -f x"), &fixture.root);
+        assert!(answer.starts_with("refused: "), "{answer}");
+    }
+    let taken = start.elapsed();
+    assert!(taken < Duration::from_secs(15), "{taken:?}");
+}
+
 #[test]
 fn a_command_over_the_bounds_is_refused_with_a_reason() {
     let fixture = fixture();
-    let commands = [
+    let over_the_scan = [
         nested_bodies(MAX_BODY_DEPTH + 1),
         nested_bodies(5_000),
         format!("echo {}", "word ".repeat(MAX_COMMAND_BYTES / 5)),
         format!("ls && {}ls", "ls && ".repeat(MAX_COMMAND_BYTES)),
         program(MAX_BODY_BYTES / 40),
-        format!("echo {}", "{a,b}".repeat(MAX_WORD_BRACES + 1)),
-        format!("echo {}", "{a,b}".repeat(20_000)),
+        "<<a\n".repeat(100_000),
     ];
-    for command in commands {
-        let found = refusal(&command, &fixture.root);
-        assert!(found.is_some(), "{} bytes", command.len());
-        assert!(!found.unwrap().is_empty());
+    for command in over_the_scan {
+        let found = refusal(&command, &fixture.root).expect("refused");
+        assert!(found.contains(OVER_BOUNDS), "{found}");
+        assert_ne!(container_answer(&command, &fixture.root), "relaxed");
+        // The refusal a session shows says the same.
+        let arguments = serde_json::json!({ "command": command });
+        let shown = argument_reference_rejection("Bash", &arguments, &fixture.root);
+        let shown = shown.expect("refused").to_string();
+        assert!(shown.contains(OVER_BOUNDS), "{shown}");
     }
+    for count in [MAX_WORD_BRACES + 1, 20_000] {
+        let command = format!("echo {}", "{a,b}".repeat(count));
+        assert!(refusal(&command, &fixture.root).is_some(), "{count}");
+    }
+}
+
+/// A word of very many parts, each inside the one before, is answered by the
+/// container's judgement without reading it on one part at a time.
+#[test]
+fn a_word_of_very_many_parts_is_not_relaxed() {
+    let fixture = fixture();
+    for part in ["=", "@/", "a=b:c@"] {
+        let command = format!("ls {}", part.repeat(2_000));
+        let answer = container_answer(&command, &fixture.root);
+        assert_ne!(answer, "relaxed", "{part}");
+    }
+    let command = format!("ls {}/root/.ssh/id_rsa", "x=".repeat(2_000));
+    let answer = container_answer(&command, &fixture.root);
+    assert!(answer.starts_with("refused: "), "{answer}");
 }
 
 /// The time of one full judgement: both of the tool's checks and the
@@ -160,9 +286,11 @@ fn the_check_of_a_long_command_grows_with_its_length() {
         command.push_str("a.cpp");
         command
     };
+    let unclosed: fn(usize) -> String = |lines| with_operators("python3 -", shift_line, lines);
     for (name, make, size) in [
         ("program body", program as fn(usize) -> String, 1000),
         ("joined options", options, 1000),
+        ("unclosed operators", unclosed, 1000),
     ] {
         let half = time_of(&make(size), &fixture.root);
         let whole = time_of(&make(size * 2), &fixture.root);

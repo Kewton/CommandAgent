@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::bash_grammar::{is_readable, lex};
+use super::bash_grammar::{
+    Item, Script, base_name, has_receiver, is_readable, is_shell, lex, split_string,
+};
 use super::bash_targets::{Judge, RootChange};
 use super::{RecordSnapshot, bash_xargs, paths, script_call};
 use crate::tools::bash::BashPathConfinementRejection;
@@ -193,13 +195,18 @@ pub(crate) fn decide_bash_access(text: &str, context: &BashDecisionContext<'_>) 
 }
 
 fn answer(text: &str, context: &BashDecisionContext<'_>) -> BashAnswer {
+    let not_readable = BashAnswer::NotReadable {
+        relaxation_possible: context.relaxation_allowed,
+    };
+    // Over the size bounds of the check nothing is read or relaxed here, and
+    // the tool's own check refuses the command (Issue #1674).
+    if crate::tools::shell_lexical::is_over_bounds(text) {
+        return not_readable;
+    }
     let home = context.snapshot.map(|snapshot| snapshot.home.as_path());
     if let Some(refusal) = always_refused(text, context.root, home) {
         return BashAnswer::Refused(refusal);
     }
-    let not_readable = BashAnswer::NotReadable {
-        relaxation_possible: context.relaxation_allowed,
-    };
     // Parts of the comparison read the scope of this thread, so both must be
     // the same.
     let own = super::snapshot();
@@ -227,6 +234,13 @@ fn answer(text: &str, context: &BashDecisionContext<'_>) -> BashAnswer {
         refusal.of_script_call = of_script_call;
         BashAnswer::Refused(refusal)
     };
+    // Past the bound the folders are not followed, and nothing is relaxed.
+    if changes_folders_more_than(&script, MAX_JUDGED_FOLDER_CHANGES) {
+        return match leads_out {
+            Some(file) => refused(ContainerBashRefusal::leads_out(&file, context.root)),
+            None => not_readable,
+        };
+    }
     match judge.may_relax(&script) {
         Err(refusal) => refused(refusal),
         Ok(may_relax) => match leads_out {
@@ -237,18 +251,124 @@ fn answer(text: &str, context: &BashDecisionContext<'_>) -> BashAnswer {
     }
 }
 
+/// The most texts the `xargs` check may read one inside another.
+const MAX_NESTED_TEXTS: usize = 64;
+
+/// Whether the `xargs` check, which calls itself on every heredoc body and
+/// quoted word of a text that runs a shell, would read more than `left` texts
+/// one inside another (Issue #1674).
+fn nests_past(text: &str, left: usize) -> bool {
+    let Ok(script) = lex(text) else {
+        return false;
+    };
+    left == 0 || (runs_text(&script) && parts_nest_past(&script, left - 1))
+}
+
+fn parts_nest_past(script: &Script, left: usize) -> bool {
+    script.bodies.iter().any(|body| nests_past(body, left))
+        || script.items.iter().any(|item| match item {
+            Item::Command(simple) => simple.words.iter().chain(&simple.redirects).any(|word| {
+                word.subs.iter().any(|sub| parts_nest_past(sub, left))
+                    || word.has_quotes
+                        && nests_past(&split_string(word).unwrap_or_else(|| word.text()), left)
+            }),
+            Item::Group(group) => parts_nest_past(group, left),
+            Item::Operator(_) => false,
+        })
+}
+
+fn runs_text(script: &Script) -> bool {
+    script.items.iter().any(|item| match item {
+        Item::Command(simple) => {
+            simple.words.iter().any(is_shell)
+                || has_receiver(&simple.words)
+                || simple
+                    .words
+                    .iter()
+                    .chain(&simple.redirects)
+                    .any(|word| word.subs.iter().any(runs_text))
+        }
+        Item::Group(group) => runs_text(group),
+        Item::Operator(_) => false,
+    })
+}
+
+/// The answer for `xargs`. A text nested past the bound is not read to its
+/// end: it is refused when it can spell `xargs` anywhere.
+fn xargs_refusal(text: &str, root: &Path) -> Option<ContainerBashRefusal> {
+    // Each text inside another takes a heredoc opener or a pair of quotes.
+    let may_nest = text.matches("<<").nth(MAX_NESTED_TEXTS / 2).is_some();
+    let reason = if may_nest && nests_past(text, MAX_NESTED_TEXTS) {
+        let spelled = text.replace(['\'', '"', '\\'], "");
+        (spelled.contains("xargs") || text.contains("$'"))
+            .then_some("the command nests too deeply to be checked for an xargs delete")
+    } else {
+        bash_xargs::is_refused(text)
+            .then_some("xargs delete target cannot be determined from the text")
+    };
+    reason.map(|reason| ContainerBashRefusal::new(reason, "workspace_path_unverifiable", root))
+}
+
+/// The most folder changes of one command whose folders are followed. Each one
+/// can lengthen every folder the later words are compared in, so the words are
+/// compared, to relax the command, only after far fewer of them (Issue #1674).
+const MAX_JUDGED_FOLDER_CHANGES: usize = 32;
+const MAX_FOLDER_CHANGES: usize = 128;
+
+/// The programs whose use on the workspace root is always refused.
+const ROOT_CHANGERS: &[&str] = &[
+    "rm", "rmdir", "unlink", "shred", "mv", "chmod", "chown", "chgrp",
+];
+
+fn changes_folders_more_than(script: &Script, most: usize) -> bool {
+    count_words(script, &|word| word == "cd") > most
+}
+
+/// How many words of the script, its groups, and its substitutions pass `test`.
+fn count_words(script: &Script, test: &dyn Fn(&str) -> bool) -> usize {
+    script
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Command(simple) => simple
+                .words
+                .iter()
+                .chain(&simple.redirects)
+                .map(|word| {
+                    let within: usize = word.subs.iter().map(|sub| count_words(sub, test)).sum();
+                    usize::from(test(&word.text())) + within
+                })
+                .sum(),
+            Item::Group(group) => count_words(group, test),
+            Item::Operator(_) => 0,
+        })
+        .sum()
+}
+
 /// The checks that do not need a readable command.
 fn always_refused(text: &str, root: &Path, home: Option<&Path>) -> Option<ContainerBashRefusal> {
-    if bash_xargs::is_refused(text) {
-        return Some(ContainerBashRefusal::new(
-            "xargs delete target cannot be determined from the text",
-            "workspace_path_unverifiable",
-            root,
-        ));
+    if crate::tools::shell_lexical::is_over_bounds(text) {
+        return None;
+    }
+    if let Some(refusal) = xargs_refusal(text, root) {
+        return Some(refusal);
     }
     let home = home.unwrap_or(Path::new(""));
     let change = RootChange { root, home };
     let changed = match lex(text) {
+        // Where the folders are not followed, a command that can delete, move,
+        // or change the rights of one is not cleared of doing so to the root.
+        Ok(script) if changes_folders_more_than(&script, MAX_FOLDER_CHANGES) => {
+            let can_change =
+                |word: &str| word == "-delete" || ROOT_CHANGERS.contains(&base_name(word));
+            return (count_words(&script, &can_change) > 0).then(|| {
+                ContainerBashRefusal::new(
+                    "too many folder changes to check what is deleted, moved, or given other rights",
+                    "workspace_path_unverifiable",
+                    root,
+                )
+            });
+        }
         Ok(script) => change.is_in(&script),
         Err(_) => change.is_in_unlexed(text),
     };

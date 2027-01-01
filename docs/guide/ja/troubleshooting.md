@@ -55,16 +55,21 @@ git status の一覧です。終了済み run のファイルを `COMMANDAGENT_E
 ## Bash command が `unreadable shell text` として拒否される
 
 CommandAgent は Bash command を実行前に読み、最後まで読めないものは拒否します。
-次の大きさを超える command も同じように拒否します。
+次の大きさを超える command も拒否します。理由は `unreadable shell text`、または
+`the command is too long or nests too deeply to be checked` と表示されます。
 
-- heredoc 本文を除いた command が 256 KiB を超える。
-- プログラムや shell に渡る heredoc 本文が、読むたびに数えて 128 KiB を超える
-  （`cat` が file へ書くだけの本文は数えません）。
+- heredoc 本文を除いた command が 384 KiB を超える。
+- プログラムや shell に渡る heredoc 本文が 128 KiB を超える。本文の中の本文は
+  もう一度数えます（`cat` が file へ書くだけの本文は数えません）。
 - heredoc の中の heredoc が 128 段を超える。
 
 展開される brace の組が 1 語に 256 を超える場合も拒否します。長い内容は `Write`
 ツールか引用符付きの `cat` heredoc で file に書いてから、その file を実行して
-ください。
+ください。heredoc は区切り語の行で必ず閉じてください。
+
+container scope では、`cd` が 128 個を超え、file の削除・移動・権限の変更も
+できる command は拒否します（その先の folder は追わないためです）。短い
+command に分けてください。
 
 ## `GEMINI_API_KEY is not set`
 
