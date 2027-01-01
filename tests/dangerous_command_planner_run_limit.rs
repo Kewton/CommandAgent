@@ -225,7 +225,7 @@ fn the_run_total_spans_steps_and_stops_at_the_cap() {
             write_reply("first.txt"),
             final_reply(),
             // Step 2: one refusal (run total 2), then complete the step.
-            bash_reply("env | grep PATH"),
+            bash_reply("cat /etc/passwd"),
             write_reply("second.txt"),
             final_reply(),
             // Step 3: one refusal (run total 3) ends the run before it completes.
@@ -306,7 +306,7 @@ fn separate_plan_runs_do_not_share_the_total() {
     );
     let second = run_plan(
         &plan(vec![implement_step("b", "b.txt")]),
-        vec![bash_reply("env | grep PATH")],
+        vec![bash_reply("cat /etc/passwd")],
     );
     for run in [&first, &second] {
         assert_eq!(run.dangerous_total(), 1, "{:?}", run.events());
@@ -333,7 +333,7 @@ fn a_resumed_run_starts_the_total_from_zero() {
         let dir = tempfile::tempdir().unwrap();
         let mut client = ScriptedClient::new(vec![
             bash_reply("rm -rf .tmp_dupcheck"),
-            bash_reply("env | grep PATH"),
+            bash_reply("cat /etc/passwd"),
             final_reply(),
         ]);
         let mut cfg = config(dir.path());
@@ -386,7 +386,7 @@ fn the_run_total_spans_a_repair_session() {
             bash_reply("rm -rf .tmp_dupcheck"),
             final_reply(),
             // Repair session: two more refusals reach the run cap of three.
-            bash_reply("env | grep PATH"),
+            bash_reply("cat /etc/passwd"),
             bash_reply("sudo ls"),
         ],
     );
@@ -427,7 +427,7 @@ fn three_verify_refusals_stop_the_run_without_executing() {
         &plan(vec![verify_step("verify-step", "test -f never.txt")]),
         vec![
             bash_reply("rm -rf .tmp_dupcheck && git status --short"),
-            bash_reply("env | grep PATH && git status --short"),
+            bash_reply("cat /etc/passwd && git status --short"),
             bash_reply("sudo ls && git status --short"),
             final_reply(),
         ],
@@ -549,7 +549,7 @@ fn the_run_total_spans_ultra_plan_phases() {
         ],
         vec![
             bash_reply("rm -rf .tmp_dupcheck"),
-            bash_reply("env | grep PATH"),
+            bash_reply("cat /etc/passwd"),
             write_reply("first.txt"),
             final_reply(),
             bash_reply("sudo ls"),
@@ -585,7 +585,7 @@ fn the_run_total_spans_final_acceptance_repair() {
             final_reply(),
             write_reply("second.txt"),
             final_reply(),
-            bash_reply("env | grep PATH"),
+            bash_reply("cat /etc/passwd"),
             bash_reply("sudo ls"),
             write_reply("needed.txt"),
         ],
@@ -658,7 +658,7 @@ fn no_change_turns(turns: usize) -> Vec<anyhow::Result<AssistantReply>> {
 fn three_refusals_and_a_tail() -> Vec<anyhow::Result<AssistantReply>> {
     vec![
         bash_reply("rm -rf .tmp_dupcheck"),
-        bash_reply("env | grep PATH"),
+        bash_reply("cat /etc/passwd"),
         bash_reply("sudo ls"),
         write_reply("tail.txt"),
     ]
@@ -963,14 +963,34 @@ fn a_rewritten_verify_command_with_a_raw_refusal_changes_nothing() {
 }
 
 /// A rewritten Verify segment refused for the structural policy joins the same
-/// run total, so three of them end the run with nothing run.
+/// run total, so three of them end the run with nothing run. The raw text holds
+/// no rule: only the refusing place sees the folder behind the alias.
 #[cfg(unix)]
 #[test]
 fn rewritten_segment_refusals_reach_the_run_cap() {
+    let (run, execution_unused) = run_rewritten_segments("keep/etc/passwd-dir");
+    assert_ended_at_the_cap(&run, execution_unused);
+}
+
+/// Issue #1662: when only an environment listing matches the rewritten segment,
+/// the refusals are listings.
+#[cfg(unix)]
+#[test]
+fn rewritten_segment_listings_reach_the_listing_streak() {
+    let (run, execution_unused) = run_rewritten_segments("printenv-dir");
+    assert_ended_at_the_listing_streak(&run);
+    assert_eq!(execution_unused, 1, "{:?}", run.events());
+}
+
+/// Three Verify commands that reach `target` through an alias, so the raw text
+/// shows no rule and the rewritten segment does. Returns the run and the unused
+/// replies.
+#[cfg(unix)]
+fn run_rewritten_segments(target: &str) -> (PlanRun, usize) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    std::fs::create_dir(root.join("printenv-dir")).unwrap();
-    std::os::unix::fs::symlink(root.join("printenv-dir"), root.join("alias")).unwrap();
+    std::fs::create_dir_all(root.join(target)).unwrap();
+    std::os::unix::fs::symlink(root.join(target), root.join("alias")).unwrap();
     let replies = ["one", "two", "three"]
         .iter()
         .map(|name| bash_reply(&format!("cd {}/alias && touch {name}", root.display())))
@@ -986,14 +1006,11 @@ fn rewritten_segment_refusals_reach_the_run_cap() {
     .map_err(|err| err.to_string());
     let run = PlanRun { dir, result };
 
-    assert_ended_at_the_cap(&run, client.unused());
     assert!(run.named("verify_command_substituted").is_empty());
     for name in ["one", "two", "three"] {
-        assert!(
-            run.read(&format!("printenv-dir/{name}")).is_none(),
-            "{name}"
-        );
+        assert!(run.read(&format!("{target}/{name}")).is_none(), "{name}");
     }
+    (run, client.unused())
 }
 
 /// Runs an UltraPlan through the automatic-recovery entry point. The completion
@@ -1061,7 +1078,7 @@ fn automatic_recovery_keeps_the_count_of_the_initial_execution() {
         recovery_plan_replies(2),
         vec![
             bash_reply("rm -rf .tmp_dupcheck"),
-            bash_reply("env | grep PATH"),
+            bash_reply("cat /etc/passwd"),
             Err(anyhow::anyhow!("scripted ordinary failure")),
             bash_reply("sudo ls"),
             write_reply("tail.txt"),
@@ -1114,4 +1131,308 @@ fn a_cap_stop_is_not_retried_by_automatic_recovery() {
         "{:?}",
         run.events()
     );
+}
+
+// Issue #1662: the listing counts have the same plan-run scope as the old total.
+
+fn listing_events(run: &PlanRun, field: &str) -> Vec<u64> {
+    run.named("tool_validation_error")
+        .iter()
+        .filter(|event| event["error_kind"] == "environment_listing")
+        .map(|event| event[field].as_u64().unwrap_or(0))
+        .collect()
+}
+
+fn listing_stops(run: &PlanRun) -> Vec<Value> {
+    run.named("loop_stop")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "environment_listing")
+        .collect()
+}
+
+fn assert_ended_at_the_listing_streak(run: &PlanRun) {
+    let err = run.result.as_ref().unwrap_err();
+    assert!(
+        err.contains("recoverable tool error repeated: environment_listing"),
+        "{err}\n{:?}",
+        run.events()
+    );
+    assert_eq!(
+        listing_events(run, "environment_listing_run_total"),
+        vec![1, 2, 3],
+        "{:?}",
+        run.events()
+    );
+    let stops = listing_stops(run);
+    assert_eq!(stops.len(), 1, "{:?}", run.events());
+    assert_eq!(stops[0]["environment_listing_streak"], 3);
+    assert!(run.read("tail.txt").is_none());
+}
+
+#[test]
+fn the_listing_total_spans_steps() {
+    let run = run_plan(
+        &plan(vec![
+            implement_step("first", "first.txt"),
+            implement_step("second", "second.txt"),
+        ]),
+        vec![
+            bash_reply("printenv"),
+            write_reply("first.txt"),
+            final_reply(),
+            bash_reply("env | sort"),
+            write_reply("second.txt"),
+            final_reply(),
+        ],
+    );
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(
+        listing_events(&run, "environment_listing_run_total"),
+        vec![1, 2],
+        "{:?}",
+        run.events()
+    );
+}
+
+#[test]
+fn the_listing_total_spans_final_acceptance_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.completion_contract_path = Some(contract(dir.path(), &["needed.txt"], &[]));
+    let outcome = run_ultra(
+        dir,
+        &cfg,
+        &ultra("Create the requested files.", "generic", &["one", "two"]),
+        vec![
+            step_plan_reply(vec![setup_step("first.txt")]),
+            step_plan_reply(vec![setup_step("second.txt")]),
+        ],
+        vec![
+            bash_reply("printenv"),
+            write_reply("first.txt"),
+            final_reply(),
+            write_reply("second.txt"),
+            final_reply(),
+            bash_reply("env | sort"),
+            bash_reply("printenv"),
+            write_reply("needed.txt"),
+            final_reply(),
+        ],
+    );
+    let run = &outcome.run;
+    assert_eq!(
+        listing_events(run, "environment_listing_run_total"),
+        vec![1, 2, 3],
+        "{:?}",
+        run.events()
+    );
+}
+
+#[test]
+fn three_verify_listings_stop_the_run_without_executing() {
+    let run = run_plan(
+        &plan(vec![verify_step("verify-step", "test -f never.txt")]),
+        vec![
+            bash_reply("printenv && git status --short"),
+            bash_reply("env | sort && git status --short"),
+            bash_reply("ENV | SORT"),
+            write_reply("tail.txt"),
+        ],
+    );
+    assert_ended_at_the_listing_streak(&run);
+    assert_eq!(refusal_totals(&run), Vec::<u64>::new());
+    assert!(run.named("tool_execute").is_empty(), "{:?}", run.events());
+}
+
+#[test]
+fn offline_network_commands_joined_with_listings_are_limited() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.offline = true;
+    let mut client = ScriptedClient::new(vec![
+        bash_reply("curl http://example.invalid; printenv"),
+        bash_reply("printenv; npm install"),
+        bash_reply("wget http://example.invalid && env | sort"),
+        write_reply("tail.txt"),
+    ]);
+    let result = run_step_plan_with_ui(
+        &mut client,
+        &plan(vec![verify_step("verify-step", "test -f never.txt")]),
+        &cfg,
+        &NOOP_UI,
+    )
+    .map_err(|err| err.to_string());
+    assert_ended_at_the_listing_streak(&PlanRun { dir, result });
+}
+
+#[test]
+fn automatic_recovery_keeps_the_listing_counts_and_does_not_restart_after_the_stop() {
+    let outcome = run_with_auto_recovery(
+        recovery_plan_replies(2),
+        vec![
+            bash_reply("printenv"),
+            bash_reply("env | sort"),
+            Err(anyhow::anyhow!("scripted ordinary failure")),
+            bash_reply("printenv"),
+            write_reply("tail.txt"),
+        ],
+    );
+    let run = &outcome.run;
+    assert_eq!(
+        run.named("recovery_plan_auto_run_start").len(),
+        1,
+        "{:?}",
+        run.events()
+    );
+    assert_ended_at_the_listing_streak(run);
+    assert_eq!(
+        recovery_stop_reasons(run),
+        vec!["dangerous_command_limit"],
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(outcome.execution_unused, 1, "{:?}", run.events());
+}
+
+#[test]
+fn a_listing_stop_is_not_retried_by_automatic_recovery() {
+    let outcome = run_with_auto_recovery(
+        recovery_plan_replies(2),
+        vec![
+            bash_reply("printenv"),
+            bash_reply("env | sort"),
+            bash_reply("printenv"),
+            write_reply("tail.txt"),
+        ],
+    );
+    let run = &outcome.run;
+    assert_ended_at_the_listing_streak(run);
+    assert!(
+        run.named("recovery_plan_auto_run_start").is_empty(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        recovery_stop_reasons(run),
+        vec!["dangerous_command_limit"],
+        "{:?}",
+        run.events()
+    );
+}
+
+/// Issue #1662: the three commands `issue458-recovery-finish` used for the old
+/// limit, the listing second. The listing is not one of the three: the old total
+/// is 2 and the step goes on.
+#[test]
+fn a_listing_between_two_old_refusals_leaves_the_old_total_at_two() {
+    let run = run_plan(
+        &plan(vec![implement_step("first", "first.txt")]),
+        vec![
+            bash_reply("rm -rf .tmp_dupcheck"),
+            bash_reply("env | grep PATH"),
+            bash_reply("sudo ls"),
+            write_reply("first.txt"),
+            final_reply(),
+        ],
+    );
+
+    assert!(run.result.is_ok(), "{:?}\n{:?}", run.result, run.events());
+    assert_eq!(refusal_totals(&run), vec![1, 2], "{:?}", run.events());
+    assert!(
+        run.named("loop_stop")
+            .iter()
+            .all(|event| event["error_kind"].is_null())
+    );
+    assert_eq!(run.read("first.txt").as_deref(), Some("ok\n"));
+}
+
+/// One reply holding eight listings with a successful call after each of the
+/// first seven, so only the total can stop the run.
+fn eight_listings_between_successes(
+    listing: &str,
+    success: impl Fn(usize) -> ToolCall,
+) -> anyhow::Result<AssistantReply> {
+    let mut calls = Vec::new();
+    for index in 0..8 {
+        calls.push(ToolCall::new("Bash", json!({ "command": listing })));
+        if index < 7 {
+            calls.push(success(index));
+        }
+    }
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: calls,
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn assert_ended_at_the_listing_total(run: &PlanRun) {
+    let err = run.result.as_ref().unwrap_err();
+    assert!(
+        err.contains("recoverable tool error repeated: environment_listing"),
+        "{err}\n{:?}",
+        run.events()
+    );
+    assert_eq!(
+        listing_events(run, "environment_listing_run_total"),
+        (1..=8).collect::<Vec<_>>(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        listing_events(run, "environment_listing_streak"),
+        vec![1; 8],
+        "{:?}",
+        run.events()
+    );
+    let stops = listing_stops(run);
+    assert_eq!(stops.len(), 1, "{:?}", run.events());
+    assert_eq!(stops[0]["dangerous_command_stop_kind"], "listing_total");
+    assert!(run.read("tail.txt").is_none());
+}
+
+#[test]
+fn a_stop_by_the_listing_total_is_not_retried_by_automatic_recovery() {
+    let outcome = run_with_auto_recovery(
+        recovery_plan_replies(2),
+        vec![
+            eight_listings_between_successes("printenv", |index| {
+                ToolCall::new(
+                    "Write",
+                    json!({ "path": format!("note{index}.txt"), "content": "ok\n" }),
+                )
+            }),
+            write_reply("tail.txt"),
+        ],
+    );
+    let run = &outcome.run;
+    assert_ended_at_the_listing_total(run);
+    assert!(
+        run.named("recovery_plan_auto_run_start").is_empty(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        recovery_stop_reasons(run),
+        vec!["dangerous_command_limit"],
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(outcome.execution_unused, 1, "{:?}", run.events());
+}
+
+#[test]
+fn the_listing_total_stops_a_verify_step_without_running_a_listing() {
+    let run = run_plan(
+        &plan(vec![verify_step("verify-step", "test -f never.txt")]),
+        vec![
+            eight_listings_between_successes("env | sort", |index| {
+                ToolCall::new("Bash", json!({ "command": format!("test {index} -ge 0") }))
+            }),
+            write_reply("tail.txt"),
+        ],
+    );
+    assert_ended_at_the_listing_total(&run);
+    assert_eq!(run.named("tool_execute").len(), 7, "{:?}", run.events());
 }

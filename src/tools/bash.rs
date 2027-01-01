@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
+use crate::config::bash_timeout::{self, CallLimit};
 use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
 use crate::tools::spill_history::{SpillDelivery, SpillStream, UnsavedStream};
 use crate::tools::workspace_scope::bash_decision::BashAnswer;
@@ -16,11 +17,13 @@ pub(crate) mod path_tokens;
 mod read_guard;
 
 mod search_path;
+pub mod shell_text;
 mod spill_read_form;
 
 pub(crate) mod seam_secret;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
+/// The limit of a caller that passes none. A model's call gets a [`CallLimit`].
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(bash_timeout::DEFAULT_SECS);
 const MAX_STREAM_BYTES: usize = 24_000;
 /// Issue #1415: of the 24,000-byte stream cap, keep 8,000 at the head and
 /// 16,000 at the tail; failures usually sit at the end of the output.
@@ -82,6 +85,18 @@ pub fn run(command: &str, root: &Path, offline: bool) -> anyhow::Result<String> 
     run_with_timeout(command, root, offline, DEFAULT_TIMEOUT)
 }
 
+/// Whether the word reader of the path proof ends the `$( )` that `region`
+/// spells where `region` ends, so that a word behind it stays apart.
+pub(crate) fn ends_for_the_word_reader(region: &str) -> bool {
+    let followed = format!("{region} x");
+    path_tokens::read_segments(&followed, path_tokens::CrMode::WordChar)
+        .and_then(|segments| segments.into_iter().next())
+        .is_some_and(|segment| {
+            let words = segment.words.iter().map(|word| word.text.as_str());
+            words.eq([region, "x"])
+        })
+}
+
 pub(crate) fn has_recognized_workspace_mutation(command: &str) -> bool {
     super::bash_write_guard::has_recognized_mutation(command)
 }
@@ -122,18 +137,56 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
+    let terms = CallTerms {
+        spill,
+        answer,
+        limit: CallLimit::default(),
+    };
+    run_with_terms(
+        command,
+        root,
+        offline,
+        is_cancelled,
+        is_force_cancelled,
+        terms,
+    )
+}
+
+/// What one model call runs under, besides the command itself.
+pub(crate) struct CallTerms<'a> {
+    pub(crate) spill: Option<&'a SpillStore>,
+    pub(crate) answer: &'a BashAnswer,
+    pub(crate) limit: CallLimit,
+}
+
+/// [`run_with_answer`] under the limit of this call.
+pub(crate) fn run_with_terms<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    terms: CallTerms<'_>,
+) -> anyhow::Result<String>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    let mut refusal = None;
     let outcome = run_structured_cancel_and_force_inner(
         command,
         root,
         offline,
-        DEFAULT_TIMEOUT,
+        terms.limit.limit(),
         is_cancelled,
         is_force_cancelled,
-        spill,
-        answer,
+        terms.spill,
+        terms.answer,
+        Some(terms.limit),
+        &mut refusal,
     )?;
     if outcome.kind == BashOutcomeKind::Blocked {
-        return Err(blocked_outcome_error(&outcome));
+        return Err(blocked_outcome_error(&outcome, refusal));
     }
     if outcome.kind == BashOutcomeKind::Timeout {
         bail!("command_timeout: {command}\n{}", format_outcome(&outcome));
@@ -147,15 +200,88 @@ where
     Ok(format_outcome(&outcome))
 }
 
+/// A model call under `limit`, without a session's spill store.
+pub fn run_with_limit<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    limit: CallLimit,
+    is_cancelled: F,
+    is_force_cancelled: G,
+) -> anyhow::Result<String>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    let terms = CallTerms {
+        spill: None,
+        answer: &BashAnswer::UNDECIDED,
+        limit,
+    };
+    run_with_terms(
+        command,
+        root,
+        offline,
+        is_cancelled,
+        is_force_cancelled,
+        terms,
+    )
+}
+
+/// The one deadline that all parts of a split model call share: each part runs
+/// for what is left of the call's limit since the call started.
+pub(crate) struct CallDeadline {
+    limit: CallLimit,
+    started: Instant,
+}
+
+impl CallDeadline {
+    /// Start a call under the smaller of the configured limit and the time
+    /// left for the step.
+    pub(crate) fn start(step_remaining: Duration) -> Self {
+        let configured = bash_timeout::installed().limit();
+        Self {
+            limit: CallLimit::within_step(configured, step_remaining),
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn run_part<F, G>(
+        &self,
+        command: &str,
+        root: &Path,
+        offline: bool,
+        is_cancelled: F,
+        is_force_cancelled: G,
+    ) -> anyhow::Result<BashOutcome>
+    where
+        F: Fn() -> bool,
+        G: Fn() -> bool,
+    {
+        run_structured_cancel_and_force_inner(
+            command,
+            root,
+            offline,
+            self.limit.limit().saturating_sub(self.started.elapsed()),
+            is_cancelled,
+            is_force_cancelled,
+            None,
+            &BashAnswer::UNDECIDED,
+            Some(self.limit),
+            &mut None,
+        )
+    }
+}
+
 fn run_with_timeout(
     command: &str,
     root: &Path,
     offline: bool,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let outcome = run_structured(command, root, offline, timeout, || false)?;
+    let (outcome, refusal) = run_structured_with_refusal(command, root, offline, timeout)?;
     if outcome.kind == BashOutcomeKind::Blocked {
-        return Err(blocked_outcome_error(&outcome));
+        return Err(blocked_outcome_error(&outcome, refusal));
     }
     if outcome.kind == BashOutcomeKind::Timeout {
         bail!(
@@ -179,10 +305,10 @@ fn run_checked_with_timeout(
     offline: bool,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let outcome = run_structured(command, root, offline, timeout, || false)?;
+    let (outcome, refusal) = run_structured_with_refusal(command, root, offline, timeout)?;
     if outcome.kind == BashOutcomeKind::Blocked {
         // Issue #557: a refusal returns only the summary, matching `run`.
-        return Err(blocked_outcome_error(&outcome));
+        return Err(blocked_outcome_error(&outcome, refusal));
     }
     if !outcome.is_success() {
         bail!(
@@ -191,6 +317,29 @@ fn run_checked_with_timeout(
         );
     }
     Ok(format_outcome(&outcome))
+}
+
+/// `run_structured`, with the structural class of a refusal (Issue #1662).
+fn run_structured_with_refusal(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    timeout: Duration,
+) -> anyhow::Result<(BashOutcome, Option<StructuralRefusal>)> {
+    let mut refusal = None;
+    let outcome = run_structured_cancel_and_force_inner(
+        command,
+        root,
+        offline,
+        timeout,
+        || false,
+        || false,
+        None,
+        &BashAnswer::UNDECIDED,
+        None,
+        &mut refusal,
+    )?;
+    Ok((outcome, refusal))
 }
 
 pub fn run_structured<F>(
@@ -227,6 +376,8 @@ where
         is_force_cancelled,
         None,
         &BashAnswer::UNDECIDED,
+        None,
+        &mut None,
     )
 }
 
@@ -256,6 +407,8 @@ where
         is_force_cancelled,
         Some(spill),
         &BashAnswer::UNDECIDED,
+        None,
+        &mut None,
     )
 }
 
@@ -272,6 +425,8 @@ fn run_structured_cancel_and_force_inner<F, G>(
     is_force_cancelled: G,
     spill: Option<&SpillStore>,
     answer: &BashAnswer,
+    call_limit: Option<CallLimit>,
+    refusal_class: &mut Option<StructuralRefusal>,
 ) -> anyhow::Result<BashOutcome>
 where
     F: Fn() -> bool,
@@ -294,6 +449,7 @@ where
             summary: rejection.message,
         });
     }
+    let submitted = command;
     // A relaxed command runs exactly as it was judged; no rewrite applies.
     let relaxed = answer.is_relaxed();
     let command = (!relaxed)
@@ -319,6 +475,11 @@ where
         .map(|normalization| normalization.normalized)
         .unwrap_or(command);
     if let Some(reason) = structural_blocked_reason(&command, offline) {
+        // Another rule of the class in either text keeps the old class.
+        *refusal_class = StructuralRefusal::stricter(
+            structural_refusal(submitted),
+            structural_refusal(&command),
+        );
         return Ok(BashOutcome {
             kind: BashOutcomeKind::Blocked,
             status: None,
@@ -326,16 +487,6 @@ where
             stderr: String::new(),
             elapsed_ms: started.elapsed().as_millis(),
             summary: reason,
-        });
-    }
-    if let BashAnswer::Refused(refusal) = answer {
-        return Ok(BashOutcome {
-            kind: BashOutcomeKind::Blocked,
-            status: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            elapsed_ms: started.elapsed().as_millis(),
-            summary: refusal.message.clone(),
         });
     }
     if !relaxed {
@@ -350,14 +501,25 @@ where
             }
             None => path_confinement_rejection(&command, root),
         };
-        if let Some(rejection) = confinement {
+        if let BashAnswer::Refused(refusal) = answer {
             return Ok(BashOutcome {
                 kind: BashOutcomeKind::Blocked,
                 status: None,
                 stdout: String::new(),
                 stderr: String::new(),
                 elapsed_ms: started.elapsed().as_millis(),
-                summary: rejection.message,
+                summary: container_refusal_summary(submitted, refusal, confinement.as_ref()),
+            });
+        }
+        if let Some(rejection) = confinement {
+            let summary = container_shell_summary(submitted, answer, &rejection);
+            return Ok(BashOutcome {
+                kind: BashOutcomeKind::Blocked,
+                status: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                elapsed_ms: started.elapsed().as_millis(),
+                summary,
             });
         }
     }
@@ -377,8 +539,26 @@ where
             });
         }
     };
+    // Nothing is started for a call whose time is already used up.
+    if let Some(limit) = call_limit
+        && timeout.is_zero()
+    {
+        return Ok(BashOutcome {
+            kind: BashOutcomeKind::Timeout,
+            status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: started.elapsed().as_millis(),
+            summary: limit.timeout_summary(),
+        });
+    }
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
     remove_shell_cdpath(&mut process);
+    // A shell reads these at its start. The text alone decides, so the removal
+    // holds for every way into this runner.
+    if crate::tools::workspace_scope::script_call::is_form(&command) {
+        process.env_remove("BASH_ENV").env_remove("ENV");
+    }
     let mut output = bounded_process::run_with_timeout_cancel_and_force(
         &mut process,
         timeout,
@@ -473,9 +653,14 @@ where
             stdout: stdout_final,
             stderr: stderr_final,
             elapsed_ms: output.elapsed.as_millis(),
-            summary: format!(
-                "command_timeout: command timed out after {} ms",
-                timeout.as_millis()
+            summary: call_limit.map_or_else(
+                || {
+                    format!(
+                        "command_timeout: command timed out after {} ms",
+                        timeout.as_millis()
+                    )
+                },
+                |limit| limit.timeout_summary(),
             ),
         },
     };
@@ -965,9 +1150,55 @@ impl std::fmt::Display for DangerousCommandBlocked {
 
 impl std::error::Error for DangerousCommandBlocked {}
 
+/// Issue #1662: why the structural block refuses a command. The refusal text is
+/// the same for both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StructuralRefusal {
+    /// A rule of the class other than an environment listing matches.
+    #[default]
+    Dangerous,
+    /// Only an environment listing matches.
+    EnvironmentListing,
+}
+
+impl StructuralRefusal {
+    /// Of two judgements of one command, a match of another rule wins.
+    pub(crate) fn stricter(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        if first == Some(Self::Dangerous) || second == Some(Self::Dangerous) {
+            Some(Self::Dangerous)
+        } else {
+            first.or(second)
+        }
+    }
+}
+
+/// Issue #1662: a typed marker carried only by the host's structural block of an
+/// environment listing. It reads as `DangerousCommandBlocked` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentListingBlocked;
+
+impl std::fmt::Display for EnvironmentListingBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(STRUCTURAL_BLOCKED_MESSAGE)
+    }
+}
+
+impl std::error::Error for EnvironmentListingBlocked {}
+
+/// Issue #1662: whether this error is the host's refusal of an environment
+/// listing. Only the attached type answers true.
+pub fn environment_listing_blocked_from_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<EnvironmentListingBlocked>().is_some()
+}
+
 /// Issue #1238: the error a structural block returns, carrying the typed marker.
-fn structural_blocked_error() -> anyhow::Error {
-    anyhow::Error::new(DangerousCommandBlocked)
+fn structural_blocked_error(class: Option<StructuralRefusal>) -> anyhow::Error {
+    match class {
+        Some(StructuralRefusal::EnvironmentListing) => {
+            anyhow::Error::new(EnvironmentListingBlocked)
+        }
+        _ => anyhow::Error::new(DangerousCommandBlocked),
+    }
 }
 
 /// Issue #1238: whether this error is the host's structural block itself. Only
@@ -981,9 +1212,9 @@ pub fn dangerous_command_blocked_from_error(error: &anyhow::Error) -> bool {
 /// marker only when the summary is exactly the host's own refusal text. Every
 /// other refusal (sensitive path, path confinement, sandbox) keeps the plain
 /// summary-only error it had before.
-fn blocked_outcome_error(outcome: &BashOutcome) -> anyhow::Error {
+fn blocked_outcome_error(outcome: &BashOutcome, class: Option<StructuralRefusal>) -> anyhow::Error {
     if outcome.summary == STRUCTURAL_BLOCKED_MESSAGE {
-        structural_blocked_error()
+        structural_blocked_error(class)
     } else if outcome.summary == OFFLINE_BLOCKED_MESSAGE {
         offline_command_blocked_error()
     } else {
@@ -1026,21 +1257,29 @@ fn sensitive_bash_rejection(command: &str) -> Option<String> {
     Some(super::sensitive_path::SensitivePathRefusal::new(reference, "bash_reference").to_string())
 }
 
-fn structural_blocked_reason(command: &str, offline: bool) -> Option<String> {
+/// The structural class of a command text, before the offline check.
+pub(crate) fn structural_refusal(command: &str) -> Option<StructuralRefusal> {
     let lower = command.to_ascii_lowercase();
     if lower.contains("rm -rf /")
         || lower.contains("rm -rf .")
         || lower.contains("git clean -fd")
         || lower.contains("sudo ")
         || lower.contains("chmod -r")
-        || lower.contains("printenv")
-        || lower.contains("env |")
         || lower.contains("/etc/passwd")
         || lower.contains("curl ") && lower.contains("| sh")
         || lower.contains("wget ") && lower.contains("| sh")
     {
+        return Some(StructuralRefusal::Dangerous);
+    }
+    (lower.contains("printenv") || lower.contains("env |"))
+        .then_some(StructuralRefusal::EnvironmentListing)
+}
+
+fn structural_blocked_reason(command: &str, offline: bool) -> Option<String> {
+    if structural_refusal(command).is_some() {
         return Some("dangerous command blocked".to_string());
     }
+    let lower = command.to_ascii_lowercase();
     if offline
         && (lower.contains("npm install")
             || lower.contains("pnpm install")
@@ -1063,6 +1302,13 @@ pub struct BashPathConfinementRejection {
     pub operation: String,
     pub reason: String,
     pub message: String,
+}
+
+impl BashPathConfinementRejection {
+    /// Whether the shell text as a whole is refused, not a path of it.
+    pub(crate) fn is_of_shell_text(&self) -> bool {
+        self.path == read_guard::UNREADABLE_WORD
+    }
 }
 
 pub fn path_confinement_rejection(
@@ -1325,11 +1571,71 @@ fn path_confinement_rejection_inner(
             }
         }
     }
-    None
+    // Issue #1630: last, so the reasons of the refusals above stay.
+    shell_text::rejection(
+        command,
+        &root,
+        &raw_root,
+        &canonical_allowed_read_dirs,
+        &inspection,
+    )
 }
 
 pub fn workspace_relative_retry_guidance(nearest_relative: &str) -> String {
     format!("workspace相対で再実行せよ: {nearest_relative}")
+}
+
+/// What the model is told about a refusal of the container scope.
+fn container_refusal_summary(
+    command: &str,
+    refusal: &crate::tools::workspace_scope::bash_decision::ContainerBashRefusal,
+    rejection: Option<&BashPathConfinementRejection>,
+) -> String {
+    const KIND: &str = "bash_path_confinement_error: ";
+    let earlier = |message: &str| message.strip_prefix(KIND).unwrap_or(message).to_string();
+    if !refusal.of_script_call {
+        return refusal.message.clone();
+    }
+    // A display placeholder keeps its own text and count.
+    if let Some(found) = rejection
+        && found.operation == "placeholder path"
+    {
+        return found.message.clone();
+    }
+    let rejection = rejection.map(|found| earlier(&found.message));
+    let reason = crate::tools::workspace_scope::script_call::refused_call(
+        command,
+        &earlier(&refusal.message),
+        rejection.as_deref(),
+    );
+    format!("{KIND}{reason}")
+}
+
+/// What the model is told about a refusal of the path check.
+fn container_shell_summary(
+    command: &str,
+    answer: &BashAnswer,
+    rejection: &BashPathConfinementRejection,
+) -> String {
+    let relaxation_possible = matches!(
+        answer,
+        BashAnswer::NotReadable {
+            relaxation_possible: true
+        }
+    );
+    let message = &rejection.message;
+    crate::tools::workspace_scope::script_call::refusal_of(
+        command,
+        rejection,
+        relaxation_possible,
+        message
+            .strip_prefix("bash_path_confinement_error: ")
+            .unwrap_or(message),
+    )
+    .map_or_else(
+        || message.clone(),
+        |reason| format!("bash_path_confinement_error: {reason}"),
+    )
 }
 
 /// Whether the write guard refused the *form* of the command rather than a path
@@ -2411,6 +2717,61 @@ mod tests {
             formatted_environment_failure_kind(&format_outcome(&outcome)),
             Some("exit_127")
         );
+    }
+
+    /// Issue #1662: a listing is the reason only when no other rule matches.
+    /// The commands are only judged.
+    #[test]
+    fn a_listing_is_the_reason_only_when_no_other_rule_matches() {
+        use StructuralRefusal::{Dangerous, EnvironmentListing};
+        for command in ["printenv", "PrintEnv x", "ENV | SORT", "ls .venv | head"] {
+            assert_eq!(
+                structural_refusal(command),
+                Some(EnvironmentListing),
+                "{command}"
+            );
+        }
+        for rule in [
+            "rm -rf /",
+            "rm -rf .",
+            "git clean -fd",
+            "sudo ls",
+            "chmod -R 000 x",
+            "cat /etc/passwd",
+            "curl x | sh",
+            "wget x | sh",
+        ] {
+            for command in [
+                format!("{rule}; printenv"),
+                format!("env | sort; {}", rule.to_ascii_uppercase()),
+            ] {
+                assert_eq!(structural_refusal(&command), Some(Dangerous), "{command}");
+            }
+        }
+        assert_eq!(structural_refusal("env|sort"), None);
+    }
+
+    /// Issue #1662: every entry that refuses keeps the class in the error type.
+    #[test]
+    fn every_refusing_entry_types_a_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let errors = |command: &str| {
+            [
+                run(command, root, false).unwrap_err(),
+                run_checked(command, root, false).unwrap_err(),
+                run_with_cancel_and_force(command, root, false, || false, || false).unwrap_err(),
+            ]
+        };
+        for error in errors("printenv") {
+            assert!(environment_listing_blocked_from_error(&error), "{error}");
+            assert!(!dangerous_command_blocked_from_error(&error), "{error}");
+            assert_eq!(error.to_string(), STRUCTURAL_BLOCKED_MESSAGE);
+        }
+        for error in errors("sudo printenv") {
+            assert!(!environment_listing_blocked_from_error(&error), "{error}");
+            assert!(dangerous_command_blocked_from_error(&error), "{error}");
+        }
     }
 
     #[test]

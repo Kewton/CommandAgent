@@ -576,11 +576,50 @@ fn with_no_credential_the_start_does_not_exec_again() {
     assert!(area.env.contains(&b"KEPT_VARIABLE=kept-value".to_vec()));
 }
 
-/// Elsewhere the start does nothing: the variable stays and the marker means nothing.
+/// Whether this test may look into any process of its user whatever that process allows:
+/// `CAP_SYS_PTRACE`, bit 19 of the effective set.
+#[cfg(target_os = "linux")]
+fn may_look_into_any_process() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let set = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .expect("the effective set");
+    u64::from_str_radix(set.trim(), 16).unwrap() & (1 << 19) != 0
+}
+
+/// Elsewhere there is no second exec and the marker means nothing. On Linux the started binary
+/// works as before, with the start's process setting applied. An ordinary program is the
+/// control, so what differs is the start's own.
 #[cfg(target_os = "linux")]
 #[test]
-fn off_macos_the_start_changes_nothing() {
+fn off_macos_the_start_does_not_exec_again() {
     let workspace = tempfile::tempdir().unwrap();
+
+    let mut ordinary = tool("/bin/bash", workspace.path())
+        .args(["-c", "echo ready; IFS= read -r _"])
+        .env("OPENAI_API_KEY", DUMMY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The line says the program's own image is in place: `spawn` can return before that.
+    let mut ready = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(ordinary.stdout.take().unwrap()),
+        &mut ready,
+    )
+    .unwrap();
+    assert_eq!(ready, "ready\n");
+    let seen = std::fs::read(format!("/proc/{}/environ", ordinary.id()));
+    drop(ordinary.stdin.take());
+    ordinary.wait().unwrap();
+    assert!(
+        seen.unwrap()
+            .windows(DUMMY.len())
+            .any(|window| window == DUMMY.as_bytes())
+    );
+
     let provider = FakeProvider::start();
     let child = command(workspace.path())
         .args(lm_studio_arguments(&provider.url))
@@ -590,12 +629,20 @@ fn off_macos_the_start_changes_nothing() {
         .unwrap();
     let environ = format!("/proc/{}/environ", child.id());
     provider.wait_for_request();
-    let area = std::fs::read(environ).unwrap();
+    let area = std::fs::read(environ);
     stop(child);
-    assert!(
-        area.windows(DUMMY.len())
-            .any(|window| window == DUMMY.as_bytes())
-    );
+    if may_look_into_any_process() {
+        assert!(
+            area.unwrap()
+                .windows(DUMMY.len())
+                .any(|window| window == DUMMY.as_bytes())
+        );
+    } else {
+        assert_eq!(
+            area.map(|bytes| bytes.len()).map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::PermissionDenied)
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]

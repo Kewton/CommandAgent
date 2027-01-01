@@ -17,6 +17,373 @@ pub(super) fn inspect_working_directory(command: &str, root: &Path) -> Inspectio
     working_directory::inspect(command, Some(root))
 }
 
+/// How the words after a shell's name select its program (Issue #1630 shares
+/// this reader between the Verify rules and the text reader).
+pub(super) enum ShellForm {
+    /// `-c` (alone or in a cluster) before the script operand; the value is the
+    /// index of the command string, if there is one.
+    Command(Option<usize>),
+    /// No script operand: the shell reads its program from stdin.
+    Stdin,
+    /// A script operand (or `--version`/`--help`).
+    Script,
+}
+
+pub(super) fn shell_form(arguments: &[String]) -> ShellForm {
+    // `-s` reads the script from stdin, but a later `-c` still wins and the
+    // words after `-s` are positional parameters, not a script operand.
+    let mut reads_stdin = false;
+    let mut command = false;
+    let operand = |index: usize| ShellForm::Command((index < arguments.len()).then_some(index));
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].as_str();
+        index += 1;
+        if argument == "--" || (command && argument == "-") {
+            return if command {
+                operand(index)
+            } else if index < arguments.len() && !reads_stdin {
+                ShellForm::Script
+            } else {
+                ShellForm::Stdin
+            };
+        }
+        if let Some(long) = argument.strip_prefix("--") {
+            match long {
+                "version" | "help" if !command => {
+                    return if reads_stdin {
+                        ShellForm::Stdin
+                    } else {
+                        ShellForm::Script
+                    };
+                }
+                "rcfile" | "init-file" => index += 1,
+                _ => {}
+            }
+            continue;
+        }
+        if argument == "-" {
+            return ShellForm::Stdin;
+        }
+        let mut chars = argument.chars();
+        let sign = chars.next();
+        if !matches!(sign, Some('-' | '+')) || argument.len() == 1 {
+            return if command {
+                operand(index - 1)
+            } else if reads_stdin {
+                ShellForm::Stdin
+            } else {
+                ShellForm::Script
+            };
+        }
+        for ch in chars {
+            match ch {
+                'c' if sign == Some('-') => command = true,
+                's' if sign == Some('-') => reads_stdin = true,
+                // `-o name` and `-O name` take the next word.
+                // The cluster goes on after the value is taken: `-oc name` is `-c`.
+                'o' | 'O' => index += 1,
+                _ => {}
+            }
+        }
+    }
+    if command {
+        ShellForm::Command(None)
+    } else {
+        ShellForm::Stdin
+    }
+}
+
+/// The program that runs after the prefix words of one command (Issue #1630).
+/// `None` when the chain cannot be resolved or runs nothing.
+pub(super) fn program_after_prefixes(words: &[&str]) -> Option<(String, Vec<String>)> {
+    match command_prefix::resolve(words) {
+        command_prefix::Resolution::Program {
+            program, arguments, ..
+        } => Some((program, arguments)),
+        _ => None,
+    }
+}
+
+/// Whether the flat reading agrees with a shell around every `$( )`, `${ }`,
+/// and pair of backticks: the same quote is open at its end, and no `#` stands
+/// where only one of the two takes it for a comment. A `${ }` inside double
+/// quotes that holds both kinds of quote counts as not.
+fn quotes_stay_paired(command: &str) -> bool {
+    paired_substitutions(command).is_some()
+}
+
+/// Whether a text holds `$(`, `${`, or a backtick.
+fn holds_expansion(text: &str) -> bool {
+    ["$(", "${", "`"].iter().any(|open| text.contains(open))
+}
+
+/// Whether the text that a shell reads, its line continuations removed and its
+/// comments kept, holds an expansion that [`quotes_stay_paired`] does not hold
+/// for, with or without its heredoc bodies. An expansion that a line
+/// continuation splits is seen here.
+pub(super) fn joined_text_is_unpaired(command: &str) -> bool {
+    [
+        shell_lexical::join_line_continuations(command),
+        shell_lexical::join_lines_without_bodies(command),
+    ]
+    .iter()
+    .any(|joined| holds_expansion(joined) && !quotes_stay_paired(joined))
+}
+
+/// Where each outermost `$( )` of a command stands, as character positions;
+/// `None` when [`quotes_stay_paired`] does not hold.
+fn paired_substitutions(command: &str) -> Option<Vec<(usize, usize)>> {
+    let mut substitutions = Vec::new();
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote = None;
+    // Where a `#` starts a comment.
+    let mut at_word_start = true;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if quote != Some('\'') && opens_expansion(&chars, index) {
+            let end = expansion_end(&chars, index)?;
+            if flat_quote_after(quote, &chars[index..end]) != quote {
+                return None;
+            }
+            // Behind an expansion, and inside one that is not quoted, a `#`
+            // does not start what the flat reading takes for a comment.
+            if quote.is_none()
+                && (chars.get(end) == Some(&'#') || holds_broken_off_hash(&chars[index..end]))
+            {
+                return None;
+            }
+            if chars.get(index + 1) == Some(&'(') {
+                substitutions.push((index, end));
+            }
+            at_word_start = false;
+            index = end;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                // A line continuation keeps the state; an escape ends it.
+                at_word_start &= chars.get(index + 1) == Some(&'\n');
+                index += 1;
+            }
+            (Some(_), _) => {}
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                at_word_start = false;
+            }
+            // A comment holds no quote that opens anything.
+            (None, '#') if at_word_start => {
+                while index + 1 < chars.len() && chars[index + 1] != '\n' {
+                    index += 1;
+                }
+            }
+            (None, _) => at_word_start = " \t\n;&|()<>".contains(ch),
+        }
+        index += 1;
+    }
+    Some(substitutions)
+}
+
+/// `command` with each outermost `$( )` that `keeps` does not accept written as
+/// `$()`. A command that [`quotes_stay_paired`] does not hold for stays as it
+/// is.
+pub(crate) fn empty_substitutions(command: &str, keeps: impl Fn(&str) -> bool) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut text = String::new();
+    let mut copied = 0;
+    for (start, end) in paired_substitutions(command).unwrap_or_default() {
+        if !keeps(&String::from_iter(&chars[start..end])) {
+            text.extend(&chars[copied..start]);
+            text.push_str("$()");
+            copied = end;
+        }
+    }
+    text.extend(&chars[copied..]);
+    text
+}
+
+/// Whether `$(`, `${`, or a backtick stands at `index`.
+fn opens_expansion(chars: &[char], index: usize) -> bool {
+    match chars[index] {
+        '`' => true,
+        '$' => matches!(chars.get(index + 1), Some('(' | '{')),
+        _ => false,
+    }
+}
+
+/// The index after the expansion that opens at `index`.
+pub(crate) fn expansion_end(chars: &[char], index: usize) -> Option<usize> {
+    if chars[index] == '`' {
+        closing_backtick(chars, index)
+    } else {
+        paired_end(chars, index + 1, 0)
+    }
+}
+
+/// Whether an unquoted `#` in `region` follows a blank or a sign.
+fn holds_broken_off_hash(region: &[char]) -> bool {
+    let mut quote = None;
+    let mut index = 0;
+    while index < region.len() {
+        match (quote, region[index]) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (Some(_), _) => {}
+            (None, ch @ ('\'' | '"')) => quote = Some(ch),
+            (None, '#') if index > 0 && " \t\n;&|()<>}`".contains(region[index - 1]) => {
+                return true;
+            }
+            (None, _) => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The index after the next backtick that is not escaped.
+fn closing_backtick(chars: &[char], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 1,
+            '`' => return Some(index + 1),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The quote that is open after `chars`, read without pairing expansions,
+/// from the state `quote`.
+fn flat_quote_after(mut quote: Option<char>, chars: &[char]) -> Option<char> {
+    let mut index = 0;
+    while index < chars.len() {
+        match (quote, chars[index]) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (None, ch @ ('\'' | '"')) => quote = Some(ch),
+            _ => {}
+        }
+        index += 1;
+    }
+    quote
+}
+
+/// Whether the word at `start`, inside the `(` at `open`, is where a command
+/// stands.
+fn at_command_place(chars: &[char], open: usize, start: usize) -> bool {
+    let before: String = chars[open..start].iter().collect();
+    let before = before.trim_end_matches([' ', '\t']);
+    if before.ends_with(['(', ';', '&', '|', '\n', '{', ')', '!']) {
+        return true;
+    }
+    let previous = before
+        .rsplit(|ch: char| ch.is_whitespace() || ";&|(".contains(ch))
+        .next()
+        .unwrap_or_default();
+    let earlier = before.split_whitespace().rev().nth(1).unwrap_or_default();
+    matches!(
+        previous,
+        "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time" | "coproc"
+    ) || (previous == "-p" && earlier.ends_with("time"))
+        || earlier.ends_with("coproc")
+}
+
+/// The index after the closer of the expansion opened at `open`, reading the
+/// quotes inside it as pairs. A single quote is literal directly inside `${ }`.
+/// `None` without a closer, or for a `case`, whose `)` closes nothing.
+fn paired_end(chars: &[char], open: usize, depth: usize) -> Option<usize> {
+    const MAX_NESTING: usize = 32;
+    if depth >= MAX_NESTING {
+        return None;
+    }
+    let (opener, closer) = match chars.get(open)? {
+        '(' => ('(', ')'),
+        _ => ('{', '}'),
+    };
+    let mut open_count = 0usize;
+    let mut quote = None;
+    let mut word = String::new();
+    let mut index = open;
+    while index < chars.len() {
+        let ch = chars[index];
+        if quote.is_none() && ch.is_ascii_alphabetic() {
+            word.push(ch);
+        } else {
+            if opener == '(' && word == "case" && at_command_place(chars, open, index - 4) {
+                return None;
+            }
+            word.clear();
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => index += 1,
+            (_, '$') if matches!(chars.get(index + 1), Some('(' | '{')) => {
+                index = paired_end(chars, index + 1, depth + 1)?;
+                continue;
+            }
+            (None, '"') => quote = Some('"'),
+            (None, '\'') if opener == '(' => quote = Some('\''),
+            (None, _) if ch == opener => open_count += 1,
+            (None, _) if ch == closer => {
+                open_count -= 1;
+                if open_count == 0 {
+                    let region = &chars[open..index];
+                    if opener == '{' && region.contains(&'\'') && region.contains(&'"') {
+                        return None;
+                    }
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The paths a command names as write targets, as `(path, operation)`; `None`
+/// when a spelling in it cannot be read: ANSI-C or locale quoting, the string
+/// option of `env`, an unterminated quote, or an ambiguous expansion in double
+/// quotes that made a part be taken for a comment or a here-document, or whose
+/// own quotes change which parts read as quoted (Issue #1630). The marks for a
+/// backtick and an unresolved prefix are left out.
+pub(super) fn named_write_targets(command: &str) -> Option<Vec<(String, String)>> {
+    let view = shell_lexical::write_guard_view(command)?;
+    let joined = shell_lexical::join_line_continuations(command);
+    let expansion = holds_expansion(command) || holds_expansion(&joined);
+    if (view.ambiguous_expansion && view.text != command)
+        || joined_text_is_unpaired(command)
+        || (expansion
+            && !(quotes_stay_paired(command)
+                && quotes_stay_paired(&joined)
+                && quotes_stay_paired(&view.text)))
+        || lex_shell(&view.text, CrMode::WordChar).is_none()
+    {
+        return None;
+    }
+    let mut named = Vec::new();
+    for target in write_targets(command) {
+        match target.operation.as_str() {
+            ansi_c_quoting::OPERATION | command_prefix::UNVERIFIABLE_SPLIT_STRING_OPERATION => {
+                return None;
+            }
+            command_prefix::UNRESOLVED_OPERATION
+            | shell_lexical::UNREADABLE_OPERATION
+            | shell_lexical::backticks::UNVERIFIABLE_OPERATION => {}
+            _ => named.push((target.path, target.operation)),
+        }
+    }
+    Some(named)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BashWriteConfinementRejection {
     pub path: String,
@@ -254,7 +621,9 @@ pub(crate) fn protected_path_mutation(
     // When the elision cannot read the command, the write guard still fails
     // closed, but the protected-path reference would be lost. Read the raw text
     // as well so a protected mutation is still named (design 6 "None なら生").
-    if shell_lexical::strip_comments_and_heredocs(command).is_none() {
+    if shell_lexical::strip_comments_and_heredocs(command).is_none()
+        || splits_an_unpaired_expansion(command)
+    {
         targets.extend(raw_write_targets(command));
     }
     targets
@@ -324,6 +693,12 @@ fn backtick_target() -> WriteTarget {
     }
 }
 
+/// Whether a command with a line continuation is one the elided text cannot be
+/// trusted for: a `#` can be taken for a comment that a shell does not see.
+fn splits_an_unpaired_expansion(command: &str) -> bool {
+    command.contains("\\\n") && joined_text_is_unpaired(command)
+}
+
 fn write_targets(command: &str) -> Vec<WriteTarget> {
     let view = shell_lexical::write_guard_view(command);
     // #575: the ANSI-C / locale introducer is refused on the raw text and on the
@@ -349,6 +724,9 @@ fn write_targets(command: &str) -> Vec<WriteTarget> {
     // the two readings coincide and the second pass is skipped.
     if view.text.contains('\r') {
         targets.extend(targets_for_view(&view, CrMode::WordChar));
+    }
+    if splits_an_unpaired_expansion(command) {
+        targets.push(unreadable_target());
     }
     targets
 }
@@ -714,6 +1092,20 @@ pub(super) fn shell_tokens(command: &str, cr_mode: CrMode) -> Option<Vec<ShellTo
 /// (the historical reading) or is an ordinary word character, as Bash reads it
 /// (Issue #613).
 fn lex_shell(command: &str, cr_mode: CrMode) -> Option<LexedShell> {
+    lex_shell_with(command, cr_mode, false)
+}
+
+/// [`shell_tokens`] with the backslash rule of a shell inside double quotes: it
+/// is removed only before `$`, a backtick, `"`, a backslash, or a newline
+/// (Issue #1630 takes a text that a shell reads again).
+pub(super) fn shell_tokens_keeping_backslashes(
+    command: &str,
+    cr_mode: CrMode,
+) -> Option<Vec<ShellToken>> {
+    lex_shell_with(command, cr_mode, true).map(|lexed| lexed.tokens)
+}
+
+fn lex_shell_with(command: &str, cr_mode: CrMode, keep_backslashes: bool) -> Option<LexedShell> {
     let mut tokens = Vec::new();
     let mut ambiguous_words = Vec::new();
     let mut current = ShellWord::default();
@@ -741,6 +1133,13 @@ fn lex_shell(command: &str, cr_mode: CrMode) -> Option<LexedShell> {
                     let next = chars.next()?;
                     if is_glob_brace_metacharacter(next) {
                         current.quoted_glob = true;
+                    }
+                    if keep_backslashes {
+                        match next {
+                            '\n' => continue,
+                            '$' | '`' | '"' | '\\' => {}
+                            _ => current.text.push('\\'),
+                        }
                     }
                     current.text.push(next);
                 }

@@ -25,6 +25,7 @@ pub(crate) mod env;
 pub(crate) mod paths;
 pub(crate) mod patterns;
 pub(crate) mod proc;
+pub(crate) mod script_call;
 
 use crate::tools::os_sandbox::secret_locations;
 

@@ -118,6 +118,36 @@ existing `env -P`, `read` / `printf -v` / `mapfile`, `xargs`, and alias forms:
 most are refused by the auxiliary checks, but a form no simpler than the limits
 below can still get through.
 
+Command text that one of the following tools hands to a shell is also read as a
+command, and the static paths in it are checked:
+
+- text that is always run by a shell: `eval`, the action of `trap`, `watch`;
+- the value of a command option: `-c` of the shells, of `su`, `flock` and
+  `script`, and of `npx` and `npm exec`;
+- the words that are run as a command by `find -exec`, `xargs`, `parallel`,
+  `npx`, `npm exec`, and prefixes such as `timeout` and `nice`; the two rules
+  above apply to them.
+
+At most 4 levels, 64 texts, and 1024 readings of a tool are read for one command;
+a command beyond that, or with a text that cannot be read, is refused. After an
+option that the check does not know, the later words are read as text too. Only words without a variable or a
+command substitution are judged; another word is refused only when its fixed part
+already leaves the workspace. Such words include a path that a command inside a
+substitution reads. The remaining limits of this reading, by kind: text
+given as a configuration value (version control settings, `make` variables,
+options of transfer tools); text for another machine or container; programs in
+another language; a shell that reads standard input or a here-document; words
+whose value is known only at run time; a program named by a variable; matching
+changed by shell options; and tools that are not listed above. A command whose
+first word is known only at run time (a variable, a default value or a command
+substitution before or in place of its name) is not looked up, so a text given
+to it is not read by this check; the present checks still apply to it. A folder
+that such a command changes is not used when the later commands are judged. A script file
+that a shell runs is not such a text. A tool that starts the text in another
+folder by itself (a login shell of `su`, `find -execdir`) is judged from the
+folder of the command. A folder or a variable that the text of `eval` changes is
+not used when the commands after it are judged.
+
 Remaining limits of this lexical check:
 
 - Quote removal makes a quoted or escaped shell or alias word count wherever it
@@ -126,6 +156,8 @@ Remaining limits of this lexical check:
   it, and neither word is counted when it is a path basename. Only space and tab
   separate words for this rule; other whitespace characters are ordinary
   characters, while a newline still ends a line.
+- The limits in this list describe the checks of the command line itself; the
+  reading of shell text above adds refusals on top of them.
 - For the expansion-side rule only, a line whose only `/` characters are inside
   single quotes is not counted, for example the body of a script passed as a
   quoted argument to `sh -c '…'`. Escaped dollars and escaped backticks inside
@@ -146,26 +178,28 @@ Remaining limits of this lexical check:
   list) are not inspected.
 - The check reads syntax only and does not count glob characters, so glob
   expansion still relies on the existing expansion proof. It does not inspect
-  variable values, scripts in other files, or commands assembled by `xargs`.
+  variable values, scripts in other files, or arguments that `xargs` adds at run
+  time.
   Forms that put values into variables through `read`, `printf -v`, `mapfile`,
   or similar built-ins are not counted by the variable-assignment-side rules;
   as a best-effort addition, an outside path written after a system prefix is
   usually refused (not a guarantee for strings that another program interprets),
   while other forms (such as code strings without that prefix) are not
   inspected.
-- Code or command strings handed to another program (a shell's `-c` string,
-  an inline script-language body, or a command carried through VCS
-  configuration, for example) are not inspected by this lexical check, except
-  that, as a best-effort addition, an outside path written after a system
+- Code or command strings handed to another program by other means than the
+  tools listed above (an inline script-language body, or a command carried
+  through VCS configuration, for example) are not inspected by this lexical
+  check, except that, as a best-effort addition, an outside path written after a system
   prefix is usually refused; this is not a guarantee for strings that another
   program interprets. Path lists that another program interprets as arguments
   (for example `env -P` or `java -cp`) are not inspected either, apart from the
   same best-effort check. Use `--sandbox required` when you need to prevent
   writes and reads of home secrets.
-- The search-path checks leave these limits: the code string passed to a shell
-  with `-c`; code strings handed to `eval`, `trap`, `compgen -C`/`-W`,
-  `complete -C`, or `bind -x` when quoting, escaping, or expansion splits a
-  listed name; arithmetic and subscript integer values (creating an outward
+- The search-path checks leave these limits: in the code string passed to a
+  shell with `-c`, to `eval`, or as the action of `trap`, entries that hold a
+  variable and refused forms that name no path; code strings handed to
+  `compgen -C`/`-W`, `complete -C`, or `bind -x` when quoting, escaping, or
+  expansion splits a listed name; arithmetic and subscript integer values (creating an outward
   symlink named by the resulting integer is still refused); and arguments that
   another program interprets in its own option form rather than as an
   assignment word.
@@ -246,7 +280,14 @@ lexical checks only.
   profile-tool isolation. Read resolves symlinks and checks the resolved path;
   Write and Edit refuse a symlink as the last component; all three refuse
   non-regular files (Read lists folders and hides `.git/`, `node_modules/`,
-  and `target/`).
+  and `target/`). Read also opens the saved output of its own session: a
+  regular file with one hard link that lies, after symlinks are resolved,
+  inside that session's `bash` or `kev` folder; the folders are not listed.
+  The whole result of a call, with the path and the note, is at most 24,000
+  bytes and holds at most 400 lines of the file; when a line is left out, it
+  says how to go on. Write and Edit refuse it. A refused record path or `/proc`
+  Read goes back to the model and counts toward the run's limit of five path
+  refusals.
 - **Sandbox split:** with `--sandbox auto`, only a relaxed Bash command drops the
   workspace write confinement; every other Bash command, verification, and
   dependency setup keep it. macOS Seatbelt keeps the read denials and the
@@ -260,6 +301,8 @@ lexical checks only.
   an unavailable backend in `auto` adds a startup container clause.
 
 Under `--workspace-scope container`, Bash is relaxed only for commands that can be read completely. Such a command consists of: simple commands joined by `&&`, `||`, `;`, `|`, or a newline, where a pipe leads only into programs that treat it as text or as an archive; literal words, with or without quotes; a literal `cd`; output redirection to a literal file; and `*`, `?`, `[..]` as operands of a few commands that only read. A quoted word that holds a space or a character such as `|`, `;`, `&`, `$`, or `(` is read only where it is printed, searched for, or compared as text. Relaxed: `make install`, `cp app /usr/local/bin/app`, `cd /tmp && mkdir b`. Not relaxed: `cp "$f" /tmp/`, `bash -c 'make install'`. `su`, `ssh`, `watch`, `parallel`, and similar programs are not read at all. A command that is not read completely keeps the ordinary checks and the OS confinement of Bash, and this option adds checks for it: reads of `/run/secrets` and `/var/run/secrets` are denied; `xargs` that deletes, moves, starts a shell, or starts a program named by a variable is refused; deleting, moving, or changing the rights of the workspace root itself is refused; and a word that names a protected place can be refused. The result can carry a one-line note. Text given to `python3 -c`, `node -e`, or `perl -e` and a `git commit -m` message are compared with the protected places too. In quoted text with a space that is only shown (`echo`, `printf`, a `git commit -m` message), a name without `/`, such as `.env`, is not compared. The full list is in the CLI reference.
+
+One script call is relaxed as well, `[cd DIR &&] bash|sh FILE [ARGS]` for a regular file in the workspace: it runs as `./FILE` does and gets no `BASH_ENV` or `ENV`. The content of the script is not checked.
 
 Every word written in a relaxed command, every redirect target, and every `cd` folder is compared with the protected places: credential files, `/run/secrets`, `/var/run/secrets`, `/proc` process entries, and CommandAgent records and state. A path that a program builds is not seen. A parent folder of a protected place outside the workspace may be listed by name, be the destination of a new file, or be entered with `cd`; reading it recursively, unpacking into it (except `/tmp`), deleting it, moving it, or changing its rights is refused. A name inside a protected place can appear in the output of a search by name such as `find / -name pmars`. A pattern that can match a protected place, such as `ls /tmp/*` or `ls /*`, is refused.
 
@@ -617,6 +660,12 @@ allowlist such as `PATH`, `HOME`, locale variables, `TERM`, `RUSTUP_HOME` and
 settings, and explicit verifier/dev-server variables. Provider API keys and
 unrelated parent environment variables must not be inherited by child commands.
 
+On Linux the launch sets `dumpable = 0`, which stops a same-user, unprivileged reader from reading
+the process's `/proc/<pid>/environ` and `/proc/<pid>/mem` and suppresses the process's core dump. A
+privileged reader holding `CAP_SYS_PTRACE` (for example under `--privileged`) can still read both the
+environment and the memory, and a key left in the parent shell's environment stays readable because
+the parent is a separate process.
+
 ## Symlink Policy
 
 Write/Edit reject a symlink as the final target, re-check existing components
@@ -669,6 +718,10 @@ workspace credentials in this change.
   case-insensitive name and compound rule (keeping the strict templates), and the
   caller-supplied command is scanned before that rewrite, so a command appended
   after a recognized broad prefix is still refused.
+  The same refusal applies to a credential path named in text passed to a shell
+  such as `sh -c` or `eval`. A tool that joins words and re-reads them (`eval`,
+  `watch`, `parallel`, or a shell builtin) may over-reject a benign mention of a
+  credential file name; this errs on the safe side and is not a bypass.
 - Extension tool `WorkspacePath` arguments refuse credentials, and an unmediated
   directory `WorkspacePath` is refused because nested credentials cannot be
   guaranteed before the executor runs.
@@ -796,16 +849,48 @@ rest of the security model.
   changes after install, the reported reason can disagree with the actual grant;
   this is a reporting limit only.
 
+## Masking of Registered Values
+
+Registered values are masked in tool output (Read, Grep, Bash) and in run reports.
+
+- A credential-named value — and any value whose origin cannot be told apart from a credential — is
+  masked both in full and by a contiguous fragment of 16 or more characters.
+- An ordinary (non-credential) value — a `host:port`, a file path, a model name, or plain prose — is
+  masked only as a whole value, so an ordinary source line such as `http://localhost:3000` stays
+  readable and editable even when a similar value is registered. In a URL, the userinfo and the query,
+  and a random-looking key segment of the path, are masked where they run to 16 or more characters;
+  the scheme, host, and port are not. A scheme-less URL such as `github.com/owner/repo` is treated as
+  a URL.
+- A value shorter than 8 characters is not registered, and a credential configured with a value that
+  short is refused at startup rather than run unprotected. A value of 16 characters or fewer, and a
+  fragment shorter than 16 characters, is not masked on a partial appearance; the whole value is still
+  masked.
+- A short or ambiguous plain value — a lowercase passphrase with digits, or a lowercase secret inside
+  a path — reads like an ordinary value and is not masked by fragment. Register such a secret under a
+  credential-like name so its partial appearances are masked too.
+- Output that encodes or reorders a registered value (for example through `base64` or `rev`) is not
+  masked; neither a whole-value nor a contiguous-fragment match sees it.
+- `Grep` matches against the original line and masks only the displayed output, so a match that hits or
+  misses can reveal a value gradually. A whole-file write can place the mask marker into the source in
+  place of a matched value.
+- In the summary and gate display only, an ordinary value's fragment may also be masked, because that
+  display does not carry the value's type; this does not affect what a model reads through Read, Grep,
+  or Bash.
+
 ## Run Report Redaction Limits
 
 Run reports (`summary.md`, the Gate 3/Gate 4 transcript, and its display) mask
 registered values with the run's exact-value catalog, including report-only
-pieces split around a label separator. Three limits remain (Issue #1079):
+pieces split around a label separator. Beyond the exact-value catalog,
+credential-named values are also masked by contiguous fragments of 16 or more
+characters, as described under “Masking of Registered Values” above. The
+following limits remain (Issue #1079):
 
 - A registered value that includes free text before or after the value itself
-  is masked only as that whole string. When the same secret appears elsewhere in
-  the report as the value alone, without that free text, the shorter form
-  remains.
+  is masked as that whole string. The value-alone form that appears elsewhere is
+  also masked when it is a contiguous run of 16 or more characters of a
+  credential-named value; a shorter value-alone form remains, and one from an
+  ordinary value may remain.
 - When a registered value begins or ends partway through a word, the part of
   the word that still appears inside another unrelated value remains.
 - Two whole-match behaviors change the report's shape without leaking: a match

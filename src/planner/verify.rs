@@ -1399,7 +1399,7 @@ pub fn normalize_verify_command(command: &str) -> anyhow::Result<NormalizedVerif
 /// policy, typed at the site that judged the text. It renders as every other
 /// blocked verify command does.
 #[derive(Debug)]
-struct StructuralVerifyRefusal;
+struct StructuralVerifyRefusal(crate::tools::bash::StructuralRefusal);
 
 impl std::fmt::Display for StructuralVerifyRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1410,7 +1410,16 @@ impl std::fmt::Display for StructuralVerifyRefusal {
 impl std::error::Error for StructuralVerifyRefusal {}
 
 pub(crate) fn is_structural_verify_refusal(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<StructuralVerifyRefusal>().is_some()
+    structural_verify_refusal_class(error).is_some()
+}
+
+/// Issue #1662: the class the refusing site gave the text it judged.
+pub(crate) fn structural_verify_refusal_class(
+    error: &anyhow::Error,
+) -> Option<crate::tools::bash::StructuralRefusal> {
+    error
+        .downcast_ref::<StructuralVerifyRefusal>()
+        .map(|refusal| refusal.0)
 }
 
 /// `blocked_reason` answers with the credential refusal first, so only a text
@@ -1421,7 +1430,8 @@ fn violation_error(
 ) -> anyhow::Error {
     let blocked = crate::tools::bash::blocked_reason(&diagnosis.normalized, false);
     if blocked.as_deref() == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE) {
-        return anyhow::Error::new(StructuralVerifyRefusal);
+        let class = crate::tools::bash::structural_refusal(&diagnosis.normalized);
+        return anyhow::Error::new(StructuralVerifyRefusal(class.unwrap_or_default()));
     }
     let reason = diagnosis.reason;
     anyhow::Error::msg(reason.unwrap_or_else(|| violation.message().to_string()))

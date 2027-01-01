@@ -29,7 +29,11 @@ internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
 `step_wall_clock_cap_secs` and `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` set the same
-value. The hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
+value. The hidden `--bash-timeout-secs <SECONDS>` sets the time limit of one Bash
+command of the model (default 180; also `COMMANDAGENT_BASH_TIMEOUT_SECS` and the
+preset `bash_timeout_secs`, in that order after the flag). Unlike the step cap, a
+zero, negative, or non-numeric value is an error in each of the three; see
+[Configuration](configuration.md#environment-variables). The hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
 <SECS>` bound a streamed turn only (see [Streamed turn deadlines](#streamed-turn-deadlines));
 they are real flags, also settable from a preset, but are kept out of the counted
 public set.
@@ -166,6 +170,55 @@ as `not_checked`, is kept), and keeps `next_action: "fix_command_failure"`. See
 | `--footer` | `<on\|off>` | `on` | Control the fixed TUI footer; off keeps scrollback breadcrumbs. | [Footer problems](troubleshooting.md#footer-rendering-problems) |
 | `--no-footer` | none | off | Disable the fixed TUI footer. Equivalent in effect to `--footer off`. | [Footer problems](troubleshooting.md#footer-rendering-problems) |
 
+## Text handed to a shell
+
+The path check of the Bash tool reads command text that these tools hand to a
+shell, and checks the static paths in it:
+
+| Kind | Tools |
+| --- | --- |
+| The text is always run by a shell | `eval`, the action of `trap`, `watch` |
+| Only the value of an option is | `-c` of the shells, of `su`, `flock` and `script`, and of `npx` and `npm exec` |
+| The following words are run as a command | `find -exec`, `xargs`, `parallel`, `npx`, `npm exec`, and prefixes such as `timeout` and `nice`; the two rules above apply to that command |
+
+- A path that leaves the workspace is refused. Relative paths are judged from
+  every folder a `cd` before the tool or inside the text can lead to; after a
+  `cd` to an unknown folder they are refused. There every operand is refused,
+  also one that is not a path, such as a target name of `make`, as when the
+  command is given directly.
+- At most 4 levels, 64 texts, and 1024 readings of a tool are read for one
+  command. A command beyond that, or with a text that cannot be read, is refused.
+- After an option that the check does not know, the later words are read as text
+  too.
+- The refusal names the path.
+
+Remaining limits, by kind:
+
+- text given as a configuration value (version control settings, `make`
+  variables, options of transfer tools);
+- text for another machine or container (`ssh`, `docker exec`);
+- programs in another language (`python3 -c`, `node -e`, `awk`);
+- a shell that reads standard input or a here-document;
+- words with a variable or a command substitution, unless their fixed part
+  already leaves the workspace. Such words include a path that a command inside
+  a substitution reads;
+- a program named by a variable, and matching changed by shell options. A
+  command whose first word is known only at run time (a variable, a default
+  value or a command substitution before or in place of its name) is not looked
+  up, so a text given to it is not read by this check; the present checks still
+  apply to it. A folder that such a command changes is not used when the later
+  commands are judged;
+- tools that are not in the table: they get the other checks only;
+- a tool that starts the text in another folder by itself (a login shell of
+  `su`, `find -execdir`) is judged from the folder of the command;
+- a folder or a variable that the text of `eval` changes is not used when the
+  commands after it are judged.
+
+A script file that a shell runs is not such a text. The lexical check is one
+layer and not a full sandbox. Under `--workspace-scope container`, a command
+that hands quoted text to a shell is not relaxed, so these checks refuse it when
+its text leaves the workspace, within the limits above.
+
 ## OS write, read, and network sandbox
 
 The `--sandbox auto|required|off` flag (default `auto`) controls an OS-level
@@ -254,6 +307,17 @@ evidence outside the workspace, the spill root, and the completion contract),
 destructive commands, `--allow`, `--offline`, and profile-tool isolation stay
 in force. Read resolves symlinks and checks the resolved path; Write and Edit refuse a symlink as the last component; all three refuse non-regular files (Read lists folders and hides `.git/`, `node_modules/`, and `target/`).
 
+Read also opens the saved output of its own session: a regular file with one
+hard link that lies, after symlinks are resolved, inside that session's `bash`
+or `kev` folder; the folders are not listed. One call returns whole lines, at
+most 400 of them, and the whole result, with the path and the note, is at most
+24,000 bytes. When a line of the asked range is left out, the result names the
+next `start_line`; for a line that does not fit in one result it points to `sed`
+and `cut`. Write and Edit refuse saved output. A refused record path or
+`/proc` Read, including these, goes back to the model and counts toward the
+run's limit of five path refusals; the sixth ends the run, and repeating the
+same refusal ends it earlier.
+
 The run records extra `run_start` fields (`workspace_scope`,
 `workspace_scope_container_detected`), a screen/summary line, and outside
 changed paths in `changed_paths`. Refused combinations: `--sandbox required`,
@@ -297,11 +361,24 @@ Under `--workspace-scope container`, Bash is relaxed only for commands that can 
 | `python3`, `node`, `perl`, `ruby`, `php` with a script or a program text; without one, or with `-` | yes; no |
 | `python3 -m` with `pip venv pytest unittest build json.tool http.server ensurepip compileall py_compile` | yes; another module no |
 | `sudo`, `doas`, `gosu`, `su-exec`, `strace`, `ltrace`, with or without an option | no |
-| a shell anywhere, `chdir`, `eval`, `source`, `export`, `time`, `ln`, `xargs` | no |
+| `bash FILE [ARGS]` or `sh FILE [ARGS]` for a script of the workspace, also after one `cd DIR &&` (see below) | yes |
+| the same with an option before FILE (`bash -e x.sh`, `bash -c ..`), with `;`, `&&` or `\|\|` around it, or as `./bash`, `/bin/bash`, `env bash`, `A=b bash`, `timeout 60 bash` | no |
+| a shell anywhere else, `chdir`, `eval`, `source`, `export`, `time`, `ln`, `xargs` | no |
 | `command -v name`; `command name` | yes; no |
 | `su`, `ssh`, `watch`, `parallel` and similar; quoted text for `docker exec` or `flock -c` | no |
 | `find` by name, also with `-o` between names or with `-not -path` | yes |
 | `find` with `-exec`, `-delete`, `-fprint`, `-fls` | no |
+
+A shell script of the workspace can be called in one form: `[cd DIR &&] bash|sh FILE [ARGS]`, with `cd`, `bash` and `sh` written plainly and one `cd` at most.
+
+- FILE is an existing regular file in the workspace, outside the protected places. DIR is a folder in the workspace with no link on the way to it. Neither holds `..`.
+- DIR, FILE and the arguments are literal words. Quoted words that hold a space or a shell character, and a shell name as an argument (`bash gen.sh sh`), are not relaxed either. After them only output to a file, `2>&1`, and a pipe into the reading programs may follow.
+- A link that leads out of the workspace, or a file below `.commandagent`, is refused. A folder, a FIFO, or a missing file is not relaxed.
+- The command gets the OS sandbox and the environment of the direct call `./FILE`, without `BASH_ENV` and `ENV`. FILE needs no execute bit, and its first line does not choose the program.
+- `bash gen.sh` without a `/`, which ran under the ordinary confinement before, is now relaxed.
+- The content of FILE is not checked.
+
+Known limit: FILE and DIR are looked at before the command starts, and a later replacement is not seen, as for `./FILE`. It can come from a process that an earlier call left, from another process of the container, or, in the same call, from a program of the pipe that writes files or an output redirect that names FILE, because they start together with the shell.
 
 Every word written in a relaxed command, every redirect target, and every `cd` folder is compared with the protected places: credential files, `/run/secrets`, `/var/run/secrets`, `/proc` process entries, and CommandAgent records and state. A path that a program builds is not seen. A parent folder of a protected place outside the workspace may be listed by name, be the destination of a new file, or be entered with `cd`; reading it recursively, unpacking into it (except `/tmp`), deleting it, moving it, or changing its rights is refused. A name inside a protected place can appear in the output of a search by name such as `find / -name pmars`. A pattern that can match a protected place, such as `ls /tmp/*` or `ls /*`, is refused.
 

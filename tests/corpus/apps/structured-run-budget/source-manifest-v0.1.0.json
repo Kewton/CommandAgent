@@ -24,10 +24,11 @@
   "synthetic_source": "hand-written Chat Completions replies; no live model, key, provider, bench task, run record or host path",
   "regenerate_digests": "shasum -a 256 fixtures/cases-v0.1.0.json fixtures/off-golden-v0.1.0.json",
   "normalized_sha256": {
-    "74a03a66+#1062": "43c3dbcb5558a86cd1a6f51df847e94fe060ca4bc6743efc88f92555f5d9ff5d"
+    "74a03a66+#1062": "3066c0c0bcf77a821dd98d2f444b3a4b0375e2c1bbd96dea728b2f1a572da70d"
   },
+  "issue_1661_recorded_again": "the Bash tool description now ends with the time limit of a command (A command is stopped after 180 seconds, or sooner when the step has less time left.), so the recorded values were recorded again; only that text and values computed from it changed. Before this: off-golden-v0.1.0.json was 43c3dbcb5558a86cd1a6f51df847e94fe060ca4bc6743efc88f92555f5d9ff5d.",
   "fixture_sha256": {
     "cases-v0.1.0.json": "84bb5895c08f70f91abbfd5cf6d3e577059de129fa0071e3c48516f29a422a0b",
-    "off-golden-v0.1.0.json": "43c3dbcb5558a86cd1a6f51df847e94fe060ca4bc6743efc88f92555f5d9ff5d"
+    "off-golden-v0.1.0.json": "3066c0c0bcf77a821dd98d2f444b3a4b0375e2c1bbd96dea728b2f1a572da70d"
   }
 }

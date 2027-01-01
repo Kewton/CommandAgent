@@ -26,6 +26,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict`, `stream_idle_timeout_secs`, `stream_total_timeout_secs` | CLI > preset > built-in/provider-dependent default |
 | `cold_start_timeout_secs` | preset only; off by default, auto-enabled at `120` for declared CommandInfer; disabled by `--chat-retries 0` |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
+| `bash_timeout_secs` | `--bash-timeout-secs` > `COMMANDAGENT_BASH_TIMEOUT_SECS` > preset > `180` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`; used only by `ollama` roles |
 | `api` | `--api` > preset > `chat_completions` (OpenAI and LM Studio) |
@@ -124,6 +125,7 @@ integers.
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
 | `cold_start_timeout_secs` | positive 64-bit integer; bounded cold-start wait ceiling in seconds for on-demand `openai-compatible` / CommandInfer endpoints; no CLI flag; `--chat-retries 0` disables cold-start waiting | unset: off, except declared CommandInfer which uses `120` |
 | `step_wall_clock_cap_secs` | non-negative 64-bit integer, applied per structured stage | `900` (15 minutes); a run without structured stages keeps one cap for the whole step |
+| `bash_timeout_secs` | positive 64-bit integer; the time limit in seconds of one Bash command of the model; zero, a negative, or a non-integer is a configuration error | `180` |
 | `num_predict` | positive integer (`${ENV}` expansion allowed); zero, a negative, or a non-integer is a configuration error | `8192` |
 | `profile` | profile string | inferred, then `"generic"` |
 | `narration` | `"normal"` or `"quiet"` | `"normal"` |
@@ -457,6 +459,7 @@ variables also affect normal user-visible behavior:
 | `HOME` | Supplies user config paths and the fallback state-directory home. |
 | `LC_ALL`, then `LANG` | Determines whether the spinner uses UTF-8 frames. |
 | `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | Sets the operational per-stage wall-clock cap in milliseconds. Precedence is `--step-wall-clock-cap-secs` > this environment value > the preset `step_wall_clock_cap_secs` > the 15-minute default. The value is trimmed and parsed as a `u64`; an unset or unparsable value falls through, and `0` is accepted by the parser. A run with structured stages applies the cap per stage and bounds the whole run by the cap times the stage count; a run without structured stages keeps one cap for the whole step. |
+| `COMMANDAGENT_BASH_TIMEOUT_SECS` / `ANVIL_BASH_TIMEOUT_SECS` | Sets the time limit of one Bash command of the model in seconds. Precedence is `--bash-timeout-secs` > this environment value > the preset `bash_timeout_secs` > 180 seconds. Unlike the step time limit above, where an unparsable value falls through and `0` is accepted, zero, a negative, or a non-numeric value is a configuration error in each of the three sources, also when another source wins. A command never runs past the time left for the step: the smaller of the two applies, and the timeout message says which one (`configured limit` or `time left for the step`). The Bash tool description shows the configured value. All parts of one split call share one limit. Stopping the processes of the command's process group takes a short grace time, which can exceed the time left slightly. Dependency installation and verification commands keep their own limits. The time that dependency setup takes inside one call also counts against the limit of that call, so a later part of the same call has less time left, or does not start. |
 | `COMMANDAGENT_PACK_DIRECTORY` | Internal handoff for the selected pack directory. Configure it with `--pack` or a preset instead of setting it by hand. |
 | `COMMANDAGENT_PACK_ID` | Internal handoff for the selected pack ID. Configure it with `--pack` or a preset instead of setting it by hand. |
 | `COMMANDAGENT_PACK_VERSION` | Internal handoff for the selected pack version. Configure it with `--pack` or a preset instead of setting it by hand. |
@@ -464,6 +467,7 @@ variables also affect normal user-visible behavior:
 | `COMMANDAGENT_UX_DEMO_FAST` / `ANVIL_UX_DEMO_FAST` | Speeds up the `--ux-demo` presentation waits for development and demos. The variable's presence, not its value, is tested. |
 | `COMMANDAGENT_SYSTEM_GUIDANCE` | Adds one common guidance text to the system prompt of every provider request of a direct `--prompt` run. Unset or empty changes nothing. See below. |
 | `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` | Declares a reasoning effort for the roles that use the OpenAI-compatible transport (`openai-compatible` and `lm-studio`). Unset or empty sends nothing. See below. |
+| `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` | The reasoning effort of the one retry after a cut-off reply, for the executor on the OpenAI-compatible transport. Unset or empty changes nothing. See below. |
 | `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | Experimental. `once` asks a generic edit run to review the request's obligations once before its first normal final answer; `once_fresh` runs that review in an isolated fresh session. Unset, empty, or `off` (the default) changes nothing. See below. |
 | `COMMANDAGENT_ADAPTER_CONFIG_ROOT` | The operator root: an absolute directory outside the workspace that holds `profile-tools/<id>.json` and `run-budgets/<id>.json`. See [Operator Root, Profile Tools, and Run Budget](profile-tools.md). |
 | `COMMANDAGENT_RUN_BUDGET` | Selects a run budget by ID, read from `<operator root>/run-budgets/<id>.json`. Unset means off. See [Run Budget](profile-tools.md#run-budget). |
@@ -525,10 +529,11 @@ no CLI flag), and a change during the run has no effect.
   first normal assistant final is considered, after it passed every existing
   check (required paths, the action-prompt check, relative imports), and only
   when at least three loop iterations remain. Plan steps (`PlanRunStep`),
-  runs with a completion contract, read-only runs, the automatic post-write
-  read completion, the automatic required-artifact completion, and budget
-  exhaustion are never deferred; the wall-clock cap, cancellation, and every
-  existing failure keep priority.
+  runs with a completion contract, read-only runs, the automatic
+  required-artifact completion, and budget exhaustion are never deferred;
+  reads after a write never end the run, and this rule concerns the final
+  answer only; the wall-clock cap, cancellation, and every existing failure
+  keep priority.
 - Behavior: that final is deferred once and the model receives one fixed
   request: list up to five obligations the original request states, map what
   was already confirmed, choose one or two important unconfirmed boundary,
@@ -720,13 +725,9 @@ effect.
   the failure and pass the same check or report the work as unfinished, and
   the loop continues inside the existing budget. No call, iteration, time, or
   retry is added; when the budget runs out the run fails through the existing
-  budget exit, whose reason is chosen by the existing order. The automatic
-  post-write read completion follows the same rule after the notice: while a
-  failure remains it does not end the run; the tool results stay, the same
-  feedback goes into the next request, and the loop continues inside the
-  existing budget. Finals before the notice, that completion before the
-  notice or without a remaining failure, and other existing stops are judged
-  as before.
+  budget exit, whose reason is chosen by the existing order. Reads after a
+  write never end the run, and this rule concerns the final answer only;
+  finals before the notice and other existing stops are judged as before.
 - Events: the run records `budget_closing` with `phase` `notice`,
   `final_deferred`, `final_accepted`, or `exhausted_after_notice`, a fixed
   `guard_reason`, `prompt_version`, `iteration`, `iteration_limit`,
@@ -842,6 +843,30 @@ COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low commandagent \
 The executor sends `reasoning_effort: "low"`; the Ollama planner keeps its own
 `--think` setting and receives no effort field. If the planner also used
 `--planner-provider openai-compatible`, it would send the same `low`.
+
+### A lower effort for the retry after a cut-off reply
+
+A reply is cut off when the provider marks it so (`finish_reason=length` or its
+equivalent) or when it reaches `--num-predict`. A thinking model can spend that
+whole limit on reasoning, and the same request then tends to do it again.
+`COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` sets a lower effort for the
+request right after a cut-off reply without a tool call. A resend of that
+request keeps it; after one reply, later requests use the normal effort again.
+
+- Values: the same words as `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`, read the
+  same way (process environment only). Unset, empty, or whitespace-only changes
+  no request. An invalid value stops a compatible executor before its first
+  request.
+- **Try the value once first.** Accepted values differ between models: a served
+  model can accept `low` and answer HTTP 400 to `medium`. That answer ends the
+  run, and here it would come only in the middle of one, at the first retry.
+- Only the executor on the OpenAI-compatible transport sends it. It is not sent
+  when `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=none` switched thinking off, or
+  under a run budget, which compares the effort.
+- `--doctor` shows the value in `config.compatible_reasoning_effort` and warns
+  when no request would use it.
+- A server that reports neither a finish reason nor token counts gives nothing
+  to recognize a cut-off reply by; such a reply is handled as a complete one.
 
 ## Inspect the effective configuration
 

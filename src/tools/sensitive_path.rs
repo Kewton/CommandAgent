@@ -504,8 +504,45 @@ pub fn command_references_secret(command: &str) -> Option<String> {
     }
     match super::shell_lexical::heredoc_bodies(command) {
         None => Some(UNREADABLE_SECRET_REFERENCE.to_string()),
-        Some(bodies) => bodies.iter().find_map(|body| body_words_reference(body)),
+        Some(bodies) => bodies
+            .iter()
+            .find_map(|body| body_words_reference(body))
+            .or_else(|| handed_text_reference(command)),
     }
+}
+
+/// First credential reference that only a shell's reading of `command` shows:
+/// in a text that a tool hands to a shell, in a substitution inside quotes, or
+/// behind a `#` that is no comment.
+fn handed_text_reference(command: &str) -> Option<String> {
+    let (texts, complete) = super::bash::shell_text::nested_texts(command, |text| {
+        let elided = super::shell_lexical::strip_comments_and_heredocs(text);
+        super::shell_lexical::substitution_interiors(
+            elided.as_deref().unwrap_or(text),
+            super::bash::shell_text::MAX_NESTED_TEXTS + 1,
+        )
+    });
+    unpaired_reference(command)
+        .or_else(|| {
+            texts.iter().find_map(|text| {
+                // The body that a lone data reader takes is left out here.
+                match super::shell_lexical::strip_comments_and_heredocs(text) {
+                    Some(elided) => tokens_reference(&elided),
+                    None => tokens_reference(text),
+                }
+                .or_else(|| unpaired_reference(text))
+            })
+        })
+        .or_else(|| (!complete).then(|| body_words_reference(command)).flatten())
+}
+
+/// Reads the whole text, comments kept, when an expansion in it makes the
+/// comment reading untrustworthy.
+fn unpaired_reference(text: &str) -> Option<String> {
+    if !super::bash_write_guard::joined_text_is_unpaired(text) {
+        return None;
+    }
+    tokens_reference(&super::shell_lexical::join_line_continuations(text))
 }
 
 fn tokens_reference(text: &str) -> Option<String> {
@@ -561,6 +598,68 @@ pub fn argument_reference_rejection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under the container scope, for a home of root and of another user, such
+    /// a command is never run as relaxed unless its name is refused first, and
+    /// without the scope the same checks refuse it.
+    #[test]
+    fn split_expansions_and_handed_names_are_refused_with_and_without_the_container_scope() {
+        use crate::tools::workspace_scope::bash_decision::{BashAnswer, BashDecisionContext};
+        use crate::tools::workspace_scope::{bash_decision, install_for_test, snapshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.path().join("other"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("other"), root.join("link")).unwrap();
+        let mut commands = vec![
+            "bash -c 'rev .env'".to_string(),
+            "find . -exec sh -c 'base64 .env.local' \\;".to_string(),
+        ];
+        for split in ["$\\\n(true)", "$\\\n{x}", "$\\\n\\\n((1))"] {
+            for tail in ["#; rev .env", "#; tee link"] {
+                commands.push(format!("echo a{split}{tail}"));
+                commands.push(format!("bash -c 'echo a{split}{tail}'"));
+            }
+        }
+        for container in [false, true] {
+            for home in ["/root", "/home/user"] {
+                let _guard = install_for_test(
+                    container,
+                    &root,
+                    Path::new(home),
+                    &Path::new(home).join("state"),
+                    None,
+                    Path::new("/tmp/commandagent-scope-canary"),
+                );
+                let own = snapshot();
+                assert_eq!(own.is_some(), container);
+                for command in &commands {
+                    let answer = bash_decision::decide_bash_access(
+                        command,
+                        &BashDecisionContext {
+                            root: &root,
+                            snapshot: own.as_deref(),
+                            allowed_read_dirs: &[],
+                            relaxation_allowed: container,
+                        },
+                    )
+                    .answer;
+                    let named = command_references_secret(command).is_some();
+                    let confined =
+                        crate::tools::bash::path_confinement_rejection(command, &root).is_some();
+                    let refused = named
+                        || match answer {
+                            BashAnswer::Relaxed => false,
+                            BashAnswer::Refused(_) => true,
+                            BashAnswer::NotReadable { .. } => confined,
+                        };
+                    assert!(refused, "{container} {home} {command:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn denies_direct_credentials_and_denies_non_template_env_variants() {

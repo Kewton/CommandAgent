@@ -488,7 +488,7 @@
             "model": "m",
             "tools": [
               {
-                "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.",
+                "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.",
                 "name": "Bash",
                 "parameters": {
                   "properties": {
@@ -650,7 +650,7 @@
             "model": "m",
             "tools": [
               {
-                "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.",
+                "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.",
                 "name": "Bash",
                 "parameters": {
                   "properties": {
@@ -825,7 +825,7 @@
             "model": "m",
             "tools": [
               {
-                "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.",
+                "description": "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.",
                 "name": "Bash",
                 "parameters": {
                   "properties": {

@@ -13,5 +13,7 @@ Matching duration totals are 262217 ms and 385947 ms, respectively, both below
 the unchanged 900000 ms step cap. Tests replay these timings without sleeping.
 
 `long-page.txt` is a synthetic 16 KiB Write payload, tested through native and
-normalized text tools. Successful Write/Edit resets count and duration; a
-failed mutation, a short reply, or an unknown token count does not.
+normalized text tools. Successful work (Write, Edit, or a new Bash command
+that does not only read; Issue #1658) resets the count and duration; a read,
+a failed mutation, a short reply, or an unknown token count does not. A
+session also stops at its fifth cut-off reply, whatever came in between.

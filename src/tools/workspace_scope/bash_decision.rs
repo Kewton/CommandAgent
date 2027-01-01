@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::bash_grammar::{is_readable, lex};
 use super::bash_targets::{Judge, RootChange};
-use super::{RecordSnapshot, bash_xargs, paths};
+use super::{RecordSnapshot, bash_xargs, paths, script_call};
 use crate::tools::bash::BashPathConfinementRejection;
 
 /// What the container scope says about one command text.
@@ -36,6 +36,9 @@ impl BashAnswer {
 pub(crate) struct ContainerBashRefusal {
     pub(crate) message: String,
     pub(crate) violation_kind: &'static str,
+    /// A refusal of a script call that was not read before Issue #1660: the
+    /// path check answered then, and its text still counts the repeats.
+    pub(crate) of_script_call: bool,
 }
 
 impl ContainerBashRefusal {
@@ -50,6 +53,13 @@ impl ContainerBashRefusal {
         Self::new(&reason, "workspace_path_outside_root", root)
     }
 
+    fn leads_out(file: &str, root: &Path) -> Self {
+        let reason = format!(
+            "workspace_policy_blocked: the script `{file}` is a link that leads out of the workspace"
+        );
+        Self::new(&reason, "workspace_path_outside_root", root)
+    }
+
     fn new(reason: &str, violation_kind: &'static str, root: &Path) -> Self {
         Self {
             message: format!(
@@ -57,6 +67,7 @@ impl ContainerBashRefusal {
                 root.display()
             ),
             violation_kind,
+            of_script_call: false,
         }
     }
 
@@ -203,13 +214,26 @@ fn answer(text: &str, context: &BashDecisionContext<'_>) -> BashAnswer {
     else {
         return not_readable;
     };
-    let Some(script) = lex(text).ok().filter(is_readable) else {
-        return not_readable;
+    let judge = Judge::new(context.root, snapshot, context.allowed_read_dirs);
+    let read = || lex(text).ok().filter(is_readable);
+    let (script, leads_out, of_script_call) = match script_call::find(text, context.root) {
+        Some(call) => (call.script, call.leads_out, read().is_none()),
+        None => match read() {
+            Some(script) => (script, None, false),
+            None => return not_readable,
+        },
     };
-    match Judge::new(context.root, snapshot, context.allowed_read_dirs).may_relax(&script) {
-        Err(refusal) => BashAnswer::Refused(refusal),
-        Ok(true) if !is_rewritten(text, context.root) => BashAnswer::Relaxed,
-        Ok(_) => not_readable,
+    let refused = |mut refusal: ContainerBashRefusal| {
+        refusal.of_script_call = of_script_call;
+        BashAnswer::Refused(refusal)
+    };
+    match judge.may_relax(&script) {
+        Err(refusal) => refused(refusal),
+        Ok(may_relax) => match leads_out {
+            Some(file) => refused(ContainerBashRefusal::leads_out(&file, context.root)),
+            None if may_relax && !is_rewritten(text, context.root) => BashAnswer::Relaxed,
+            None => not_readable,
+        },
     }
 }
 

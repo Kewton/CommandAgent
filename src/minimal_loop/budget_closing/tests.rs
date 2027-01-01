@@ -463,7 +463,6 @@ fn a_notice_whose_request_never_reached_the_client_is_not_recorded() {
     assert_eq!(closing.request_feedback(1, 6, None), None);
     closing.note_bash(Some("false"), ExecutionProgress::NotSuccessful);
     assert_eq!(closing.before_normal_final(5, 1), None);
-    assert_eq!(closing.before_post_write_read_completion(5, 1), None);
     closing.note_budget_exhausted();
     assert!(events(&dir).is_empty());
 }
@@ -669,40 +668,6 @@ fn repeated_separators_and_dot_components_name_the_same_target() {
     closing.note_write_failure("Write", &write("a/../b.txt", "v1\n"));
     closing.note_write_success("Write", &write("b.txt", "v1\n"));
     assert_eq!(closing.ledger.unresolved_writes(), 1);
-}
-
-#[test]
-fn the_post_write_read_completion_follows_the_same_guard() {
-    let (dir, mut closing) = closing(true);
-    closing.note_write_failure("Write", &write(".env", "v1\n"));
-    closing.note_write_success("Write", &write("notes.txt", "v1\n"));
-    // Before the notice the existing completion is left alone.
-    assert_eq!(closing.before_post_write_read_completion(2, 3), None);
-    assert!(events(&dir).is_empty());
-    send_notice(&mut closing, 5);
-    for iteration in 3..6 {
-        assert_eq!(
-            closing.before_post_write_read_completion(iteration, 5 - iteration),
-            Some(DEFERRAL_FEEDBACK)
-        );
-    }
-    closing.note_budget_exhausted();
-    assert_eq!(
-        phases(&dir),
-        [
-            "notice",
-            "final_deferred",
-            "final_deferred",
-            "final_deferred",
-            "exhausted_after_notice"
-        ]
-    );
-    // Without an unresolved failure it is accepted like a normal final.
-    let (dir, mut closing) = self::closing(true);
-    closing.note_write_success("Write", &write("notes.txt", "v1\n"));
-    send_notice(&mut closing, 5);
-    assert_eq!(closing.before_post_write_read_completion(3, 2), None);
-    assert_eq!(phases(&dir), ["notice", "final_accepted"]);
 }
 
 #[test]

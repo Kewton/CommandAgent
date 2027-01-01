@@ -26,6 +26,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
 | `cold_start_timeout_secs` | preset 専用。既定は無効、宣言された CommandInfer は `120` で自動有効、`--chat-retries 0` で無効 |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` 秒 |
+| `bash_timeout_secs` | `--bash-timeout-secs` > `COMMANDAGENT_BASH_TIMEOUT_SECS` > preset > `180` 秒 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`。`ollama` の役割でのみ使用 |
 | `api` | `--api` > preset > `chat_completions`（OpenAI と LM Studio） |
@@ -115,6 +116,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
 | `cold_start_timeout_secs` | 正の 64 bit 整数。オンデマンドの `openai-compatible` / CommandInfer endpoint で cold start を待つ上限秒数。CLI flag は無し。`--chat-retries 0` で cold-start 待機も無効 | 未設定：無効（宣言された CommandInfer は `120`） |
 | `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
+| `bash_timeout_secs` | 正の 64 bit 整数。model の Bash command 1 回の時間上限（秒）。0・負数・整数でない値は設定エラー | `180` |
 | `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |
 | `narration` | `"normal"` または `"quiet"` | `"normal"` |
@@ -442,6 +444,7 @@ OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプ
 | `HOME` | ユーザー設定パスと state directory fallback のホームを指定します。 |
 | `LC_ALL`、次に `LANG` | spinner が UTF-8 frame を使うか決めます。 |
 | `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | step の時間上限をミリ秒で指定する運用向け設定です。優先順位は `--step-wall-clock-cap-secs` > この環境変数 > preset の `step_wall_clock_cap_secs` > 既定の 15 分です。値は trim して `u64` として解析し、未設定または解析不能なら次の層へ進みます。`0` も解析上は有効です。structured stage のある run は上限を stage ごとに適用し、run 全体は 上限 × stage 数 で抑えます。structured stage の無い run は step 全体で 1 つの上限を使います。 |
+| `COMMANDAGENT_BASH_TIMEOUT_SECS` / `ANVIL_BASH_TIMEOUT_SECS` | model の Bash command 1 回の時間上限を秒で指定します。優先順位は `--bash-timeout-secs` > この環境変数 > preset の `bash_timeout_secs` > 180 秒です。上の step の時間上限（解釈できない値は次の指定へ進み、`0` も受け付けます）と違い、0・負数・数値でない値は 3 つのどの指定でも設定エラーになり、別の指定が優先される場合も同じです。command が step の残り時間を超えて動くことはありません。2 つのうち短い方を適用し、タイムアウトのメッセージはどちらを適用したか（`configured limit` か `time left for the step`）を示します。Bash ツールの説明には設定値が表示されます。分割して実行する 1 回の呼び出しでは、すべての部分が 1 つの上限を共有します。command の process group の process を止めるには短い猶予時間がかかるため、残り時間をわずかに超えることがあります。依存関係のインストールと検証の command は、それぞれの上限のままです。ただし 1 回の呼び出しの中で依存関係のセットアップにかかった時間は、その呼び出しの上限にも数えるため、同じ呼び出しの後の部分は残り時間が短くなるか、開始されません。 |
 | `COMMANDAGENT_PACK_DIRECTORY` | 選択済み pack の directory を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
 | `COMMANDAGENT_PACK_ID` | 選択済み pack の ID を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
 | `COMMANDAGENT_PACK_VERSION` | 選択済み pack の version を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
@@ -449,6 +452,7 @@ OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプ
 | `COMMANDAGENT_UX_DEMO_FAST` / `ANVIL_UX_DEMO_FAST` | 開発・デモ用に `--ux-demo` の待機を短くします。値の真偽ではなく変数の存在を判定します。 |
 | `COMMANDAGENT_SYSTEM_GUIDANCE` | direct の `--prompt` の run で、provider へのすべての request の system prompt に共通の案内文を 1 つ足します。未設定・空文字なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` | OpenAI 互換の transport（`openai-compatible` と `lm-studio`）を使う role に推論の強さを宣言します。未設定・空文字なら何も送りません。下を参照してください。 |
+| `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` | 打ち切られた返答の直後の 1 回の再試行で使う推論の強さです。OpenAI 互換の transport を使う executor だけに効きます。未設定・空文字なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | 実験用です。`once` で、generic の編集 run が最初の通常の最終回答の前に依頼の義務を一度だけ見直します。`once_fresh` ならその見直しを独立した新しい session で行います。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_ADAPTER_CONFIG_ROOT` | operator root。ワークスペースの外にある絶対パスのディレクトリで、`profile-tools/<id>.json` と `run-budgets/<id>.json` を置きます。[operator root・profile tools・run budget](profile-tools.md) を参照してください。 |
 | `COMMANDAGENT_RUN_BUDGET` | ID で run budget を選びます。宣言は `<operator root>/run-budgets/<id>.json` から読みます。未設定なら off です。[run budget](profile-tools.md#run-budget) を参照してください。 |
@@ -494,8 +498,9 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
 - 対象：effective profile が `generic` で、completion contract がなく、Write か Edit が成功した、plan の step ではない
   minimal loop の run です。既存のチェック（必要な path、action prompt の確認、相対 import）をすべて通った
   最初の通常の assistant final だけを、残りの loop iteration が 3 以上のときに対象にします。plan の step
-  （`PlanRunStep`）、completion contract 付きの run、read-only の run、自動の post-write read 完了、自動の
-  required-artifact 完了、予算切れは延期しません。wall-clock の上限、cancel、既存の失敗が優先されます。
+  （`PlanRunStep`）、completion contract 付きの run、read-only の run、自動の
+  required-artifact 完了、予算切れは延期しません。書込み後の Read は run を終わらせず、この規則は
+  通常の final だけに掛かります。wall-clock の上限、cancel、既存の失敗が優先されます。
 - 動作：その final を一度だけ延期し、固定の依頼を 1 回渡します。元の依頼に明記された義務を最大 5 項目で整理し、
   確認済みのものと対応づけ、未確認の重要な境界・異常系・出力形式を 1〜2 件選び、実装ではなく依頼から期待結果を
   導いて、許可済みの tool で実行し、矛盾を観測した場合だけ直すよう求めます。次の通常の final は既存のチェックを
@@ -609,10 +614,8 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
   通った通常の final でも、失敗が 1 件でも残っていれば、何回目の final でも返しません。回答を取り除き、
   「失敗を直して同じ確認を通すか、未完了として報告する」固定の feedback を渡し、既存の予算の中で loop を
   続けます。呼出し・反復・時間・retry は増えません。予算が尽きれば既存の予算切れの経路で run は失敗し、
-  reason は既存の優先順で決まります。書込み後の Read による自動完了も、案内の後は同じ規則に従います。失敗が
-  残っている間は run を終えず、tool の結果は残したまま、同じ feedback を次の request に渡し、既存の予算の中で
-  loop を続けます。案内の前の final、案内の前や失敗が残っていないときのその自動完了、その他の既存の停止は
-  従来どおりです。
+  reason は既存の優先順で決まります。書込み後の Read は run を終わらせず、この規則は通常の
+  final だけに掛かります。案内の前の final とその他の既存の停止は従来どおりです。
 - event：run は `budget_closing` を記録します。`phase` は `notice`・`final_deferred`・`final_accepted`・
   `exhausted_after_notice`、`guard_reason` は固定の語で、`prompt_version`・`iteration`・`iteration_limit`・
   `remaining_calls`・`unresolved_bash_failures`・`unresolved_write_failures`・`resolved_failures`・
@@ -696,6 +699,27 @@ COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low commandagent \
 
 executor は `reasoning_effort: "low"` を送ります。Ollama の planner は自分の `--think` の設定のままで、
 effort の field を受け取りません。planner も `--planner-provider openai-compatible` なら、同じ `low` を送ります。
+
+### 打ち切られた返答の後の再試行を弱い推論にする
+
+provider が打ち切りの印を付けた返答（`finish_reason=length` やそれに当たるもの）と、`--num-predict` に
+達した返答を「打ち切られた」とします。thinking model はその上限をすべて推論に使うことがあり、同じ
+request ではまた同じことが起きがちです。`COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` は、tool call の
+ない打ち切られた返答の直後の request に使う、より弱い推論の強さを指定します。その request の再送は
+同じ値のままで、返答が 1 つ届いた後の request は通常の強さに戻ります。
+
+- 値：`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` と同じ語を、同じ読み方で読みます（プロセス環境のみ）。
+  未設定・空文字・空白だけならどの request も変わりません。不正な値は、互換 executor を最初の request の
+  前に止めます。
+- **値は先に 1 回試してください。** 受け付ける値は model ごとに違い、`low` を受け付けて `medium` には
+  HTTP 400 を返す model があります。その応答は run を終わらせますが、ここでは run の途中の最初の
+  再試行で初めて返ってきます。
+- 送るのは OpenAI 互換の transport を使う executor だけです。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=none`
+  で thinking を切っているときと、effort を照合する run budget の下では送りません。
+- `--doctor` は `config.compatible_reasoning_effort` にこの値を示し、どの request にも使われないときは
+  警告します。
+- 終了理由も token 数も返さない server では、打ち切りを見分ける手がかりがありません。そのような返答は
+  完了した返答として扱います。
 
 ## 実効設定の確認
 

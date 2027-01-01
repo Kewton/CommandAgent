@@ -27,6 +27,10 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
+非表示の `--bash-timeout-secs <SECONDS>` は model の Bash command 1 回の時間上限を
+設定します（既定 180。flag の次に `COMMANDAGENT_BASH_TIMEOUT_SECS`、preset の
+`bash_timeout_secs` の順です）。step の上限と違い、0・負数・数値でない値は 3 つの
+どの指定でもエラーです。詳しくは[構成](configuration.md#環境変数)を参照してください。
 同様に非表示の `--stream-idle-timeout-secs <SECS>` と
 `--stream-total-timeout-secs <SECS>` は stream の手番だけを制限します（[stream の手番の期限](#stream-の手番の期限) を参照）。
 実在するフラグで preset からも設定できますが、公開フラグ数には数えません。
@@ -161,6 +165,35 @@ full にはなりません。
 | `--footer` | `<on\|off>` | `on` | 固定 TUI フッターを制御します。off でもスクロールバックの breadcrumb は残ります。 | [フッターの問題](troubleshooting.md#フッター描画の問題) |
 | `--no-footer` | なし | オフ | 固定 TUI フッターを無効にします。効果は `--footer off` と同じです。 | [フッターの問題](troubleshooting.md#フッター描画の問題) |
 
+## シェルに渡す文字列
+
+Bash ツールのパスの検査は、次のツールがシェルに渡すコマンドの文字列を読み、その中の静的なパスを検査します。
+
+| 種類 | ツール |
+| --- | --- |
+| 文字列が必ずシェルで実行される | `eval`、`trap` の動作、`watch` |
+| オプションの値だけがシェルで実行される | 各シェルの `-c`、`su`・`flock`・`script` の `-c`、`npx` と `npm exec` の `-c` |
+| 後ろに続く語がコマンドとして実行される | `find -exec`、`xargs`、`parallel`、`npx`、`npm exec`、`timeout`・`nice` などの前置きのコマンド。そのコマンドに上の 2 つの規則を適用します |
+
+- workspace の外に出るパスは拒否します。相対パスは、ツールの前の `cd` と文字列の中の `cd` で移り得るすべてのフォルダーから判定します。行き先の分からない `cd` の後の相対パスは拒否します。その場合は、同じコマンドを直接渡したときと同じく、`make` のターゲット名のようなパスでない引数も拒否します。
+- 1 つのコマンドで読むのは、入れ子 4 段まで、文字列 64 個まで、ツールの読み取り 1024 回までです。これを超えるコマンドと、読み取れない文字列を含むコマンドは拒否します。
+- 検査が知らないオプションの後ろの語は、文字列としても読みます。
+- 拒否の文にはそのパスを示します。
+
+残る限界（種類別）:
+
+- 設定の値として渡す文字列（バージョン管理の設定、`make` の変数、転送ツールのオプション）
+- 別のマシンや container 向けの文字列（`ssh`、`docker exec`）
+- 別の言語のプログラム（`python3 -c`、`node -e`、`awk`）
+- 標準入力やヒアドキュメントを読むシェル
+- 変数やコマンド置換を含む語（固定された部分だけで workspace の外に出る場合は除く）。置換の中のコマンドが読むパスも、この語に含まれます
+- 変数で名指すプログラムと、シェルのオプションで変わる照合。最初の語が実行時にしか分からないコマンド（コマンド名の前か、コマンド名の位置に、変数・既定値・コマンド置換があるもの）は、ツールを調べないため、そのコマンドに渡す文字列はこの検査では読みません。ほかの現行の検査はそのまま適用します。そのようなコマンドが変えるフォルダーは、後ろに続くコマンドの判定には使いません
+- 表にないツール（ほかの検査だけを受けます）
+- 文字列を自分で別のフォルダーから始めるツール（`su` のログインシェル、`find -execdir`）は、コマンドのフォルダーから判定します
+- `eval` の文字列が変えるフォルダーや変数は、後ろに続くコマンドの判定には使いません
+
+シェルが実行するスクリプトのファイルは、この文字列に当たりません。字句検査は層の 1 つで、完全な sandbox ではありません。`--workspace-scope container` でも、引用した文字列をシェルに渡すコマンドは緩めないため、文字列が workspace の外に出るときは、上の限界の範囲で、この検査が拒否します。
+
 ## OS 書き込み・読み取り・ネットワークサンドボックス
 
 フラグ `--sandbox auto|required|off`（既定 `auto`）は、モデルの Bash ツール・検証・受け入れコマンド・依存関係セットアップ（Python の `sh -c` と `npm install`）に対する OS レベルの書き込みサンドボックスと、home の資格情報の読み取りサンドボックス、`--offline` のときのネットワークのサンドボックスを制御します。字句検査は先に働き、サンドボックスは字句検査から見えない書き込み・読み取り・（`--offline` のとき）ネットワークを閉じ込めます。
@@ -189,6 +222,16 @@ Read は symlink を実体に解決して
 その path を検査し、Write と Edit は最後の要素の symlink を断ります。3 つとも
 通常ファイル以外を断ります（Read は folder の中身を並べ、`.git/`・
 `node_modules/`・`target/` を隠します）。
+
+Read は、自分の session が保存した出力も開きます。開くのは、symlink を解決した
+先がその session の `bash` か `kev` の folder の中にある、hard link が 1 本の
+通常ファイルです。folder の中身は並べません。1 回の呼び出しで返すのは行の単位で
+400 行までです。path と注記を含む結果の全体は 24,000 byte までです。指定した範囲の
+行を省いた時は、次の `start_line` を結果に書きます。1 回の結果に入らない 1 行は
+`sed` と `cut` を案内します。保存した出力への
+Write と Edit は断ります。これを含め、断った記録の path と `/proc` の Read は
+model に返し、run 全体の path の拒否の上限（5 回）に数えます。6 回目で run は
+終わり、同じ拒否の繰り返しはそれより早く終わります。
 
 run は `run_start` の追加 field（`workspace_scope`・
 `workspace_scope_container_detected`）、画面・summary の 1 行、workspace の外の
@@ -233,11 +276,24 @@ ABI1 では folder をまたぐ移動と hard link は失敗し、読めない�
 | script かプログラムの文を渡した `python3`・`node`・`perl`・`ruby`・`php`。どちらも渡さない形と `-` | できる。渡さない形と `-` はできない |
 | `python3 -m` に `pip venv pytest unittest build json.tool http.server ensurepip compileall py_compile` を渡す形 | できる。ほかの module はできない |
 | `sudo`・`doas`・`gosu`・`su-exec`・`strace`・`ltrace`（オプションがあってもなくても） | できない |
-| どこかにある shell、`chdir`、`eval`、`source`、`export`、`time`、`ln`、`xargs` | できない |
+| workspace の script を呼ぶ `bash FILE [ARGS]`・`sh FILE [ARGS]`。前に `cd DIR &&` が 1 つあるものも（下を参照） | できる |
+| 同じ呼び出しで、FILE の前に option があるもの（`bash -e x.sh`、`bash -c ..`）、前後に `;`・`&&`・`\|\|` があるもの、`./bash`・`/bin/bash`・`env bash`・`A=b bash`・`timeout 60 bash` | できない |
+| ほかの場所にある shell、`chdir`、`eval`、`source`、`export`、`time`、`ln`、`xargs` | できない |
 | `command -v name`。`command name` | できる。`command name` はできない |
 | `su`・`ssh`・`watch`・`parallel` など。`docker exec`・`flock -c` に渡す引用文 | できない |
 | 名前で探す `find`（名前どうしの `-o` や `-not -path` が付いてもよい） | できる |
 | `-exec`・`-delete`・`-fprint`・`-fls` 付きの `find` | できない |
+
+workspace の shell script は、次の 1 つの形で呼べます: `[cd DIR &&] bash|sh FILE [ARGS]`。`cd`・`bash`・`sh` はそのまま書き、`cd` は 1 つまでです。
+
+- FILE は workspace の中にある通常の file で、保護する場所ではないものです。DIR は workspace の中の folder で、そこまでの道に link がないものです。どちらも `..` を含みません。
+- DIR・FILE・引数は文字どおりの語です。空白や shell の記号を含む quote した語と、引数に書いた shell の名前（`bash gen.sh sh`）も緩和しません。後ろに続けられるのは、file への出力、`2>&1`、読むだけの program への pipe だけです。
+- workspace の外へ出る link と、`.commandagent` の下の file は断ります。folder、FIFO、存在しない file は緩和しません。
+- コマンドには、直接の呼び出し `./FILE` と同じ OS sandbox と環境変数を使い、`BASH_ENV` と `ENV` は渡しません。FILE に実行権は要りません。1 行目で program は選ばれません。
+- `/` を含まない `bash gen.sh` は、これまで通常の閉じ込めで動いていましたが、緩和して動くようになります。
+- FILE の中身は検査しません。
+
+既知の限界: FILE と DIR はコマンドを始める前に調べます。その後の差し替えは `./FILE` と同じように見えません。前の呼び出しが残した process、container の別の process、そして同じ呼び出しの中では、file を書く pipe の program や FILE を指す出力の redirect が差し替えられます。これらは shell と同時に始まるためです。
 
 緩めるコマンドに書かれたすべての語、リダイレクト先、`cd` の行き先を、守る場所（資格情報のファイル、`/run/secrets`、`/var/run/secrets`、`/proc` のプロセスの項目、CommandAgent の記録・状態）と照合します。プログラムが組み立てる path は見えません。workspace の外にある、守る場所の親フォルダは、名前を並べること、新しいファイルの置き場所にすること、`cd` で移ることだけができます。中まで読むこと、そこへの展開（`/tmp` を除く）、削除、移動、権限の変更は断ります。`find / -name pmars` のような名前での検索の結果には、守る場所の中の名前が出ることがあります。`ls /tmp/*` や `ls /*` のように、守る場所に一致しうる pattern は断ります。
 

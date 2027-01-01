@@ -80,6 +80,9 @@ pub struct LmStudioClient {
     /// Snapshot of `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` taken by the
     /// `from_*env` constructors; every clone, worker, and retry sends it.
     reasoning_effort: Option<&'static str>,
+    /// Issue #1658: the lower effort, sent only while `retry_active`.
+    retry_reasoning_effort: Option<&'static str>,
+    retry_active: bool,
     provider_role: ProviderRole,
     /// The preset's `openrouter_provider`, fixed at construction for generic
     /// roles only (Issue #939); `None` sends and records nothing new.
@@ -511,7 +514,12 @@ impl LmStudioClient {
             config.eval_events_path.clone(),
         )?
         .with_stream_read_deadline(stream_read_deadline_secs(config))?;
-        let mut client = client.with_reasoning_effort(reasoning_effort, role);
+        let mut client = client
+            .with_reasoning_effort(reasoning_effort, role)
+            .with_retry_reasoning_effort(compatible_effort::retry_effort_for_client(
+                role,
+                compatible_effort::retry_setting_from_process_env(),
+            )?);
         client.cold_start = cold_start::for_role(config, false);
         Ok(client)
     }
@@ -526,6 +534,10 @@ impl LmStudioClient {
             .filter(|compatible| compatible.applies_to(role))
             .ok_or_else(|| anyhow::anyhow!("openai-compatible role configuration is missing"))?;
         let reasoning_effort = CompatibleEffortSetting::from_process_env().for_client()?;
+        let retry_effort = compatible_effort::retry_effort_for_client(
+            role,
+            compatible_effort::retry_setting_from_process_env(),
+        )?;
         let api_token = compatible
             .api_key_env
             .as_deref()
@@ -543,7 +555,9 @@ impl LmStudioClient {
         )
         .and_then(|client| client.with_stream_read_deadline(stream_read_deadline_secs(config)))
         .and_then(|client| {
-            let mut client = client.with_reasoning_effort(reasoning_effort, role);
+            let mut client = client
+                .with_reasoning_effort(reasoning_effort, role)
+                .with_retry_reasoning_effort(retry_effort);
             client.openrouter_routing = ClientRouting::for_role(compatible, role);
             // Issue #1143: disabling thinking is opt-in and only for the generic
             // `openai-compatible` Classifier on Chat Completions, so a thinking
@@ -612,6 +626,27 @@ impl LmStudioClient {
         self.reasoning_effort = reasoning_effort;
         self.provider_role = role;
         self
+    }
+
+    /// Issue #1658: the lower effort of the retry after a cut-off reply. It is
+    /// sent only by an executor client that is asked for it.
+    pub fn with_retry_reasoning_effort(mut self, effort: Option<&'static str>) -> Self {
+        self.retry_reasoning_effort = effort;
+        self
+    }
+
+    /// The effort of the next request. The retry value replaces the declared one
+    /// only while asked for; never when the declared `none` switched thinking
+    /// off, nor under a run budget, which compares the effort.
+    fn request_effort(&self) -> Option<&'static str> {
+        let retry = self.retry_active
+            && self.provider_role == ProviderRole::Executor
+            && self.reasoning_effort != Some("none")
+            && self.run_budget.is_none();
+        retry
+            .then_some(self.retry_reasoning_effort)
+            .flatten()
+            .or(self.reasoning_effort)
     }
 
     /// Issue #1143: have a generic `openai-compatible` Classifier on Chat Completions send
@@ -728,6 +763,8 @@ impl LmStudioClient {
             response_metadata: None,
             responses_state: Arc::new(Mutex::new(openai_responses::ConversationState::default())),
             reasoning_effort: None,
+            retry_reasoning_effort: None,
+            retry_active: false,
             provider_role: ProviderRole::Executor,
             openrouter_routing: None,
             classifier_disable_thinking: false,
@@ -764,7 +801,7 @@ impl LmStudioClient {
         tools: &[ToolSpec],
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
-        let body = match self.reasoning_effort {
+        let body = match self.request_effort() {
             Some(effort) => openai_chat_completions::build_lm_studio_request_with_effort(
                 model,
                 messages,
@@ -949,7 +986,7 @@ impl LmStudioClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         openai_responses::check_request(messages)?;
-        let body = match self.reasoning_effort {
+        let body = match self.request_effort() {
             Some(effort) => openai_responses::build_lm_studio_request_with_effort(
                 model,
                 messages,
@@ -1066,7 +1103,7 @@ impl LmStudioClient {
         });
         // Additive and only when declared: an omitted effort keeps the event
         // byte-identical to the one before Issue #931.
-        if let Some(effort) = self.reasoning_effort {
+        if let Some(effort) = self.request_effort() {
             event["requested_reasoning_effort"] = json!(effort);
             event["reasoning_effort_source"] = json!(compatible_effort::SOURCE_ENV);
             event["provider_role"] = json!(compatible_effort::role_name(self.provider_role));
@@ -1759,6 +1796,10 @@ impl ChatClient for LmStudioClient {
         std::mem::take(&mut self.last_length_cutoff)
     }
 
+    fn use_retry_reasoning_effort(&mut self, active: bool) {
+        self.retry_active = active;
+    }
+
     fn take_reasoning_carry(&mut self) -> Option<super::reasoning_replay::ReasoningCarry> {
         self.reasoning_carry.take()
     }
@@ -1818,7 +1859,7 @@ impl ChatClient for LmStudioClient {
         // The same builder the non-streaming turn uses, effort included, so a
         // run with a declared `reasoning_effort` sends it here too; only the
         // two SSE members are added.
-        let body = match self.reasoning_effort {
+        let body = match self.request_effort() {
             Some(effort) => {
                 super::openai_chat_completions::build_lm_studio_stream_request_with_effort(
                     model,
@@ -2186,6 +2227,40 @@ mod tests {
     }
 
     #[test]
+    fn lm_studio_sends_the_retry_effort_only_while_asked_as_executor() {
+        let client = |role, declared| {
+            LmStudioClient::new_openai_compatible(
+                "http://127.0.0.1:9/v1".to_string(),
+                None,
+                None,
+                1,
+                100,
+                0,
+                OpenAiApi::ChatCompletions,
+                None,
+            )
+            .unwrap()
+            .with_reasoning_effort(declared, role)
+            .with_retry_reasoning_effort(Some("low"))
+        };
+        for (role, declared, asked) in [
+            (ProviderRole::Executor, Some("high"), Some("low")),
+            (ProviderRole::Executor, None, Some("low")),
+            (ProviderRole::Executor, Some("none"), Some("none")),
+            (ProviderRole::Planner, Some("high"), Some("high")),
+            (ProviderRole::Classifier, None, None),
+        ] {
+            let mut client = client(role, declared);
+            assert_eq!(client.request_effort(), declared);
+            client.use_retry_reasoning_effort(true);
+            assert_eq!(client.request_effort(), asked, "{role:?} {declared:?}");
+            assert_eq!(client.clone().request_effort(), asked);
+            client.use_retry_reasoning_effort(false);
+            assert_eq!(client.request_effort(), declared);
+        }
+    }
+
+    #[test]
     fn legacy_constructors_keep_the_reasoning_effort_unset() {
         let lm_studio = LmStudioClient::new(
             "http://127.0.0.1:9".to_string(),
@@ -2454,6 +2529,7 @@ mod run_budget_tests {
     use crate::config::{Config, ProviderRole};
     use crate::planner::structured_stages::receipt::sha256_hex;
     use crate::provider_call::{self, ProviderCallOutcome, ProviderCallScope, ProviderChatRequest};
+    use crate::providers::ChatClient;
     use crate::providers::streaming::{CancelToken, HttpCall, http_client};
     use crate::state::ConversationMessage;
     use crate::structured_budget::clock::BudgetClock;
@@ -3621,6 +3697,29 @@ mod run_budget_tests {
         assert_eq!(request["classifier_thinking_disabled"], json!(true));
     }
 
+    /// Issue #1658: a run budget compares the effort, so its runs send no retry value.
+    #[test]
+    fn lm_studio_under_a_run_budget_sends_no_retry_effort() {
+        let world = World::new();
+        let mut client = LmStudioClient::new_openai_compatible(
+            "http://127.0.0.1:9/v1".to_string(),
+            None,
+            None,
+            1,
+            100,
+            0,
+            crate::config::OpenAiApi::ChatCompletions,
+            None,
+        )
+        .unwrap()
+        .with_reasoning_effort(Some("high"), ProviderRole::Executor)
+        .with_retry_reasoning_effort(Some("low"));
+        client.use_retry_reasoning_effort(true);
+        assert_eq!(client.request_effort(), Some("low"));
+        client.run_budget = Some(world.handle.clone());
+        assert_eq!(client.request_effort(), Some("high"));
+    }
+
     /// The issue's negative half: every other role, and the default off value, send the
     /// body and `provider_request` event they sent before. Both are compared byte for byte.
     #[test]
@@ -4759,7 +4858,7 @@ mod run_budget_tests {
             "content-length: {LENGTH}",
             "content-type: application/json",
         ];
-        const PLAIN_BODY: &str = r#"{"max_tokens":50,"messages":[{"content":"You are commandagent, a local coding agent. Work only inside workspace `{WORKSPACE}`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.","role":"system"},{"content":"Repair final acceptance.\n\nRequired final artifacts:\n- target.txt","role":"user"}],"model":"m-1","provider":{"allow_fallbacks":false,"only":["u"]},"reasoning_effort":"low","tools":[{"function":{"description":"Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.","name":"Bash","parameters":{"properties":{"command":{"type":"string"}},"required":["command"],"type":"object"}},"type":"function"},{"function":{"description":"Read a workspace-relative file path.","name":"Read","parameters":{"properties":{"end_line":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"}},"type":"function"},{"function":{"description":"Write a workspace-relative file path. Parent directories are created automatically.","name":"Write","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"}},"type":"function"},{"function":{"description":"Replace an exact string in a workspace-relative file path.","name":"Edit","parameters":{"properties":{"new_string":{"type":"string"},"old_string":{"type":"string"},"path":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"],"type":"object"}},"type":"function"},{"function":{"description":"List files matching a workspace-relative glob pattern.","name":"Glob","parameters":{"properties":{"pattern":{"type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"},{"function":{"description":"Search text in workspace files.","name":"Grep","parameters":{"properties":{"case_sensitive":{"type":"boolean"},"glob":{"type":"string"},"pattern":{"type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}]}"#;
+        const PLAIN_BODY: &str = r#"{"max_tokens":50,"messages":[{"content":"You are commandagent, a local coding agent. Work only inside workspace `{WORKSPACE}`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.","role":"system"},{"content":"Repair final acceptance.\n\nRequired final artifacts:\n- target.txt","role":"user"}],"model":"m-1","provider":{"allow_fallbacks":false,"only":["u"]},"reasoning_effort":"low","tools":[{"function":{"description":"Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after 180 seconds, or sooner when the step has less time left.","name":"Bash","parameters":{"properties":{"command":{"type":"string"}},"required":["command"],"type":"object"}},"type":"function"},{"function":{"description":"Read a workspace-relative file path.","name":"Read","parameters":{"properties":{"end_line":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"}},"type":"function"},{"function":{"description":"Write a workspace-relative file path. Parent directories are created automatically.","name":"Write","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"}},"type":"function"},{"function":{"description":"Replace an exact string in a workspace-relative file path.","name":"Edit","parameters":{"properties":{"new_string":{"type":"string"},"old_string":{"type":"string"},"path":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"],"type":"object"}},"type":"function"},{"function":{"description":"List files matching a workspace-relative glob pattern.","name":"Glob","parameters":{"properties":{"pattern":{"type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"},{"function":{"description":"Search text in workspace files.","name":"Grep","parameters":{"properties":{"case_sensitive":{"type":"boolean"},"glob":{"type":"string"},"pattern":{"type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}]}"#;
 
         fn plain_golden(world: &World) -> (String, Vec<String>, String) {
             let body = PLAIN_BODY.replace("{WORKSPACE}", world.workspace.to_str().unwrap());

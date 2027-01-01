@@ -12,14 +12,15 @@
   "origin": "synthetic",
   "synthetic_source": {
     "cases": "hand-written generic profiles (a settings object and a document index), operator descriptors, and raw replies; none is copied from a run, a benchmark task, or an issue evidence file",
-    "base_observation": "fixtures/off-golden.json was written by running the public session against the production code of base_sha with a recorder test that does not remain in this repository; the expectations of the off rows therefore do not come from the new implementation",
+    "base_observation": "fixtures/off-golden.json was written by running the public session against the production code of base_sha with a recorder test that does not remain in this repository; the expectations of the off rows therefore do not come from the new implementation. Exception: the row `text-xml-relaxed-and-repaired` was recorded again under #1659, because reads after a write no longer end the run and the row now goes on to the final reply `done`; every other row is still the recording of `base_sha`. #1658 recorded the `requests` of the same row again, because a repeated Read no longer tells the model to finish: in its last request `This identical consecutive Read follows a successful write to this path and is a completion candidate; finish now if the requested work is complete.` became `This identical consecutive Read follows a successful write to this path. Avoid reading it again unless the file changes.`; before this the file's sha256 was 92e970488f8159df5a9a0918520afed1e6eb30db1fc9c7e626f83a08b132cf68",
     "excluded": "no live model, real key, external provider, Jev call, benchmark task, grader input, expected answer, generated code, run record, or host path is stored here"
   },
   "derived_fixture": "tests/profile_tool_schema.rs reads fixtures/cases.json and fixtures/off-golden.json",
   "regenerate_digests": "shasum -a 256 fixtures/cases.json fixtures/off-golden.json",
+  "issue_1661_recorded_again": "the Bash tool description now ends with the time limit of a command (A command is stopped after 180 seconds, or sooner when the step has less time left.), so the recorded values were recorded again; only that text and values computed from it changed. Before this: off-golden.json was be97be94e5267469738ac68223c454318a01c009afb464a159623172fd9ab22c.",
   "fixture_sha256": {
     "cases.json": "aa1bcbd77c8ff1860ea4897d4c3a18b7c8c5175fa9b2a859d0f2790ed222a258",
-    "off-golden.json": "d989bdbae00deb29e6ded274543603cbd3f842081b5f35200a83d07d87ffde06",
+    "off-golden.json": "3db4ff728ff75ead52e435df813fbc06562c365577050102a39e4f647674ade8",
     "responses-cases.json": "54f058630cb71832f89cf802e6b35a12b598e08835d52fa8f708ff117f0b6756",
     "responses-off-golden.json": "b2b213aa2c93c5296a494c395a47760acbf897f87f41605da21d715d3922bd9e"
   }

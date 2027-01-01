@@ -8,6 +8,7 @@ pub(super) fn execute_split_runtime_bash<F, G>(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     eval_events_path: Option<&Path>,
+    step_remaining: Duration,
     is_cancelled: F,
     is_force_cancelled: G,
 ) -> anyhow::Result<String>
@@ -15,6 +16,7 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
+    let deadline = crate::tools::bash::CallDeadline::start(step_remaining);
     let mut out = Vec::new();
     let mut and_chain_failed = false;
     let mut first_failure: Option<(usize, String, BashOutcomeKind)> = None;
@@ -64,11 +66,10 @@ where
             }
             RuntimeNormalizedCommand::Verify(verify_command) => {
                 let command = verify_command.as_str();
-                let outcome = crate::tools::bash::run_structured_cancel_and_force(
+                let outcome = deadline.run_part(
                     command,
                     root,
                     offline,
-                    Duration::from_secs(180),
                     &is_cancelled,
                     &is_force_cancelled,
                 )?;

@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::bail;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::config::bash_timeout::CallLimit;
 use crate::eval_events;
 use crate::mode::ExecutionMode;
 
@@ -64,9 +66,17 @@ pub(crate) struct CallRegistry<'a> {
     registry: &'a ToolRegistry,
     budget: Option<crate::structured_budget::submission::CallBudget>,
     bash_access: Option<&'a BashDecision>,
+    /// Issue #1661: what the step has left when the call starts.
+    step_remaining: Duration,
 }
 
 impl<'a> CallRegistry<'a> {
+    /// Bound the Bash tool by the time the step has left.
+    pub(crate) fn with_step_remaining(mut self, remaining: Duration) -> Self {
+        self.step_remaining = remaining;
+        self
+    }
+
     /// Carry the container answer made before the call to the Bash tool.
     pub(crate) fn with_bash_access(mut self, access: Option<&'a BashDecision>) -> Self {
         self.bash_access = access;
@@ -250,6 +260,7 @@ impl ToolRegistry {
             registry: self,
             budget: None,
             bash_access: None,
+            step_remaining: Duration::MAX,
         };
         call.execute_with_cancel(name, arguments, context, is_cancelled, is_force_cancelled)
     }
@@ -266,6 +277,7 @@ impl ToolRegistry {
             registry: self,
             budget: crate::structured_budget::submission::for_call(config, response, call_index),
             bash_access: None,
+            step_remaining: Duration::MAX,
         }
     }
 
@@ -296,11 +308,18 @@ impl ToolRegistry {
         enforce_mode(name, context.mode)?;
         let recovered = recover_tool_arguments(name, arguments.clone());
         let arguments = &recovered.arguments;
-        if let Some(error) = crate::tools::workspace_scope::paths::container_argument_rejection(
-            name,
-            arguments,
-            &context.root,
-        ) {
+        let saved_dirs = self
+            .spill_handle()
+            .map(|spill| spill.store().allowed_read_dirs())
+            .unwrap_or_default();
+        if let Some(error) =
+            crate::tools::workspace_scope::paths::container_argument_rejection_in_session(
+                name,
+                arguments,
+                &context.root,
+                &saved_dirs,
+            )
+        {
             return Err(error);
         }
         if let Some(rejection) =
@@ -386,14 +405,19 @@ impl ToolRegistry {
                 if let Some(rejection) = rejection {
                     emit_bash_path_confinement_rejected(context, &command, &rejection);
                 }
-                let result = crate::tools::bash::run_with_answer(
+                let configured = crate::config::bash_timeout::installed().limit();
+                let terms = crate::tools::bash::CallTerms {
+                    spill: store,
+                    answer: &answer,
+                    limit: CallLimit::within_step(configured, call.step_remaining),
+                };
+                let result = crate::tools::bash::run_with_terms(
                     &command,
                     &context.root,
                     context.offline,
                     is_cancelled,
                     is_force_cancelled,
-                    store,
-                    &answer,
+                    terms,
                 );
                 if let (Ok(output), Some(spill)) = (&result, &spill) {
                     spill.store().note_bash_reinspect(
@@ -409,9 +433,12 @@ impl ToolRegistry {
                 let raw = required_string(arguments, "path")?;
                 if container_scope {
                     let failure = super::read_missing::ReadFailureContext::capture(context, raw);
-                    let prepared =
-                        crate::tools::workspace_scope::paths::prepare_read(&context.root, raw)
-                            .map_err(|error| failure.classify(error, None))?;
+                    let prepared = crate::tools::workspace_scope::paths::prepare_read_in_session(
+                        &context.root,
+                        raw,
+                        &saved_dirs,
+                    )
+                    .map_err(|error| failure.classify(error, None))?;
                     let start_line = optional_usize(arguments, "start_line");
                     let end_line = optional_usize(arguments, "end_line");
                     return crate::tools::read::run_container(
@@ -962,7 +989,7 @@ pub fn required_string<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a st
 }
 
 pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
-    if super::read_missing::from_error(err).is_some() {
+    if super::read_missing::missing_read_path(err).is_some() {
         return "read_path_missing";
     }
     let message = err.to_string();
@@ -999,6 +1026,9 @@ pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
         "invalid_glob"
     } else if message.contains("Is a directory") || message.contains("is a directory") {
         "read_directory"
+    } else if super::bash::environment_listing_blocked_from_error(err) {
+        // Issue #1662: by type only, and before the old class's text match.
+        "environment_listing"
     } else if super::bash::dangerous_command_blocked_from_error(err)
         || message == super::bash::STRUCTURAL_BLOCKED_MESSAGE
     {
@@ -1027,7 +1057,7 @@ pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
 }
 
 pub fn recoverable_tool_error(err: &anyhow::Error) -> bool {
-    if super::read_missing::from_error(err).is_some() {
+    if super::read_missing::missing_read_path(err).is_some() {
         return true;
     }
     if super::hidden_path::access_from_error(err).is_some() {
@@ -1041,6 +1071,10 @@ pub fn recoverable_tool_error(err: &anyhow::Error) -> bool {
         return true;
     }
     if super::sensitive_path::refusal_from_error(err).is_some() {
+        return true;
+    }
+    // Issue #1657: a refused record path is typed; the kind string stays fatal.
+    if super::workspace_scope::paths::is_record_refusal(err) {
         return true;
     }
     matches!(
@@ -1079,6 +1113,7 @@ fn optional_usize(value: &Value, key: &str) -> Option<usize> {
 
 fn default_tool_specs() -> Vec<ToolSpec> {
     let container = crate::tools::workspace_scope::is_container();
+    let limit_secs = crate::config::bash_timeout::installed().secs();
     let absolute = if container {
         " Absolute paths are also allowed under --workspace-scope container."
     } else {
@@ -1087,7 +1122,9 @@ fn default_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "Bash",
-            "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.",
+            &format!(
+                "Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically. A command is stopped after {limit_secs} seconds, or sooner when the step has less time left."
+            ),
             json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
         ),
         spec(
@@ -1341,7 +1378,13 @@ mod tests {
         assert!(first.contains("line 25"), "{first}");
         assert!(!first.contains("unchanged since"), "{first}");
         assert!(second.contains("unchanged since"), "{second}");
-        assert!(second.contains("completion candidate"), "{second}");
+        assert!(
+            second.contains("follows a successful write to this path"),
+            "{second}"
+        );
+        // Issue #1658: a repeated Read no longer tells the model to finish.
+        assert!(!second.contains("completion candidate"), "{second}");
+        assert!(!second.contains("finish"), "{second}");
         assert!(second.contains("line 20"), "{second}");
         assert!(!second.contains("line 21"), "{second}");
 
@@ -1394,7 +1437,10 @@ mod tests {
             .unwrap();
 
         assert!(repeated.contains("unchanged since"), "{repeated}");
-        assert!(!repeated.contains("completion candidate"), "{repeated}");
+        assert!(
+            !repeated.contains("follows a successful write"),
+            "{repeated}"
+        );
     }
 
     #[test]
@@ -1602,6 +1648,7 @@ mod tests {
             registry: &ToolRegistry::default(),
             budget: None,
             bash_access: None,
+            step_remaining: Duration::MAX,
         }
         .with_bash_access(access)
         .execute_with_cancel(
@@ -1796,6 +1843,7 @@ mod tests {
                 registry: &registry,
                 budget: None,
                 bash_access: Some(&access),
+                step_remaining: Duration::MAX,
             }
             .execute_with_cancel(
                 "Bash",
@@ -2525,6 +2573,16 @@ mod tests {
     #[test]
     fn dangerous_command() {
         assert!(crate::tools::bash::blocked_reason("rm -rf /", false).is_some());
+    }
+
+    /// Issue #1662: the tool's refusal of an environment listing has its own
+    /// kind, and a text that only reads like it does not.
+    #[test]
+    fn the_listing_refusal_has_its_own_kind() {
+        let listing = anyhow::Error::new(crate::tools::bash::EnvironmentListingBlocked);
+        assert_eq!(tool_error_kind(&listing), "environment_listing");
+        let quoted = anyhow::anyhow!("environment_listing: dangerous command blocked");
+        assert_ne!(tool_error_kind(&quoted), "environment_listing");
     }
 
     /// Issue #1238: only the host's own refusal classifies as `dangerous_command`.
