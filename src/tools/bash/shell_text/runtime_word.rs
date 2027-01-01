@@ -4,17 +4,18 @@
 //! value, or a command substitution before or in place of a name hides the
 //! text given to it. This module reads, for one such command at a time, the
 //! words that a shell could still run: the words behind the run-time word, the
-//! name that a default value or a printing substitution writes, and the value
+//! name that a default value, a printing substitution, a here-document of
+//! `cat`, or a literal assignment to its variable writes, and the value
 //! of a `-c` that stands right behind a word whose program is not known.
 //!
 //! It runs only after that reading found nothing, so it can only add refusals.
 //! A command without `$` or a backtick is not looked at here.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::{
-    BashPathConfinementRejection, Folders, Judge, MAX_LEVELS, MAX_READINGS, MAX_TEXTS, Reader,
-    bash_write_guard, is_assignment, path_tokens, reader_of, reads_as_shell_text, refusal,
+    BashPathConfinementRejection, Folders, Judge, Judged, MAX_LEVELS, MAX_READINGS, MAX_TEXTS,
+    Reader, bash_write_guard, is_assignment, path_tokens, reader_of, reads_as_shell_text, refusal,
     shell_lexical, texts_in, unread,
 };
 
@@ -58,10 +59,164 @@ enum Reading {
     Option(String),
 }
 
+/// What a command writes, away from a run-time word itself, for the name that
+/// the word gives.
+#[derive(Default)]
+struct Named {
+    /// The literal values that the command assigns, by variable.
+    assigned: HashMap<String, BTreeSet<String>>,
+    /// The here-documents that `cat` reads in a substitution, by delimiter.
+    bodies: HashMap<String, BTreeSet<String>>,
+}
+
+impl Named {
+    /// Records the literal values that the words of one command assign: the
+    /// assignments in front of it, and those of `export` and its kind.
+    fn assign(&mut self, chars: &[char], command: &Command) {
+        let mut declares = false;
+        for word in &command.words {
+            let text = plain(&chars[word.start..word.end].iter().collect::<String>());
+            if is_assignment(&text) {
+                if let Some((name, value)) = text.split_once('=')
+                    && !word.run_time
+                    && !name.ends_with('+')
+                    && !value.is_empty()
+                {
+                    self.assigned
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(value.to_string());
+                }
+                continue;
+            }
+            match text.as_str() {
+                "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{" | "time" => {
+                }
+                "export" | "declare" | "typeset" | "local" | "readonly" | "env" => declares = true,
+                option if declares && option.starts_with('-') => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// Records the here-documents of the `cat` substitutions of `text`, in one
+    /// pass over its lines.
+    fn here_documents(&mut self, text: &str) {
+        if !text.contains("<<") {
+            return;
+        }
+        // The delimiters still to be closed, each with whether tabs in front
+        // of a line are dropped, and the body so far.
+        let mut open: VecDeque<(String, bool, Vec<&str>)> = VecDeque::new();
+        for line in text.lines() {
+            if let Some((delimiter, tabs, body)) = open.front_mut() {
+                let read = if *tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line
+                };
+                if read == delimiter {
+                    let body = body.join("\n");
+                    let delimiter = std::mem::take(delimiter);
+                    self.bodies.entry(delimiter).or_default().insert(body);
+                    open.pop_front();
+                } else {
+                    body.push(read);
+                }
+                continue;
+            }
+            for (at, _) in line.match_indices("<<") {
+                let Some(before) = line[..at].trim_end().strip_suffix("cat") else {
+                    continue;
+                };
+                let before = before.trim_end();
+                if !(before.ends_with("$(") || before.ends_with('`')) {
+                    continue;
+                }
+                let rest = &line[at + 2..];
+                if rest.starts_with('<') {
+                    continue;
+                }
+                let delimiter = here_delimiter(rest);
+                if !delimiter.is_empty() {
+                    open.push_back((delimiter, rest.starts_with('-'), Vec::new()));
+                }
+            }
+        }
+    }
+
+    /// The names that the command writes for `word` away from it: the values
+    /// assigned to the variable that the word is, or what the `cat` that the
+    /// word is a substitution of is given.
+    fn of(&self, word: &str) -> Vec<String> {
+        let word = word
+            .strip_prefix('"')
+            .and_then(|word| word.strip_suffix('"'))
+            .unwrap_or(word);
+        let chars: Vec<char> = word.chars().collect();
+        let whole = || bash_write_guard::expansion_end(&chars, 0) == Some(chars.len());
+        let inner = if word.starts_with("$(") && whole() {
+            &word[2..word.len() - 1]
+        } else if word.starts_with('`') && whole() {
+            &word[1..word.len() - 1]
+        } else {
+            return self.values(word).unwrap_or_default();
+        };
+        let Some(given) = inner.trim().strip_prefix("cat") else {
+            return Vec::new();
+        };
+        let given = given.trim_start();
+        if let Some(text) = given.strip_prefix("<<<") {
+            return vec![plain(text.trim())];
+        }
+        given
+            .strip_prefix("<<")
+            .and_then(|rest| self.bodies.get(&here_delimiter(rest)))
+            .map(|bodies| bodies.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The values assigned to the variable that `word` is: `$name`, `${name}`,
+    /// or one of the forms that give its value when it is set.
+    fn values(&self, word: &str) -> Option<Vec<String>> {
+        let rest = word.strip_prefix('$')?;
+        let (rest, braced) = match rest.strip_prefix('{') {
+            Some(inside) => (inside.strip_suffix('}')?, true),
+            None => (rest, false),
+        };
+        let end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(rest.len());
+        let (name, operator) = rest.split_at(end);
+        let gives_the_value = operator.is_empty()
+            || braced
+                && operator
+                    .strip_prefix(':')
+                    .unwrap_or(operator)
+                    .starts_with(['-', '=', '?']);
+        if !gives_the_value {
+            return None;
+        }
+        Some(self.assigned.get(name)?.iter().cloned().collect())
+    }
+}
+
+/// The delimiter of a here-document, from what stands behind `<<`.
+fn here_delimiter(rest: &str) -> String {
+    rest.strip_prefix('-')
+        .unwrap_or(rest)
+        .trim_start()
+        .chars()
+        .take_while(|ch| !(ch.is_whitespace() || ";|&<>()`".contains(*ch)))
+        .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
+        .collect()
+}
+
 /// Finds the commands of a text, those inside its substitutions included.
 struct Scanner<'a> {
     chars: &'a [char],
     commands: Vec<Command>,
+    named: &'a mut Named,
     /// The openers without an end seen so far.
     unpaired: usize,
 }
@@ -207,6 +362,7 @@ impl Scanner<'_> {
     }
 
     fn push(&mut self, command: Command) {
+        self.named.assign(self.chars, &command);
         if command.words.iter().any(|word| word.run_time) {
             self.commands.push(command);
         }
@@ -608,7 +764,13 @@ fn places(
 /// What the run-time words of one command add. Each candidate holds the words
 /// as they are written, so no candidate is read for further run-time words
 /// here, and the work grows with what is built.
-fn readings(chars: &[char], command: &Command, out: &mut Vec<Reading>, built: &mut usize) {
+fn readings(
+    chars: &[char],
+    command: &Command,
+    named_by: &Named,
+    out: &mut Vec<Reading>,
+    built: &mut usize,
+) {
     if *built > MAX_BUILT {
         return;
     }
@@ -681,11 +843,6 @@ fn readings(chars: &[char], command: &Command, out: &mut Vec<Reading>, built: &m
                 && !spelled(&chars[word.start..word.end], MAX_NESTING).contains([' ', '\t', '\n'])
         }))
         .collect();
-    let mut add = |reading: Reading, length: usize| {
-        *built += length + 1;
-        out.push(reading);
-        *built <= MAX_BUILT
-    };
     let joined = |parts: &[&[String]]| {
         parts
             .iter()
@@ -696,44 +853,84 @@ fn readings(chars: &[char], command: &Command, out: &mut Vec<Reading>, built: &m
             .join(" ")
     };
 
-    // The command with the name written for each of these words, and without a
-    // word that writes none.
-    let mut written = spellings.clone();
-    let mut named = false;
+    // The names that the command writes for each of these words: the values of
+    // its variable or the text given to `cat`, and what the word itself writes.
+    let mut names = Vec::new();
+    let mut count = 0;
     for index in &heads {
-        if let Some(name) = name_of(*index) {
-            let writes = !plain(&name).trim().is_empty();
-            named |= writes;
-            written[*index] = if writes { name } else { String::new() };
+        let mut of_word = named_by.of(&spellings[*index]);
+        if let Some(name) = name_of(*index)
+            && (of_word.is_empty() || !plain(&name).trim().is_empty())
+            && !of_word.contains(&name)
+        {
+            of_word.push(name);
         }
+        count += of_word.len();
+        // Many words with many values each pass the bound before they are
+        // put together.
+        if count > MAX_PLACES {
+            *built = MAX_BUILT + 1;
+            return;
+        }
+        names.push(of_word);
     }
-    if named {
+    // The command with a name written for each of these words, and without a
+    // word that writes none.
+    let rounds = names.iter().map(Vec::len).max().unwrap_or_default();
+    // The first of these commands, for the later words below.
+    let mut first_written = Vec::new();
+    for round in 0..rounds {
+        let mut written = spellings.clone();
+        let mut named = false;
+        for (index, names) in heads.iter().zip(&names) {
+            if let Some(name) = names.get(round).or(names.last()) {
+                let writes = !plain(name).trim().is_empty();
+                named |= writes;
+                written[*index] = if writes { name.clone() } else { String::new() };
+            }
+        }
         let text = joined(&[&written]);
+        if round == 0 {
+            first_written = written;
+        }
         let length = text.len();
-        let reading = if in_program_place {
-            Reading::Command(text)
+        let reading = if !named {
+            // Nothing is written: the work of putting it together still counts.
+            None
+        } else if in_program_place {
+            Some(Reading::Command(text))
         } else {
-            Reading::Tools(text)
+            Some(Reading::Tools(text))
         };
-        if !add(reading, length) {
+        *built += length + 1;
+        out.extend(reading);
+        if *built > MAX_BUILT {
             return;
         }
     }
+    let mut add = |reading: Reading, length: usize| {
+        *built += length + 1;
+        out.push(reading);
+        *built <= MAX_BUILT
+    };
 
     // The words behind a run-time word. A suffix is built only where a tool
     // can take a text from it, so ordinary words build nothing.
     let prefix = &spellings[..head];
     // A later run-time word can also be the command itself, whatever the words
     // in front of it are: the name that it writes, and what follows.
-    for index in heads.iter().copied().skip(1) {
-        if plain(&written[index])
-            .split_whitespace()
-            .any(|word| reader_of(word).is_some())
-        {
-            let text = joined(&[prefix, &written[index..]]);
-            let length = text.len();
-            if !add(Reading::Tools(text), length) {
-                return;
+    for (index, names) in heads.iter().copied().zip(&names).skip(1) {
+        for name in names {
+            if plain(name)
+                .split_whitespace()
+                .any(|word| reader_of(word).is_some())
+            {
+                let from_here = [name.clone()];
+                let text = joined(&[prefix, &from_here, &first_written[index + 1..]]);
+                let length = text.len();
+                if !add(Reading::Tools(text), length) {
+                    return;
+                }
             }
         }
     }
@@ -813,7 +1010,7 @@ fn is_readable(text: &str) -> bool {
 }
 
 /// What the commands of `text` with a run-time word add.
-fn readings_of(text: &str, built: &mut usize) -> Vec<Reading> {
+fn readings_of(text: &str, named: &mut Named, built: &mut usize) -> Vec<Reading> {
     let mut out = Vec::new();
     if !text.contains(['$', '`']) {
         return out;
@@ -826,16 +1023,27 @@ fn readings_of(text: &str, built: &mut usize) -> Vec<Reading> {
     {
         views.push(view.text);
     }
-    for view in views {
-        let chars: Vec<char> = view.chars().collect();
-        let mut scanner = Scanner {
-            chars: &chars,
-            commands: Vec::new(),
-            unpaired: 0,
-        };
-        scanner.scan(0, chars.len(), 0);
-        for command in &scanner.commands {
-            readings(&chars, command, &mut out, built);
+    named.here_documents(text);
+    // Every view is scanned before any is read, so that an assignment counts
+    // wherever the command writes it.
+    let scanned: Vec<(Vec<char>, Vec<Command>)> = views
+        .into_iter()
+        .map(|view| {
+            let chars: Vec<char> = view.chars().collect();
+            let mut scanner = Scanner {
+                chars: &chars,
+                commands: Vec::new(),
+                named,
+                unpaired: 0,
+            };
+            scanner.scan(0, chars.len(), 0);
+            let commands = scanner.commands;
+            (chars, commands)
+        })
+        .collect();
+    for (chars, commands) in &scanned {
+        for command in commands {
+            readings(chars, command, named, &mut out, built);
         }
     }
     out
@@ -880,11 +1088,12 @@ impl Queue {
 
 /// The refusal of the first path that a command with a run-time first word
 /// hands to a shell and that leaves the workspace. `outer` holds the folders of
-/// the command line.
+/// the command line, and `judged` what the reading by name has already judged.
 pub(super) fn rejection(
     command: &str,
     judge: &Judge<'_>,
     outer: Folders,
+    judged: &Judged,
 ) -> Option<BashPathConfinementRejection> {
     // Without an expansion there is no word that is known only at run time.
     if !command.contains(['$', '`']) {
@@ -895,6 +1104,8 @@ pub(super) fn rejection(
     queue.push(command.to_string(), 0, &outer);
     let mut readings = 0;
     let mut built = 0;
+    // What the texts read so far write for run-time words.
+    let mut named = Named::default();
     let past_the_bounds = || {
         Some(unread(
             root,
@@ -922,18 +1133,15 @@ pub(super) fn rejection(
             .into_iter()
             .map(|text| (text, item.folders.clone()))
             .collect();
-        let candidates = readings_of(&item.text, &mut built);
+        let candidates = readings_of(&item.text, &mut named, &mut built);
         if built > MAX_BUILT {
             return past_the_bounds();
         }
         let mut read = HashSet::new();
         for reading in candidates {
-            let (candidate, folders) = match reading {
-                Reading::Command(candidate) => match judge.text(&candidate, &item.folders) {
-                    Ok(folders) => (candidate, folders),
-                    Err(finding) => return Some(refusal(finding, root)),
-                },
-                Reading::Tools(candidate) => (candidate, item.folders.clone()),
+            let (candidate, whole) = match reading {
+                Reading::Command(candidate) => (candidate, true),
+                Reading::Tools(candidate) => (candidate, false),
                 // One line with an open quote runs nothing in a shell, and the
                 // program here may well be no shell.
                 Reading::Option(value) => {
@@ -943,9 +1151,17 @@ pub(super) fn rejection(
                     continue;
                 }
             };
-            if !read.insert(candidate.clone()) {
+            if !read.insert((candidate.clone(), whole)) {
                 continue;
             }
+            let folders = if whole {
+                match judge.text(&candidate, &item.folders) {
+                    Ok(folders) => folders,
+                    Err(finding) => return Some(refusal(finding, root)),
+                }
+            } else {
+                item.folders.clone()
+            };
             // A built command that cannot be read is judged no further; the
             // text it was built from is.
             let Some(found) = texts_in(&candidate, readings) else {
@@ -958,10 +1174,17 @@ pub(super) fn rejection(
             inner.extend(found.found.into_iter().map(|text| (text, folders.clone())));
         }
         for (text, from) in inner {
-            let folders = match judge.text(&text, &from) {
-                Ok(folders) => folders,
-                Err(finding) => return Some(refusal(finding, root)),
+            // A text that the reading by name has judged from the same folders
+            // has the same answer.
+            let key = (text, from);
+            let folders = match judged.get(&key) {
+                Some(folders) => folders.clone(),
+                None => match judge.text(&key.0, &key.1) {
+                    Ok(folders) => folders,
+                    Err(finding) => return Some(refusal(finding, root)),
+                },
             };
+            let (text, _) = key;
             let before = queue.seen.len();
             queue.push(text, item.level + 1, &folders);
             texts += queue.seen.len() - before;

@@ -59,6 +59,51 @@ fn handed(text: &str) -> [String; 2] {
 /// command with the name written out. `P` stands for the text that the tool
 /// hands to a shell, in single quotes.
 const FORMS: &[(&str, &str, &str)] = &[
+    (r"assigned in the command", r"M=eval; $M P", r"eval P"),
+    (
+        r"assigned in the command",
+        r"M=trap; ${M} P EXIT",
+        r"trap P EXIT",
+    ),
+    (
+        r"assigned in the command",
+        r#"export M='eval'; "$M" P"#,
+        r"eval P",
+    ),
+    (r"assigned in the command", r"M=eval; ${M:?} P", r"eval P"),
+    (
+        r"assigned in the command",
+        r"if true; then M=eval; fi; $M -- P",
+        r"eval -- P",
+    ),
+    (
+        r"assigned in the command",
+        r#"M=env; "${M}" -i sh -c P"#,
+        r"env -i sh -c P",
+    ),
+    (r"assigned in the command", r#"M="sh -c"; $M P"#, r"sh -c P"),
+    (
+        r"assigned in the command",
+        r"M=echo; M=eval; $M P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(cat <<X\neval\nX\n) P",
+        r"eval P",
+    ),
+    (
+        r"here-document of cat",
+        "$(cat <<'X'\neval\nX\n) -- P",
+        r"eval -- P",
+    ),
+    (
+        r"here-document of cat",
+        "\"$(cat <<-X\n\ttrap\n\tX\n)\" P EXIT",
+        r"trap P EXIT",
+    ),
+    (r"here-string of cat", r"$(cat <<<eval) P", r"eval P"),
+    (r"here-string of cat", r#"$(cat <<< "sh -c") P"#, r"sh -c P"),
     ("variable before", "$X sh -c P", "sh -c P"),
     ("variable before", "\"$X\" eval P", "eval P"),
     ("variable before", "${X} bash -c P", "bash -c P"),
@@ -448,6 +493,11 @@ fn many_and_deep_run_time_words_get_a_bounded_answer() {
     }
 }
 
+/// `count` assignments of `M`, each of another value that starts with `value`.
+fn assignments(count: usize, value: &str) -> String {
+    (0..count).map(|n| format!("M='{value}{n}';")).collect()
+}
+
 /// Inputs that the other checks refuse or cannot read still get an answer.
 #[test]
 fn unusual_run_time_words_get_an_answer() {
@@ -458,8 +508,31 @@ fn unusual_run_time_words_get_an_answer() {
         "${x:-".repeat(20_000),
         format!("{}y{}", "${x:-".repeat(500), "}".repeat(500)),
         format!("{}y{}", "$(echo ".repeat(500), ")".repeat(500)),
+        // Many values for one variable, and many words that are it.
+        format!("{}{}", assignments(3_000, "v"), "$M ".repeat(3_000)),
+        format!("{}$M x", assignments(3_000, " ")),
+        "$(cat <<X\n".repeat(5_000),
+        "$(cat <<<eval) ".repeat(5_000),
     ] {
         let _ = refused(&evaluated(&text), &fixture.root);
+    }
+}
+
+/// A name that only the environment holds is not read, whatever else the
+/// command names; nor is the value of another variable.
+#[test]
+fn a_name_that_the_command_does_not_write_is_not_read() {
+    let fixture = fixture();
+    for text in [
+        r"$M 'cat ../outside/secret'",
+        r"true; trap : EXIT; $M 'cat ../outside/secret'",
+        r"eval :; ${M} 'cat ../outside/secret'",
+        r"N=eval; $M 'cat ../outside/secret'",
+        r"M=$N; $M 'cat ../outside/secret'",
+    ] {
+        for command in handed(text) {
+            assert!(!refused(&command, &fixture.root), "{command}");
+        }
     }
 }
 
@@ -856,6 +929,382 @@ echo ok",
         ALLOW,
         REFUSE,
         r"$(command -v git) -c 'alias.up=!cd .. && ls' up",
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(ssh-agent -s)"; $SSH_ADD "$HOME/.ssh/id_ed25519""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(ssh-agent -s)" && $GIT push origin "HEAD:refs/heads/x""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(direnv hook bash)"; $MAKE -C sub test"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(direnv export bash)"; $PYTHON -m pytest -q -k "not slow and not e2e""#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env)"; $DUNE build @default"#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env --switch=default)" && ${MAKE:-make} -j4 all"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"export NVM_DIR="$HOME/.nvm"; eval "$(cat "$NVM_DIR/nvm.sh")"; $NODE -e "console.log(1 + 2)""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'rm -rf "$tmp"' EXIT; $CC -Wall -O2 -o sub/app src/main.rs"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap "echo done" EXIT; $MAKE CFLAGS="-O2 -g -Wall" all"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap cleanup INT TERM; "$PYTHON" scripts/run.sh --label "nightly build" --out sub/report"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'kill 0' EXIT; $NPM run "dev server" & wait"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"set -e; trap 'echo "failed at $LINENO"' ERR; $CONFIGURE --prefix="$PWD/sub" CFLAGS="-O2 -pipe""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'rm -f a.tmp' 0; ${CC:-cc} -DVERSION='"1.0"' -o sub/x src/main.rs"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap : HUP; $PYTHON -c 'import json; print(json.dumps({"a": 1}))' "#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$CONFIGURE_ENV"; $CONFIGURE --enable-shared --with-pic "--program-suffix=-dev""#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"eval "$(pkg-config --cflags --libs zlib | sed 's/^/FLAGS="/; s/$/"/')"; $CC $FLAGS -o sub/z src/main.rs"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(ssh-agent -s)"; "$EDITOR" "notes for today.txt""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(direnv hook zsh)"; $LOG "build started (debug)""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'echo bye' EXIT; $ECHO "done; 3 files written""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'echo bye' EXIT; $ECHO "see ../docs for details""#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env)"; $ECHO "installed to /usr/local""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(ssh-agent -s)"; $CC "-I../include" -c src/main.rs -o sub/m.o"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(direnv hook bash)"; cd sub && $MAKE CFLAGS="-I../include -O2""#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"trap 'rm -rf "$d"' EXIT; cd sub && $CMAKE -DCMAKE_CXX_FLAGS="-O2 -I../include" .."#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"trap 'rm -rf "$d"' EXIT; $CURL -s -H "Accept: application/json" "https://example.invalid/a?b=1&c=2""#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env)"; $RG -n "fn (new|open)\(" src"#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env)"; $SED -e 's/a/b/; s/c/d/' a.txt"#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"eval "$(opam env)"; $AWK 'BEGIN { print "x" } /a|b/ { n++ }' a.txt"#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env)"; $FIND_BIN . -name '*.o' -newer a.txt"#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"trap 'true' EXIT; $DOCKER_COMPOSE exec app sh -c "cd /app && ls""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(direnv hook bash)"; $KUBECTL_BIN get pods -o jsonpath='{.items[*].metadata.name}' "#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'rm -f "$t"' EXIT; $CC -c src/main.rs -o sub/m.o -DMSG='"see ../docs"' "#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"eval "$(opam env)"; cd sub && $MAKE "CFLAGS=-O2 -g" INC=../include all"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(ssh-agent -s)"; $GH issue create --title t --body "fix ../ handling in the parser""#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"eval "$(direnv hook bash)"; $MAKE -C sub EXTRA="a b" SRC=../src"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'echo bye' EXIT; $CURL -d "path=../x&y=1" https://example.invalid/"#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'echo bye' EXIT; $ECHO "see ../README.md""#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"eval "$(opam env)"; $LOG "copying build/../dist to stage""#,
+    ),
+    (
+        REFUSE,
+        ALLOW,
+        REFUSE,
+        r#"eval "$(opam env)"; $NODE -e "require('../package.json')" "#,
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"eval "$(opam env)"; $PRINTF "%s\n" "../a b" "#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"trap 'echo bye' EXIT; $CARGO run -- --message "up ../ one level" "#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r"CC=gcc; $CC -c src/main.rs -o sub/m.o",
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r"CC=/usr/bin/gcc; $CC -o sub/x src/main.rs",
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r"export CC=clang CXX=clang++; $CC --version && $CXX --version",
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r"PY=python3; $PY -c 'import sys; print(sys.argv)' ",
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"PYTHON=.venv/bin/python; "$PYTHON" -m pytest -q -k "not slow""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"MAKE=make; $MAKE -C sub "CFLAGS=-O2 -g""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"ECHO=echo; $ECHO "see ../docs for details""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"E=echo; trap 'true' EXIT; $E "see ../README.md""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"GIT=git; $GIT commit -m "fix ../ handling in the parser""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"GH=gh; eval "$(ssh-agent -s)"; $GH issue create --title t --body "fix ../ handling""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"RUN="cargo run"; $RUN -- --message "up ../ one level""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"LOG=echo; for f in a.txt; do $LOG "copying ../x/$f"; done"#,
+    ),
+    (ALLOW, ALLOW, REFUSE, r#"SUDO=""; $SUDO make install"#),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r"SUDO=sudo; $SUDO make -C sub install",
+    ),
+    (
+        REFUSE,
+        REFUSE,
+        REFUSE,
+        r#"DC="docker compose"; $DC exec app sh -c "cd /app && ls""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"SH="sh -c"; $SH 'cd sub && cat f' "#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"FIND=find; $FIND . -name '*.o' -exec rm {} \;"#,
+    ),
+    (ALLOW, ALLOW, REFUSE, r"XARGS=xargs; ls | $XARGS rm -f"),
+    (ALLOW, ALLOW, REFUSE, r"M=eval; $M 'cd sub && cat f' "),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"M=release; cargo build --profile "$M""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r#"MODE=trap; echo "$MODE"; $RUNNER "see ../docs""#,
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        r"CMAKE=cmake; $CMAKE -S . -B sub -DCMAKE_BUILD_TYPE=Release",
+    ),
+    (ALLOW, ALLOW, REFUSE, r#"$(cat <<<echo) "done ../ok""#),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        "NAME=$(cat <<EOF\nweb\nEOF\n); echo \"$NAME\"",
+    ),
+    (
+        ALLOW,
+        ALLOW,
+        REFUSE,
+        "$(cat <<EOF\necho\nEOF\n) 'built ../dist'",
     ),
 ];
 

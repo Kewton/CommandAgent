@@ -221,7 +221,9 @@ shell, and checks the static paths in it:
   in place of the first word of a command, the words that a shell could still
   run are read as well, within that one command: the words behind it; the name
   that a default value, or `echo`, `printf`, `which`, `command -v` or `type -p`
-  in a substitution, writes, judged as the command with that name written out;
+  in a substitution, writes, the text that `cat` is given there by a
+  here-document or here-string, or the value of a literal assignment to the
+  variable in the same command, judged as the command with that name written out;
   and the value of a `-c` right behind it, read as shell text unless a name in
   the run-time word points to Python, `jq`, a search tool or an SQL client, or
   the variable is named `GIT` or `GIT_BIN`, or its default or printing
@@ -249,7 +251,9 @@ Remaining limits, by kind:
   `-c` (as `eval` or `trap` take it, or behind an operand); a tool, an option or
   further words that only that value holds (a variable that holds `sh -c`, or
   `"$@"`); a value that a substitution prints by another command than those named
-  above; a `-c` value behind a word whose name points to Python, `jq`, a search
+  above; a value that a loop, `read`, `+=` or another variable gives; a value
+  that comes from outside the command, such as an environment variable, which
+  cannot be read from the command; a `-c` value behind a word whose name points to Python, `jq`, a search
   tool or an SQL client, or behind a word that stands for `git` as above; with a variable named `SSH`, `DOCKER`, `PODMAN`
   or `KUBECTL`, its `-c` value and a tool behind an option and its value; and a
   folder that such a command changes, which is not used when the later commands

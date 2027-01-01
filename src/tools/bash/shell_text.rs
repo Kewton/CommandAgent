@@ -1064,7 +1064,7 @@ pub(crate) fn nested_texts(
 }
 
 /// The folders the relative paths of a text are judged from.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Folders {
     /// `""` is the workspace root.
     bases: Vec<String>,
@@ -1544,15 +1544,21 @@ pub(super) fn rejection(
         allowed_read_dirs,
     };
     let outer = Folders::outer(inspection, command, root);
-    named_rejection(command, &judge, &outer)
-        .or_else(|| runtime_word::rejection(command, &judge, outer))
+    let mut judged = Judged::new();
+    named_rejection(command, &judge, &outer, &mut judged)
+        .or_else(|| runtime_word::rejection(command, &judge, outer, &judged))
 }
+
+/// The texts judged as they stand, by the folders they were judged from, each
+/// with the folders for the texts inside it.
+type Judged = std::collections::HashMap<(String, Folders), Folders>;
 
 /// The refusal by the texts of the tools that `command` names.
 fn named_rejection(
     command: &str,
     judge: &Judge<'_>,
     outer: &Folders,
+    judged: &mut Judged,
 ) -> Option<BashPathConfinementRejection> {
     let root = judge.root;
     // A command line that cannot be read is refused by the checks before this.
@@ -1570,10 +1576,12 @@ fn named_rejection(
             overflow = true;
             break;
         }
-        let folders = match judge.text(&text, &folders) {
+        let inside = match judge.text(&text, &folders) {
             Ok(folders) => folders,
             Err(finding) => return Some(refusal(finding, root)),
         };
+        judged.insert((text.clone(), folders), inside.clone());
+        let folders = inside;
         let Some(inner) = texts_in(&text, readings) else {
             return Some(refusal(Finding::Unreadable, root));
         };
