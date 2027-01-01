@@ -251,10 +251,32 @@ fn import_closure(
     closure
 }
 
+/// Files Next.js reads by name at a project's root or under its `src/`.
+fn nextjs_framework_files(project_root: &Path, prefix: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for folder in ["", "src"] {
+        for name in [
+            "middleware",
+            "proxy",
+            "instrumentation",
+            "instrumentation-client",
+        ] {
+            for extension in ["ts", "tsx", "js", "jsx"] {
+                let rel = Path::new(folder).join(format!("{name}.{extension}"));
+                if project_root.join(&rel).is_file() {
+                    out.push(normalize_pathbuf(&prefix.join(rel)));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Scripts of a Next.js application under `root` that belong to no other
-/// program there: App Router entry files, what only they import, and
-/// components no route reaches. The application may be `root` itself or a
-/// folder directly below it. Empty when there is no App Router entry file.
+/// program there: App Router entry files, the files Next.js reads by name,
+/// what only they import, and components no route reaches. The application may
+/// be `root` itself or a folder directly below it. Empty when there is no App
+/// Router entry file.
 pub(crate) fn nextjs_application_only_sources(
     root: &Path,
     is_test: impl Fn(&str) -> bool,
@@ -272,8 +294,13 @@ pub(crate) fn nextjs_application_only_sources(
     let mut reached = BTreeSet::new();
     for (project_root, prefix) in projects {
         let entrypoints = nextjs_app_router_entrypoints(&project_root, &prefix);
+        if entrypoints.is_empty() {
+            continue;
+        }
         routes.extend(entrypoints.iter().cloned());
-        reached.extend(import_closure(root, &project_root, entrypoints));
+        let mut seeds = entrypoints;
+        seeds.extend(nextjs_framework_files(&project_root, &prefix));
+        reached.extend(import_closure(root, &project_root, seeds));
     }
     if routes.is_empty() {
         return BTreeSet::new();

@@ -297,3 +297,98 @@ fn a_component_no_page_imports_is_not_a_python_implementation() {
         contract(Some("python-cli"), &["src/app/page.tsx"]).runtime_acceptance_report(dir.path());
     assert!(named.passed, "{named:?}");
 }
+
+const FRAMEWORK_FILES: [&str; 4] = [
+    "middleware",
+    "proxy",
+    "instrumentation",
+    "instrumentation-client",
+];
+const HANDLER: &str = "import { session } from \"./auth-session\";\nexport function middleware() {\n  return session();\n}\n";
+const SESSION: &str = "export function session() {\n  return new Response(\"ok\");\n}\n";
+
+/// Writes the file Next.js reads by name, and what only it imports, into
+/// `folder` of the project.
+fn framework_file(root: &Path, folder: &str, name: &str, extension: &str) {
+    write(root, &format!("{folder}{name}.{extension}"), HANDLER);
+    write(root, &format!("{folder}auth-session.{extension}"), SESSION);
+}
+
+/// The middleware of an application with sign-in is not the program of a
+/// python-cli, data or ingest run: without the program the report names the
+/// missing implementation, and with it the run passes.
+#[test]
+fn a_file_next_reads_by_name_is_the_application_s_own() {
+    for profile in ["python-cli", "data", "ingest"] {
+        for name in FRAMEWORK_FILES {
+            for (project_folder, folder, extension) in [
+                ("", "", "ts"),
+                ("", "src/", "js"),
+                ("web/", "web/", "js"),
+                ("web/", "web/src/", "ts"),
+            ] {
+                for implemented in [true, false] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let required = project(dir.path(), profile, implemented);
+                    write(
+                        dir.path(),
+                        &format!("{project_folder}src/app/page.tsx"),
+                        PAGE,
+                    );
+                    framework_file(dir.path(), folder, name, extension);
+                    let report =
+                        contract(Some(profile), &required).runtime_acceptance_report(dir.path());
+                    assert_eq!(
+                        cell(&report),
+                        if implemented {
+                            "pass"
+                        } else {
+                            NO_IMPLEMENTATION
+                        },
+                        "{profile} {folder}{name}.{extension} implemented={implemented}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn counts_as_implementation(root: &Path, required: &[&str]) -> bool {
+    !contract(Some("python-cli"), required)
+        .runtime_acceptance_report(root)
+        .missing_evidence
+        .contains(&"implementation_artifact".to_string())
+}
+
+/// The same names stay ordinary sources where no App Router entry is, and an
+/// application's own one still counts when the run names it or another
+/// program uses it.
+#[test]
+fn a_file_of_that_name_counts_where_it_is_not_only_the_application_s() {
+    for name in FRAMEWORK_FILES {
+        let dir = tempfile::tempdir().expect("tempdir");
+        framework_file(dir.path(), "src/", name, "ts");
+        assert!(
+            counts_as_implementation(dir.path(), &[]),
+            "no router {name}"
+        );
+
+        // The router of a nested project says nothing about the folder above.
+        write(dir.path(), "web/src/app/page.tsx", PAGE);
+        assert!(counts_as_implementation(dir.path(), &[]), "nested {name}");
+
+        write(dir.path(), "src/app/page.tsx", PAGE);
+        assert!(!counts_as_implementation(dir.path(), &[]), "router {name}");
+        let file = format!("src/{name}.ts");
+        assert!(
+            counts_as_implementation(dir.path(), &[file.as_str()]),
+            "named {name}"
+        );
+        write(
+            dir.path(),
+            "tools/run.mjs",
+            &format!("import {{ middleware }} from \"../src/{name}\";\nmiddleware();\n"),
+        );
+        assert!(counts_as_implementation(dir.path(), &[]), "shared {name}");
+    }
+}
