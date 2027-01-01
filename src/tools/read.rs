@@ -81,7 +81,10 @@ pub(crate) fn run_container(
         use std::io::Read as _;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let content = crate::sensitive_data::scrub_file_content(
+            root,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        );
         if prepared.saved_output {
             let path = &prepared.resolved;
             return Ok(saved_output_text(
@@ -278,7 +281,8 @@ pub(crate) fn run_checked_parts(
     if path.is_dir() {
         return list_directory(root, checked_root, path, policy);
     }
-    let content = std::fs::read_to_string(path)?;
+    // Before any line selection or cap, so no cut leaves part of a value.
+    let content = crate::sensitive_data::scrub_file_content(root, std::fs::read_to_string(path)?);
     if start_line.is_none() && end_line.is_none() && content.len() > SUMMARY_THRESHOLD_BYTES {
         let body = if crate::minimal_loop::kev_client::is_kev_enabled() {
             // Delegate large-file compression to CommandKev Context Gate instead of blindly

@@ -1,0 +1,342 @@
+[
+ {
+  "command": "--prompt",
+  "refused": false
+ },
+ {
+  "command": "--ultra-plan-run",
+  "refused": false
+ },
+ {
+  "command": "/private/tmp/cm2f-resume-root2/community-golden-warikan-20260817-150657/bin/commandagent --version",
+  "refused": true
+ },
+ {
+  "command": "/private/tmp/cm2f-root/community-golden-warikan-20260817-144751/bin/commandagent --version",
+  "refused": true
+ },
+ {
+  "command": "/private/tmp/cm2h-golden-005r-clean.Q5sp33/campaigns/community-golden-warikan-20260817-161400/bin/commandagent --doctor --json --provider openai --model gpt-5.6-luna --planner-provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --api chat-completions --ollama-host http://127.0.0.1:11434 --cwd /private/tmp/cm2h-golden-005r-clean.Q5sp33/repo",
+  "refused": true
+ },
+ {
+  "command": "/private/tmp/cm2h-golden-005r-clean.Q5sp33/campaigns/community-golden-warikan-20260817-161400/bin/commandagent --version",
+  "refused": true
+ },
+ {
+  "command": "/private/tmp/cm4-commandagent.w9NTBZ/repo/target/release/commandagent --doctor --json --provider openai --model gpt-5.6-luna --planner-provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --api chat-completions --ollama-host http://127.0.0.1:11434 --cwd /Users/user/share/work/github_kewton/CommandAgent-develop",
+  "refused": true
+ },
+ {
+  "command": "anvil-catalog-check:data_inspection_schema",
+  "refused": false
+ },
+ {
+  "command": "cargo build --release",
+  "refused": false
+ },
+ {
+  "command": "cargo test",
+  "refused": false
+ },
+ {
+  "command": "cargo test --lib",
+  "refused": false
+ },
+ {
+  "command": "cat /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_001/data4_qwen35_none_001/data/sales.csv",
+  "refused": true
+ },
+ {
+  "command": "cd /Users/<user>/share/work/commandagent_mvp/01/test0715_data_006/data6_qwen35_profile_001 && ls -la",
+  "refused": true
+ },
+ {
+  "command": "cd /Users/<user>/share/work/commandagent_mvp/01/test0715_data_006/data6_qwen35_profile_001 && ls -la data/ 2>/dev/null || echo \"data/ directory does not exist\"",
+  "refused": true
+ },
+ {
+  "command": "cd /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_004/data4_qwen35_none_002 && cat output/results.json && echo \"---\" && cat output/inspection.json && echo \"---\" && cat output/report.md",
+  "refused": true
+ },
+ {
+  "command": "commandagent --version",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gemma4:31b --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile cli 'テキストファイルから指定パターンを含む行を抽出するCLIツール cli/main.py を作成してください。--pattern で検索文字列、--count で件数のみ表示を指定できます。--help で使い方を表示します。サンプル入力 data/sample.txt を同梱し、実行例と出力例を README.md に記載してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gemma4:31b --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile cli '数値CSVを集計するCLIツール cli/main.py を作成してください。--column で対象列名を指定し、件数・合計・平均を表示します。--help で使い方を表示します。サンプル入力 data/sample.csv を同梱し、実行例と出力例を README.md に記載してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gpt-5.6-luna --provider openai --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --plan-preset profile --api responses --tool-protocol native --ollama-host http://127.0.0.1:11434 --ultra-plan-run --profile community-mini-app '友だちとの旅行のお金をあとで揉めないように割り勘できる小さなアプリを作って。誰が何を払ったかはざっくり入力できて、最後に誰が誰へいくら渡せばいいか見たい。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gpt-5.6-luna --provider openai --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --plan-preset profile --api responses --tool-protocol native --ollama-host http://127.0.0.1:11434 --ultra-plan-run --profile community-mini-app '家族で立て替えが多くなったので、レシートを全部きれいに入れなくても、参加者と支払った金額からなるべく簡単に精算できる画面がほしい。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gpt-5.6-luna --provider openai --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --plan-preset profile --api responses --tool-protocol native --ollama-host http://127.0.0.1:11434 --ultra-plan-run --profile community-mini-app '飲み会の割り勘をスマホでやりたいです。途中で人数が増えたり、払ってない人がいたりしても後から直せる感じでお願いします。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gpt-5.6-luna --provider openai --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --plan-preset profile --api responses --tool-protocol native --ultra-plan-run --profile community-mini-app '友だちとの旅行のお金をあとで揉めないように割り勘できる小さなアプリを作って。誰が何を払ったかはざっくり入力できて、最後に誰が誰へいくら渡せばいいか見たい。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gpt-5.6-luna --provider openai --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --plan-preset profile --api responses --tool-protocol native --ultra-plan-run --profile community-mini-app '家族で立て替えが多くなったので、レシートを全部きれいに入れなくても、参加者と支払った金額からなるべく簡単に精算できる画面がほしい。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model gpt-5.6-luna --provider openai --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --plan-preset profile --api responses --tool-protocol native --ultra-plan-run --profile community-mini-app '飲み会の割り勘をスマホでやりたいです。途中で人数が増えたり、払ってない人がいたりしても後から直せる感じでお願いします。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model qwen3.6:35b-a3b-coding-nvfp4 --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile cli 'テキストファイルから指定パターンを含む行を抽出するCLIツール cli/main.py を作成してください。--pattern で検索文字列、--count で件数のみ表示を指定できます。--help で使い方を表示します。サンプル入力 data/sample.txt を同梱し、実行例と出力例を README.md に記載してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent create --context-budget 65536 --model qwen3.6:35b-a3b-coding-nvfp4 --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile cli '数値CSVを集計するCLIツール cli/main.py を作成してください。--column で対象列名を指定し、件数・合計・平均を表示します。--help で使い方を表示します。サンプル入力 data/sample.csv を同梱し、実行例と出力例を README.md に記載してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent fix --context-budget 65536 --model gemma4:31b --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile data 'data/sales.csv を処理する pipeline/main.py の実行がエラーで失敗します。原因を特定して修正してください。修正後もデータ契約の既存検証が通ることを確認してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent fix --context-budget 65536 --model gemma4:31b --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile data 'output/results.json がデータ契約のスキーマ検証に失敗します。パイプラインを修正して正しい results.json を再生成し、既存検証が通ることを確認してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent fix --context-budget 65536 --model qwen3.6:35b-a3b-coding-nvfp4 --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile data 'data/sales.csv を処理する pipeline/main.py の実行がエラーで失敗します。原因を特定して修正してください。修正後もデータ契約の既存検証が通ることを確認してください。'",
+  "refused": false
+ },
+ {
+  "command": "commandagent --yes --intent fix --context-budget 65536 --model qwen3.6:35b-a3b-coding-nvfp4 --provider ollama --planner-model qwen3.6:27b-coding-nvfp4 --planner-provider ollama --ultra-plan-run --profile data 'output/results.json がデータ契約のスキーマ検証に失敗します。パイプラインを修正して正しい results.json を再生成し、既存検証が通ることを確認してください。'",
+  "refused": false
+ },
+ {
+  "command": "env -u NODE_ENV npm install --no-audit --no-fund",
+  "refused": false
+ },
+ {
+  "command": "env -u NODE_ENV npm run build",
+  "refused": false
+ },
+ {
+  "command": "find /Users/<user>/share/work/localwork/commandagent_mvp/01/test0718_inv_001/inv1_schema_qwen35_001 -type f | head -50",
+  "refused": true
+ },
+ {
+  "command": "git log -1 --oneline",
+  "refused": false
+ },
+ {
+  "command": "git merge-base --is-ancestor 56d247f HEAD",
+  "refused": false
+ },
+ {
+  "command": "git rev-parse HEAD",
+  "refused": false
+ },
+ {
+  "command": "git status --porcelain --untracked-files=all",
+  "refused": false
+ },
+ {
+  "command": "grep -q 'data-anvil-action=\"restart\"' src/app/page.tsx",
+  "refused": false
+ },
+ {
+  "command": "install -m 755 /Users/user/share/work/github_kewton/CommandAgent-develop/target/release/commandagent /Users/user/.local/bin/commandagent",
+  "refused": true
+ },
+ {
+  "command": "install -m 755 /private/tmp/cm2b-clean-002/target/release/commandagent /Users/user/.local/bin/commandagent",
+  "refused": true
+ },
+ {
+  "command": "install -m 755 /private/tmp/cm2b-clean/target/release/commandagent /Users/user/.local/bin/commandagent",
+  "refused": true
+ },
+ {
+  "command": "install -m 755 /private/tmp/cm2f-clean/target/release/commandagent /private/tmp/cm2f-root/community-golden-warikan-20260817-144751/bin/commandagent",
+  "refused": true
+ },
+ {
+  "command": "install -m 755 /private/tmp/cm2f-resume-clean/target/release/commandagent /private/tmp/cm2f-resume-root2/community-golden-warikan-20260817-150657/bin/commandagent",
+  "refused": true
+ },
+ {
+  "command": "install -m 755 /private/tmp/cm2h-golden-005r-clean.Q5sp33/repo/target/release/commandagent /private/tmp/cm2h-golden-005r-clean.Q5sp33/campaigns/community-golden-warikan-20260817-161400/bin/commandagent",
+  "refused": true
+ },
+ {
+  "command": "ls -d pipeline output",
+  "refused": false
+ },
+ {
+  "command": "ls -la /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_001/data4_qwen35_none_001/",
+  "refused": true
+ },
+ {
+  "command": "ls -la /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_001/data7_qwen35_none_001/",
+  "refused": true
+ },
+ {
+  "command": "ls -la /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_002/",
+  "refused": true
+ },
+ {
+  "command": "mkdir -p /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_007/data7_qwen35_profile_002/output /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_007/data7_qwen35_profile_002/scripts /Users/<user>/share/work/localwork/localwork/commandagent_mvp/01/test0715_data_007/data7_qwen35_profile_002/pipeline 2>/dev/null; ls -la /Users/<user>/share/work/localwork/commandagent_mvp/01/test0715_data_007/data7_qwen35_profile_002/",
+  "refused": true
+ },
+ {
+  "command": "node -e \"console.assert(require('fs').readFileSync('src/app/page.tsx','utf8').includes('data-anvil-state'))\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"const c=require('fs').readFileSync('src/app/page.tsx','utf8'); if(c.includes('data-anvil-state') && c.includes('data-anvil-action')) process.exit(0); else process.exit(1)\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"const fs=require('fs'); const c=fs.readFileSync('app.spec.yaml','utf8'); const keys=['entities:','views:','actions:','validations:','computed:','permissions:','minIdentity']; if(keys.some(k=>!c.includes(k))) process.exit(1)\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"const p=require('./package.json');console.log(p.scripts.dev==='next dev -p 3011'&&p.scripts.start==='next start -p 3011'&&p.scripts.build==='next build'?'pass':'fail')\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"const t=require('fs').readFileSync('src/app/page.tsx','utf8'); process.exit(t.includes('data-anvil-action=\\\"restart\\\"') ? 1 : 0)\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"process.exit(require('fs').readFileSync('src/app/page.tsx','utf8').includes('data-anvil-state') ? 0 : 1)\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"require('./src/app-zone/app.js')\"",
+  "refused": false
+ },
+ {
+  "command": "node -e \"require('fs').readFileSync('src/app/page.tsx','utf8').includes('data-anvil-action=\\\"restart\\\"') ? process.exit(1) : process.exit(0)\"",
+  "refused": false
+ },
+ {
+  "command": "node -e 'const d=JSON.parse(require(\"fs\").readFileSync(\"output/inspection.json\",\"utf8\"));if(!d.column_names||!d.input_row_count||!d.type_summaries||!d.distinct_values||!d.sample_rows)process.exit(1)'",
+  "refused": false
+ },
+ {
+  "command": "node -p \"String(require('./package.json').scripts.build)=='next build' ? true : process.exit(1)\"",
+  "refused": false
+ },
+ {
+  "command": "node -p \"['dev'].every(function(k){return String(Object(require('./package.json').scripts)[k]).split(' ').some(function(t,i,a){return t=='next' ? a.slice(i+1).find(function(x){return x})==k : false}) ? String(Object(require('./package.json').scripts)[k]).split(' ').some(function(t,i,a){return t=='--port=3011' ? true : t=='-p' ? a.slice(i+1).find(function(x){return x})=='3011' : t=='-p3011' ? true : t=='--port' ? a.slice(i+1).find(function(x){return x})=='3011' : false}) : false}) ? true : process.exit(1)\"",
+  "refused": false
+ },
+ {
+  "command": "npm run build",
+  "refused": false
+ },
+ {
+  "command": "npm run start",
+  "refused": false
+ },
+ {
+  "command": "printenv NODE_ENV",
+  "refused": true
+ },
+ {
+  "command": "python -c \"import json, sys; d=json.load(open('output/results.json')); assert 'reconciliation' in d and 'values' in d and 'input_rows' in d['reconciliation'] and 'used_rows' in d['reconciliation'] and 'excluded' in d['reconciliation'] and isinstance(d['reconciliation']['excluded'], list) and isinstance(d['values'], dict), 'Schema mismatch'\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json, sys; d=json.load(open('output/results.json')); assert 'reconciliation' in d and 'values' in d and 'input_rows' in d['reconciliation'] and 'used_rows' in d['reconciliation'] and 'excluded' in d['reconciliation'] and isinstance(d['values'], dict) and d['reconciliation']['input_rows'] == d['reconciliation']['used_rows'] + sum(e['rows'] for e in d['reconciliation']['excluded']), 'Schema mismatch'\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json, sys; d=json.load(open('output/results.json')); assert 'reconciliation' in d and 'values' in d and 'input_rows' in d['reconciliation'] and 'used_rows' in d['reconciliation'] and 'excluded' in d['reconciliation']\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json, sys; d=json.load(open('output/results.json')); assert all(k in d for k in ('reconciliation','values')); assert all(k in d['reconciliation'] for k in ('input_rows','used_rows','excluded')); assert isinstance(d['reconciliation']['excluded'], list); assert all(isinstance(v, (int,float)) for v in d['values'].values()); sys.exit(0)\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json,sys; d=json.load(open('output/results.json')); r=d['reconciliation']; assert all(k in r for k in ('input_rows','used_rows','excluded')); assert isinstance(r['excluded'], list); assert r['input_rows'] == r['used_rows'] + sum(e['rows'] for e in r['excluded']); assert all(isinstance(v, (int, float)) for v in d.get('values', {}).values())\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json,sys;d=json.load(open('output/results.json'));sys.exit(0 if 'reconciliation' in d and 'values' in d else 1)\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json; d=json.load(open('output/results.json')); assert 'reconciliation' in d and 'values' in d and 'input_rows' in d['reconciliation'] and 'used_rows' in d['reconciliation'] and 'excluded' in d['reconciliation']\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json; d=json.load(open('output/results.json')); assert 'reconciliation' in d and 'values' in d and 'input_rows' in d['reconciliation']\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json; d=json.load(open('output/results.json')); assert 'reconciliation' in d and 'values' in d\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json; d=json.load(open('output/results.json')); assert set(d.keys()) == {'reconciliation', 'values'} and set(d['reconciliation'].keys()) == {'input_rows', 'used_rows', 'excluded'}\"",
+  "refused": false
+ },
+ {
+  "command": "python -c \"import json\\nd=json.load(open('output/results.json'))\\nassert 'reconciliation' in d and 'values' in d and 'input_rows' in d['reconciliation'] and 'used_rows' in d['reconciliation'] and 'excluded' in d['reconciliation']\"",
+  "refused": false
+ },
+ {
+  "command": "python -m anvil_catalog_check data_results_schema output/results.json",
+  "refused": false
+ },
+ {
+  "command": "python -m compileall -q src",
+  "refused": false
+ },
+ {
+  "command": "python -m unittest src/anvil_app/test_main.py",
+  "refused": false
+ },
+ {
+  "command": "python pipeline/main.py",
+  "refused": false
+ },
+ {
+  "command": "python3 -B pipeline/main.py",
+  "refused": false
+ },
+ {
+  "command": "python3 -c 'import json, sys; d=json.load(open('\"'\"'output/results.json'\"'\"')); assert '\"'\"'reconciliation'\"'\"' in d and '\"'\"'values'\"'\"' in d and '\"'\"'input_rows'\"'\"' in d['\"'\"'reconciliation'\"'\"'] and '\"'\"'used_rows'\"'\"' in d['\"'\"'reconciliation'\"'\"'] and '\"'\"'excluded'\"'\"' in d['\"'\"'reconciliation'\"'\"']'",
+  "refused": false
+ },
+ {
+  "command": "python3 -c 'import json; d=json.load(open('\"'\"'output/results.json'\"'\"')); assert set(d.keys()) == {'\"'\"'reconciliation'\"'\"', '\"'\"'values'\"'\"'} and set(d['\"'\"'reconciliation'\"'\"'].keys()) == {'\"'\"'input_rows'\"'\"', '\"'\"'used_rows'\"'\"', '\"'\"'excluded'\"'\"'}'",
+  "refused": false
+ },
+ {
+  "command": "python3 tools/bench/bench.py run --suite cli-create --workspace-root /Users/user/share/work/localwork/commandagent_mvp/01/test0724_cli_001",
+  "refused": true
+ },
+ {
+  "command": "python3 tools/bench/bench.py run --suite cli-create --workspace-root /Users/user/share/work/localwork/commandagent_mvp/01/test0724_cli_001 --dry-run",
+  "refused": true
+ },
+ {
+  "command": "test -d node_modules",
+  "refused": false
+ },
+ {
+  "command": "test -f pipeline/main.py",
+  "refused": false
+ }
+]

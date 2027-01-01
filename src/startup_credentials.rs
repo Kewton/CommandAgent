@@ -21,6 +21,10 @@
 //! A library caller and every other operating system never reach this: [`var`] is then the
 //! plain environment read it always was. A failure stops the start. Nothing here continues
 //! with a credential still in the exec-time environment.
+//!
+//! On Linux there is no handoff. The start instead marks this process as not dumpable, once,
+//! and goes on with one warning line if the kernel refuses. An exec resets the mark, so it is
+//! made by the image that runs, and a child this process starts has it only until its exec.
 
 use std::collections::BTreeMap;
 use std::env::VarError;
@@ -281,6 +285,8 @@ where
 pub fn bootstrap_cli() {
     #[cfg(target_os = "macos")]
     boot::run(cli_api_key_env);
+    #[cfg(target_os = "linux")]
+    start_flag::apply();
 }
 
 /// The same for the GUI server, which has no provider arguments. Call this before its async
@@ -289,6 +295,33 @@ pub fn bootstrap_cli() {
 pub fn bootstrap_gui() {
     #[cfg(target_os = "macos")]
     boot::run(gui_api_key_env);
+    #[cfg(target_os = "linux")]
+    start_flag::apply();
+}
+
+#[cfg(target_os = "linux")]
+mod start_flag {
+    use std::io::Write as _;
+
+    pub(super) fn apply() {
+        let off: libc::c_ulong = 0;
+        // SAFETY: this option sets one flag of this process and takes no pointer.
+        let answer = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, off, off, off) };
+        if let Some(line) = warning(answer, std::io::Error::last_os_error) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+    }
+
+    /// What to say when the call did not answer 0: the system's reason, and nothing of this
+    /// process. The start goes on.
+    pub(super) fn warning(answer: i32, reason: impl FnOnce() -> std::io::Error) -> Option<String> {
+        (answer != 0).then(|| {
+            format!(
+                "warning: a startup process setting was not applied: {}",
+                reason()
+            )
+        })
+    }
 }
 
 /// The openai-compatible key variable named on the GUI server's own command line. A value
@@ -922,6 +955,43 @@ mod tests {
         let shown = format!("{held:?} {held:#?}");
         assert!(!shown.contains(DUMMY), "{shown}");
         assert!(!shown.contains("OPENAI_API_KEY"), "{shown}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_setting() -> i32 {
+        // SAFETY: this option reads one number of this process and takes no pointer.
+        unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_process_setting_is_said_in_one_line() {
+        use super::start_flag::warning;
+        let reason = || std::io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(warning(0, reason), None);
+        let line = warning(-1, reason).unwrap();
+        assert!(line.starts_with("warning: "), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_line_start_applies_the_process_setting() {
+        in_own_process("the_command_line_start_applies_the_process_setting", || {
+            assert_eq!(process_setting(), 1, "as a started program has it");
+            super::bootstrap_cli();
+            assert_eq!(process_setting(), 0);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_server_start_applies_the_process_setting() {
+        in_own_process("the_server_start_applies_the_process_setting", || {
+            assert_eq!(process_setting(), 1, "as a started program has it");
+            super::bootstrap_gui();
+            assert_eq!(process_setting(), 0);
+        });
     }
 
     #[cfg(target_os = "macos")]

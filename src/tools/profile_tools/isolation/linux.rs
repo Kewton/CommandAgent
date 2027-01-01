@@ -269,6 +269,35 @@ fn write_once(path: &CStr, data: &[u8]) -> bool {
     }
 }
 
+/// Sets whether this process is dumpable. One system call: async-signal-safe.
+fn set_dumpable(on: bool) -> bool {
+    let (on, unused): (libc::c_ulong, libc::c_ulong) = (on.into(), 0);
+    // SAFETY: this option sets one flag of this process and takes no pointer.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, on, unused, unused, unused) == 0 }
+}
+
+/// Runs the writes of the child's own `/proc/self` files. The host is not dumpable, the child
+/// has that from the fork, and such a process cannot open those files for writing. So the
+/// child is dumpable for `writes` alone and not again after it, whether `writes` succeeds or
+/// not. The host's own setting and memory are another process's: the fork copied them.
+///
+/// Between fork and exec: nothing here allocates or takes a lock. A refused switch is named by
+/// the step it stands next to.
+fn around_the_maps(writes: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if !set_dumpable(true) {
+        return Err(step_error(Step::Setgroups, errno()));
+    }
+    let written = writes();
+    let closed = set_dumpable(false);
+    let refusal = errno();
+    written?;
+    if closed {
+        Ok(())
+    } else {
+        Err(step_error(Step::GidMap, refusal))
+    }
+}
+
 impl Confinement {
     /// The answer for one step: the errno of its call, or a planted test fault.
     fn judge(&self, step: Step, done: bool) -> io::Result<()> {
@@ -293,18 +322,20 @@ impl Confinement {
         // made, which lives as long as this closure.
         unsafe {
             self.judge(Step::Namespaces, libc::unshare(NAMESPACES) == 0)?;
-            self.judge(
-                Step::Setgroups,
-                write_once(c"/proc/self/setgroups", b"deny"),
-            )?;
-            self.judge(
-                Step::UidMap,
-                write_once(c"/proc/self/uid_map", &self.uid_line),
-            )?;
-            self.judge(
-                Step::GidMap,
-                write_once(c"/proc/self/gid_map", &self.gid_line),
-            )?;
+            around_the_maps(|| {
+                self.judge(
+                    Step::Setgroups,
+                    write_once(c"/proc/self/setgroups", b"deny"),
+                )?;
+                self.judge(
+                    Step::UidMap,
+                    write_once(c"/proc/self/uid_map", &self.uid_line),
+                )?;
+                self.judge(
+                    Step::GidMap,
+                    write_once(c"/proc/self/gid_map", &self.gid_line),
+                )
+            })?;
             self.judge(
                 Step::HostName,
                 libc::sethostname(HOST_NAME.as_ptr().cast(), HOST_NAME.len()) == 0,
@@ -568,3 +599,138 @@ fn judge_probe(seen: &ProbeSeen<'_>, nonce: &str) -> Result<(), String> {
 /// The tests against the real kernel; their body is `kernel_tests::tests`.
 #[cfg(test)]
 mod kernel_tests;
+
+/// The child's switch around its writes, with a host that is not dumpable. In a process of its
+/// own, because the setting is the whole process's.
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Command;
+
+    use super::{around_the_maps, set_dumpable};
+
+    const OWN_PROCESS: &str = "G3_CHILD_SWITCH_TEST_OWN_PROCESS";
+
+    fn in_own_process(test: &str, scenario: fn()) {
+        if std::env::var_os(OWN_PROCESS).is_some() {
+            scenario();
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env_clear()
+            .env(OWN_PROCESS, "1")
+            .env("TMPDIR", std::env::temp_dir())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn setting() -> u8 {
+        // SAFETY: this option reads one number of this process and takes no pointer.
+        let value = unsafe { libc::prctl(libc::PR_GET_DUMPABLE) };
+        u8::try_from(value).unwrap_or(u8::MAX)
+    }
+
+    /// `CAP_SYS_PTRACE`, bit 19 of the effective set: it opens any process of the user.
+    fn may_look_into_any_process() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let set = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .expect("the effective set");
+        u64::from_str_radix(set.trim(), 16).unwrap() & (1 << 19) != 0
+    }
+
+    fn pipe() -> (i32, i32) {
+        let mut ends = [-1i32; 2];
+        // SAFETY: `ends` is writable for the two descriptors `pipe2` returns.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(made, 0);
+        (ends[0], ends[1])
+    }
+
+    fn send(descriptor: i32, bytes: &[u8]) {
+        // SAFETY: `bytes` is readable for its length.
+        unsafe { libc::write(descriptor, bytes.as_ptr().cast(), bytes.len()) };
+    }
+
+    fn receive<const N: usize>(descriptor: i32) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        // SAFETY: `bytes` is writable for its length.
+        let read = unsafe { libc::read(descriptor, bytes.as_mut_ptr().cast(), N) };
+        assert_eq!(usize::try_from(read).ok(), Some(N));
+        bytes
+    }
+
+    fn opens(path: &CString) -> u8 {
+        // SAFETY: `path` is a C string, and a descriptor that was opened is closed once.
+        unsafe {
+            let descriptor = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if descriptor < 0 {
+                return 0;
+            }
+            libc::close(descriptor);
+            1
+        }
+    }
+
+    /// The fork std makes for a command with a `pre_exec`, as the strict launch's is. While the
+    /// child is switched on, the host's own setting has not moved, so the two share no memory
+    /// descriptor, and the host stays closed to the child as its setting says.
+    #[test]
+    fn the_childs_switch_leaves_the_host_as_it_was() {
+        in_own_process("the_childs_switch_leaves_the_host_as_it_was", || {
+            assert!(set_dumpable(false));
+            let (report, say) = pipe();
+            let (wait, go) = pipe();
+            let host = std::process::id();
+            let environment = CString::new(format!("/proc/{host}/environ")).unwrap();
+            let memory = CString::new(format!("/proc/{host}/mem")).unwrap();
+            let spawned = std::thread::spawn(move || {
+                let mut command = Command::new("/bin/true");
+                // SAFETY: only system calls on memory made before the fork.
+                unsafe {
+                    command.pre_exec(move || {
+                        let before = setting();
+                        around_the_maps(|| {
+                            let seen = [before, setting(), opens(&environment), opens(&memory)];
+                            send(say, &seen);
+                            receive::<1>(wait);
+                            Ok(())
+                        })?;
+                        send(say, &[setting()]);
+                        Ok(())
+                    });
+                }
+                command.status().unwrap()
+            });
+            let [before, during, environment, memory] = receive::<4>(report);
+            assert_eq!(setting(), 0, "the host, while the child is switched on");
+            send(go, &[1]);
+            assert_eq!((before, during), (0, 1), "the child, before and during");
+            let expected = u8::from(may_look_into_any_process());
+            assert_eq!((environment, memory), (expected, expected));
+            assert_eq!(receive::<1>(report), [0], "the child, after");
+            assert!(spawned.join().unwrap().success());
+        });
+    }
+
+    #[test]
+    fn a_failed_write_still_ends_the_switch() {
+        in_own_process("a_failed_write_still_ends_the_switch", || {
+            assert!(set_dumpable(false));
+            let answer = around_the_maps(|| Err(io::Error::from_raw_os_error(libc::EPERM)));
+            assert_eq!(answer.unwrap_err().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(setting(), 0);
+        });
+    }
+}

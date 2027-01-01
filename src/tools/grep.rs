@@ -136,13 +136,22 @@ fn walk(
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
+        // The match is on the file's lines; what is shown comes from the
+        // content scrubbed as a whole, which has the same lines.
+        let mut shown: Option<Vec<String>> = None;
         for (idx, line) in content.lines().enumerate() {
             if matcher.is_match(line) {
+                let shown = shown.get_or_insert_with(|| {
+                    crate::sensitive_data::scrub_file_content(root, content.clone())
+                        .lines()
+                        .map(str::to_string)
+                        .collect()
+                });
                 hits.push(format!(
                     "{}:{}:{}",
                     rel.to_string_lossy().replace('\\', "/"),
                     idx + 1,
-                    line
+                    shown.get(idx).map_or("", String::as_str)
                 ));
                 if hits.len() >= MAX_GREP_HITS {
                     break;

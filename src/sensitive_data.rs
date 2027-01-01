@@ -52,7 +52,7 @@ pub use terminal::{
 };
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
@@ -66,6 +66,21 @@ pub const REDACTED: &str = "<redacted>";
 /// refused at the source instead of being registered, so it never corrupts a
 /// fixed identifier.
 pub const MIN_GENERIC_SECRET_LEN: usize = 8;
+
+/// A piece of a registered value this many characters long or longer (counted
+/// as in [`MIN_GENERIC_SECRET_LEN`]) is replaced too, so a slice of it
+/// (`head -c`, `cut`, a range or byte cap) does not show it. A piece is taken
+/// from one line of the value: a shorter line of a multiline value is matched
+/// only with the whole value. A value no longer than this is matched whole
+/// only. A shorter slice, and encoded or reordered output (`rev`, `base64`,
+/// `fold`, hex dumps), is not followed. A value under a non-credential name
+/// has pieces only where it can be a key (see `plain_values`).
+///
+/// Chosen from a count of the other lines it replaces in this repository
+/// (1.1 million lines): none for random tokens of any length; on average at
+/// most 0.07% of lines per value for values that are ordinary text, such as a
+/// URL.
+pub const MIN_SECRET_FRAGMENT_LEN: usize = 16;
 
 /// Bounded root dotenv collection limits (mirrors the corpus contract).
 pub const MAX_DOTENV_FILES: usize = 64;
@@ -111,6 +126,12 @@ pub fn is_credential_name(name: &str) -> bool {
 pub struct SecretCatalog {
     values: Vec<String>,
     marker: String,
+    /// Values known only under a non-credential name. A value in neither kind
+    /// of place (a credential name, or a source that does not say) is treated
+    /// as a credential.
+    plain: BTreeSet<String>,
+    /// Built on the first scrub after the values change.
+    fragments: OnceLock<Arc<fragments::FragmentIndex>>,
 }
 
 impl Default for SecretCatalog {
@@ -118,6 +139,8 @@ impl Default for SecretCatalog {
         Self {
             values: Vec::new(),
             marker: REDACTED.to_string(),
+            plain: BTreeSet::new(),
+            fragments: OnceLock::new(),
         }
     }
 }
@@ -226,7 +249,7 @@ impl SecretCatalog {
         {
             return Ok(());
         }
-        self.try_push(value)
+        self.try_push_plain(value)
     }
 
     /// Register a value from a named source using the credential/non-credential
@@ -242,7 +265,7 @@ impl SecretCatalog {
     /// Merge another catalog's values, refusing on overflow.
     pub fn try_merge(&mut self, other: &SecretCatalog) -> Result<(), RegistrationRefusal> {
         for value in &other.values {
-            self.try_push(value)?;
+            self.try_push_from(other, value)?;
         }
         Ok(())
     }
@@ -250,7 +273,7 @@ impl SecretCatalog {
     /// Merge another catalog's values, dropping silently on overflow.
     pub fn merge(&mut self, other: &SecretCatalog) {
         for value in &other.values {
-            let _ = self.try_push(value);
+            let _ = self.try_push_from(other, value);
         }
     }
 
@@ -269,9 +292,49 @@ impl SecretCatalog {
             .min()
     }
 
-    /// Replace every registered value with the marker.
+    /// Replace every registered value with the marker, and every piece of one
+    /// that is at least [`MIN_SECRET_FRAGMENT_LEN`] characters long. A region with
+    /// a whole value becomes one marker; a region of pieces only keeps its
+    /// line breaks.
     pub fn scrub(&self, text: &str) -> String {
-        redaction::scrub_text(self, text)
+        let mut spans = self.fragment_spans(text);
+        if spans.is_empty() {
+            return redaction::scrub_text(self, text);
+        }
+        let whole = self.whole_spans(text);
+        spans.extend_from_slice(&whole);
+        fragments::splice(&self.marker, text, spans, &whole)
+    }
+
+    /// [`Self::scrub`] that keeps every line break, so line numbers and line
+    /// ranges of the result are those of `text`. For file content that is
+    /// numbered or cut afterwards.
+    pub fn scrub_preserving_lines(&self, text: &str) -> String {
+        if text.is_empty() || self.is_empty() {
+            return text.to_string();
+        }
+        let mut spans = self.whole_spans(text);
+        spans.extend(self.fragment_spans(text));
+        fragments::splice(&self.marker, text, spans, &[])
+    }
+
+    /// Occurrences of whole values. Building the automaton costs more than one
+    /// scan per value on a short text.
+    fn whole_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        if text.len() < 8 * 1024 {
+            redaction::occurrence_spans_scan(&self.values, text)
+        } else {
+            redaction::occurrence_spans_automaton(&self.values, text)
+        }
+    }
+
+    fn fragment_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        if text.len() < MIN_SECRET_FRAGMENT_LEN || self.max_value_len() <= MIN_SECRET_FRAGMENT_LEN {
+            return Vec::new();
+        }
+        self.fragments
+            .get_or_init(|| Arc::new(fragments::FragmentIndex::new(&self.values, &self.plain)))
+            .spans(text)
     }
 
     /// Replace only merged registered-value spans containing a newline.
@@ -339,8 +402,35 @@ impl SecretCatalog {
         }
     }
 
+    fn try_push_from(
+        &mut self,
+        other: &SecretCatalog,
+        value: &str,
+    ) -> Result<(), RegistrationRefusal> {
+        if other.plain.contains(value) {
+            self.try_push_plain(value)
+        } else {
+            self.try_push(value)
+        }
+    }
+
+    /// Add a value under a non-credential name. A value already held as a
+    /// credential stays one.
+    fn try_push_plain(&mut self, value: &str) -> Result<(), RegistrationRefusal> {
+        if self.values.iter().any(|existing| existing == value) {
+            return Ok(());
+        }
+        self.try_push(value)?;
+        self.plain.insert(value.to_string());
+        Ok(())
+    }
+
+    /// Add a credential value, or make a held value one.
     fn try_push(&mut self, value: &str) -> Result<(), RegistrationRefusal> {
         if self.values.iter().any(|existing| existing == value) {
+            if self.plain.remove(value) {
+                self.fragments = OnceLock::new();
+            }
             return Ok(());
         }
         if self.values.len() >= MAX_CATALOG_VALUES {
@@ -349,6 +439,7 @@ impl SecretCatalog {
             });
         }
         self.values.push(value.to_string());
+        self.fragments = OnceLock::new();
         self.values
             .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         self.refresh_marker();
@@ -386,6 +477,361 @@ impl SecretCatalog {
             }
         }
         self.marker = "\u{fffd}\u{fffe}".to_string();
+    }
+}
+
+/// Which part of a value under a non-credential name can be secret.
+///
+/// Most such values are settings (a URL, `host:port`, a path, a model name,
+/// a sentence). Their pieces are ordinary source text, so they are matched
+/// whole only. A value that cannot be told apart from a key keeps its pieces.
+mod plain_values {
+    /// The longest part of a word of a model name or a sentence.
+    const MAX_WORD_PART: usize = 12;
+
+    /// The slices of `value` whose pieces are secret.
+    pub(super) fn secret_parts(value: &str) -> Vec<&str> {
+        let tokens = value
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
+        let sentence = tokens.len() > 1;
+        let mut parts = Vec::new();
+        for token in tokens {
+            if let Some(url) = url_secret_parts(token) {
+                parts.extend(url);
+            } else if is_path(token) {
+                parts.extend(token.split(['/', '\\']).filter(|part| looks_random(part)));
+            } else if let Some(path) = host_path(token) {
+                parts.extend(path.split('/').filter(|part| looks_random(part)));
+            } else if !(is_host(token) || is_model_name(token) || (sentence && is_word(token))) {
+                // Not told apart from a key: the whole value keeps its pieces.
+                return vec![value];
+            }
+        }
+        parts
+    }
+
+    /// For a URL: its userinfo, its query or fragment, and the path segments
+    /// that look random. Never the scheme, host, or port.
+    fn url_secret_parts(token: &str) -> Option<Vec<&str>> {
+        let token = token.trim_matches(['"', '\'']);
+        let (scheme, rest) = token.split_once("://")?;
+        if scheme.is_empty()
+            || !scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+        let (rest, query) = match rest.find(['?', '#']) {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => (rest, ""),
+        };
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+        // A `:` that is not followed by a port, with an `@` further on, is a
+        // password with a raw `/` in it: not a URL that can be taken apart.
+        let port_is_number = host.rsplit_once(':').is_none_or(|(_, port)| {
+            port.chars().all(|c| c.is_ascii_digit()) || port.ends_with(']')
+        });
+        if !port_is_number && path.contains('@') {
+            return None;
+        }
+        let mut parts = vec![userinfo, query];
+        parts.extend(path.split('/').filter(|segment| looks_random(segment)));
+        parts.retain(|part| !part.is_empty());
+        Some(parts)
+    }
+
+    /// The path of a URL written without a scheme: `example.com/org/name`.
+    fn host_path(token: &str) -> Option<&str> {
+        let (host, path) = token.split_once('/')?;
+        (is_host(host) && !path.contains(['=', '@', '?'])).then_some(path)
+    }
+
+    fn is_path(token: &str) -> bool {
+        ["/", "./", "../", "~/", ".\\"]
+            .iter()
+            .any(|start| token.starts_with(start))
+            || token.get(1..3) == Some(":\\")
+    }
+
+    /// `name.example.com`, `localhost:5432`, `10.0.0.1:80`.
+    fn is_host(token: &str) -> bool {
+        let (host, port) = match token.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (token, None),
+        };
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            && match port {
+                Some(port) => !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()),
+                None => host.contains('.') && host.split('.').all(is_word),
+            }
+    }
+
+    /// Short parts, a digit, and a part that is a word: `claude-x-4-5`,
+    /// `name3.6:35b-mlx`. A UUID or a hex string has no such word.
+    fn is_model_name(token: &str) -> bool {
+        is_word(token)
+            && token.chars().any(|c| c.is_ascii_digit())
+            && token
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|part| part.len() >= 3 && part.chars().any(|c| !c.is_ascii_hexdigit()))
+    }
+
+    /// ASCII text whose parts between punctuation are short and do not mix
+    /// upper case, lower case, and digits.
+    fn is_word(token: &str) -> bool {
+        token.is_ascii()
+            && !token.contains(['=', '@'])
+            && token
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .all(|part| part.len() <= MAX_WORD_PART && !mixes_three(part))
+    }
+
+    fn mixes_three(text: &str) -> bool {
+        text.chars().any(|c| c.is_ascii_uppercase())
+            && text.chars().any(|c| c.is_ascii_lowercase())
+            && text.chars().any(|c| c.is_ascii_digit())
+    }
+
+    /// A path segment that reads like a key: upper, lower, and digits, or a
+    /// long unbroken run of letters and digits.
+    fn looks_random(segment: &str) -> bool {
+        segment.chars().count() >= super::MIN_SECRET_FRAGMENT_LEN
+            && (mixes_three(segment)
+                || segment
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|run| {
+                        run.len() >= super::MIN_SECRET_FRAGMENT_LEN
+                            && run.chars().any(|c| c.is_ascii_digit())
+                            && run.chars().any(|c| c.is_ascii_alphabetic())
+                    }))
+    }
+}
+
+/// Pieces of registered values (see [`MIN_SECRET_FRAGMENT_LEN`]).
+///
+/// Every piece of at least that length is covered by windows of exactly that
+/// length, so the index holds the windows of the longer values and a text is
+/// scanned once. A window stays within a line, and one that is the product's
+/// own fixed text is not a piece: a value can hold a label
+/// (`Command: <value>`), and the label stays.
+mod fragments {
+    use super::MIN_SECRET_FRAGMENT_LEN as LEN;
+    use std::collections::{BTreeSet, HashSet};
+    use std::sync::OnceLock;
+
+    /// The product's own public names: every provider name, every profile name
+    /// the product registers, and the fixed values config selects. Their
+    /// windows are fixed text, so a name wholly inside one is not a piece of a
+    /// registered value and is neither redacted nor refused.
+    fn public_names() -> impl Iterator<Item = &'static str> {
+        use crate::config::{OllamaThink, OpenAiApi, PlanPreset, PromptLayout};
+        use crate::onboarding::write_config::PresetProvider;
+        use crate::planner::profile_descriptor::PROFILE_DESCRIPTORS;
+
+        let providers = PresetProvider::ALL.into_iter().map(PresetProvider::as_str);
+        let profiles = PROFILE_DESCRIPTORS.iter().flat_map(|descriptor| {
+            std::iter::once(descriptor.canonical)
+                .chain(std::iter::once(descriptor.display_name_ja))
+                .chain(descriptor.aliases.iter().copied())
+        });
+        let config_values = [
+            OllamaThink::True,
+            OllamaThink::False,
+            OllamaThink::Low,
+            OllamaThink::Medium,
+            OllamaThink::High,
+        ]
+        .into_iter()
+        .map(OllamaThink::as_str)
+        .chain(
+            [OpenAiApi::ChatCompletions, OpenAiApi::Responses]
+                .into_iter()
+                .map(OpenAiApi::as_str),
+        )
+        .chain(
+            [PromptLayout::Legacy, PromptLayout::Stable]
+                .into_iter()
+                .map(PromptLayout::as_str),
+        )
+        .chain(
+            [PlanPreset::None, PlanPreset::Profile]
+                .into_iter()
+                .map(PlanPreset::as_str),
+        );
+        providers
+            .chain(profiles)
+            .chain(config_values)
+            .filter(|name| name.chars().count() >= LEN)
+    }
+
+    /// The windows of the fixed identifiers, labels, report pieces, and public
+    /// names, with the markup and separator a report writes around a label.
+    fn fixed_windows() -> &'static HashSet<Box<str>> {
+        static FIXED: OnceLock<HashSet<Box<str>>> = OnceLock::new();
+        FIXED.get_or_init(|| {
+            let labels = super::FIXED_LABELS
+                .iter()
+                .flat_map(|label| [format!("- {label}: "), format!("## {label}")]);
+            super::FIXED_IDENTIFIERS
+                .iter()
+                .map(ToString::to_string)
+                .chain(labels)
+                .chain(crate::eval_events::masked_report_pieces().iter().cloned())
+                .chain(public_names().map(str::to_string))
+                .flat_map(|text| {
+                    windows(&text)
+                        .map(|(from, to)| Box::from(&text[from..to]))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+    }
+
+    pub(super) struct FragmentIndex {
+        windows: HashSet<Box<str>>,
+        /// One bit per pair of bytes that ends a window, to skip most
+        /// positions without hashing.
+        tails: Box<[u64; 1024]>,
+    }
+
+    /// The byte ranges of every `LEN`-character window of `text`.
+    fn windows(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let ends = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain(std::iter::once(text.len()))
+            .skip(LEN);
+        text.char_indices().map(|(at, _)| at).zip(ends)
+    }
+
+    fn tail_bit(window: &str) -> (usize, u64) {
+        let bytes = window.as_bytes();
+        let pair = u16::from_le_bytes([bytes[bytes.len() - 2], bytes[bytes.len() - 1]]);
+        (usize::from(pair) / 64, 1 << (pair % 64))
+    }
+
+    impl FragmentIndex {
+        pub(super) fn new(values: &[String], plain: &BTreeSet<String>) -> Self {
+            let mut index = Self {
+                windows: HashSet::new(),
+                tails: Box::new([0u64; 1024]),
+            };
+            let lines = values
+                .iter()
+                .filter(|value| value.chars().count() > LEN)
+                .flat_map(|value| {
+                    if plain.contains(value) {
+                        super::plain_values::secret_parts(value)
+                    } else {
+                        vec![value.as_str()]
+                    }
+                })
+                .flat_map(|part| part.split(['\n', '\r']));
+            for line in lines {
+                for (from, to) in windows(line) {
+                    let window = &line[from..to];
+                    let (word, bit) = tail_bit(window);
+                    index.tails[word] |= bit;
+                    index.windows.insert(window.into());
+                }
+            }
+            index
+        }
+
+        /// Merged byte ranges of `text` covered by a window of a value.
+        pub(super) fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for (from, to) in windows(text) {
+                let window = &text[from..to];
+                let (word, bit) = tail_bit(window);
+                if self.tails[word] & bit == 0
+                    || !self.windows.contains(window)
+                    || fixed_windows().contains(window)
+                {
+                    continue;
+                }
+                match spans.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = to,
+                    _ => spans.push((from, to)),
+                }
+            }
+            spans
+        }
+    }
+
+    fn merge(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    fn mark(out: &mut String, marker: &str) {
+        if !out.ends_with(marker) {
+            out.push_str(marker);
+        }
+    }
+
+    /// One marker per line of `text`, keeping the line breaks and the space
+    /// around each line's text. A window of a value may start or end with
+    /// space that only separates it from its surroundings.
+    ///
+    /// `beside_whole` is the rest of a region that holds a whole value. There
+    /// punctuation alone stays too, so a window that reaches from the value
+    /// into a label does not take the label's separator (`: `) with it.
+    fn mark_lines(out: &mut String, marker: &str, text: &str, beside_whole: bool) {
+        for line in text.split_inclusive('\n') {
+            let body = line.trim();
+            if body.is_empty() || (beside_whole && !body.chars().any(char::is_alphanumeric)) {
+                out.push_str(line);
+                continue;
+            }
+            let before = line.len() - line.trim_start().len();
+            out.push_str(&line[..before]);
+            mark(out, marker);
+            out.push_str(&line[before + body.len()..]);
+        }
+    }
+
+    /// Replace `spans` with `marker`. Each region of `whole` becomes one
+    /// marker, as an exact scrub writes it; the rest of `spans` keeps its line
+    /// breaks.
+    pub(super) fn splice(
+        marker: &str,
+        text: &str,
+        spans: Vec<(usize, usize)>,
+        whole: &[(usize, usize)],
+    ) -> String {
+        let whole = merge(whole.to_vec());
+        let mut whole = whole.iter().copied().peekable();
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for (start, end) in merge(spans) {
+            out.push_str(&text[cursor..start]);
+            cursor = start;
+            let beside_whole = whole.peek().is_some_and(|span| span.0 < end);
+            while let Some((from, to)) = whole.next_if(|span| span.0 < end) {
+                mark_lines(&mut out, marker, &text[cursor..from], beside_whole);
+                mark(&mut out, marker);
+                cursor = to;
+            }
+            mark_lines(&mut out, marker, &text[cursor..end], beside_whole);
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        out
     }
 }
 
@@ -437,6 +883,10 @@ impl RedactionContext {
 
     pub fn scrub_text(&self, text: &str) -> String {
         self.catalog.scrub(text)
+    }
+
+    pub fn scrub_preserving_lines(&self, text: &str) -> String {
+        self.catalog.scrub_preserving_lines(text)
     }
 
     pub fn scrub_multiline_text(&self, text: &str) -> String {
@@ -650,6 +1100,16 @@ pub fn active_marker() -> String {
     current()
         .map(|context| context.marker().to_string())
         .unwrap_or_else(|| REDACTED.to_string())
+}
+
+/// File content with registered values and their pieces replaced, line breaks
+/// kept, using the scope of `root`. Call it on the whole content before any
+/// line selection, numbering or cap.
+pub(crate) fn scrub_file_content(root: &Path, content: String) -> String {
+    match active_for(Some(root)) {
+        Some(context) => context.scrub_preserving_lines(&content),
+        None => content,
+    }
 }
 
 /// Scrub with the staged config catalog alone. A report applies its own catalog

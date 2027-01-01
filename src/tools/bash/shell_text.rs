@@ -21,6 +21,9 @@ use super::{BashPathConfinementRejection, read_guard};
 const MAX_LEVELS: usize = 4;
 /// The most texts read for one command.
 const MAX_TEXTS: usize = 64;
+/// The most texts and substitutions that [`nested_texts`] gives. It is above
+/// [`MAX_TEXTS`] because an ordinary script holds many substitutions.
+pub(crate) const MAX_NESTED_TEXTS: usize = 1024;
 /// The most tool readings of one command, its texts included.
 const MAX_READINGS: usize = 1024;
 /// The most commands followed inside one command (`xargs timeout 5 xargs ...`).
@@ -1019,6 +1022,39 @@ fn texts_in(command: &str, readings: usize) -> Option<Texts> {
         }
     }
     Some(texts)
+}
+
+/// Every text that `command` hands to a shell, the texts inside them included.
+/// `more` adds further texts of one text to read the same way. The second value
+/// is false when a text could not be read or a bound stopped the reading.
+pub(crate) fn nested_texts(
+    command: &str,
+    more: impl Fn(&str) -> Vec<String>,
+) -> (Vec<String>, bool) {
+    let mut found: Vec<String> = Vec::new();
+    let mut complete = true;
+    let mut readings = 0;
+    let mut pending = std::collections::VecDeque::from([(command.to_string(), 0)]);
+    while let Some((text, level)) = pending.pop_front() {
+        let mut inner = more(&text);
+        match texts_in(&text, readings) {
+            Some(texts) => {
+                readings = texts.readings;
+                complete &= !texts.overflow;
+                inner.extend(texts.found);
+            }
+            None => complete = false,
+        }
+        for next in inner {
+            if level >= MAX_LEVELS || found.len() >= MAX_NESTED_TEXTS {
+                complete = false;
+                break;
+            }
+            found.push(next.clone());
+            pending.push_back((next, level + 1));
+        }
+    }
+    (found, complete)
 }
 
 /// The folders the relative paths of a text are judged from.

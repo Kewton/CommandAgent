@@ -8,6 +8,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.29] - 2027-01-01
+
+### Added
+
+- Bash: the time limit of the model's Bash command (180 seconds by default) can be set with `--bash-timeout-secs`, `COMMANDAGENT_BASH_TIMEOUT_SECS` or the preset key `bash_timeout_secs`, in this order. A command never runs past the time left for the step, and the timeout message says which limit applied. The description of the Bash tool now names the limit, also in a default run. (#1661)
+- `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` gives the one request after a reply that was cut off at the output limit a lower reasoning effort (executor, OpenAI-compatible transport). Without it nothing changes. (#1658)
+
+### Changed
+
+- **Bash: some commands that ran before are now refused.** The path check now reads command text that `sh -c`, `eval`, `trap`, `xargs`, `find -exec` and similar tools hand to a shell. It refuses a static path in it that leaves the workspace, for example `bash -c 'cd .. && ls'`. It also refuses a text that it cannot read (such as an unclosed quote or `$'...'`), a text nested more than 4 levels deep, and a relative path after a `cd` to a folder it cannot determine. The refusal says which path or reason it was. Use paths inside the workspace, or run the command directly instead of through a quoted text. This check is one layer and not a full sandbox; its limits, including commands whose first word is known only at run time (#1667), are listed in `SECURITY.md` and the CLI reference. (#1630)
+- `--workspace-scope container`: a script of the workspace can be called as `[cd DIR &&] bash|sh FILE [ARGS]`; it runs like `./FILE`. `bash gen.sh` without a `/`, which ran under the ordinary confinement, now runs relaxed. The content of the script is not checked. A refused shell form says why and how to go on. Three such refusals in a row (a command with a shell name; `source`, `.`, `eval` or `alias` refused as shell text; a script that the scope refuses) stop the run even when their wording differs, so some runs stop earlier than before; no series of refusals stops later. (#1660)
+- A command that is refused only because it lists environment variables no longer counts toward the limit of three dangerous commands. Such refusals stop a run after three in a row or eight in all, so runs that ended at the third listing can now go on. The commands stay refused. (#1662)
+- Reading files after a write no longer ends a run as completed; only a reply without a tool call does. A model that only repeats reads after a `Write` or `Edit` gets one hint, and then the run ends at an existing limit, is not reported as completed, and exits with a non-zero code. Some small runs need one more turn. (#1659)
+
+### Fixed
+
+- A reply that was cut off at the output limit is no longer accepted as the final answer. The model is asked again; the run stops after two such replies with no work in between, or five in a session. A retry that carries waiting feedback is recorded as `repair`. A server that reports neither a finish reason nor token counts gives nothing to recognize such a reply by. (#1658)
+- `--workspace-scope container`: a `Read` of a path that does not exist no longer ends the run. The model gets the same guidance and the same limit for repeated misses as in the ordinary scope. (#1656)
+- `--workspace-scope container`: `Read` opens the saved output of its own session, in bounded parts, and a refused record path goes back to the model, counted with the run's path refusals, instead of ending the run at once. (#1657)
+
+### Security
+
+This release strengthens several checks. Updating is recommended for everyone.
+
+- Bash: a command that names a credential file such as `.env` is now refused in the same way when the name is inside text handed to a shell (`sh -c`, `eval` and similar tools). Some commands that ran before are therefore refused, for example `bash -c 'test -f .env'`; a tool that joins its words, such as `eval`, `watch` or `parallel`, can also refuse a mere mention of the name.
+- A part of a registered credential value, 16 characters or longer, is now replaced with `<redacted>` in tool output and reports, not only the whole value. Ordinary settings such as a URL are still matched as a whole, except for the parts of a URL that can hold a secret.
+- Linux: other processes of the same user can no longer read the environment and memory of a running CommandAgent, unless they are privileged. A debugger of the same user can therefore no longer attach to it, and it writes no core dump.
+- A relative `KEV_BLOB_DIR` is now taken from the folder where CommandAgent was started and made absolute, so it is protected like an absolute one.
+- The limits of these checks are in `SECURITY.md`.
+
 ## [0.1.28] - 2026-12-30
 
 ### Added

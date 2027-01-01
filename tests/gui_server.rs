@@ -1602,6 +1602,122 @@ fn gate_one_refuses_registered_provider_key_values_in_inputs() {
 
 #[cfg(unix)]
 #[test]
+fn gate_one_accepts_public_names_inside_a_registered_provider_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("public-name-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    let base = server.request(
+        "POST",
+        "/api/session-proposals",
+        Some(&openai_compatible_session_spec()),
+    );
+    assert_eq!(base.status, 200, "{}", base.body);
+    assert!(base.body.contains("openai-compatible"), "{}", base.body);
+    for (field, public_name) in [
+        ("goal", "openai-compatible"),
+        ("model", "chat_completions"),
+        ("planner_model", "community-mini-app"),
+    ] {
+        let mut spec = openai_compatible_session_spec();
+        spec[field] = if field == "goal" {
+            serde_json::json!(format!(
+                "Create a CLI --pattern filter command for {public_name}"
+            ))
+        } else {
+            serde_json::json!(public_name)
+        };
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(response.status, 200, "{field}: {}", response.body);
+        if field != "goal" {
+            assert!(
+                response.body.contains(public_name),
+                "{field}: {}",
+                response.body
+            );
+        }
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_refuses_a_registered_key_slice_outside_the_public_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("key-slice-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    let base = server.request(
+        "POST",
+        "/api/session-proposals",
+        Some(&openai_compatible_session_spec()),
+    );
+    assert_eq!(base.status, 200, "{}", base.body);
+    for fragment in [
+        "issue1137-openai-",
+        "compatible-secret",
+        "secret-9876543210",
+    ] {
+        assert!(OPENAI_COMPATIBLE_KEY_VALUE.contains(fragment), "{fragment}");
+        assert!(
+            fragment.chars().count() >= commandagent::sensitive_data::MIN_SECRET_FRAGMENT_LEN,
+            "{fragment}"
+        );
+        for (field, needle) in [
+            (
+                "goal",
+                format!("Create a CLI --pattern filter command for {fragment}"),
+            ),
+            ("model", format!("before-{fragment}-after")),
+            ("planner_model", format!("before-{fragment}-after")),
+        ] {
+            let mut spec = openai_compatible_session_spec();
+            spec[field] = serde_json::json!(needle);
+            let response = server.request("POST", "/api/session-proposals", Some(&spec));
+            assert_eq!(
+                response.status, 422,
+                "{field}/{fragment}: {}",
+                response.body
+            );
+            assert_eq!(
+                response.json()["code"],
+                "trial_request_invalid",
+                "{field}/{fragment}"
+            );
+            assert!(
+                !response.body.contains(fragment),
+                "{field}/{fragment}: {}",
+                response.body
+            );
+        }
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn provider_models_unsupported_error_text_is_fixed_and_does_not_echo_input() {
     let repository = tempfile::tempdir().unwrap();
     let mut server = Server::start_dashboard_only_at_repository_root(repository.path());

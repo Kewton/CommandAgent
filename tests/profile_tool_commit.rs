@@ -2976,6 +2976,44 @@ mod strict {
         })
     }
 
+    /// The binary, from its own start, through the admission probe and the tool to the commit.
+    #[test]
+    fn the_binary_commits_what_its_tool_proposes() {
+        let _guard = lock();
+        if !strict_ready() {
+            return;
+        }
+        let env = Env::new();
+        env.with_old_bytes();
+        env.write_tool(&Fake::default());
+        let http = FakeHttp::with_responder(Vec::new(), entry_responder(None));
+        let home = tempfile::tempdir().unwrap();
+        let output = binary_command(&env.root, &env.registry, home.path())
+            .args([
+                "--provider",
+                "lm-studio",
+                "--lm-studio-host",
+                &http.url,
+                "--yes",
+            ])
+            .args([
+                "--profile",
+                CONFIG_PROFILE,
+                "--prompt",
+                "Submit the object.",
+            ])
+            .output()
+            .unwrap();
+        http.finish();
+        set_env(REGISTRY_ENV, None);
+        assert_eq!(
+            env.saved().as_deref(),
+            Some(CANDIDATE_FAST),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// How many deterministic shards the commit-reach test runs as. The shard index is the
     /// position in `SESSION_ENTRY_SHARD_INDICES`.
     const SESSION_ENTRY_SHARDS: usize = 4;
