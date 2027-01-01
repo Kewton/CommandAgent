@@ -114,48 +114,213 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
         }
         verdict.taken_back |= case_c.taken_back;
     }
-    // Issue #1675: judged as the separate spelling of the option is.
+    // Issue #1675: what the command spells is judged before its refusal is
+    // given up.
     if verdict.taken_back {
-        push_joined_paths(&mut verdict, text, CrMode::Separator);
+        judge_spelled_paths(&mut verdict, text, CrMode::Separator);
         if text.contains('\r') {
-            push_joined_paths(&mut verdict, text, CrMode::WordChar);
+            judge_spelled_paths(&mut verdict, text, CrMode::WordChar);
         }
     }
     verdict
 }
 
-/// Judges each path joined to a one-letter option (`-L`, `-I`) as the word
-/// alone is judged. The option may be the whole word or stand inside a word
-/// that holds a text, such as a string of a program.
-fn push_joined_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
+/// Judges every path spelled in a command whose refusal a reading of Issue
+/// #1675 takes back. A protected place keeps the refusal; the caller confines
+/// the rest as it confines a word.
+///
+/// Two readings are judged: each word as the shell reads it, and the text as it
+/// is written, where a quote still ends a string of a program (`r'/x'`).
+fn judge_spelled_paths(verdict: &mut ReadVerdict, text: &str, cr_mode: CrMode) {
     let Some(segments) = path_tokens::read_segments(text, cr_mode) else {
         return;
     };
+    let snapshot = crate::tools::workspace_scope::snapshot();
+    let snapshot = snapshot.as_deref();
     for word in segments.iter().flat_map(|segment| &segment.words) {
-        let parts = word.text.split(is_text_separator);
-        for spelled in std::iter::once(word.text.as_str()).chain(parts) {
-            let Some(value) = joined_value(spelled) else {
-                continue;
-            };
-            // A value with a variable is left to the rule for such words.
-            if word.dynamic && value.contains(['$', '`']) {
-                continue;
-            }
-            let value = Word {
-                text: value.to_string(),
-                ..Word::default()
-            };
-            if word.glob && path_tokens::contains_glob_or_brace(&value.text) {
-                verdict
-                    .candidates
-                    .push(ReadCandidate::Expand(value.text.clone()));
-                extend_glob_embedded(&mut verdict.candidates, &value.text);
-            } else {
-                push_static(&mut verdict.candidates, &value, true, true);
-                collect_relative_targets(&mut verdict.relative_words, &value, true);
+        // An unquoted brace spells more paths than it shows, and one with a
+        // `.`, `/` or `~` can spell a protected one.
+        let brace = word.glob
+            && !word.dynamic
+            && word.text.contains('{')
+            && (word.text.contains(',') || word.text.contains(".."))
+            && word.text.contains(['.', '/', '~']);
+        if brace || names_protected_place(&word.text, word.glob, snapshot) {
+            verdict
+                .unverifiable
+                .get_or_insert_with(|| word.text.clone());
+        }
+        // A word with a variable has its own rule.
+        if !word.dynamic {
+            judge_option_value(verdict, &word.text, word.glob);
+        }
+        judge_parts(verdict, &word.text, word.glob, snapshot);
+    }
+    judge_parts(verdict, text, false, snapshot);
+}
+
+/// Judges the parts of a text that holds more than one path: strings of a
+/// program, names beside brackets and commas, and what is joined to an option.
+fn judge_parts(
+    verdict: &mut ReadVerdict,
+    text: &str,
+    glob: bool,
+    snapshot: Option<&crate::tools::workspace_scope::RecordSnapshot>,
+) {
+    let refuse_protected = |verdict: &mut ReadVerdict, spelled: &str| {
+        if names_protected_place(spelled, glob, snapshot) {
+            verdict
+                .unverifiable
+                .get_or_insert_with(|| spelled.to_string());
+        }
+    };
+    // A file name pattern keeps its brackets and braces.
+    for whole in text.split(is_word_end) {
+        let inner = whole
+            .split_once('[')
+            .and_then(|(_, rest)| rest.rsplit_once(']'))
+            .map(|(inner, _)| inner);
+        let listed = inner.into_iter().flat_map(|inner| inner.split(','));
+        for spelled in std::iter::once(whole).chain(inner).chain(listed) {
+            refuse_protected(verdict, spelled);
+            if let Some(option) = spelled.strip_prefix('-') {
+                if let Some(value) = option.get(1..) {
+                    refuse_protected(verdict, value);
+                }
+                if let Some(at) = option.find(['/', '.', '~']) {
+                    refuse_protected(verdict, &option[at..]);
+                }
             }
         }
     }
+    for part in text.split(is_text_separator) {
+        refuse_protected(verdict, part);
+        // Behind one dash: the value of a one-letter option, or a path glued to
+        // a longer one.
+        if let Some(option) = part.strip_prefix('-') {
+            // A path glued to a longer option (`-isystem/x/y`).
+            if let Some(at) = option.find('/')
+                && at > 0
+                && option[..at].bytes().all(|byte| byte.is_ascii_lowercase())
+                && option[at + 1..].contains('/')
+                && !option.contains(['$', '`'])
+            {
+                judge_word(verdict, &option[at..]);
+            }
+            judge_option_value(verdict, part, glob);
+        }
+        for name in part.split([':', '=', '+', '@', '\\']) {
+            refuse_protected(verdict, name);
+            if name.contains(['$', '`']) {
+                continue;
+            }
+            if is_parent_or_home_literal(name) || (name.contains('/') && !name.starts_with('/')) {
+                judge_word(verdict, name);
+            } else if !name.contains('/') {
+                let name = Word {
+                    text: name.to_string(),
+                    ..Word::default()
+                };
+                collect_relative_targets(&mut verdict.relative_words, &name, true);
+            }
+        }
+    }
+    judge_opened_paths(verdict, text);
+}
+
+/// Judges the absolute paths that a quote, a bracket, a comma and the like
+/// open. A `/` behind a closing bracket continues an expression and opens none.
+fn judge_opened_paths(verdict: &mut ReadVerdict, text: &str) {
+    for (at, _) in text.match_indices('/') {
+        let opened = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| "\"'[{,;|&@".contains(ch));
+        if !opened {
+            continue;
+        }
+        let path = text[at..]
+            .split(|ch| is_word_end(ch) || "[]{},".contains(ch))
+            .next()
+            .unwrap_or_default();
+        if !path.contains('$') {
+            judge_word(verdict, path);
+        }
+    }
+}
+
+/// A one-letter option (`-L`, `-I`): what follows is judged as the word alone
+/// is judged.
+fn judge_option_value(verdict: &mut ReadVerdict, word: &str, glob: bool) {
+    let Some(value) = joined_value(word) else {
+        return;
+    };
+    if glob && path_tokens::contains_glob_or_brace(value) {
+        verdict
+            .candidates
+            .push(ReadCandidate::Expand(value.to_string()));
+        extend_glob_embedded(&mut verdict.candidates, value);
+    } else {
+        judge_word(verdict, value);
+    }
+}
+
+/// Judges `text` as a word of its own.
+fn judge_word(verdict: &mut ReadVerdict, text: &str) {
+    let word = Word {
+        text: text.to_string(),
+        ..Word::default()
+    };
+    push_static(&mut verdict.candidates, &word, true, true);
+    collect_relative_targets(&mut verdict.relative_words, &word, true);
+}
+
+/// Whether a spelling names CommandAgent's own folder, a `/proc` or `/dev`
+/// entry that is never read, or, in the container scope, any protected place.
+fn names_protected_place(
+    spelled: &str,
+    glob: bool,
+    snapshot: Option<&crate::tools::workspace_scope::RecordSnapshot>,
+) -> bool {
+    use crate::tools::workspace_scope::{paths, patterns};
+
+    if spelled.is_empty() {
+        return false;
+    }
+    // A quoted text of dots and stars alone is a regular expression, not a
+    // file name pattern.
+    let pattern =
+        patterns::contains_pattern(spelled) && (glob || spelled.chars().any(char::is_alphanumeric));
+    let engine = spelled.split('/').any(|part| {
+        [".commandagent", ".anvil"]
+            .iter()
+            .any(|name| part == *name || (pattern && patterns::component_matches(part, name)))
+    });
+    if engine {
+        return true;
+    }
+    let path = match (spelled.strip_prefix('~'), snapshot) {
+        (Some(rest), Some(snapshot)) if rest.is_empty() || rest.starts_with('/') => {
+            snapshot.home.join(rest.trim_start_matches('/'))
+        }
+        _ if spelled.starts_with('/') => PathBuf::from(spelled),
+        (_, Some(snapshot)) => snapshot.workspace_root.join(spelled),
+        (_, None) => return false,
+    };
+    let path = paths::normalize_absolute(&path);
+    if pattern {
+        let parts = patterns::pattern_components(&path.to_string_lossy());
+        return paths::protected_places().iter().any(|place| {
+            let names = patterns::path_components(place);
+            parts.len() >= names.len()
+                && parts
+                    .iter()
+                    .zip(&names)
+                    .all(|(part, name)| patterns::component_matches(part, name))
+        });
+    }
+    let resolved = paths::resolve_nearest_existing(&path);
+    paths::check_path_pair(&path, &resolved, true).is_some()
 }
 
 /// What follows a one-letter option in the same word.
@@ -164,6 +329,11 @@ fn joined_value(word: &str) -> Option<&str> {
         .strip_prefix('-')?
         .strip_prefix(|ch: char| ch.is_ascii_uppercase())?;
     (!value.is_empty()).then_some(value)
+}
+
+/// What ends a shell word or a string inside one.
+fn is_word_end(ch: char) -> bool {
+    ch.is_whitespace() || "\"'`()<>;|&".contains(ch)
 }
 
 /// What parts the words of a text that one shell word holds.
@@ -255,8 +425,12 @@ fn inspect_text(text: &str, cr_mode: CrMode, shell_text: bool, python_body: bool
                 continue;
             }
             if word.dynamic {
-                let shown = echo || introduced_echo.is_some_and(|at| index > at);
-                let allowed = word.simple_variable && (index < leading || shown);
+                let mut allowed = word.simple_variable && (index < leading || echo);
+                if !allowed && word.simple_variable && introduced_echo.is_some_and(|at| index > at)
+                {
+                    allowed = true;
+                    verdict.taken_back = true;
+                }
                 if !allowed && verdict.unverifiable.is_none() {
                     verdict.unverifiable = Some(word.text.clone());
                 }

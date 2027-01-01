@@ -201,6 +201,29 @@ fn nothing_else_follows_an_introduced_echo() {
     );
 }
 
+#[test]
+fn a_protected_place_stays_refused_beside_an_introduced_echo() {
+    let lp = r#"for f in a; do echo "$f"; done"#;
+    let mut commands = Vec::new();
+    for other in [
+        format!("g++ -L{RECORD}/a a.cpp"),
+        format!("g++ -L\"{RECORD}/a b\" a.cpp"),
+        "g++ -L/proc/1/environ a.cpp".to_string(),
+        "g++ -L /proc/1/environ a.cpp".to_string(),
+        "g++ -L.commandagent a.cpp".to_string(),
+        "g++ -L.[c]ommandagent a.cpp".to_string(),
+        "g++ -L.{commandagent,x} a.cpp".to_string(),
+        "cat .commandagent".to_string(),
+    ] {
+        for join in ["; ", " && ", "\n"] {
+            commands.push(format!("{lp}{join}{other}"));
+            commands.push(format!("{other}{join}{lp}"));
+        }
+        commands.push(format!(r#"for f in a; do echo "$f"; {other}; done"#));
+    }
+    check(&commands, true);
+}
+
 /// The exception is for the variable alone: `..` behind the same words is
 /// still judged as a path.
 #[test]
