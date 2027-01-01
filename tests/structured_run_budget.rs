@@ -2,10 +2,10 @@
 //! an empty environment and a fake HOME. Every send goes to a fake on 127.0.0.1, which counts
 //! what reaches it.
 //!
-//! The command line goes through `main`'s start, which on macOS hands a provider key's variable
-//! over and takes it out of the environment: a key named as a control of the run budget is
-//! refused, by a run and by the doctor, and nothing is sent. A selection that is there and cannot
-//! be read, empty or not text, is refused and never taken for off.
+//! The command line goes through `main`'s start, which on macOS and Linux hands a provider key's
+//! variable over and takes it out of the environment: a key named as a control of the run budget
+//! is refused, by a run and by the doctor, and nothing is sent. A selection that is there and
+//! cannot be read, empty or not text, is refused and never taken for off.
 //!
 //! The GUI's model discovery and its delegated runs are sends no wallet counts, and under a
 //! selection neither goes out; with none, both go out as before. The GUI server is built only
@@ -416,14 +416,14 @@ fn start_cli_os(env: &[(&str, &OsStr)], extra: &[&str]) -> Started {
 
 /// The presets a workspace of [`start_in_workspace`] declares: one that only names the
 /// selection's variable as the key, and one whose own provider would use it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const PRESETS: &str = "[preset.control976]\napi_key_env = \"COMMANDAGENT_RUN_BUDGET\"\n\n\
     [preset.compat976]\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
     api_key_env = \"COMMANDAGENT_RUN_BUDGET\"\n";
 
 /// The binary through `main`, started in a workspace whose configuration declares [`PRESETS`],
 /// with `arguments` after its directories and model.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn start_in_workspace(env: &[(&str, &OsStr)], arguments: &[&str]) -> Started {
     let mut all = vec!["--model", "m-1"];
     all.extend_from_slice(arguments);
@@ -448,7 +448,7 @@ enum Workspace<'a> {
     Declares(&'a str),
     /// A named pipe that gives each read of the file the text for its number, counted from 1,
     /// and the binary starts there. See [`ServedReads`].
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Serves(fn(usize) -> &'static str),
 }
 
@@ -458,14 +458,14 @@ enum Workspace<'a> {
 /// and only after that writes this read's text and closes. The binary reads to the end, which
 /// it cannot reach before that close, so its next open is of the next pipe: which text a read
 /// gets is decided by its number alone, with no clock in it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct ServedReads {
     stop: Arc<AtomicBool>,
     link: std::path::PathBuf,
     thread: JoinHandle<usize>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl ServedReads {
     fn start(directory: &std::path::Path, text: fn(usize) -> &'static str) -> Self {
         let link = directory.join("config.toml");
@@ -514,7 +514,7 @@ impl ServedReads {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn make_pipe(path: &std::path::Path) {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: `path` is a NUL-terminated string that lives through the call.
@@ -528,7 +528,7 @@ fn launch_in(env: &[(&str, &OsStr)], arguments: &[&str], workspace: Workspace) -
 
 /// [`launch`], waiting for the child to end however much it sends: what it printed after its
 /// sends is then there to read. Every other start stops the child at its first send.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn launch_to_end(env: &[(&str, &OsStr)], arguments: &[&str], configuration: &str) -> Started {
     launch_until(
         env,
@@ -546,10 +546,10 @@ enum Until {
     ExitOrSend,
     /// The child's exit alone.
     #[cfg_attr(
-        not(target_os = "macos"),
+        not(any(target_os = "macos", target_os = "linux")),
         allow(
             dead_code,
-            reason = "only the macOS tests wait for an exit past a send"
+            reason = "only the tests of the start's hand-over wait for an exit past a send"
         )
     )]
     Exit,
@@ -586,7 +586,7 @@ fn launch_until(
     let printed_path = base.join("printed.txt");
     let printed_file = std::fs::File::create(&printed_path).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut served = None;
     match workspace {
         Workspace::Bare => {}
@@ -595,7 +595,7 @@ fn launch_until(
             std::fs::write(cwd.join(".commandagent/config.toml"), configuration).unwrap();
             command.current_dir(&cwd);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Workspace::Serves(text) => {
             std::fs::create_dir_all(cwd.join(".commandagent")).unwrap();
             served = Some(ServedReads::start(&cwd.join(".commandagent"), text));
@@ -642,9 +642,9 @@ fn launch_until(
         .rfind(|line| line.starts_with("error"))
         .unwrap_or("")
         .to_string();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let reads = served.map_or(0, ServedReads::finish);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let reads = 0;
     let started = Started {
         code,
@@ -657,7 +657,7 @@ fn launch_until(
 
 const KEY_IS_CONTROL: &str = "error: the run budget refused the entry: KeyIsControl";
 /// The doctor's words when it refuses its provider checks for the key's name.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const DOCTOR_KEY_IS_CONTROL: &str =
     "the key's variable is a control of the run budget, so no provider check is sent";
 /// The refusals the doctor's run budget check holds, as `--json` prints them.
@@ -670,12 +670,11 @@ fn not_text() -> OsString {
     OsStr::from_bytes(&[0xff]).to_os_string()
 }
 
-/// macOS hands the key's variable over at the start and takes it out of the environment. Named as
+/// The start hands the key's variable over and takes it out of the environment. Named as
 /// the selection, the selection is gone: the run is refused by the key's name before anything is
 /// sent, and so is the doctor's provider check. Another key name, under the same selection, is
-/// refused as before, for what this wallet lacks. Linux hands nothing over, and is judged by the
-/// tests below.
-#[cfg(target_os = "macos")]
+/// refused as before, for what this wallet lacks.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_key_named_as_the_selection_sends_nothing_through_the_start() {
     let selected = [(RUN_BUDGET_ENV, "wallet976")];
@@ -736,10 +735,10 @@ fn a_key_named_as_a_control_is_refused_with_no_selection() {
     assert!(!run.sent.is_empty(), "{run:?}");
 }
 
-/// macOS: a selection the start takes out of the environment and does not hand over, since it is
+/// A selection the start takes out of the environment and does not hand over, since it is
 /// empty (with another key there to hand over) or not text. The doctor sends nothing, and fails
 /// its run budget check for the key's name; a run is refused by the name too.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_selection_the_start_does_not_hand_over_sends_nothing() {
     let (empty, not_text, synthetic) =
@@ -846,7 +845,7 @@ fn a_selection_that_cannot_be_read_and_a_key_named_as_a_control_send_nothing() {
 
 /// Every role on the fake Ollama, so a compatible endpoint is in no role and the configuration
 /// keeps no key's name.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const EVERY_ROLE_OLLAMA: [&str; 6] = [
     "--provider",
     "ollama",
@@ -856,19 +855,19 @@ const EVERY_ROLE_OLLAMA: [&str; 6] = [
     "<FAKE>",
 ];
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn joined(parts: &[&[&'static str]]) -> Vec<&'static str> {
     parts.iter().flat_map(|part| part.iter().copied()).collect()
 }
 
-/// macOS: the start takes the preset's `api_key_env` out of the environment whether or not a role
+/// The start takes the preset's `api_key_env` out of the environment whether or not a role
 /// of the run uses it. With no role on a compatible endpoint the configuration keeps no name, and
 /// the selection is gone all the same: the doctor and a run are refused by the name the start took,
 /// and nothing is sent. Whether the preset's own provider is compatible and the command line puts
 /// every role elsewhere, or the preset names no provider at all, is the same. A key of its own name
 /// on the command line wins over the preset's in the start as in the configuration: with no
 /// selection, that sends as before.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_preset_name_no_role_uses_is_judged_as_the_start_takes_it() {
     let selected = [(RUN_BUDGET_ENV, OsStr::new("wallet976"))];
@@ -909,7 +908,7 @@ fn a_preset_name_no_role_uses_is_judged_as_the_start_takes_it() {
     }
 }
 
-/// macOS: what the start takes out of the environment and what the run refuses, row by row.
+/// What the start takes out of the environment and what the run refuses, row by row.
 ///
 /// The first start has the selection and `--sandbox off`. The run's first act after the start is
 /// the sandbox's refusal under a selection (`lib.rs`, before the configuration and before any name
@@ -918,7 +917,7 @@ fn a_preset_name_no_role_uses_is_judged_as_the_start_takes_it() {
 /// That start must then end refused by the key's name, with nothing sent. The second start has no
 /// selection, and says whether the names the run judges are refused. A row where the start takes
 /// the selection out and the names pass is the drift this looks for.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn what_the_start_takes_out_is_what_the_run_refuses() {
     const COMPATIBLE: [&str; 4] = ["--provider", "openai-compatible", "--base-url", "<FAKE>/v1"];
@@ -1036,13 +1035,13 @@ fn what_the_start_takes_out_is_what_the_run_refuses() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// macOS: the shell's model completion judges the name the start of its command line took. Its
+/// The shell's model completion judges the name the start of its command line took. Its
 /// model lists go to fixed local addresses, so this child's are sent through a proxy that is the
 /// fake (`HTTP_PROXY`, which the client follows for every address): nothing reaches a real server
 /// on this machine, and the fake counts what would have gone out. The control, with no selection
 /// and a key of its own name, is counted there, so a count of nothing is not a proxy that was not
 /// used.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_completion_sends_nothing_when_the_start_takes_a_control() {
     let completed = ["--", "commandagent", "--model", ""];
@@ -1090,19 +1089,19 @@ fn the_completion_sends_nothing_when_the_start_takes_a_control() {
 
 // ---- what the start took, against a configuration that changes after it (F1-R2) ----
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NAMES_THE_SELECTION: &str =
     "[preset.control976]\napi_key_env = \"COMMANDAGENT_RUN_BUDGET\"\n";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NAMES_AN_ALIAS: &str = "[preset.control976]\napi_key_env = \"GATEWAY_KEY_976\"\n";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NAMES_THE_ROOT: &str =
     "[preset.control976]\napi_key_env = \"COMMANDAGENT_ADAPTER_CONFIG_ROOT\"\n";
 
 /// Reads 1 and 2 of the configuration are the start's: step 0 before its exec and step 1 after
 /// it, in the same pid. Every later read, the run's configuration, the doctor's inspection, and
 /// any name found again, gets the alias.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn an_alias_after_the_start(read: usize) -> &'static str {
     if read <= 2 {
         NAMES_THE_SELECTION
@@ -1112,7 +1111,7 @@ fn an_alias_after_the_start(read: usize) -> &'static str {
 }
 
 /// The start reads an alias; every later read, the operator root.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn the_root_after_the_start(read: usize) -> &'static str {
     if read <= 2 {
         NAMES_AN_ALIAS
@@ -1121,13 +1120,13 @@ fn the_root_after_the_start(read: usize) -> &'static str {
     }
 }
 
-/// macOS: the start takes the selection out of the environment as the preset's key, and the
+/// The start takes the selection out of the environment as the preset's key, and the
 /// preset then names an alias for every later read (codex-3's F1-R2, placed by the read's number,
 /// see [`ServedReads`]). The doctor, a run, and the shell's model completion are judged by what
 /// the start took, and send nothing; read again, the configuration would have let each one send.
 /// The controls, with no selection: the same configuration sends as before, and so does a key
 /// of the alias's own name.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_configuration_changed_after_the_start_is_judged_by_what_the_start_took() {
     let selected = [(RUN_BUDGET_ENV, OsStr::new("wallet976"))];
@@ -1193,10 +1192,10 @@ fn a_configuration_changed_after_the_start_is_judged_by_what_the_start_took() {
     }
 }
 
-/// macOS: the other way round, the start takes an alias and every later read names the operator
+/// The other way round, the start takes an alias and every later read names the operator
 /// root for a role that uses it. What the start took passes; the configuration's name does not,
 /// and is refused beside it, by the run and by the doctor, with nothing sent.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_configurations_name_is_judged_beside_what_the_start_took() {
     let own = [("GATEWAY_KEY_976", OsStr::new("synthetic-key-976"))];
@@ -1232,14 +1231,14 @@ fn the_configurations_name_is_judged_beside_what_the_start_took() {
     assert!(reads > 2, "no read after the start: {reads}");
 }
 
-/// macOS: the shell's model completion, row for row as the entry test judged it before the start's
+/// The shell's model completion, row for row as the entry test judged it before the start's
 /// own answer moved to the real binary (`entry_tests.rs`, 44f5f002, its `completed` rows), with no
 /// selection and no key in the environment. A control's name, current or legacy, as the command
 /// line's key or as the selected preset's, gives no candidate and sends nothing; another name, a
 /// preset of another name, and no name send through the proxy (see the test above), and, as the
 /// entry test required, end with the one candidate the fake's model list gives. Each start runs to
 /// its own end ([`launch_to_end`]), so what it printed after its sends is read.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_completion_judges_each_name_as_the_entry_test_did() {
     const PRESETS_976: &str = "[preset.control976]\napi_key_env = \"COMMANDAGENT_RUN_BUDGET\"\n\n\
