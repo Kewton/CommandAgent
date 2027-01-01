@@ -88,6 +88,42 @@ pub(crate) fn heredoc_bodies(command: &str) -> Option<Vec<String>> {
     scan(command, false).and_then(|output| (!output.ambiguous_expansion).then_some(output.bodies))
 }
 
+/// Whether the whole command is one plain call of `python3` or `python3 -`
+/// that reads exactly one heredoc with a quoted delimiter (Issue #1675). The
+/// shell then passes the body on unchanged and runs nothing else: no separator,
+/// pipe, redirect, other line, or function definition stands beside the call.
+pub(crate) fn is_one_python_heredoc(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let Some(newline) = bytes.iter().position(|ch| *ch == b'\n') else {
+        return false;
+    };
+    let line = &bytes[..newline];
+    let Some(operator) = line.windows(2).position(|pair| pair == b"<<") else {
+        return false;
+    };
+    let words: Vec<&[u8]> = line[..operator]
+        .split(|ch| matches!(ch, b' ' | b'\t'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !matches!(words.as_slice(), [b"python3"] | [b"python3", b"-"]) {
+        return false;
+    }
+    // Read as the shell reads it, so a quote left open in the delimiter runs on
+    // past the first line and does not count.
+    let Parsed::Heredoc(heredoc, end) = parse_heredoc(bytes, operator + 2) else {
+        return false;
+    };
+    if !heredoc.quoted || end > newline || !line[end..].iter().all(|ch| matches!(ch, b' ' | b'\t'))
+    {
+        return false;
+    }
+    // The terminator must be there, with nothing but newlines behind it.
+    let Some((body_end, after)) = locate_body(bytes, newline + 1, &heredoc) else {
+        return false;
+    };
+    body_end < bytes.len() && bytes[after..].iter().all(|ch| *ch == b'\n')
+}
+
 /// Whether the elided text is byte-identical to the input, i.e. the command has
 /// no comment, heredoc, or line continuation that the shell rewrites.
 pub(crate) fn text_is_unchanged(command: &str) -> bool {
