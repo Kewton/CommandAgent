@@ -19,21 +19,82 @@ pub(super) const CASE_C_GUIDANCE: &str = "use a workspace-relative path such as 
 
 /// Whether the input command is refused by the case C rule. `elided` is the
 /// output of `strip_comments_and_heredocs`; `None` fails closed.
+#[cfg(test)]
 pub(super) fn input_command_refused(elided: Option<&str>) -> bool {
-    let Some(text) = elided else {
-        return true;
+    input_command_judgement(elided, false).refused
+}
+
+/// The case C answer for one command.
+#[derive(Debug, Default)]
+pub(super) struct Judgement {
+    pub(super) refused: bool,
+    /// The strict reading refuses the command and the reading of Issue #1675
+    /// does not.
+    pub(super) taken_back: bool,
+}
+
+/// [`input_command_refused`] with what the caller still has to prove.
+/// `python_body` says that the command is one `python3` heredoc.
+pub(super) fn input_command_judgement(elided: Option<&str>, python_body: bool) -> Judgement {
+    let refusal = Judgement {
+        refused: true,
+        taken_back: false,
     };
-    let variable_violation = raw_variable_side_violation(text);
-    let analysis = analyze(text);
-    if analysis.expansion.unreadable {
-        return true;
+    let Some(text) = elided else {
+        return refusal;
+    };
+    // The strict reading answers first, so the other one only ever takes a
+    // refusal back.
+    if !judge(text, Reading::default()) {
+        return Judgement::default();
     }
-    if (variable_violation || analysis.expansion.unclosed_subscript)
-        && line_has_unexempt_slash(text)
-    {
-        return true;
+    let reading = Reading {
+        path_parts: true,
+        python_body,
+    };
+    if judge(text, reading) {
+        return refusal;
     }
-    refused(text, &analysis)
+    Judgement {
+        refused: false,
+        taken_back: true,
+    }
+}
+
+/// How the words of a command are read.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reading {
+    /// A builtin name that is only a part of a plain path is no use of it.
+    path_parts: bool,
+    /// The brackets are those of a `python3` program (Issue #1675): no shell
+    /// subscript and no `[` command.
+    python_body: bool,
+}
+
+/// Whether the rule refuses `text`.
+fn judge(text: &str, reading: Reading) -> bool {
+    let variable_violation = raw_variable_side_violation(text, reading);
+    let analysis = analyze_as(text, reading);
+    analysis.expansion.unreadable
+        || ((variable_violation || analysis.expansion.unclosed_subscript)
+            && line_has_unexempt_slash(text))
+        || refused(text, &analysis)
+}
+
+/// The path of a word that is a path and nothing else: no blank and no shell
+/// syntax, with a `/`. It is the word itself, or what follows a one-letter
+/// option (`-L`, `-I`).
+fn plain_path(word: &str) -> Option<&str> {
+    let path = match word.strip_prefix('-') {
+        Some(option) => option.strip_prefix(|ch: char| ch.is_ascii_uppercase())?,
+        None if word.starts_with(|ch: char| ch.is_alphanumeric() || "_./".contains(ch)) => word,
+        None => return None,
+    };
+    (path.contains('/')
+        && path
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || "._-+/".contains(ch)))
+    .then_some(path)
 }
 
 /// Whether an output line triggers the case C annotation. An unreadable line
@@ -134,8 +195,13 @@ struct Analysis {
     slashes: Vec<usize>,
 }
 
+#[cfg(test)]
 fn analyze(line: &str) -> Analysis {
-    let mut analyzer = Analyzer::new(line);
+    analyze_as(line, Reading::default())
+}
+
+fn analyze_as(line: &str, reading: Reading) -> Analysis {
+    let mut analyzer = Analyzer::new(line, reading);
     analyzer.scan();
     if analyzer.expansion.unreadable {
         for (position, ch) in analyzer.line.char_indices() {
@@ -168,11 +234,13 @@ struct Analyzer<'a> {
     brace_stack: Vec<(usize, usize)>,
     commas: usize,
     dotdots: usize,
+    reading: Reading,
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(line: &'a str) -> Self {
+    fn new(line: &'a str, reading: Reading) -> Self {
         Self {
+            reading,
             line,
             chars: line.char_indices().collect(),
             index: 0,
@@ -304,27 +372,30 @@ impl<'a> Analyzer<'a> {
             self.expansion.unreadable = true;
         }
         self.recorded_words.push(word.to_string());
-        if has_evaluated_subscript(word) {
+        let shell_brackets = !self.reading.python_body;
+        if shell_brackets && has_evaluated_subscript(word) {
             self.expansion.nested_shell = true;
         }
         if self.simple.arithmetic_word_seen && has_literal_expansion_text(word) {
             self.expansion.nested_shell = true;
         }
-        if has_subscript_assignment(word) || is_integer_special_variable_assignment(word) {
+        if (shell_brackets && has_subscript_assignment(word))
+            || is_integer_special_variable_assignment(word)
+        {
             self.expansion.nested_shell = true;
         }
-        if has_unclosed_subscript_word(word) {
+        if shell_brackets && has_unclosed_subscript_word(word) {
             self.expansion.nested_shell = true;
             self.expansion.unclosed_subscript = true;
         }
-        if word_matches_identifier(word, "trap") {
+        if self.names_builtin(word, "trap") {
             if word == "trap" {
                 self.simple.trap_candidate = true;
             } else {
                 self.expansion.nested_shell = true;
             }
         }
-        if word_matches_identifier(word, "test") || word_matches_identifier(word, "[") {
+        if self.names_builtin(word, "test") || self.names_builtin(word, "[") {
             self.simple.test_command = true;
         }
         if word == "-v" {
@@ -334,7 +405,9 @@ impl<'a> Analyzer<'a> {
             self.simple.arithmetic_compare = true;
             self.simple.arithmetic_word_seen = true;
         }
-        if word_is_arithmetic_word(word) {
+        if !(self.is_path_only(word) || self.is_python_bracket(word))
+            && word_is_arithmetic_word(word)
+        {
             self.simple.arithmetic_word_seen = true;
         }
         let basename = word.rsplit('/').next().unwrap_or(word);
@@ -390,7 +463,9 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
-        if word_matches_any_identifier(word, &UNCONDITIONAL_BUILTINS) {
+        if !(self.is_path_only(word) || self.is_python_bracket(word))
+            && word_matches_any_identifier(word, &UNCONDITIONAL_BUILTINS)
+        {
             self.expansion.nested_shell = true;
         }
         if word_contains_long_name(word) {
@@ -405,6 +480,20 @@ impl<'a> Analyzer<'a> {
         {
             self.expansion.nested_shell = true;
         }
+    }
+
+    fn is_path_only(&self, word: &str) -> bool {
+        self.reading.path_parts && plain_path(word).is_some()
+    }
+
+    fn names_builtin(&self, word: &str, name: &str) -> bool {
+        !(self.is_path_only(word) || self.is_python_bracket(name))
+            && word_matches_identifier(word, name)
+    }
+
+    /// `[` or `[[` in a Python program is no shell command.
+    fn is_python_bracket(&self, word: &str) -> bool {
+        self.reading.python_body && matches!(word, "[" | "[[")
     }
 
     fn finish_simple_command(&mut self, end: usize) {
@@ -453,7 +542,7 @@ impl<'a> Analyzer<'a> {
 
     fn apply_sequence_rules(&mut self) {
         let words = &self.recorded_words;
-        let has_builtin = |name: &str| words.iter().any(|word| word_matches_identifier(word, name));
+        let has_builtin = |name: &str| words.iter().any(|word| self.names_builtin(word, name));
         let has_option = |opt: char| words.iter().any(|word| short_option_contains(word, opt));
         let has_posix = words
             .iter()
@@ -1484,17 +1573,21 @@ fn has_assignment_colon_slash(value: &str) -> bool {
     !is_single_url_value(&removed.text)
 }
 
-fn is_quote_removed_export_or_env(word: &str) -> bool {
+fn is_quote_removed_export_or_env(word: &str, reading: Reading) -> bool {
     let removed = quote_remove_word(word);
+    // `env` is a program; the other names are builtins.
+    let path_only = reading.path_parts && plain_path(&removed.text).is_some();
     let basename = removed
         .text
         .rsplit('/')
         .next()
         .unwrap_or(removed.text.as_str());
-    matches!(
-        basename,
-        "export" | "env" | "declare" | "typeset" | "local" | "readonly"
-    )
+    basename == "env"
+        || (!path_only
+            && matches!(
+                basename,
+                "export" | "declare" | "typeset" | "local" | "readonly"
+            ))
 }
 
 fn quoted_assignment_violation(word: &str) -> bool {
@@ -1538,7 +1631,7 @@ fn ends_with_compound_assignment_prefix(prefix: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn raw_variable_side_violation(line: &str) -> bool {
+fn raw_variable_side_violation(line: &str, reading: Reading) -> bool {
     let tokens = raw_shell_tokens(line);
     for token in &tokens {
         match token {
@@ -1567,7 +1660,7 @@ fn raw_variable_side_violation(line: &str) -> bool {
                 if export_env_context && quoted_assignment_violation(word) {
                     return true;
                 }
-                if is_quote_removed_export_or_env(word) {
+                if is_quote_removed_export_or_env(word, reading) {
                     export_env_context = true;
                 }
             }
@@ -2195,6 +2288,9 @@ mod tests {
             "set -e x /usr/lib:/outside/secret",
             "export FOO=bar /usr/lib:/outside/secret",
             "echo posix /usr/lib:/outside/secret",
+            // Issue #1675: `read` is a part of a path here, not the builtin.
+            "echo x/read /usr/lib:/outside/secret",
+            "echo x/read src/f",
             "command -v x /usr/lib:/outside/secret",
             "builtin echo /usr/lib:/outside/secret",
             "exec /usr/lib:/outside/secret",
@@ -2226,7 +2322,6 @@ mod tests {
             "mapfile -t a /usr/lib:/outside/secret",
             "readarray a /usr/lib:/outside/secret",
             "export -f f /usr/lib:/outside/secret",
-            "echo x/read /usr/lib:/outside/secret",
             "read x /usr/lib:/outside/secret",
             "read -r line src/f",
             "trap; echo /usr/lib:/outside/secret",
@@ -2298,7 +2393,6 @@ mod tests {
             "trap '' TERM && trap ''x TERM src/f",
             "read x src/f",
             "read -r line src/f",
-            "echo x/read src/f",
             r#"echo "a[\$(id)]" src/f"#,
             r#"echo 'a[$(id)]' src/f"#,
             r#"echo "a[\`id\`]" src/f"#,
