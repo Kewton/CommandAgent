@@ -9,6 +9,7 @@
 //! that is actually sent. A chosen model (preset, flag, `/model`, or inherited
 //! from one) never reaches this read.
 
+use std::path::Path;
 use std::time::Duration;
 
 use crate::config::commandinfer::HostKind;
@@ -52,17 +53,38 @@ pub(crate) fn action_resolves_default_models(config: &Config) -> bool {
     }
 }
 
-/// Whether the action's own input is already refused by the path resolver the
-/// `--run-plan` / `--run-ultra-plan` command uses (missing file, a path outside
-/// the workspace, or an invalid path). The run then skips the model-resolving
-/// wait and lets the command report its refusal itself (Issue #1631).
-pub(crate) fn action_input_is_refused(config: &Config) -> bool {
+/// Whether a `--run-plan` / `--run-ultra-plan` run sends no model request, so
+/// the model-resolving wait is skipped (Issues #1631 and #1638). The saved plan
+/// is read and checked first, as the command itself does: a refused or invalid
+/// file is reported by the command, and a StepPlan of report steps only needs no
+/// model. An UltraPlan that passes the checks always plans its phases with one.
+pub(crate) fn action_skips_model_wait(config: &Config) -> bool {
     match &config.action {
-        Action::RunPlan(path) | Action::RunUltraPlan(path) => {
-            crate::planner::runner::resolve_plan_file_path(&config.workspace_root, path).is_err()
+        Action::RunPlan(path) => {
+            !is_special_file(config, path)
+                && crate::planner::runner::load_plan_file(path, config)
+                    .map_or(true, |plan| !plan.requires_model())
+        }
+        Action::RunUltraPlan(path) => {
+            !is_special_file(config, path) && check_ultra_plan_file(config, path).is_err()
         }
         _ => false,
     }
+}
+
+/// A pipe or device can be read only once, so it is left to the command.
+fn is_special_file(config: &Config, path: &Path) -> bool {
+    crate::planner::runner::resolve_plan_file_path(&config.workspace_root, path)
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .is_some_and(|metadata| !metadata.is_file() && !metadata.is_dir())
+}
+
+fn check_ultra_plan_file(config: &Config, path: &Path) -> anyhow::Result<()> {
+    let path = crate::planner::runner::resolve_plan_file_path(&config.workspace_root, path)?;
+    let text = std::fs::read_to_string(path)?;
+    crate::planner::ultra_plan::parse_ultra_plan(&text)?;
+    crate::planner::runner::refuse_saved_plan_run(&config.workspace_root, &text)
 }
 
 fn pending_roles(config: &Config) -> Vec<ProviderRole> {

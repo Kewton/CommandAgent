@@ -567,7 +567,10 @@ cold_start_timeout_secs = 120
   of each request that uses a model (before routing and the Gate 1 card). The
   card, progress lines, result and `--summary-json` then show the model that is
   actually sent. A chosen model (preset, flag, `/model`, or a role inheriting
-  it) triggers no such re-read. While waiting, the REPL shows that it is waiting
+  it) triggers no such re-read. `--run-plan` and `--run-ultra-plan` read and
+  check the saved plan first: a file that cannot be used is reported at once,
+  and a step plan that has only `report` steps (with no `expected_paths` or
+  `verify`) runs without waiting. While waiting, the REPL shows that it is waiting
   for the CommandInfer server's model list and that Ctrl-C stops the wait; when
   the wait is used up, it returns to the prompt and shows the next step (start
   the server, or choose a model with `/model`). The re-read corrects only the

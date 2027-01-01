@@ -1600,3 +1600,161 @@ mod repl_pty {
 fn repl_pty_tests_require_unix() {
     panic!("the REPL PTY screen tests require a POSIX pseudo-terminal");
 }
+
+const REPORT_ONLY_PLAN: &str = "goal: \"Report the result\"\nsteps:\n  - id: \"s1\"\n    kind: \"report\"\n    instruction: \"say done\"\n";
+
+fn run_saved_plan(
+    label: &str,
+    mode: ServerMode,
+    flag: &str,
+    plan: &str,
+    preset_extra: &str,
+) -> (
+    CaseDirs,
+    FakeProvider,
+    std::process::Output,
+    serde_json::Value,
+) {
+    let case = case_dirs(&format!("issue1638-{label}-"));
+    let provider = FakeProvider::start(mode);
+    write_preset(
+        &case.workspace,
+        &commandinfer_preset(&provider.base_url(), preset_extra),
+    );
+    std::fs::write(case.workspace.join("plan.yaml"), plan).expect("saved plan");
+    let output = commandagent(&case, &["--summary-json", flag, "plan.yaml"])
+        .output()
+        .expect("run saved plan");
+    let summary = last_json_line(&String::from_utf8_lossy(&output.stdout));
+    (case, provider, output, summary)
+}
+
+/// A saved plan that sends nothing ends the same way whether the server ever
+/// becomes usable or not (Issue #1638).
+fn assert_no_wait_and_same_as_ready(label: &str, flag: &str, plan: &str, exit: i32) {
+    const WAIT: &str = "cold_start_timeout_secs = 1\n";
+    let (never_case, never, never_output, never_summary) = run_saved_plan(
+        &format!("{label}-never"),
+        ServerMode::Always503,
+        flag,
+        plan,
+        WAIT,
+    );
+    let (ready_case, ready, ready_output, ready_summary) = run_saved_plan(
+        &format!("{label}-ready"),
+        ServerMode::ServingDefaultModel,
+        flag,
+        plan,
+        WAIT,
+    );
+    let never_stderr = String::from_utf8_lossy(&never_output.stderr);
+    let ready_stderr = String::from_utf8_lossy(&ready_output.stderr);
+    assert_eq!(
+        never.get_count(),
+        1,
+        "{label}: only the start read; no model wait\n{never_stderr}"
+    );
+    assert_eq!(ready.get_count(), 1, "{label}");
+    assert_eq!((never.post_count(), ready.post_count()), (0, 0), "{label}");
+    assert_eq!(
+        never_output.status.code(),
+        Some(exit),
+        "{label}: {never_stderr}"
+    );
+    assert_eq!(
+        ready_output.status.code(),
+        Some(exit),
+        "{label}: {ready_stderr}"
+    );
+    if exit != 0 {
+        assert_eq!(
+            error_line(&never_stderr),
+            error_line(&ready_stderr),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        event_names(&read_events(&never_case.events)),
+        event_names(&read_events(&ready_case.events)),
+        "{label}: event names in order"
+    );
+    assert_eq!(
+        summary_without_run_identity(never_summary),
+        summary_without_run_identity(ready_summary),
+        "{label}: summary"
+    );
+}
+
+#[test]
+fn headless_report_only_saved_plan_does_not_wait_for_a_model() {
+    assert_no_wait_and_same_as_ready("report-only", "--run-plan", REPORT_ONLY_PLAN, 0);
+}
+
+#[test]
+fn headless_saved_plan_with_wrong_content_reports_it_without_waiting() {
+    for (label, flag, plan) in [
+        ("step-no-goal", "--run-plan", "steps:\n  - id: \"s1\"\n"),
+        ("step-no-steps", "--run-plan", "goal: \"x\"\n"),
+        ("ultra-no-goal", "--run-ultra-plan", "not an ultra plan\n"),
+        ("ultra-no-phases", "--run-ultra-plan", "goal: \"x\"\n"),
+    ] {
+        assert_no_wait_and_same_as_ready(label, flag, plan, 1);
+    }
+}
+
+#[test]
+fn headless_saved_plan_that_needs_a_model_still_waits() {
+    for (label, flag, plan) in [
+        (
+            "implement",
+            "--run-plan",
+            "goal: \"x\"\nsteps:\n  - id: \"s1\"\n    kind: \"report\"\n    instruction: \"say\"\n  - id: \"s2\"\n    instruction: \"write a file\"\n    expected_paths:\n      - \"out.txt\"\n",
+        ),
+        (
+            "report-with-verify",
+            "--run-plan",
+            "goal: \"x\"\nsteps:\n  - id: \"s1\"\n    kind: \"Report\"\n    instruction: \"say\"\n    verify:\n      - \"true\"\n",
+        ),
+        (
+            "ultra",
+            "--run-ultra-plan",
+            "goal: \"x\"\nphases:\n  - id: \"first\"\n    prompt: \"Do the work\"\n",
+        ),
+    ] {
+        let (case, provider, output, _) = run_saved_plan(
+            &format!("needs-model-{label}"),
+            ServerMode::Always503,
+            flag,
+            plan,
+            "cold_start_timeout_secs = 1\n",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+        assert!(provider.get_count() >= 2, "{label}: no model wait");
+        assert_eq!(provider.post_count(), 0, "{label}");
+        let names = event_names(&read_events(&case.events));
+        assert!(
+            names.contains(&"provider_cold_start_exhausted".to_string()),
+            "{label}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn headless_saved_plan_that_needs_a_model_shows_the_model_it_sends() {
+    let (_case, provider, output, summary) = run_saved_plan(
+        "sent-model",
+        ServerMode::ProbeNotFoundThenOk,
+        "--run-plan",
+        "goal: \"x\"\nsteps:\n  - id: \"s1\"\n    instruction: \"say done\"\n    expected_paths:\n      - \"out.txt\"\n",
+        "cold_start_timeout_secs = 2\n",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let sent = provider.post_models_since(0);
+    assert!(!sent.is_empty(), "no chat request: {stderr}");
+    assert!(sent.iter().all(|model| model == FIRST_SERVED), "{sent:?}");
+    assert_eq!(
+        summary["model_metadata"]["executor_model"], FIRST_SERVED,
+        "{summary}"
+    );
+}
