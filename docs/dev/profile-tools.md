@@ -1018,8 +1018,12 @@ Decided with the project manager's approval. The issue body is not edited.
   - Not fine: a secret in any process's argv.
 - **The start's own window.** The host holds the value in its exec-time area from its first exec until
   its second, a moment at the very start. No tool of this run has started then, and another process of
-  this user that reads in that moment is not stopped.
-- **What the start covers.** The command-line binary and the GUI server. A library caller, an embedding
+  this user that reads in that moment is not stopped. On Linux each of the two runs first marks itself
+  as not dumpable, and a short interval before the mark remains in each; it does not widen who can read
+  the value or what they can do. The mark does not hold off a reader with `CAP_SYS_PTRACE`, as root in
+  a privileged container has.
+- **What the start covers.** The command-line binary and the GUI server, on macOS and Linux. A start
+  that cannot hand the value over stops with an error. A library caller, an embedding
   host, and a test harness do not exec themselves: their exec-time area is whatever started them, and a
   caller that wants this calls `startup_credentials::bootstrap_cli` first in its own `main`. The protected
   names are the four built-in provider keys and the compatible provider's selected key name. Any other
@@ -1029,7 +1033,8 @@ Decided with the project manager's approval. The issue body is not edited.
 - **GUI delegation.** The server keeps the keys it received in its store. Only for a child it delegates
   to, `restore_allowed_environment` puts the existing allowed keys in that child's environment. From the
   child's exec until its own start execs again, the key is in the child's exec-time area, and this same
-  user can read it there. A later issue hands it over without an environment. A version check gets no key.
+  user can read it there (on Linux, until the child marks itself at its start). A later issue hands it
+  over without an environment. A version check gets no key.
 - **No second submission.** A failed check ends the run. G4 takes this up.
 - **Crash.** A crash between the temporary's creation and the rename can leave a `.profile-tool-*.tmp`
   file. It is not an artifact, nothing adopts it, and nothing removes it after a restart.

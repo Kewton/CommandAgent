@@ -588,12 +588,12 @@ fn may_look_into_any_process() -> bool {
     u64::from_str_radix(set.trim(), 16).unwrap() & (1 << 19) != 0
 }
 
-/// Elsewhere there is no second exec and the marker means nothing. On Linux the started binary
-/// works as before, with the start's process setting applied. An ordinary program is the
-/// control, so what differs is the start's own.
+/// On Linux the started binary works as before, with the start's process setting applied: the
+/// area of the process that stays cannot be read, and one that may read any process finds no
+/// credential there. An ordinary program is the control, so what differs is the start's own.
 #[cfg(target_os = "linux")]
 #[test]
-fn off_macos_the_start_does_not_exec_again() {
+fn on_linux_a_credential_is_not_in_the_exec_time_area_after_the_start() {
     let workspace = tempfile::tempdir().unwrap();
 
     let mut ordinary = tool("/bin/bash", workspace.path())
@@ -620,11 +620,11 @@ fn off_macos_the_start_does_not_exec_again() {
             .any(|window| window == DUMMY.as_bytes())
     );
 
-    let provider = FakeProvider::start();
+    let provider = FakeProvider::holding();
     let child = command(workspace.path())
         .args(lm_studio_arguments(&provider.url))
         .env("OPENAI_API_KEY", DUMMY)
-        .env("COMMANDAGENT_BOOT_FD", "not-a-number")
+        .env("KEPT_VARIABLE", "kept-value")
         .spawn()
         .unwrap();
     let environ = format!("/proc/{}/environ", child.id());
@@ -632,11 +632,11 @@ fn off_macos_the_start_does_not_exec_again() {
     let area = std::fs::read(environ);
     stop(child);
     if may_look_into_any_process() {
-        assert!(
-            area.unwrap()
-                .windows(DUMMY.len())
-                .any(|window| window == DUMMY.as_bytes())
-        );
+        let area = String::from_utf8_lossy(&area.unwrap()).into_owned();
+        assert!(!area.contains(DUMMY));
+        assert!(!area.contains("OPENAI_API_KEY"));
+        assert!(area.contains("KEPT_VARIABLE=kept-value"));
+        assert!(area.contains("COMMANDAGENT_BOOT_FD="));
     } else {
         assert_eq!(
             area.map(|bytes| bytes.len()).map_err(|error| error.kind()),
@@ -645,8 +645,9 @@ fn off_macos_the_start_does_not_exec_again() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod refused_starts {
+    #[cfg(target_os = "macos")]
     use std::collections::BTreeMap;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
@@ -1077,6 +1078,7 @@ mod refused_starts {
         });
     }
 
+    #[cfg(target_os = "macos")]
     /// Each numbered descriptor of `lsof -Fft`'s answer and its type, or why the answer says
     /// nothing. Named ones such as `cwd` have the same shape and are not numbers.
     fn read_listing(
@@ -1112,6 +1114,7 @@ mod refused_starts {
         Ok(types)
     }
 
+    #[cfg(target_os = "macos")]
     /// One look at every descriptor of a live process. Not being able to look is a failure, and
     /// never "that number is not open".
     fn descriptors_of(pid: u32) -> BTreeMap<i32, String> {
@@ -1129,6 +1132,7 @@ mod refused_starts {
         .unwrap_or_else(|reason| panic!("the descriptors of {pid} were not read: {reason}"))
     }
 
+    #[cfg(target_os = "macos")]
     /// Whether the handoff's reader is still at its number. A reader left open keeps the number,
     /// so a later open can only have it once the reader is gone: another kind there means gone.
     /// A later pipe there reads as the reader, which fails the test and hides nothing.
@@ -1136,6 +1140,7 @@ mod refused_starts {
         descriptors.get(&AT).is_some_and(|kind| kind == "PIPE")
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_listing_is_read_only_when_it_says_what_it_should() {
         let at = format!("f{AT}");
@@ -1162,6 +1167,7 @@ mod refused_starts {
         assert!(holds_the_handoff(&open));
     }
 
+    #[cfg(target_os = "macos")]
     /// Once the start is done, the handoff's reader is gone from this real process. Stdout is a
     /// pipe here too, and it is in the same listing: this look can see a pipe.
     #[test]
@@ -1567,6 +1573,191 @@ mod gui_delegation {
         assert!(!environment.contains(DUMMY));
         assert!(!environment.contains("_API_KEY"));
         assert!(!environment.contains("LM_STUDIO_API_TOKEN"));
+    }
+}
+
+/// The area a caller can name stays as it was given: the name the program was started under and
+/// every argument, an empty one and one of two lines among them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_start_keeps_the_name_and_the_arguments_it_was_given() {
+    use std::os::unix::process::CommandExt as _;
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::holding();
+    let mut arguments = lm_studio_arguments(&provider.url);
+    *arguments.last_mut().unwrap() = "h\u{e9}llo  = \n two lines".to_string();
+    arguments.extend(["--footer", "off", "--", ""].map(str::to_string));
+    let child = command(workspace.path())
+        .arg0("renamed-start")
+        .args(&arguments)
+        .env("OPENAI_API_KEY", DUMMY)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    provider.wait_for_request();
+    #[cfg(target_os = "macos")]
+    let seen = procargs::read(pid).argv;
+    #[cfg(target_os = "linux")]
+    let seen = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap()
+        .strip_suffix(b"\0")
+        .expect("a NUL ends the last argument")
+        .split(|byte| *byte == 0)
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    stop(child);
+    let given = std::iter::once("renamed-start")
+        .chain(arguments.iter().map(String::as_str))
+        .map(|argument| argument.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(seen, given);
+}
+
+/// The disposable-container form, as a benchmark harness starts the binary with its keys in the
+/// environment: each key still reaches the endpoint it is for.
+#[test]
+fn a_container_scope_run_authenticates_with_a_key_from_the_environment() {
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::holding();
+    let heard = heard_by_a_run(workspace.path(), &provider, |command| {
+        command
+            .args(["--workspace-scope", "container"])
+            .args(compatible_arguments(&provider.url))
+            .args(["--api-key-env", "AUTH"])
+            .env("AUTH", DUMMY)
+            .env("OPENAI_API_KEY", format!("{DUMMY}-second"));
+    });
+    let expected = format!("Bearer {DUMMY}");
+    assert!(authorization_of(&heard).contains(&expected));
+}
+
+/// `--doctor` still finds the key, says where it is from, and sends it to the endpoint.
+#[test]
+fn a_doctor_run_finds_and_uses_a_key_from_the_environment() {
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FakeProvider::start();
+    let url = format!("{}/v1", provider.url);
+    let output = run_to_end(workspace.path(), |command| {
+        command
+            .args(["--doctor", "--json", "--api-key-env", "AUTH"])
+            .args(["--provider", "openai-compatible"])
+            .args(["--planner-provider", "openai-compatible"])
+            .args(["--base-url", &url, "--model", "m", "--planner-model", "m"])
+            .args(["--ollama-host", &provider.url])
+            .env("AUTH", DUMMY);
+    });
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!shown.contains(DUMMY), "the report shows the dummy");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(DUMMY));
+    let report: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    let key = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "provider.openai_compatible.api_key")
+        .expect("the key's check");
+    assert_eq!(key["status"], "pass", "{key}");
+    assert_eq!(key["details"]["configured"], true, "{key}");
+    assert_eq!(key["details"]["source"], "process_environment", "{key}");
+    let expected = format!("Bearer {DUMMY}");
+    assert!(authorization_of(&provider.drain()).contains(&expected));
+}
+
+/// An executable that cannot be started again ends the start, with the fixed sentence and
+/// nothing run. The binary is reached through a second name beside it, which each test then
+/// takes away or closes: the built binary itself is not touched.
+#[cfg(target_os = "linux")]
+mod an_unavailable_executable {
+    use std::fs::File;
+    use std::os::fd::AsRawFd as _;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn second_name() -> (tempfile::TempDir, PathBuf, File) {
+        let built = Path::new(env!("CARGO_BIN_EXE_commandagent"));
+        let directory = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+        let program = directory.path().join("commandagent");
+        std::fs::hard_link(built, &program).unwrap();
+        let open = File::open(&program).unwrap();
+        (directory, program, open)
+    }
+
+    /// The program held open, started by its descriptor, whatever became of its name.
+    fn through(open: &File, workspace: &Path) -> Command {
+        let mut command = Command::new(format!("/proc/self/fd/{}", open.as_raw_fd()));
+        command
+            .current_dir(workspace)
+            .env_clear()
+            .env("HOME", workspace)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn assert_ends_with(output: &Output, reason: &str, provider: &FakeProvider) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr,
+            format!("error: the startup credential handoff failed: {reason}\n")
+        );
+        assert!(output.stdout.is_empty());
+        assert!(provider.drain().is_empty(), "a provider was called");
+    }
+
+    #[test]
+    fn a_removed_executable_ends_the_start_and_runs_nothing_else() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (directory, program, open) = second_name();
+        std::fs::remove_file(&program).unwrap();
+        let ran = directory.path().join("ran");
+        exec_fixture::stage(
+            &directory.path().join("commandagent (deleted)"),
+            Some(&format!("#!/bin/sh\n: > '{}'\n", ran.display())),
+            "755",
+        );
+        // With nothing to hand over there is no second start, and the run is as it was.
+        let plain = through(&open, workspace.path())
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(plain.status.success());
+        let provider = FakeProvider::start();
+        let output = through(&open, workspace.path())
+            .args(lm_studio_arguments(&provider.url))
+            .env("OPENAI_API_KEY", DUMMY)
+            .output()
+            .unwrap();
+        assert!(!ran.exists(), "another program was run");
+        assert_ends_with(&output, "this executable could not be found", &provider);
+    }
+
+    #[test]
+    fn an_executable_that_cannot_be_started_again_ends_the_start() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (directory, program, open) = second_name();
+        let opened = std::fs::metadata(directory.path()).unwrap().permissions();
+        let mut closed = opened.clone();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut closed, 0);
+        std::fs::set_permissions(directory.path(), closed).unwrap();
+        // A user the closed directory does not stop cannot be shown this refusal.
+        let stopped = std::fs::metadata(&program).is_err();
+        let provider = FakeProvider::start();
+        let output = stopped.then(|| {
+            through(&open, workspace.path())
+                .args(lm_studio_arguments(&provider.url))
+                .env("OPENAI_API_KEY", DUMMY)
+                .output()
+        });
+        std::fs::set_permissions(directory.path(), opened).unwrap();
+        if let Some(output) = output {
+            assert_ends_with(
+                &output.unwrap(),
+                "this executable could not be started again",
+                &provider,
+            );
+        }
     }
 }
 
