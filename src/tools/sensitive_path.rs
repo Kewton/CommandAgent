@@ -48,8 +48,29 @@ impl SensitivePathRefusal {
     }
 }
 
+/// The rule of a Bash command that is over the size bounds of the check
+/// (Issue #1674).
+const BASH_BOUNDS_RULE: &str = "bash_size_bounds";
+
+/// The refusal of a Bash `command` in which [`command_references_secret`] found
+/// `reference`. A command that could not be read only because of its size is
+/// refused the same way, and says so.
+pub(crate) fn bash_refusal(command: &str, reference: String) -> SensitivePathRefusal {
+    let rule = if super::shell_lexical::is_over_bounds(command) {
+        BASH_BOUNDS_RULE
+    } else {
+        "bash_reference"
+    };
+    SensitivePathRefusal::new(reference, rule)
+}
+
 impl fmt::Display for SensitivePathRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.rule == BASH_BOUNDS_RULE {
+            return formatter.write_str(
+                "workspace_policy_blocked: the command is too long or nests too deeply to be checked, so it was not run; write the long part to a file with the Write tool or a quoted `cat` heredoc, then run that file",
+            );
+        }
         write!(
             formatter,
             "workspace_policy_blocked: `{}` is a protected credential path ({})",
@@ -586,10 +607,7 @@ pub fn argument_reference_rejection(
         "Bash" => {
             let command = arguments.get("command").and_then(Value::as_str)?;
             let reference = command_references_secret(command)?;
-            Some(anyhow::Error::new(SensitivePathRefusal::new(
-                reference,
-                "bash_reference",
-            )))
+            Some(anyhow::Error::new(bash_refusal(command, reference)))
         }
         _ => None,
     }

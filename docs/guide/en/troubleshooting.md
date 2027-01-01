@@ -89,6 +89,27 @@ the files written by the file tools count, and files written by a shell command
 are not counted. In a Git repository, ignored files count only when a file tool
 wrote them.
 
+## A Bash command is refused as `unreadable shell text`
+
+CommandAgent reads a Bash command before it runs it, and refuses one that it
+cannot read to the end. A command over one of these sizes is refused too, as
+`unreadable shell text` or as `the command is too long or nests too deeply to be
+checked`:
+
+- more than 384 KiB of command outside heredoc bodies;
+- more than 128 KiB of heredoc bodies that a program or shell receives, a body
+  inside another counted again (a body that `cat` only writes to a file is not
+  counted);
+- more than 128 heredocs read one inside another.
+
+A word with more than 256 brace groups to expand is refused too. Write long
+content to a file with the `Write` tool, or with a quoted `cat` heredoc, and run
+the file. Close every heredoc with its delimiter line.
+
+Under the container scope, a command with more than 128 `cd` that can also
+delete, move, or change the rights of a file is refused, since the folders are
+not followed that far. Split it into shorter commands.
+
 ## `GEMINI_API_KEY is not set`
 
 This is the exact startup error when either selected provider role is Gemini

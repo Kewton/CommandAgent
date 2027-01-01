@@ -27,8 +27,13 @@
 //! reported as `None` rather than guessed at, and the callers fail closed.
 
 pub(crate) mod backticks;
+mod limits;
 mod literal_data;
 mod quoted_expansion;
+mod unterminated;
+
+use limits::ReadBudget;
+use unterminated::RestIndex;
 
 /// Operation recorded for a command whose text the lexical guard cannot read
 /// (an unterminated quote, an ambiguous arithmetic shift, or a heredoc whose
@@ -73,7 +78,7 @@ struct Arg {
 /// heredoc, or line continuation, so callers can detect "the shell rewrites this
 /// text" by an equality check against the original.
 pub(crate) fn strip_comments_and_heredocs(command: &str) -> Option<String> {
-    scan(command, false).and_then(|output| {
+    scan(command).and_then(|output| {
         // A double-quoted expansion the simple-form check cannot read makes the
         // whole text unreadable, so the callers fail closed (Issue #585).
         (!output.ambiguous_expansion).then_some(output.text)
@@ -85,7 +90,7 @@ pub(crate) fn strip_comments_and_heredocs(command: &str) -> Option<String> {
 /// statically. Used by the credential scan, which inspects each body's own words
 /// (H-03 §5 N5, H-04 §4 C4).
 pub(crate) fn heredoc_bodies(command: &str) -> Option<Vec<String>> {
-    scan(command, false).and_then(|output| (!output.ambiguous_expansion).then_some(output.bodies))
+    scan(command).and_then(|output| (!output.ambiguous_expansion).then_some(output.bodies))
 }
 
 /// Whether the whole command is one plain call of `python3` or `python3 -`
@@ -143,7 +148,7 @@ pub(crate) struct WriteGuardView {
 
 /// Reads the write-target inspector's view of a command in one scan.
 pub(crate) fn write_guard_view(command: &str) -> Option<WriteGuardView> {
-    scan(command, false).map(|output| WriteGuardView {
+    scan(command).map(|output| WriteGuardView {
         text: output.text,
         backtick_substitution: output.backtick_substitution,
         ambiguous_expansion: output.ambiguous_expansion,
@@ -388,10 +393,36 @@ fn copy_body(bytes: &[u8], mut index: usize, heredoc: &Heredoc, out: &mut Vec<u8
     index
 }
 
-/// `nested` is true when this text is a kept heredoc body being read as commands:
+/// `None` also when the command is over the bounds of [`limits`].
+fn scan(command: &str) -> Option<ScanOutput> {
+    scan_within(command, &mut ReadBudget::new())
+}
+
+/// Whether the command is unreadable because it is over the bounds of
+/// [`limits`], so that the refusal can say so.
+pub(crate) fn is_over_bounds(command: &str) -> bool {
+    let mut budget = ReadBudget::new();
+    scan_within(command, &mut budget).is_none() && budget.exceeded()
+}
+
+/// A kept body that nothing closes, which the scan reads where it is.
+struct Rest<'a> {
+    index: RestIndex<'a>,
+    /// The body with its quoting flattened, which ends the output.
+    flat: Vec<u8>,
+    /// Where each body in it that nothing closes starts, and is not read on
+    /// its own.
+    skipped: Vec<usize>,
+    /// Where the body starts in the output.
+    out_start: usize,
+    /// How much of the output before it was not from bodies.
+    command_len: usize,
+}
+
+/// `budget` says whether this text is a kept heredoc body being read as commands:
 /// an inner heredoc body is never dropped then, because the outer command may
 /// define a function or rewrite `PATH` and execute it (H-06 blocker 1).
-fn scan(command: &str, nested: bool) -> Option<ScanOutput> {
+fn scan_within(command: &str, budget: &mut ReadBudget) -> Option<ScanOutput> {
     // An arithmetic shift and a heredoc both start with `<<`. When the command
     // also contains `((`, the two cannot be told apart portably, so fail closed.
     if command.contains("((") && command.contains("<<") {
@@ -408,6 +439,9 @@ fn scan(command: &str, nested: bool) -> Option<ScanOutput> {
     let mut backtick = false;
     let mut at_word_start = true;
     let mut pending: Vec<Heredoc> = Vec::new();
+    // The bytes of `out` that come from kept bodies, which are bounded apart.
+    let mut from_bodies = 0usize;
+    let mut rest: Option<Rest> = None;
     while index < bytes.len() {
         let ch = bytes[index];
         if single {
@@ -573,21 +607,46 @@ fn scan(command: &str, nested: bool) -> Option<ScanOutput> {
                 }
             }
             b'\n' => {
-                // The elided command the scan has produced so far, with comments
-                // and continuations removed: the same text the guards will read.
-                let elided_command = out.clone();
-                out.push(b'\n');
                 index += 1;
-                if !pending.is_empty() {
-                    let (next, kept, kept_backtick, kept_ambiguous) = resolve_heredocs(
+                if pending.is_empty() {
+                    out.push(b'\n');
+                } else {
+                    // `out` is the elided command the scan has produced so far,
+                    // with comments and continuations removed: the same text the
+                    // guards will read.
+                    let resolved = resolve_heredocs(
                         bytes,
                         index,
                         &pending,
-                        &elided_command,
-                        nested,
+                        &out,
+                        budget,
+                        rest.as_ref(),
                         &mut bodies,
                     )?;
+                    let Resolved {
+                        next,
+                        kept,
+                        backtick: kept_backtick,
+                        ambiguous: kept_ambiguous,
+                        opens_rest,
+                        skipped,
+                    } = resolved;
+                    if let (Some(rest), Some(body)) = (rest.as_mut(), skipped) {
+                        rest.skipped.push(body);
+                    }
+                    out.push(b'\n');
                     out.extend_from_slice(&kept);
+                    from_bodies += kept.len();
+                    if opens_rest {
+                        let flat = flatten_quotes(&bytes[next..]);
+                        rest = Some(Rest {
+                            index: RestIndex::new(bytes),
+                            skipped: Vec::new(),
+                            flat,
+                            out_start: out.len(),
+                            command_len: out.len() - from_bodies,
+                        });
+                    }
                     if kept_backtick {
                         // A kept body read as commands carries its own marker out.
                         backtick_substitution = true;
@@ -619,6 +678,22 @@ fn scan(command: &str, nested: bool) -> Option<ScanOutput> {
                 index += 1;
             }
         }
+    }
+    let mut command_len = out.len().saturating_sub(from_bodies);
+    if let Some(rest) = rest {
+        // Read both ways, as any kept body is, and on its own first.
+        command_len = rest.command_len;
+        let read = std::str::from_utf8(&out[rest.out_start..]).ok()?;
+        backtick_substitution |= backticks::opaque_expansion_with_backticks(read);
+        if unterminated::repeat_folder_changes(bytes, &rest.skipped, &mut out).is_none() {
+            budget.exceed();
+            return None;
+        }
+        out.push(b' ');
+        out.extend_from_slice(&rest.flat);
+    }
+    if !budget.in_body() && !budget.holds_command(command_len) {
+        return None;
     }
     let text = String::from_utf8(out).ok()?;
     // A backtick behind an opaque `$(`/`${` is refused even when the scan's own
@@ -745,20 +820,37 @@ fn parse_heredoc(bytes: &[u8], start: usize) -> Parsed {
     )
 }
 
+/// What the bodies of one line's heredocs leave for the scan.
+struct Resolved {
+    /// Where the scan goes on: past the last terminator, or at the start of a
+    /// kept body that nothing closes.
+    next: usize,
+    /// The bytes to keep of the bodies read before that.
+    kept: Vec<u8>,
+    /// Whether one of those runs a backtick command substitution.
+    backtick: bool,
+    /// Whether one of those has an ambiguous double-quoted expansion (#585).
+    ambiguous: bool,
+    /// Whether the scan now starts to read a body that nothing closes.
+    opens_rest: bool,
+    /// Where a body starts that is part of one already being read.
+    skipped: Option<usize>,
+}
+
 /// Locates every pending heredoc body in order from `body_start` (the character
-/// after the newline). Returns the index just past the last terminator, the
-/// bytes to keep, whether a kept body runs a backtick command substitution, and
-/// whether a kept body has an ambiguous double-quoted expansion (Issue #585).
-/// `bodies` receives the raw body of each heredoc. `None` when a body cannot be
-/// read.
+/// after the newline). `rest` is set when the scan already reads a body that
+/// nothing closes. `bodies` receives the raw body of each heredoc. `None` when
+/// a body cannot be read.
 fn resolve_heredocs(
     bytes: &[u8],
     body_start: usize,
     pending: &[Heredoc],
     elided_command: &[u8],
-    nested: bool,
+    budget: &mut ReadBudget,
+    rest: Option<&Rest>,
     bodies: &mut Vec<String>,
-) -> Option<(usize, Vec<u8>, bool, bool)> {
+) -> Option<Resolved> {
+    let nested = budget.in_body() || rest.is_some();
     // A body inside a kept body is never dropped: the outer command may export a
     // function or rewrite PATH and execute it (H-06 blocker 1).
     let drop_bodies = !nested && should_drop_heredoc_bodies(elided_command, pending);
@@ -771,20 +863,36 @@ fn resolve_heredocs(
     let mut kept: Vec<u8> = Vec::new();
     let mut nested_backtick = false;
     let mut nested_ambiguous = false;
+    let mut opens_rest = false;
+    let mut skipped = None;
     for heredoc in pending {
+        // A body that nothing closes, inside one that nothing closes, is part
+        // of what the scan is reading: it only has to be readable.
+        if let Some(rest) = rest
+            && !rest.index.closes(heredoc, position)
+            && position < bytes.len()
+        {
+            if !rest.index.readable(heredoc, position) {
+                return None;
+            }
+            skipped = Some(position);
+            break;
+        }
         let (body_end, after) = locate_body(bytes, position, heredoc)?;
         let body = &bytes[position..body_end];
         let Ok(body_text) = std::str::from_utf8(body) else {
             return None;
         };
         bodies.push(body_text.to_string());
+        // A terminated body ends before the end of the input.
+        let unterminated = body_end == bytes.len() && position < body_end;
         // An unquoted body is expanded by the outer shell, which runs a command
         // substitution in it. The scan must not re-read it as commands (B3).
         if !heredoc.quoted && body_contains_execution(body) {
             return None;
         }
         // `locate_body` ends an unterminated body at the end of the input, and a
-        // terminator line is never empty, so a terminated body ends before it.
+        // terminator line is never empty.
         let literal = reader.as_deref().is_some_and(|argv| {
             literal_data::unquoted_cat_body_is_literal(
                 elided_command,
@@ -802,7 +910,23 @@ fn resolve_heredocs(
             // Read the kept body both with comments elided and with quoting
             // flattened, so neither a shell comment nor a quote can hide a path
             // the body runs (N4, H-04 C3).
-            let cleaned = scan(body_text, true)?;
+            // A small body that nothing closes is still read by the scan
+            // calling itself; past that the scan reads it where it is.
+            if unterminated && (rest.is_some() || !budget.take_repeat(body.len())) {
+                if rest.is_some() {
+                    skipped = Some(position);
+                } else {
+                    // Inside a body, the bytes are already charged.
+                    if !budget.in_body() {
+                        budget.charge(body.len())?;
+                    }
+                    opens_rest = true;
+                }
+                break;
+            }
+            budget.enter_body(body.len())?;
+            let cleaned = scan_within(body_text, budget)?;
+            budget.leave_body();
             kept.extend_from_slice(cleaned.text.as_bytes());
             nested_backtick |= cleaned.backtick_substitution;
             nested_ambiguous |= cleaned.ambiguous_expansion;
@@ -815,7 +939,14 @@ fn resolve_heredocs(
             break;
         }
     }
-    Some((position, kept, nested_backtick, nested_ambiguous))
+    Some(Resolved {
+        next: position,
+        kept,
+        backtick: nested_backtick,
+        ambiguous: nested_ambiguous,
+        opens_rest,
+        skipped,
+    })
 }
 
 /// Returns the start of the terminator line (the body end) and the index just
