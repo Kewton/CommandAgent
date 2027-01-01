@@ -38,6 +38,33 @@ zero, negative, or non-numeric value is an error in each of the three; see
 they are real flags, also settable from a preset, but are kept out of the counted
 public set.
 
+## Option order and `--`
+
+Write every option before the goal. The goal takes all remaining words, so a
+known option (including `-h` and `-V`) written after the first goal word would
+become goal text. CommandAgent refuses it instead of applying it: exit `2`, before
+a run starts, with no provider call, run directory, or run summary. The same
+applies to a stray word after another action, such as
+`--doctor foo --offline`.
+
+```bash
+# Refused: --offline comes after the goal.
+commandagent --plan-run "add a CLI" --offline
+
+# Correct.
+commandagent --offline --plan-run "add a CLI"
+```
+
+Everything after `--` is goal text, even when it looks like an option:
+
+```bash
+commandagent --plan-run -- add a --yes flag to the tool
+```
+
+Option-like text inside one quoted goal, and words that are not options of this
+program (such as `--pattern` or `-p 4003`), are accepted as goal text. A goal
+that *starts* with `-` needs `--`.
+
 ## Flag reference
 
 `commandagent --help` prints every public flag under these headings in the order below. `commandagent -h` prints only the basic flags in `Quick Start` and `Actions (use one)` and ends with a note to run `commandagent --help` for all options.

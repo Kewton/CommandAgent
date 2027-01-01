@@ -35,6 +35,31 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 `--stream-total-timeout-secs <SECS>` は stream の手番だけを制限します（[stream の手番の期限](#stream-の手番の期限) を参照）。
 実在するフラグで preset からも設定できますが、公開フラグ数には数えません。
 
+## オプションの順序と `--`
+
+オプションはすべてゴールより前に書いてください。ゴールは残りの単語をすべて受け取るため、
+最初のゴール語より後ろに書いた既知のオプション（`-h`、`-V` を含む）はゴールの文章になってしまいます。
+CommandAgent はこれを適用せずに拒否します。run を始める前に exit `2` で終了し、
+provider 呼び出し、run ディレクトリ、run summary はいずれも発生しません。
+`--doctor foo --offline` のように、他のアクションの後ろに余分な単語がある場合も同じです。
+
+```bash
+# 拒否: --offline がゴールより後ろにあります。
+commandagent --plan-run "add a CLI" --offline
+
+# 正しい順序。
+commandagent --offline --plan-run "add a CLI"
+```
+
+`--` より後ろは、オプションのように見えてもすべてゴールの文章です。
+
+```bash
+commandagent --plan-run -- add a --yes flag to the tool
+```
+
+引用符で 1 つにまとめたゴール内のオプション風の文字列や、このプログラムのオプションではない単語
+（`--pattern`、`-p 4003` など）は、ゴールの文章として受け付けます。`-` で*始まる*ゴールには `--` が必要です。
+
 ## フラグ一覧
 
 `commandagent --help` は、以下の見出しの順にすべての公開フラグを表示します。`commandagent -h` は `Quick Start` と `Actions (use one)` の基本フラグだけを表示し、末尾に `commandagent --help` を使う案内を出します。
