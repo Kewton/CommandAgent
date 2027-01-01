@@ -49,6 +49,11 @@ enum ServerMode {
     ProbeNotFoundThenOkPlan,
     ColdStartBusyThenReady,
     Always503,
+    /// Unready for the first `unusable_reads` model-list reads, and refuses a
+    /// chat request for a model it does not serve with 404.
+    ServedModelsOnly {
+        unusable_reads: usize,
+    },
     /// The first `unusable_reads` `/v1/models` reads fail as `kind`; later reads
     /// succeed, so a client that reads again sees the first served model.
     UnusableReadsThenOkPlan {
@@ -300,6 +305,17 @@ fn reply_for(
                 vec![("Retry-After", "10".to_string())],
                 r#"{"error":"warming"}"#.to_string(),
             ),
+            ServerMode::ServedModelsOnly { unusable_reads } => {
+                if read <= unusable_reads {
+                    (
+                        "404 Not Found",
+                        Vec::new(),
+                        r#"{"error":"not ready"}"#.to_string(),
+                    )
+                } else {
+                    ("200 OK", Vec::new(), models_body())
+                }
+            }
             ServerMode::UnusableReadsThenOkPlan {
                 kind,
                 unusable_reads,
@@ -329,10 +345,19 @@ fn reply_for(
         };
     }
     if request.starts_with("POST /v1/chat/completions ") {
+        if matches!(mode, ServerMode::ServedModelsOnly { .. })
+            && post_model(request).is_none_or(|model| !models_body().contains(&model))
+        {
+            return (
+                "404 Not Found",
+                Vec::new(),
+                r#"{"error":"model not found"}"#.to_string(),
+            );
+        }
         let content = match mode {
-            ServerMode::ProbeNotFoundThenOkPlan | ServerMode::UnusableReadsThenOkPlan { .. } => {
-                step_plan_json()
-            }
+            ServerMode::ProbeNotFoundThenOkPlan
+            | ServerMode::ServedModelsOnly { .. }
+            | ServerMode::UnusableReadsThenOkPlan { .. } => step_plan_json(),
             _ => "ok",
         };
         return ("200 OK", Vec::new(), chat_reply(content));
@@ -1547,18 +1572,18 @@ mod repl_pty {
     fn switched_executor_case(
         label: &str,
         unusable_reads: usize,
+        preset_extra: &str,
     ) -> (CaseDirs, FakeProvider, FakeProvider, ReplPty) {
         let case = case_dirs(&format!("issue1639-{label}-"));
-        let commandinfer = FakeProvider::start(ServerMode::UnusableReadsThenOkPlan {
-            kind: UnusableRead::NotFound,
-            unusable_reads,
-        });
+        let commandinfer = FakeProvider::start(ServerMode::ServedModelsOnly { unusable_reads });
         let other = FakeProvider::start(ServerMode::Normal);
         write_preset(
             &case.workspace,
             &commandinfer_preset(
                 &commandinfer.base_url(),
-                "planner_provider = \"commandinfer\"\ncold_start_timeout_secs = 2\n",
+                &format!(
+                    "planner_provider = \"commandinfer\"\ncold_start_timeout_secs = 2\n{preset_extra}"
+                ),
             ),
         );
         let repl = ReplPty::spawn_with(
@@ -1620,22 +1645,25 @@ mod repl_pty {
             ("settled-before-switch", 3, true),
         ] {
             let (case, commandinfer, other, mut repl) =
-                switched_executor_case(label, unusable_reads);
+                switched_executor_case(label, unusable_reads, "");
             if request_before_switch {
+                // While the server is unusable, the shown default is what is sent.
                 let before = repl.run_line("/plan-steps first", Duration::from_secs(20));
                 assert!(before.contains(DEFAULT_MODEL), "{label}: {before}");
                 assert_all_sent(&commandinfer, 0, DEFAULT_MODEL, label);
             }
             repl.run_line("/provider lm-studio", Duration::from_secs(5));
 
-            // Planner.
+            // Planner: the request succeeds with the first served model.
             let from = commandinfer.request_count();
             let planned = repl.run_line("/plan-steps test", Duration::from_secs(20));
             assert!(
-                planned.contains(DEFAULT_MODEL) && !planned.contains(FIRST_SERVED),
-                "{label}: shown planner model:\n{planned}"
+                planned.contains(FIRST_SERVED)
+                    && !planned.contains(DEFAULT_MODEL)
+                    && planned.contains("/plans/"),
+                "{label}: planner request:\n{planned}"
             );
-            assert_all_sent(&commandinfer, from, DEFAULT_MODEL, label);
+            assert_all_sent(&commandinfer, from, FIRST_SERVED, label);
 
             // The card's classifier shares the planner's client; confirming it
             // then drives the planner and, on the second server, the executor.
@@ -1644,21 +1672,45 @@ mod repl_pty {
             let card = run_confirmed_request(&mut repl, &case);
             assert!(
                 card.contains(&format!(
-                    "Planner model: openai-compatible / {DEFAULT_MODEL}"
+                    "Planner model: openai-compatible / {FIRST_SERVED}"
                 )) && card.contains(&format!("Executor model: lm-studio / {DEFAULT_MODEL}")),
                 "{label}: {card}"
             );
-            assert_all_sent(&commandinfer, from, DEFAULT_MODEL, label);
+            assert_all_sent(&commandinfer, from, FIRST_SERVED, label);
             assert_all_sent(&other, other_from, DEFAULT_MODEL, label);
 
             let summary = exit_summary(&mut repl);
-            for role in ["executor_model", "planner_model"] {
-                assert_eq!(
-                    summary["model_metadata"][role], DEFAULT_MODEL,
-                    "{label}: {summary}"
-                );
-            }
+            assert_eq!(
+                summary["model_metadata"]["planner_model"], FIRST_SERVED,
+                "{label}: {summary}"
+            );
+            assert_eq!(
+                summary["model_metadata"]["executor_model"], DEFAULT_MODEL,
+                "{label}: {summary}"
+            );
         }
+    }
+
+    /// The executor is on the default and the planner and classifier have a
+    /// chosen model: the switch keeps it.
+    #[test]
+    fn repl_executor_only_provider_switch_keeps_a_chosen_planner_model() {
+        let (case, commandinfer, other, mut repl) =
+            switched_executor_case("chosen", 2, "planner_model = \"chosen-planner\"\n");
+        repl.run_line("/provider lm-studio", Duration::from_secs(5));
+        let from = commandinfer.request_count();
+        let card = run_confirmed_request(&mut repl, &case);
+        assert!(
+            card.contains("Planner model: openai-compatible / chosen-planner"),
+            "{card}"
+        );
+        assert_all_sent(&commandinfer, from, "chosen-planner", "chosen planner");
+        assert_all_sent(&other, 0, DEFAULT_MODEL, "chosen executor side");
+        let summary = exit_summary(&mut repl);
+        assert_eq!(
+            summary["model_metadata"]["planner_model"], "chosen-planner",
+            "{summary}"
+        );
     }
 
     /// The reverse mix: the executor is on CommandInfer with nothing chosen, and

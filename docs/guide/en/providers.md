@@ -574,7 +574,10 @@ cold_start_timeout_secs = 120
   for the CommandInfer server's model list and that Ctrl-C stops the wait; when
   the wait is used up, it returns to the prompt and shows the next step (start
   the server, or choose a model with `/model`). The re-read corrects only the
-  model ID; its `max_model_len` is not used to change `context_budget`.
+  model ID; its `max_model_len` is not used to change `context_budget`. A
+  `/provider` that moves only the executor leaves a pinned planner with no chosen
+  model in this state: it still resolves the served model and shows it (its model
+  source becomes `default:planner`).
 
 ## Ollama host and models
 
