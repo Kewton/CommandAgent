@@ -431,7 +431,7 @@ fn is_excluded_dir_component(component: &str) -> bool {
 /// Issue #1551: whether a path is a by-product under the legacy workspace
 /// snapshot rule used for run progress. The last component is excluded by
 /// name only when it is a directory, matching `fingerprint_entry_in`.
-pub(super) fn path_is_excluded(root: &Path, path: &str) -> bool {
+pub(crate) fn path_is_excluded(root: &Path, path: &str) -> bool {
     let normalized = path.trim().trim_start_matches("./").replace('\\', "/");
     let components = normalized
         .split('/')

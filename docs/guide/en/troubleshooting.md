@@ -61,6 +61,34 @@ that session closes the open segment. `/directive` or `/pack` after cancelling
 a second card keeps the protected stream's recorded list and never adds the
 cancelled run directory.
 
+## `request_already_satisfied`: the folder already held what was asked for
+
+With the `generic` profile, a run is judged by the files it created or changed.
+Files that were in the folder before the run, and that it did not change, do not
+count, so a run that builds nothing is not reported as passed only because a
+matching page is already there. When those older files would satisfy the checks,
+the run says so with `warning: request_already_satisfied` and still ends as a
+failure. Ask for a change to the existing file, or check it yourself.
+
+An application split over several files is judged as one. When the run changes a
+source file that was already there, the source files joined to it by name count
+with it: a file names another by its file name (`app.js`), by a quoted path
+(`"./TodoForm"`), or on an `import`, `from`, `use`, `mod`, `include`, `using` or
+`require` line (there a bare name means a file of the same kind), in either direction and over any number of steps. A file the run
+creates, a document, and a test join nothing, and a file over 1 MiB is not read
+for names. An `index.*`, `__init__.py` or `mod.rs` file also goes by the name of
+its folder. Kotlin (`.kt`) and Swift (`.swift`) files of one folder are joined
+to each other without an import.
+
+To compare, the run takes a content digest of the folder when it starts. It does
+not read credential files such as `.env` or `*.pem`, does not follow links, and
+leaves out generated directories such as `node_modules` and `target` and log
+files (`*.log`, `*.jsonl`). In a folder
+with more than 20,000 files or 256 MiB, or when no digest could be taken, only
+the files written by the file tools count, and files written by a shell command
+are not counted. In a Git repository, ignored files count only when a file tool
+wrote them.
+
 ## A Bash command is refused as `unreadable shell text`
 
 CommandAgent reads a Bash command before it runs it, and refuses one that it

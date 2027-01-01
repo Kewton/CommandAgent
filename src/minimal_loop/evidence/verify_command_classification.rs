@@ -118,6 +118,7 @@ fn node_verdict(
                     .source_files
                     .iter()
                     .chain(&workspace.test_files)
+                    .chain(&workspace.unchanged_files)
                     .find(|file| std::path::Path::new(&file.rel) == normalized)
                 {
                     Some(file) => node_checks::assertion_rejection(&file.content),

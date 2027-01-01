@@ -27,7 +27,9 @@ use super::{
     save_release_recovery_handoff, surface_fit_guidance_lines_from_value, verifier_env,
 };
 use super::{DEV_SERVER_LIFECYCLE_STAGES, ReleaseRecoveryHandoffSummary};
-use crate::minimal_loop::evidence::verify_runtime_acceptance_with_explicit_browser_source_and_hints;
+use crate::minimal_loop::evidence::{
+    BrowserEvidenceSource, verify_runtime_acceptance_with_browser_source_and_hints,
+};
 use crate::planner::adjudication::final_outcome::final_acceptance_status_for_outcome;
 use crate::planner::profile_contract_observations::non_recovery_failure_kind;
 use std::io::{Read, Write};
@@ -2190,7 +2192,11 @@ pub(super) fn verify_plan_final_contract(
     let mut external_report = bound_contract.map(|bound| {
         let (report, lifecycles) = bound
             .contract
-            .verify_with_goal_observed_for_final_acceptance(&config.workspace_root, &plan.goal);
+            .verify_with_goal_observed_for_final_acceptance(
+                &config.workspace_root,
+                &plan.goal,
+                &config.profile,
+            );
         external_build_lifecycles = lifecycles;
         report
     });
@@ -2207,7 +2213,7 @@ pub(super) fn verify_plan_final_contract(
         || !required_evidence.is_empty()
         || !required_obligations.is_empty();
     let mut runtime_acceptance = runtime_acceptance_required.then(|| {
-        verify_runtime_acceptance_with_explicit_browser_source_and_hints(
+        verify_runtime_acceptance_with_browser_source_and_hints(
             &config.workspace_root,
             &required_paths,
             &verify_commands,
@@ -2215,8 +2221,11 @@ pub(super) fn verify_plan_final_contract(
             &required_evidence,
             &required_obligations,
             &deferred_commands,
-            crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
+            BrowserEvidenceSource::Explicit(
+                crate::minimal_loop::behavior_evidence::FinalAcceptanceBrowserEvidence::NOT_CHECKED,
+            ),
             &evidence_hint_tokens,
+            &config.profile,
         )
     });
     let evidence_arbitration = runtime_acceptance.as_mut().map(|report| {

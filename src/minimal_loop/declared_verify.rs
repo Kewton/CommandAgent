@@ -149,31 +149,22 @@ pub(crate) fn verify_contract(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     declared: Option<&[String]>,
+    run_profile: &str,
 ) -> (
     VerificationReport,
     Vec<crate::minimal_loop::build_verifier::BuildVerifierLifecycleObservation>,
     Vec<CommandResult>,
 ) {
     let declared = declared.filter(|commands| contract_covers_declaration(contract, commands));
-    match declared {
-        Some(commands) => contract.verify_with_goal_observed_inner(
-            root,
-            goal,
-            setup_authority,
-            Path::new("npm"),
-            offline,
-            Some(commands),
-        ),
-        None => {
-            let (report, lifecycles) = contract.verify_with_goal_observed_with_setup_authority(
-                root,
-                goal,
-                setup_authority,
-                offline,
-            );
-            (report, lifecycles, Vec::new())
-        }
-    }
+    contract.verify_with_goal_observed_inner(
+        root,
+        goal,
+        setup_authority,
+        Path::new("npm"),
+        offline,
+        declared,
+        run_profile,
+    )
 }
 
 /// Verifies one contract command, recording a declared result when the
@@ -956,6 +947,16 @@ pub(crate) fn record_attempt(
 
 /// Runs the baseline once before the first provider call (evidence only).
 pub(crate) fn startup(config: &Config) {
+    if matches!(
+        config.action,
+        Action::Prompt(_)
+            | Action::PlanRun(_)
+            | Action::RunPlan(_)
+            | Action::UltraPlanRun(_)
+            | Action::RunUltraPlan(_)
+    ) {
+        crate::minimal_loop::evidence::run_attribution::begin(config);
+    }
     let declared = &config.field_sources.declared_verify;
     if !declared.is_active() {
         return;
@@ -984,6 +985,7 @@ pub(crate) fn startup(config: &Config) {
 /// Runs the baseline once for a REPL request after Gate 1 approval and before
 /// the first provider call.
 pub(crate) fn run_repl_baseline(config: &Config) {
+    crate::minimal_loop::evidence::run_attribution::begin(config);
     if !config.field_sources.declared_verify.is_active() {
         return;
     }
