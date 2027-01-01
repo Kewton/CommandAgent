@@ -1736,6 +1736,75 @@ mod an_unavailable_executable {
         assert_ends_with(&output, "this executable could not be found", &provider);
     }
 
+    /// The program under a new folder of this name.
+    fn placed_in(root: &Path, folder: &str) -> PathBuf {
+        let directory = root.join(folder);
+        std::fs::create_dir(&directory).unwrap();
+        let program = directory.join("commandagent");
+        std::fs::hard_link(env!("CARGO_BIN_EXE_commandagent"), &program).unwrap();
+        program
+    }
+
+    /// A start of the program by this path.
+    fn from(program: &Path, workspace: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(workspace)
+            .env_clear()
+            .env("HOME", workspace)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn beside_the_built_program() -> tempfile::TempDir {
+        let built = Path::new(env!("CARGO_BIN_EXE_commandagent"));
+        tempfile::tempdir_in(built.parent().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_start_from_a_path_with_spaces_and_other_scripts_is_as_before() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = beside_the_built_program();
+        let program = placed_in(root.path(), "two words 道具 置き場");
+        let provider = FakeProvider::holding();
+        let child = from(&program, workspace.path())
+            .args(lm_studio_arguments(&provider.url))
+            .env("OPENAI_API_KEY", DUMMY)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        provider.wait_for_request();
+        stop(child);
+    }
+
+    #[test]
+    fn a_start_from_a_path_it_cannot_take_ends_and_runs_nothing_else() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = beside_the_built_program();
+        for folder in ["a\\b", "a\nb"] {
+            let program = placed_in(root.path(), folder);
+            // With nothing to hand over there is no second start, and the run is as it was.
+            let plain = from(&program, workspace.path())
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(plain.status.success(), "{folder:?}");
+            let provider = FakeProvider::start();
+            let output = from(&program, workspace.path())
+                .args(lm_studio_arguments(&provider.url))
+                .env("OPENAI_API_KEY", DUMMY)
+                .output()
+                .unwrap();
+            assert_ends_with(
+                &output,
+                "this executable's path has a backslash or a newline; on Linux, use one without",
+                &provider,
+            );
+        }
+    }
+
     /// The descriptor number the program is held at in the child of the test below.
     const HELD_AT: i32 = 40;
 

@@ -26,7 +26,8 @@
 //! dumpable, and goes on with one warning line if the kernel refuses. An exec resets the mark,
 //! so every image makes it first, and a child this process starts has it only until its exec.
 //! Starting again there needs `/proc`, and a process the system started from this program's own
-//! file; where either is missing, a start with a credential stops.
+//! file; where either is missing, a start with a credential stops. So does one from a path with
+//! a backslash or a newline in it.
 //!
 //! Limits on Linux: the mark does not hold off a reader that has `CAP_SYS_PTRACE`, as root in a
 //! privileged container does, and what the launching process keeps in its own environment is
@@ -631,10 +632,27 @@ mod boot {
         }
         let areas = std::fs::read("/proc/self/maps").map_err(|_| NEEDS_PROC)?;
         let here = own_executable as *const () as usize;
-        if !area_is_of(&areas, here, file) {
+        is_this_program(&areas, here, file)?;
+        Ok(path)
+    }
+
+    /// Whether `areas` says the code at `address` is of `file`, or why this start ends.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn is_this_program(
+        areas: &[u8],
+        address: usize,
+        file: &[u8],
+    ) -> Result<(), &'static str> {
+        // The list is not sure to write these two as a name has them.
+        if file.iter().any(|byte| matches!(byte, b'\\' | b'\n')) {
+            return Err(
+                "this executable's path has a backslash or a newline; on Linux, use one without",
+            );
+        }
+        if !area_is_of(areas, address, file) {
             return Err("the started file is not this program; on Linux, start it directly");
         }
-        Ok(path)
+        Ok(())
     }
 
     /// Whether `path` and `started` are one file, by the device and inode the same call gives for
@@ -1262,6 +1280,37 @@ mod tests {
         }
         assert!(!of(b"", 0x452000, program));
         assert!(!of(b"not a list\n", 0x452000, program));
+    }
+
+    /// Spaces and other scripts are taken as they are. Each case is listed as its path has it,
+    /// so only the path can be what refuses one.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_path_is_matched_by_name_only_without_two_characters() {
+        use super::boot::is_this_program as judge;
+        const REFUSED: &str =
+            "this executable's path has a backslash or a newline; on Linux, use one without";
+        let area = |name: &str| format!("00400000-00452000 r-xp 00000000 08:02 17      {name}\n");
+        for path in [
+            "/opt/app/program",
+            "/opt/two words/program",
+            "/opt/道具 置き場/プログラム",
+        ] {
+            let listed = area(path);
+            assert_eq!(
+                judge(listed.as_bytes(), 0x400000, path.as_bytes()),
+                Ok(()),
+                "{path}"
+            );
+        }
+        for path in ["/opt/a\\b/program", "/opt/a\nb/program"] {
+            let listed = area(path);
+            assert_eq!(
+                judge(listed.as_bytes(), 0x400000, path.as_bytes()),
+                Err(REFUSED),
+                "{path:?}"
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
