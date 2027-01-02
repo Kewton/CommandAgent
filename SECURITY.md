@@ -133,16 +133,56 @@ a command beyond that, or with a text that cannot be read, is refused. After an
 option that the check does not know, the later words are read as text too. Only words without a variable or a
 command substitution are judged; another word is refused only when its fixed part
 already leaves the workspace. Such words include a path that a command inside a
-substitution reads. The remaining limits of this reading, by kind: text
+substitution reads.
+
+Where a variable, a default value or a command substitution stands before or in
+place of the first word of a command, the check also reads, within that one
+command, what a shell could still run:
+
+- the words behind that word;
+- the command with a name written out in its place, when the command itself
+  writes the name: a default value (`${X:-eval}`, `${X:=eval}`), a literal
+  assignment or array, `echo`, `printf`, `which`, `command -v` or `type -p` in a
+  substitution, or a here-document or here-string given to `cat` there. Such
+  values and the characters around them are also put together into one name;
+- the value of a `-c` right behind that word, as shell text. It is not read when
+  a name in the word points to Python, `jq`, a search tool or an SQL client,
+  when the word stands for `git` (a variable named `GIT` or `GIT_BIN`, or a
+  default or printed value of `git`), when every value that the command writes
+  for the word names one of these programs, or when the variable is named `SSH`,
+  `DOCKER`, `PODMAN` or `KUBECTL`. Behind those four names, no word is looked
+  for behind the value of an option either.
+
+So a `-c` value that another program takes can be refused when, read as a shell
+reads it, it names a path that leaves the workspace. A command that passes the
+bounds of this reading (1 MiB of candidates in all, or 4,096 command words) is
+refused.
+
+The remaining limits of this reading, by kind: text
 given as a configuration value (version control settings, `make` variables,
 options of transfer tools); text for another machine or container; programs in
 another language; a shell that reads standard input or a here-document; words
-whose value is known only at run time; a program named by a variable; matching
-changed by shell options; and tools that are not listed above. A command whose
-first word is known only at run time (a variable, a default value or a command
-substitution before or in place of its name) is not looked up, so a text given
-to it is not read by this check; the present checks still apply to it. A folder
-that such a command changes is not used when the later commands are judged. A script file
+whose value is known only at run time; matching changed by shell options; and
+tools that are not listed above.
+
+Of a command whose first word is known only at run time, these stay unread:
+
+- a value from outside the command, such as an environment variable: the command
+  does not say it;
+- a value that the command makes only as it runs: from a loop, `read`, `+=`,
+  positional parameters, or another variable or a substitution in an assignment;
+- a name made by changing a value or building it another way (`${X#…}`,
+  `${X%…}`, `${X/…}`, a `${X:0}` slice, `${!V}` indirection, `printf -v`, a
+  `printf` format or other escapes, another printing command, `cat` with a file
+  besides), or a later element of an array; where
+  variables with several values are joined, not every combination is tried;
+- what only the run-time value holds: a tool, an option or further words (a
+  variable that holds `sh -c`), and a text that the program takes in another way
+  than right behind it with `-c` (as `eval` or `trap` take it);
+- a `-c` value that the rules above leave out.
+
+A folder that such a command changes is not used when the later commands are
+judged. A script file
 that a shell runs is not such a text. A tool that starts the text in another
 folder by itself (a login shell of `su`, `find -execdir`) is judged from the
 folder of the command. A folder or a variable that the text of `eval` changes is
@@ -330,8 +370,13 @@ When a command that was not relaxed is refused by the path check or fails under 
 
 Documented limits of `--workspace-scope container`:
 
-- The destructive-command checks stay in force under this option: `rm -rf`
-  followed by an absolute path is refused; write the two flags separately.
+- The destructive-command checks stay in force under this option. For `rm -rf`,
+  the forms `rm -rf /...` and `rm -rf ./...` stay refused unless the command is
+  relaxed and the text is a plain `rm` call: `rm` is the first word of a
+  command, and the text is not inside quotes or the text of another program. A
+  command with a backslash, parentheses, backticks, a comment, or a heredoc
+  outside quotes stays refused too. The other texts of these checks are refused
+  as before.
 - The summary line does not appear when the run ends with an internal error
   (panic). In that case, `run_start` in `events.jsonl` shows it.
 - When you use this option, treat every environment variable of the
@@ -660,11 +705,17 @@ allowlist such as `PATH`, `HOME`, locale variables, `TERM`, `RUSTUP_HOME` and
 settings, and explicit verifier/dev-server variables. Provider API keys and
 unrelated parent environment variables must not be inherited by child commands.
 
-On Linux the launch sets `dumpable = 0`, which stops a same-user, unprivileged reader from reading
-the process's `/proc/<pid>/environ` and `/proc/<pid>/mem` and suppresses the process's core dump. A
-privileged reader holding `CAP_SYS_PTRACE` (for example under `--privileged`) can still read both the
-environment and the memory, and a key left in the parent shell's environment stays readable because
-the parent is a separate process.
+On macOS and Linux, when the command line or the GUI server starts with a provider key in its
+environment (a built-in key name or the selected `api_key_env`), it starts itself once more without
+the key and keeps the value in memory only, so the process that goes on does not have it in its
+exec-time environment. A start that cannot do this stops with an error; on Linux this needs `/proc`
+and the program started directly from its own file. On Linux the start also sets
+`dumpable = 0`, which stops a same-user, unprivileged reader from reading the process's
+`/proc/<pid>/environ` and `/proc/<pid>/mem` and suppresses the process's core dump. A short interval
+remains at the start before this is in place; it does not widen who can read the value or what they
+can do. A privileged reader holding `CAP_SYS_PTRACE` (for example under `--privileged`) can
+still read the memory, where the value is held, and a key left in the parent shell's environment
+stays readable because the parent is a separate process.
 
 ## Symlink Policy
 

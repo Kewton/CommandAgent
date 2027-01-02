@@ -520,8 +520,22 @@ api_key_env = "VLLM_API_KEY"
 ```
 
 The `/v1/models` probe sends no credentials, so a server that requires
-authentication (401) is never negotiated; `api_key_env` applies only to later
-chat requests. The written `base_url = "${COMMANDINFER_BASE_URL}"` is a
+authentication (401/403) is never negotiated; `api_key_env` applies only to later
+chat requests. No probe is sent, and no warning is printed, when all three hold:
+
+- the variable named by `api_key_env` has a non-blank value (process environment
+  or credentials store);
+- no role on this connection takes the first model the probe would report (each
+  model is set by a preset or flag, or inherited from one that is);
+- `context_budget` is configured (flag or preset).
+
+`--doctor` then reports CommandInfer negotiation as `probe skipped` (pass, with
+`details.probe_skipped: true` in JSON). Models and budget resolve as they do
+after a refused probe. Without the probe, a `context_budget` above the server's
+`max_model_len` is not refused at start; this also applies to a server that
+needs no authentication when a key is configured and all three hold.
+
+The written `base_url = "${COMMANDINFER_BASE_URL}"` is a
 reference, not a stored URL: a later start still needs `COMMANDINFER_BASE_URL`
 in the environment, and without it config resolution stops because
 `COMMANDINFER_BASE_URL` is not set.
@@ -567,11 +581,17 @@ cold_start_timeout_secs = 120
   of each request that uses a model (before routing and the Gate 1 card). The
   card, progress lines, result and `--summary-json` then show the model that is
   actually sent. A chosen model (preset, flag, `/model`, or a role inheriting
-  it) triggers no such re-read. While waiting, the REPL shows that it is waiting
+  it) triggers no such re-read. `--run-plan` and `--run-ultra-plan` read and
+  check the saved plan first: a file that cannot be used is reported at once,
+  and a step plan that has only `report` steps (with no `expected_paths` or
+  `verify`) runs without waiting. While waiting, the REPL shows that it is waiting
   for the CommandInfer server's model list and that Ctrl-C stops the wait; when
   the wait is used up, it returns to the prompt and shows the next step (start
   the server, or choose a model with `/model`). The re-read corrects only the
-  model ID; its `max_model_len` is not used to change `context_budget`.
+  model ID; its `max_model_len` is not used to change `context_budget`. A
+  `/provider` that moves only the executor leaves a pinned planner with no chosen
+  model in this state: it still resolves the served model and shows it (its model
+  source becomes `default:planner`).
 
 ## Ollama host and models
 

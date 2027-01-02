@@ -13,6 +13,7 @@ use crate::tools::workspace_scope::bash_decision::BashAnswer;
 
 pub(crate) mod argument_roles;
 mod expansion_abs_path;
+mod listing_words;
 pub(crate) mod path_tokens;
 mod read_guard;
 
@@ -474,7 +475,9 @@ where
         .flatten()
         .map(|normalization| normalization.normalized)
         .unwrap_or(command);
-    if let Some(reason) = structural_blocked_reason(&command, offline) {
+    // Issue #1676: a relaxed command was not rewritten above, so the answer and
+    // the fixed text are about the same text.
+    if let Some(reason) = structural_blocked_reason_under(&command, offline, answer) {
         // Another rule of the class in either text keeps the old class.
         *refusal_class = StructuralRefusal::stricter(
             structural_refusal(submitted),
@@ -1117,6 +1120,17 @@ pub fn blocked_reason(command: &str, offline: bool) -> Option<String> {
     sensitive_bash_rejection(command).or_else(|| structural_blocked_reason(command, offline))
 }
 
+/// Issue #1676: [`blocked_reason`] under the container answer that was made for
+/// this exact text. The credential refusal still answers first.
+pub(crate) fn blocked_reason_under(
+    command: &str,
+    offline: bool,
+    answer: &BashAnswer,
+) -> Option<String> {
+    sensitive_bash_rejection(command)
+        .or_else(|| structural_blocked_reason_under(command, offline, answer))
+}
+
 /// The exact host-authored text a structural block returns.
 pub const STRUCTURAL_BLOCKED_MESSAGE: &str = "dangerous command blocked";
 
@@ -1254,7 +1268,7 @@ pub fn offline_command_blocked_from_error(error: &anyhow::Error) -> bool {
 
 fn sensitive_bash_rejection(command: &str) -> Option<String> {
     let reference = super::sensitive_path::command_references_secret(command)?;
-    Some(super::sensitive_path::SensitivePathRefusal::new(reference, "bash_reference").to_string())
+    Some(super::sensitive_path::bash_refusal(command, reference).to_string())
 }
 
 /// The structural class of a command text, before the offline check.
@@ -1271,12 +1285,91 @@ pub(crate) fn structural_refusal(command: &str) -> Option<StructuralRefusal> {
     {
         return Some(StructuralRefusal::Dangerous);
     }
-    (lower.contains("printenv") || lower.contains("env |"))
+    // The fixed pieces stay: the word reader only adds to them.
+    (lower.contains("printenv") || lower.contains("env |") || listing_words::matches(command))
         .then_some(StructuralRefusal::EnvironmentListing)
 }
 
+/// Issue #1676: whether the fixed `rm -rf` texts are the only reason of the
+/// structural class, and each of them is a plain `rm` call. Only a `Relaxed`
+/// answer may use this: it has judged the targets of those calls.
+fn only_plain_rm_calls_match(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    // Without the flags of those calls, no other text of the class may remain.
+    // The words are read as written, so their case is kept.
+    let rest = command.replace("rm -rf ", "rm ").replace("rm -Rf ", "rm ");
+    if structural_refusal(&rest).is_some() {
+        return false;
+    }
+    let Some(calls) = plain_command_starts(command) else {
+        return false;
+    };
+    ["rm -rf /", "rm -rf ."]
+        .iter()
+        .flat_map(|text| lower.match_indices(text))
+        .all(|(at, _)| {
+            calls.contains(&at)
+                && (command[at..].starts_with("rm -rf ") || command[at..].starts_with("rm -Rf "))
+        })
+}
+
+/// The offsets where a simple command starts outside quotes, or `None` for a
+/// text with a form that this reader does not follow.
+fn plain_command_starts(command: &str) -> Option<Vec<usize>> {
+    let bytes = command.as_bytes();
+    let mut starts = Vec::new();
+    let mut quote = None;
+    let mut at_start = true;
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let next = bytes.get(at + 1).copied();
+        let previous = at.checked_sub(1).map(|before| bytes[before]);
+        if let Some(open) = quote {
+            match byte {
+                _ if byte == open => quote = None,
+                b'`' if open == b'"' => return None,
+                b'$' if open == b'"' && matches!(next, Some(b'(' | b'{')) => return None,
+                b'\\' if open == b'"' => at += 1,
+                _ => {}
+            }
+            at += 1;
+            continue;
+        }
+        if at_start && !matches!(byte, b' ' | b'\t') {
+            starts.push(at);
+        }
+        let redirected = matches!(previous, Some(b'<' | b'>'));
+        match byte {
+            b' ' | b'\t' => {}
+            b';' | b'\n' => at_start = true,
+            b'&' | b'|' if !redirected => at_start = true,
+            b'\\' | b'`' | b'(' | b')' => return None,
+            b'<' if next == Some(b'<') => return None,
+            b'$' if matches!(next, Some(b'\'' | b'"' | b'{')) => return None,
+            b'#' if previous.is_none_or(|byte| b" \t\n;&|<>".contains(&byte)) => return None,
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                at_start = false;
+            }
+            _ => at_start = false,
+        }
+        at += 1;
+    }
+    quote.is_none().then_some(starts)
+}
+
 fn structural_blocked_reason(command: &str, offline: bool) -> Option<String> {
-    if structural_refusal(command).is_some() {
+    structural_blocked_reason_under(command, offline, &BashAnswer::UNDECIDED)
+}
+
+fn structural_blocked_reason_under(
+    command: &str,
+    offline: bool,
+    answer: &BashAnswer,
+) -> Option<String> {
+    if structural_refusal(command).is_some()
+        && !(answer.is_relaxed() && only_plain_rm_calls_match(command))
+    {
         return Some("dangerous command blocked".to_string());
     }
     let lower = command.to_ascii_lowercase();
@@ -2748,7 +2841,7 @@ mod tests {
                 assert_eq!(structural_refusal(&command), Some(Dangerous), "{command}");
             }
         }
-        assert_eq!(structural_refusal("env|sort"), None);
+        assert_eq!(structural_refusal("env|sort"), Some(EnvironmentListing));
     }
 
     /// Issue #1662: every entry that refuses keeps the class in the error type.

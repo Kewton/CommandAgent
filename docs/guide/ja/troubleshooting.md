@@ -52,6 +52,53 @@ git status の一覧です。終了済み run のファイルを `COMMANDAGENT_E
 （終了時には開いたままの区間を閉じます）。2 枚目のカードをキャンセルした後の `/directive` や
 `/pack` は保護された stream の記録済み一覧を使い、キャンセルした run のディレクトリを加えません。
 
+## `request_already_satisfied`: 依頼の内容が既に folder にあった
+
+`generic` profile の run は、その run が作った・変えた file で判定します。run の前から
+folder にあり、変えていない file は数えません。一致する page が既にあるだけで、何も
+作っていない run が合格になることはありません。その run の file（recovery では引き継ぎ元の
+run の file を含む）だけでは検査を満たさず、ほかの file を含む folder 全体なら満たす場合は
+`warning: request_already_satisfied` を表示し、run は失敗で終わります。既存の file の変更を依頼するか、その file を自分で確認してください。
+
+失敗した run が示す recovery plan を `--run-ultra-plan` で実行した場合（REPL で失敗した run の
+plan も、この flag で実行します）は、その plan を保存した run が作った・変えた file のうち内容がそのまま残って
+いる物も、最初の run の開始時を基準に数えます。plan を書き換えた場合は数えません。folder が
+20,000 file か 256 MiB を超える場合と、recovery が新しい plan を保存する前に中断した場合も、
+その run の file は引き継ぎません。
+
+複数の file に分かれた app は、まとめて判定します。run の前からあった source file を
+run が変えた場合、名前でつながる source file も一緒に数えます。file 名（`app.js`）、
+引用符で囲んだ path（`"./TodoForm"`）、`import`・`from`・`use`・`mod`・`include`・
+`using`・`require` の行に書かれた名前（拡張子のない名前は同じ拡張子の file）を参照とみなし、どちら向きにも、何段でもたどります。
+run が新しく作った file、文書、test からはつながりません。1 MiB を超える file は名前を
+読みません。`index.*`・`__init__.py`・`mod.rs` は親 folder の名前でも参照できます。同じ folder の
+Kotlin（`.kt`）・Swift（`.swift`）の file は、import がなくてもつながります。
+
+比較のため、run は開始時に folder の内容の digest を取ります。`.env` や `*.pem` などの
+資格情報 file は読まず、link はたどらず、`node_modules` や `target` などの生成
+directory と log file（`*.log`・`*.jsonl`）は除きます。20,000 file か 256 MiB を超える folder、または digest が取れない
+場合は、file tool が書いた file だけを数え、shell command が書いた file は数えません。
+Git の repository では、ignore された file は file tool が書いた場合だけ数えます。
+
+## Bash command が `unreadable shell text` として拒否される
+
+CommandAgent は Bash command を実行前に読み、最後まで読めないものは拒否します。
+次の大きさを超える command も拒否します。理由は `unreadable shell text`、または
+`the command is too long or nests too deeply to be checked` と表示されます。
+
+- heredoc 本文を除いた command が 384 KiB を超える。
+- プログラムや shell に渡る heredoc 本文が 128 KiB を超える。本文の中の本文は
+  もう一度数えます（`cat` が file へ書くだけの本文は数えません）。
+- heredoc の中の heredoc が 128 段を超える。
+
+展開される brace の組が 1 語に 256 を超える場合も拒否します。長い内容は `Write`
+ツールか引用符付きの `cat` heredoc で file に書いてから、その file を実行して
+ください。heredoc は区切り語の行で必ず閉じてください。
+
+container scope では、`cd` が 128 個を超え、file の削除・移動・権限の変更も
+できる command は拒否します（その先の folder は追わないためです）。短い
+command に分けてください。
+
 ## `GEMINI_API_KEY is not set`
 
 選択したいずれかのプロバイダ役割が Gemini で、プロセス環境とアクティブなワークスペースの

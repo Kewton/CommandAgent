@@ -61,6 +61,63 @@ that session closes the open segment. `/directive` or `/pack` after cancelling
 a second card keeps the protected stream's recorded list and never adds the
 cancelled run directory.
 
+## `request_already_satisfied`: the folder already held what was asked for
+
+With the `generic` profile, a run is judged by the files it created or changed.
+Files that were in the folder before the run, and that it did not change, do not
+count, so a run that builds nothing is not reported as passed only because a
+matching page is already there. When the files counted for the run (with those of
+a run it recovers) do not satisfy the checks, but the folder as a whole does, the
+run says so with `warning: request_already_satisfied` and still ends as a
+failure. Ask for a change to the existing file, or check it yourself.
+
+A run of the recovery plan a failed run names, started with `--run-ultra-plan`
+(also for a run that failed in the REPL), counts what the run that saved the plan had
+created or changed and is still as it left it, measured from the start of the
+first run. An edited plan carries nothing over. Neither does a run in a folder
+with more than 20,000 files or 256 MiB, or a recovery that was interrupted
+before it saved a new plan.
+
+An application split over several files is judged as one. When the run changes a
+source file that was already there, the source files joined to it by name count
+with it: a file names another by its file name (`app.js`), by a quoted path
+(`"./TodoForm"`), or on an `import`, `from`, `use`, `mod`, `include`, `using` or
+`require` line (there a bare name means a file of the same kind), in either direction and over any number of steps. A file the run
+creates, a document, and a test join nothing, and a file over 1 MiB is not read
+for names. An `index.*`, `__init__.py` or `mod.rs` file also goes by the name of
+its folder. Kotlin (`.kt`) and Swift (`.swift`) files of one folder are joined
+to each other without an import.
+
+To compare, the run takes a content digest of the folder when it starts. It does
+not read credential files such as `.env` or `*.pem`, does not follow links, and
+leaves out generated directories such as `node_modules` and `target` and log
+files (`*.log`, `*.jsonl`). In a folder
+with more than 20,000 files or 256 MiB, or when no digest could be taken, only
+the files written by the file tools count, and files written by a shell command
+are not counted. In a Git repository, ignored files count only when a file tool
+wrote them.
+
+## A Bash command is refused as `unreadable shell text`
+
+CommandAgent reads a Bash command before it runs it, and refuses one that it
+cannot read to the end. A command over one of these sizes is refused too, as
+`unreadable shell text` or as `the command is too long or nests too deeply to be
+checked`:
+
+- more than 384 KiB of command outside heredoc bodies;
+- more than 128 KiB of heredoc bodies that a program or shell receives, a body
+  inside another counted again (a body that `cat` only writes to a file is not
+  counted);
+- more than 128 heredocs read one inside another.
+
+A word with more than 256 brace groups to expand is refused too. Write long
+content to a file with the `Write` tool, or with a quoted `cat` heredoc, and run
+the file. Close every heredoc with its delimiter line.
+
+Under the container scope, a command with more than 128 `cd` that can also
+delete, move, or change the rights of a file is refused, since the folders are
+not followed that far. Split it into shorter commands.
+
 ## `GEMINI_API_KEY is not set`
 
 This is the exact startup error when either selected provider role is Gemini

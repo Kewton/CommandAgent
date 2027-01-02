@@ -1186,8 +1186,9 @@ fn an_escaped_quote_in_a_substitution_does_not_hide_a_later_command() {
     );
 }
 
-/// A command whose first word is known only at run time (Issue #1667).
-const KNOWN_LIMITS: &[&str] = &[
+/// Texts behind a word known only at run time that are refused since Issue
+/// #1667 reads them.
+const READ_SINCE_1667: &[&str] = &[
     "${x:-cd ..; ls}",
     "${x:-cat out/secret}",
     "true; `true` eval 'cd ..'",
@@ -1207,12 +1208,17 @@ const KNOWN_LIMITS: &[&str] = &[
     "2>/dev/null `` eval 'cd ..'",
     "timeout 5 ${x:-} eval 'cd ..'",
     "cat <<'EOF'\nx\nEOF\n`` eval 'cd ..'",
-    "`` cd sub; sh -c 'cat leak/secret'",
-    "`` cd \"$DIR\"; sh -c 'echo $x; cat a.txt'",
     "${x:-${x:-${x:-${x:-${x:-${x:-${x:-${x:-${x:-${x:-}eval 'cd ..'}}}}}}}}}",
     "${x:-cat 'o#t/secret'}",
     "${x:-cat \"o#t/secret\"}",
     "${x:-cat \"out/secret\"}",
+];
+
+/// A folder that such a command changes is not used when the later commands
+/// are judged.
+const KNOWN_LIMITS: &[&str] = &[
+    "`` cd sub; sh -c 'cat leak/secret'",
+    "`` cd \"$DIR\"; sh -c 'echo $x; cat a.txt'",
 ];
 
 #[test]
@@ -1222,7 +1228,9 @@ fn known_limits_keep_their_present_answer() {
     for link in ["sub/leak", "o#t"] {
         std::os::unix::fs::symlink(&outside, fixture.root.join(link)).unwrap();
     }
-    assert_eq!(KNOWN_LIMITS.len(), 25);
+    assert_eq!(READ_SINCE_1667.len(), 23);
+    assert_texts(&fixture, REFUSE, READ_SINCE_1667);
+    assert_eq!(KNOWN_LIMITS.len(), 2);
     assert_texts(&fixture, ALLOW, KNOWN_LIMITS);
 }
 

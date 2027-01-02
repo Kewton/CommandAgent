@@ -1,6 +1,7 @@
 //! Compares the words of a readable container Bash command with the protected
 //! places, in every folder the command can run in.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use super::bash_decision::ContainerBashRefusal;
@@ -78,6 +79,13 @@ scp SoF
 curl K --config
 wget ie --input-file --execute --config --use-askpass";
 
+/// The most parts read of one word, and the most of them inside one another.
+const MAX_WORD_PARTS: usize = 1024;
+const MAX_PART_DEPTH: usize = 128;
+
+/// The characters after which a part of a word starts.
+const PART_SEPARATORS: [char; 5] = ['@', '=', ':', ',', ';'];
+
 pub(super) struct Judge<'a> {
     root: PathBuf,
     root_real: PathBuf,
@@ -87,6 +95,16 @@ pub(super) struct Judge<'a> {
     /// The command was read, but it cannot be relaxed.
     limited: bool,
     unpacked: bool,
+}
+
+/// How far the parts of one word have been read.
+#[derive(Default)]
+struct Parts {
+    /// The parts already compared: another reading of one finds nothing new.
+    seen: HashSet<String>,
+    depth: usize,
+    /// The word has more parts, or deeper ones, than are read one by one.
+    too_many: bool,
 }
 
 impl<'a> Judge<'a> {
@@ -724,6 +742,25 @@ impl<'a> Judge<'a> {
 
     /// A word and the parts of it that can be a path of their own.
     fn pieces(&mut self, text: &str, role: Role, folders: &[Folder]) -> Checked {
+        let mut parts = Parts::default();
+        self.nested_pieces(text, role, folders, &mut parts)?;
+        if parts.too_many {
+            self.flat_parts(text, role, folders)?;
+        }
+        Ok(())
+    }
+
+    fn nested_pieces(
+        &mut self,
+        text: &str,
+        role: Role,
+        folders: &[Folder],
+        parts: &mut Parts,
+    ) -> Checked {
+        parts.too_many |= parts.depth > MAX_PART_DEPTH || parts.seen.len() >= MAX_WORD_PARTS;
+        if parts.too_many || !parts.seen.insert(text.to_string()) {
+            return Ok(());
+        }
         let lower = text.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             return Ok(());
@@ -736,20 +773,37 @@ impl<'a> Judge<'a> {
         }
         self.path(text, role, folders)?;
         if let Some((_, rest)) = text.split_once('@') {
-            self.part(rest, role, folders)?;
+            self.nested_part(rest, role, folders, parts)?;
         }
         if let Some((_, rest)) = text.split_once('=') {
-            self.part(rest, role, folders)?;
+            self.nested_part(rest, role, folders, parts)?;
         }
         for separator in [':', ',', ';'] {
             if text.contains(separator) {
                 for part in text.split(separator) {
-                    self.part(part, role, folders)?;
+                    self.nested_part(part, role, folders, parts)?;
                 }
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    fn nested_part(
+        &mut self,
+        text: &str,
+        role: Role,
+        folders: &[Folder],
+        parts: &mut Parts,
+    ) -> Checked {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let text = home_text(text, &self.snapshot.home);
+        parts.depth += 1;
+        let checked = self.nested_pieces(&text, role, folders, parts);
+        parts.depth -= 1;
+        checked
     }
 
     fn part(&mut self, text: &str, role: Role, folders: &[Folder]) -> Checked {
@@ -758,6 +812,18 @@ impl<'a> Judge<'a> {
         }
         let text = home_text(text, &self.snapshot.home);
         self.pieces(&text, role, folders)
+    }
+
+    /// A word of very many parts would be read over and over, one part inside
+    /// another (Issue #1674). Each stretch between separators is compared
+    /// instead, and the command is not relaxed.
+    fn flat_parts(&mut self, text: &str, role: Role, folders: &[Folder]) -> Checked {
+        self.limited = true;
+        for stretch in text.split(PART_SEPARATORS) {
+            let stretch = home_text(stretch, &self.snapshot.home);
+            self.path(&stretch, role, folders)?;
+        }
+        Ok(())
     }
 
     /// Compare one path in every folder: as spelled, resolved, and as a kernel

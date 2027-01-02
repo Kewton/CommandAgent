@@ -301,8 +301,8 @@ fn collect_files(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
 /// Issue #1662: what `blocked_reason` answered for each text before that change
 /// (commit ea9e2c1f), as `(command, online, offline)`. `C` is refused by the
 /// class, `O` is refused as offline, `N` is not refused by either. The rows were
-/// printed by that code, not written by hand. The list of refused commands does
-/// not change, so no row changes.
+/// printed by that code, not written by hand. No row of this table changed
+/// with that Issue. A later row of `ADDED_SINCE` replaces the answer here.
 #[rustfmt::skip]
 const REFUSAL_ANSWERS: &[(&str, char, char)] = &[
     ("rm -rf /", 'C', 'C'),
@@ -441,21 +441,311 @@ const REFUSAL_ANSWERS: &[(&str, char, char)] = &[
     ("ls -la", 'N', 'N'),
 ];
 
+/// The rows of the added forms, as `(command, online, offline)` answered by
+/// commit 684309f4. Each of them is now refused by the class in both modes.
+/// This list is every difference from that commit.
+#[rustfmt::skip]
+const ADDED_SINCE: &[(&str, char, char)] = &[
+    ("env|grep x", 'N', 'N'),
+    ("env|sort", 'N', 'N'),
+    ("env  | sort", 'N', 'N'),
+    ("env\t| sort", 'N', 'N'),
+    ("env", 'N', 'N'),
+    ("ENV", 'N', 'N'),
+    ("env > vars.txt", 'N', 'N'),
+    ("env >> vars.txt", 'N', 'N'),
+    ("env>vars.txt", 'N', 'N'),
+    ("env; ls", 'N', 'N'),
+    ("ls; env", 'N', 'N'),
+    ("ls && env", 'N', 'N'),
+    ("ls || env", 'N', 'N'),
+    ("ls\nenv", 'N', 'N'),
+    ("env &", 'N', 'N'),
+    ("env && ls", 'N', 'N'),
+    ("env -0", 'N', 'N'),
+    ("env -0 | grep x", 'N', 'N'),
+    ("env 2>&1 | grep x", 'N', 'N'),
+    ("env -i", 'N', 'N'),
+    ("env --null", 'N', 'N'),
+    ("env -u HOME", 'N', 'N'),
+    ("env A=1", 'N', 'N'),
+    ("(env)", 'N', 'N'),
+    ("echo $(env)", 'N', 'N'),
+    ("echo \"$(env)\"", 'N', 'N'),
+    ("echo `env`", 'N', 'N'),
+    ("diff <(env) before.txt", 'N', 'N'),
+    ("/usr/bin/env", 'N', 'N'),
+    ("/bin/env", 'N', 'N'),
+    ("if true; then env; fi", 'N', 'N'),
+    ("{ env; }", 'N', 'N'),
+    ("! env", 'N', 'N'),
+    ("FOO=1 env", 'N', 'N'),
+    ("> out.txt env", 'N', 'N'),
+    ("2>/dev/null env", 'N', 'N'),
+    ("'env'", 'N', 'N'),
+    ("e''nv", 'N', 'N'),
+    ("\\env", 'N', 'N'),
+    ("en\\\nv", 'N', 'N'),
+    ("env env", 'N', 'N'),
+    ("env -i env", 'N', 'N'),
+    ("command env", 'N', 'N'),
+    ("exec env", 'N', 'N'),
+    ("nohup env", 'N', 'N'),
+    ("time env", 'N', 'N'),
+    ("timeout 5 env", 'N', 'N'),
+    ("nice -n 5 env", 'N', 'N'),
+    ("case $x in a) env;; esac", 'N', 'N'),
+    ("function f { env; }", 'N', 'N'),
+    ("bash -c env", 'N', 'N'),
+    ("sh -lc 'set'", 'N', 'N'),
+    ("bash -o pipefail -c 'export -p'", 'N', 'N'),
+    ("eval env", 'N', 'N'),
+    ("bash <<EOF\nenv\nEOF", 'N', 'N'),
+    ("declare", 'N', 'N'),
+    ("declare -x", 'N', 'N'),
+    ("declare -p", 'N', 'N'),
+    ("typeset", 'N', 'N'),
+    ("typeset -x", 'N', 'N'),
+    ("export -p", 'N', 'N'),
+    ("readonly -p", 'N', 'N'),
+    ("export", 'N', 'N'),
+    ("readonly", 'N', 'N'),
+    ("declare | grep x", 'N', 'N'),
+    ("declare -x > vars.txt", 'N', 'N'),
+    ("set", 'N', 'N'),
+    ("set | grep x", 'N', 'N'),
+    ("set > vars.txt", 'N', 'N'),
+    ("set 2>&1", 'N', 'N'),
+    ("ls; set", 'N', 'N'),
+    ("compgen -v", 'N', 'N'),
+    ("compgen -e", 'N', 'N'),
+    ("compgen -A variable", 'N', 'N'),
+    ("compgen -A export", 'N', 'N'),
+    ("cat /proc/self/environ", 'N', 'N'),
+    ("cat /proc/1/environ", 'N', 'N'),
+    ("cat /proc/thread-self/environ", 'N', 'N'),
+    ("tr '\\0' '\\n' < /proc/self/environ", 'N', 'N'),
+    ("cat /proc/$$/environ", 'N', 'N'),
+    ("cat /proc/$PPID/environ", 'N', 'N'),
+    ("cat /proc/self/task/1/environ", 'N', 'N'),
+    ("xargs -0 -n1 < /proc/self/environ", 'N', 'N'),
+    ("dd if=/proc/self/environ", 'N', 'N'),
+    ("grep -a x /proc/self/environ", 'N', 'N'),
+    ("strings /proc/*/environ", 'N', 'N'),
+    ("echo ${!AB@}", 'N', 'N'),
+    ("for v in ${!AB@}; do echo \"$v\"; done", 'N', 'N'),
+    ("curl http://example.invalid; env", 'N', 'O'),
+    ("env; curl http://example.invalid", 'N', 'O'),
+    ("npm install; set", 'N', 'O'),
+    ("declare; cargo install x", 'N', 'O'),
+    ("((env); ls)", 'N', 'N'),
+    ("echo $((env); ls)", 'N', 'N'),
+    ("case $x in a) :;; esac; env", 'N', 'N'),
+    ("case $x in a) :;; *) set;; esac", 'N', 'N'),
+    ("cat <<EOF\nfoo\nEOF\nenv", 'N', 'N'),
+    ("cat <<-'EOF'\n\tfoo\n\tEOF\nset", 'N', 'N'),
+    ("bash <<< env", 'N', 'N'),
+    ("env -S 'env -0'", 'N', 'N'),
+    ("env -- env", 'N', 'N'),
+    ("env A=1 env", 'N', 'N'),
+    ("command -p env", 'N', 'N'),
+    ("x=$(set) && echo done", 'N', 'N'),
+    ("arr=($(env))", 'N', 'N'),
+    ("((ls); (env))", 'N', 'N'),
+    ("echo $((ls); (env))", 'N', 'N'),
+    // A listing that stands inside or beside a compound command.
+    ("[[ -n $(set) ]]", 'N', 'N'),
+    ("[[ a == b ]] && set", 'N', 'N'),
+    ("if [[ $a =~ (x|y) ]]; then declare; fi", 'N', 'N'),
+    ("case $m in a) set ;; esac", 'N', 'N'),
+    ("case $m\nin\n  a) compgen -v ;;\nesac", 'N', 'N'),
+    ("x=$(case $m in a) set ;; esac)", 'N', 'N'),
+    ("x=$(case $m in a) echo ;; esac); set", 'N', 'N'),
+    ("x=$( (set) )", 'N', 'N'),
+    ("x=$(\n  # it's )\n  set\n)", 'N', 'N'),
+    ("x=$(cat <<EOF\nEOF)\nset", 'N', 'N'),
+    ("x=\"$(case a in a) echo \")\";; esac; set)\"", 'N', 'N'),
+    ("ls *(x) && compgen -e", 'N', 'N'),
+];
+
+/// Of those, the commands that the verify command check admitted before.
+#[rustfmt::skip]
+const ADDED_TO_VERIFY: &[&str] = &[
+    "env",
+    "ENV",
+    "env -0",
+    "env -i",
+    "env --null",
+    "env -u HOME",
+    "env A=1",
+    "(env)",
+    "/usr/bin/env",
+    "/bin/env",
+    "! env",
+    "FOO=1 env",
+    "'env'",
+    "e''nv",
+    "env env",
+    "env -i env",
+    "command env",
+    "exec env",
+    "nohup env",
+    "time env",
+    "timeout 5 env",
+    "nice -n 5 env",
+    "bash -c env",
+    "sh -lc 'set'",
+    "bash -o pipefail -c 'export -p'",
+    "eval env",
+    "declare",
+    "declare -x",
+    "declare -p",
+    "typeset",
+    "typeset -x",
+    "export -p",
+    "readonly -p",
+    "export",
+    "readonly",
+    "set",
+    "set 2>&1",
+    "compgen -v",
+    "compgen -e",
+    "compgen -A variable",
+    "compgen -A export",
+    "cat /proc/self/environ",
+    "cat /proc/1/environ",
+    "cat /proc/thread-self/environ",
+    "cat /proc/$$/environ",
+    "cat /proc/$PPID/environ",
+    "cat /proc/self/task/1/environ",
+    "dd if=/proc/self/environ",
+    "grep -a x /proc/self/environ",
+    "strings /proc/*/environ",
+    "echo ${!AB@}",
+    "env -S 'env -0'",
+    "env -- env",
+    "env A=1 env",
+    "command -p env",
+];
+
+/// The argument lists that the declared command check admitted before.
+#[rustfmt::skip]
+const ADDED_TO_DECLARATIONS: &[&[&str]] = &[
+    &["set"],
+    &["export"],
+    &["export", "-p"],
+    &["readonly"],
+    &["readonly", "-p"],
+    &["declare"],
+    &["declare", "-x"],
+    &["typeset"],
+    &["compgen", "-v"],
+    &["compgen", "-e"],
+    &["command", "env"],
+    &["command", "set"],
+    &["builtin", "set"],
+    &["exec", "env"],
+    &["time", "env"],
+    &["eval", "env"],
+];
+
 #[test]
-fn the_refused_command_list_is_the_same_as_before() {
+fn the_refused_command_list_changes_only_as_listed() {
     let mismatches = REFUSAL_ANSWERS
         .iter()
+        .map(|&(command, online, offline)| {
+            let added = ADDED_SINCE.iter().any(|row| row.0 == command);
+            if added {
+                (command, 'C', 'C')
+            } else {
+                (command, online, offline)
+            }
+        })
+        .chain(ADDED_SINCE.iter().map(|row| (row.0, 'C', 'C')))
         .flat_map(|(command, online, offline)| {
-            [(false, *online), (true, *offline)]
+            [(false, online), (true, offline)]
                 .into_iter()
                 .filter_map(move |(mode, expected)| {
                     let answer = refusal_answer(command, mode);
-                    (answer != expected)
-                        .then(|| format!("{command:?} offline={mode}: was {expected}, is {answer}"))
+                    (answer != expected).then(|| {
+                        format!("{command:?} offline={mode}: expected {expected}, is {answer}")
+                    })
                 })
         })
         .collect::<Vec<_>>();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    // A listed row is a real difference: it was not refused by the class.
+    assert!(ADDED_SINCE.iter().all(|row| row.1 == 'N'));
+}
+
+/// Every added row has the recoverable class, not the one that counts toward
+/// the limit of three.
+#[test]
+fn the_added_rows_have_the_recoverable_class() {
+    let dir = tempfile::tempdir().unwrap();
+    for (command, _, _) in ADDED_SINCE {
+        // Only a refused text is handed to the tool, so nothing starts.
+        assert_eq!(refusal_answer(command, false), 'C', "{command:?}");
+        let error = commandagent::tools::bash::run(command, dir.path(), false).unwrap_err();
+        assert!(
+            commandagent::tools::bash::environment_listing_blocked_from_error(&error),
+            "{command:?}: {error}"
+        );
+        assert!(
+            !commandagent::tools::bash::dangerous_command_blocked_from_error(&error),
+            "{command:?}: {error}"
+        );
+    }
+}
+
+/// A row that the planner's own normalization alone adds.
+const ADDED_TO_PLANNER_ONLY: &[&str] = &["ls\nenv"];
+
+#[test]
+fn the_verify_checks_refuse_the_listed_additions() {
+    use commandagent::planner::verify::{
+        normalize_planner_verify_command, normalize_verify_command,
+    };
+    for command in ADDED_TO_VERIFY {
+        assert!(normalize_verify_command(command).is_err(), "{command:?}");
+    }
+    for command in ADDED_TO_VERIFY.iter().chain(ADDED_TO_PLANNER_ONLY) {
+        assert!(
+            normalize_planner_verify_command(command).is_err(),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn the_declared_command_check_refuses_the_listed_additions() {
+    for argv in ADDED_TO_DECLARATIONS {
+        let mut params = toml::Table::new();
+        let values = argv.iter().map(|value| toml::Value::from(*value));
+        params.insert("argv".into(), toml::Value::Array(values.collect()));
+        params.insert("cwd".into(), "workspace".into());
+        let expect: toml::Table = toml::from_str("exit_code = 0\nmax_bytes = 10").unwrap();
+        params.insert("expect".into(), expect.into());
+        let error = commandagent::planner::capability_catalog::resolve("command_check", &params)
+            .expect_err(&format!("{argv:?}"))
+            .to_string();
+        assert!(
+            error.contains("dangerous command blocked"),
+            "{argv:?}: {error}"
+        );
+    }
+}
+
+/// A command nested beyond the limit is in the class too. Commit 684309f4
+/// refused none of these.
+#[test]
+fn commands_nested_beyond_the_limit_are_refused() {
+    for (open, close) in [("$(echo ", ")"), ("${a:-", "}")] {
+        let nested =
+            |levels: usize| format!("echo {}x{}", open.repeat(levels), close.repeat(levels));
+        assert_eq!(refusal_answer(&nested(16), false), 'N', "{open:?}");
+        assert_eq!(refusal_answer(&nested(17), false), 'C', "{open:?}");
+    }
 }
 
 /// The text is only judged here; nothing runs it.

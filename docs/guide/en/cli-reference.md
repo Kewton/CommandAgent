@@ -38,6 +38,33 @@ zero, negative, or non-numeric value is an error in each of the three; see
 they are real flags, also settable from a preset, but are kept out of the counted
 public set.
 
+## Option order and `--`
+
+Write every option before the goal. The goal takes all remaining words, so a
+known option (including `-h` and `-V`) written after the first goal word would
+become goal text. CommandAgent refuses it instead of applying it: exit `2`, before
+a run starts, with no provider call, run directory, or run summary. The same
+applies to a stray word after another action, such as
+`--doctor foo --offline`.
+
+```bash
+# Refused: --offline comes after the goal.
+commandagent --plan-run "add a CLI" --offline
+
+# Correct.
+commandagent --offline --plan-run "add a CLI"
+```
+
+Everything after `--` is goal text, even when it looks like an option:
+
+```bash
+commandagent --plan-run -- add a --yes flag to the tool
+```
+
+Option-like text inside one quoted goal, and words that are not options of this
+program (such as `--pattern` or `-p 4003`), are accepted as goal text. A goal
+that *starts* with `-` needs `--`.
+
 ## Flag reference
 
 `commandagent --help` prints every public flag under these headings in the order below. `commandagent -h` prints only the basic flags in `Quick Start` and `Actions (use one)` and ends with a note to run `commandagent --help` for all options.
@@ -190,6 +217,26 @@ shell, and checks the static paths in it:
   command. A command beyond that, or with a text that cannot be read, is refused.
 - After an option that the check does not know, the later words are read as text
   too.
+- Where a variable, a default value or a command substitution stands before or
+  in place of the first word of a command, the check also reads, within that one
+  command, what a shell could still run:
+  - the words behind that word;
+  - the command with a name written out in its place, when the command itself
+    writes the name: a default value (`${X:-eval}`, `${X:=eval}`), a literal
+    assignment or array, `echo`, `printf`, `which`, `command -v` or `type -p` in
+    a substitution, or a here-document or here-string given to `cat` there. Such
+    values and the characters around them are also put together into one name;
+  - the value of a `-c` right behind that word, as shell text. It is not read
+    when a name in the word points to Python, `jq`, a search tool or an SQL
+    client, when the word stands for `git` (a variable named `GIT` or `GIT_BIN`,
+    or a default or printed value of `git`), when every value that the command
+    writes for the word names one of these programs, or when the variable is named `SSH`,
+    `DOCKER`, `PODMAN` or `KUBECTL`. Behind those four names, no word is looked
+    for behind the value of an option either.
+- So a `-c` value that another program takes can be refused when, read as a
+  shell reads it, it names a path that leaves the workspace. A command that
+  passes the bounds of this reading (1 MiB of candidates in all, or 4,096
+  command words) is refused.
 - The refusal names the path.
 
 Remaining limits, by kind:
@@ -202,12 +249,24 @@ Remaining limits, by kind:
 - words with a variable or a command substitution, unless their fixed part
   already leaves the workspace. Such words include a path that a command inside
   a substitution reads;
-- a program named by a variable, and matching changed by shell options. A
-  command whose first word is known only at run time (a variable, a default
-  value or a command substitution before or in place of its name) is not looked
-  up, so a text given to it is not read by this check; the present checks still
-  apply to it. A folder that such a command changes is not used when the later
-  commands are judged;
+- matching changed by shell options;
+- of a command whose first word is known only at run time:
+  - a value from outside the command, such as an environment variable: the
+    command does not say it;
+  - a value that the command makes only as it runs: from a loop, `read`, `+=`,
+    positional parameters, or another variable or a substitution in an
+    assignment;
+  - a name made by changing a value or building it another way (`${X#…}`,
+    `${X%…}`, `${X/…}`, a `${X:0}` slice, `${!V}` indirection, `printf -v`, a
+    `printf` format or other escapes, another printing command, `cat` with a
+    file besides), or a later element of an array; where
+    variables with several values are joined, not every combination is tried;
+  - what only the run-time value holds: a tool, an option or further words (a
+    variable that holds `sh -c`), and a text that the program takes in another
+    way than right behind it with `-c` (as `eval` or `trap` take it);
+  - a `-c` value that the rules above leave out;
+  - a folder that such a command changes, which is not used when the later
+    commands are judged;
 - tools that are not in the table: they get the other checks only;
 - a tool that starts the text in another folder by itself (a login shell of
   `su`, `find -execdir`) is judged from the folder of the command;
@@ -406,8 +465,13 @@ When a command that was not relaxed is refused by the path check or fails under 
 
 Documented limits of `--workspace-scope container`:
 
-- The destructive-command checks stay in force under this option: `rm -rf`
-  followed by an absolute path is refused; write the two flags separately.
+- The destructive-command checks stay in force under this option. For `rm -rf`,
+  the forms `rm -rf /...` and `rm -rf ./...` stay refused unless the command is
+  relaxed and the text is a plain `rm` call: `rm` is the first word of a
+  command, and the text is not inside quotes or the text of another program. A
+  command with a backslash, parentheses, backticks, a comment, or a heredoc
+  outside quotes stays refused too. The other texts of these checks are refused
+  as before.
 - The summary line does not appear when the run ends with an internal error
   (panic). In that case, `run_start` in `events.jsonl` shows it.
 - When you use this option, treat every environment variable of the

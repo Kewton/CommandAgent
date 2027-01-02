@@ -102,6 +102,17 @@ fn default_step_kind() -> String {
 }
 
 impl StepPlan {
+    /// Whether running this plan can send a model request (Issue #1638). Only a
+    /// `report` step with no expected path and no verify command ends without one
+    /// (the step runner's early return); nothing after the steps calls a model.
+    pub(crate) fn requires_model(&self) -> bool {
+        self.steps.iter().any(|step| {
+            step.step_kind() != StepKind::Report
+                || !step.expected_paths.is_empty()
+                || !step.verify.is_empty()
+        })
+    }
+
     pub fn single(goal: &str) -> Self {
         Self {
             goal: goal.to_string(),

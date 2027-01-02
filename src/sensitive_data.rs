@@ -626,12 +626,22 @@ mod fragments {
     use std::collections::{BTreeSet, HashSet};
     use std::sync::OnceLock;
 
+    /// The fixed values config selects, from each enum's own `ALL`.
+    fn config_values() -> impl Iterator<Item = &'static str> {
+        use crate::config::{OllamaThink, OpenAiApi, PlanPreset, PromptLayout};
+
+        let think = OllamaThink::ALL.into_iter().map(OllamaThink::as_str);
+        let api = OpenAiApi::ALL.into_iter().map(OpenAiApi::as_str);
+        let layout = PromptLayout::ALL.into_iter().map(PromptLayout::as_str);
+        let preset = PlanPreset::ALL.into_iter().map(PlanPreset::as_str);
+        think.chain(api).chain(layout).chain(preset)
+    }
+
     /// The product's own public names: every provider name, every profile name
     /// the product registers, and the fixed values config selects. Their
     /// windows are fixed text, so a name wholly inside one is not a piece of a
     /// registered value and is neither redacted nor refused.
     fn public_names() -> impl Iterator<Item = &'static str> {
-        use crate::config::{OllamaThink, OpenAiApi, PlanPreset, PromptLayout};
         use crate::onboarding::write_config::PresetProvider;
         use crate::planner::profile_descriptor::PROFILE_DESCRIPTORS;
 
@@ -641,33 +651,9 @@ mod fragments {
                 .chain(std::iter::once(descriptor.display_name_ja))
                 .chain(descriptor.aliases.iter().copied())
         });
-        let config_values = [
-            OllamaThink::True,
-            OllamaThink::False,
-            OllamaThink::Low,
-            OllamaThink::Medium,
-            OllamaThink::High,
-        ]
-        .into_iter()
-        .map(OllamaThink::as_str)
-        .chain(
-            [OpenAiApi::ChatCompletions, OpenAiApi::Responses]
-                .into_iter()
-                .map(OpenAiApi::as_str),
-        )
-        .chain(
-            [PromptLayout::Legacy, PromptLayout::Stable]
-                .into_iter()
-                .map(PromptLayout::as_str),
-        )
-        .chain(
-            [PlanPreset::None, PlanPreset::Profile]
-                .into_iter()
-                .map(PlanPreset::as_str),
-        );
         providers
             .chain(profiles)
-            .chain(config_values)
+            .chain(config_values())
             .filter(|name| name.chars().count() >= LEN)
     }
 
@@ -832,6 +818,59 @@ mod fragments {
         }
         out.push_str(&text[cursor..]);
         out
+    }
+
+    #[cfg(test)]
+    mod public_name_tests {
+        use super::*;
+        use crate::config::{OllamaThink, OpenAiApi, PlanPreset, PromptLayout};
+
+        /// The names the hand-written arrays listed before they were derived
+        /// from `ALL`.
+        const LISTED_BY_HAND: [&str; 11] = [
+            "true",
+            "false",
+            "low",
+            "medium",
+            "high",
+            "chat_completions",
+            "responses",
+            "legacy",
+            "stable",
+            "none",
+            "profile",
+        ];
+
+        #[test]
+        fn config_values_are_the_ones_listed_by_hand() {
+            assert_eq!(OllamaThink::ALL.len(), 5);
+            assert_eq!(OpenAiApi::ALL.len(), 2);
+            assert_eq!(PromptLayout::ALL.len(), 2);
+            assert_eq!(PlanPreset::ALL.len(), 2);
+            assert_eq!(config_values().count(), LISTED_BY_HAND.len());
+            assert_eq!(
+                config_values().collect::<BTreeSet<_>>(),
+                BTreeSet::from(LISTED_BY_HAND)
+            );
+        }
+
+        #[test]
+        fn public_names_are_unchanged() {
+            use crate::onboarding::write_config::PresetProvider;
+            use crate::planner::profile_descriptor::PROFILE_DESCRIPTORS;
+
+            let mut expected: BTreeSet<&str> = PresetProvider::ALL
+                .into_iter()
+                .map(PresetProvider::as_str)
+                .chain(LISTED_BY_HAND)
+                .collect();
+            for descriptor in PROFILE_DESCRIPTORS.iter() {
+                expected.extend([descriptor.canonical, descriptor.display_name_ja]);
+                expected.extend(descriptor.aliases.iter().copied());
+            }
+            expected.retain(|name| name.chars().count() >= LEN);
+            assert_eq!(public_names().collect::<BTreeSet<_>>(), expected);
+        }
     }
 }
 

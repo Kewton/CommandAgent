@@ -919,13 +919,20 @@ pub fn run_plan_file_with_ui(
     config: &Config,
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
+    let plan = load_plan_file(path, config)?;
+    run_step_plan_with_ui(client, &plan, config, ui)
+}
+
+/// Read and check a saved StepPlan without any provider request. The start-up
+/// model wait runs the same checks first (Issue #1638).
+pub(crate) fn load_plan_file(path: &Path, config: &Config) -> anyhow::Result<StepPlan> {
     let path = resolve_plan_file_path(&config.workspace_root, path)?;
     let text = std::fs::read_to_string(&path).map_err(|error| {
         anyhow::anyhow!("failed to read plan file `{}`: {error}", path.display())
     })?;
     let plan = parse_step_plan(&text)?;
     refuse_step_plan_run(&config.workspace_root, &plan)?;
-    run_step_plan_with_ui(client, &plan, config, ui)
+    Ok(plan)
 }
 
 pub fn generate_and_run_step_plan(

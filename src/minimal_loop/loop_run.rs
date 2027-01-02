@@ -41,7 +41,10 @@ use super::dependency_setup::{self, NodeDependencySetupAuthority, NodeDependency
 use super::edit_anchor_recovery::{
     EDIT_ANCHOR_FULL_FILE_WRITE_THRESHOLD, EditAnchorRecoveryState, emit_recovery_event,
 };
-use super::evidence::{RuntimeAcceptanceReport, verify_runtime_acceptance};
+use super::evidence::{
+    BrowserEvidenceSource, RuntimeAcceptanceReport,
+    verify_runtime_acceptance_with_browser_source_and_hints,
+};
 use super::execution_progress::{ExecutionProgress, ExecutionProgressTracker};
 use super::import_scan::{format_missing_import_feedback, scan_relative_imports};
 use super::post_write_completion::{self, PostWriteCompletionTracker};
@@ -594,6 +597,7 @@ fn run_session_planned(
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
+    super::evidence::run_attribution::begin(config);
     let mut edit_anchor_recovery_state = EditAnchorRecoveryState::default();
     let mut route_unbound_recovery_state =
         super::route_unbound_recovery::RouteUnboundRecoveryState::default();
@@ -1397,6 +1401,7 @@ fn run_session_planned(
                             true,
                             options.dependency_setup_authority,
                             config.offline,
+                            &config.profile,
                             &options,
                             super::declared_verify::visible_commands(config, &options),
                             pre_terminal,
@@ -1434,7 +1439,10 @@ fn run_session_planned(
                                 &mut write_required_state,
                                 &config.workspace_root,
                                 config.eval_events_path.as_deref(),
-                                &contract.runtime_acceptance_report(&config.workspace_root),
+                                &contract.runtime_acceptance_report_for_run(
+                                    &config.workspace_root,
+                                    &config.profile,
+                                ),
                                 feedback,
                             ),
                         );
@@ -1903,6 +1911,7 @@ fn run_session_planned(
                         write_or_edit_seen = true;
                         guard.reset();
                         workspace_progress.note_successful_write();
+                        super::evidence::run_attribution::record_write(config, &path);
                         post_write_completion_tracker.note_successful_write(&path);
                         kev_gate.note_successful_edit(
                             std::slice::from_ref(&path),
@@ -1948,6 +1957,7 @@ fn run_session_planned(
                         if let Some(path) =
                             changed_path_from_call(&config.workspace_root, &call.arguments)
                         {
+                            super::evidence::run_attribution::record_write(config, &path);
                             post_write_completion_tracker.note_successful_write(&path);
                             stagnation_carryover::record_successful_write_path(
                                 escalation_carryover,
@@ -2502,7 +2512,7 @@ fn run_session_planned(
                     &options,
                     &mut time_sinks,
                     |pre_terminal| {
-                        verify_completion_contract_with_enforcement(
+                        stage_wall_clock::verify_completion_contract_with_enforcement(
                             &config.workspace_root,
                             config.eval_events_path.as_deref(),
                             contract,
@@ -2516,7 +2526,9 @@ fn run_session_planned(
                             batch_had_edit,
                             options.dependency_setup_authority,
                             config.offline,
+                            &config.profile,
                             &options,
+                            None,
                             pre_terminal,
                         )
                     },
@@ -2550,7 +2562,10 @@ fn run_session_planned(
                                 &mut write_required_state,
                                 &config.workspace_root,
                                 config.eval_events_path.as_deref(),
-                                &contract.runtime_acceptance_report(&config.workspace_root),
+                                &contract.runtime_acceptance_report_for_run(
+                                    &config.workspace_root,
+                                    &config.profile,
+                                ),
                                 feedback,
                             ),
                         );
@@ -2564,6 +2579,7 @@ fn run_session_planned(
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     &required_paths,
+                    &config.profile,
                 )
             {
                 last_blocking_reason = Some("capability evidence missing".to_string());
@@ -3028,8 +3044,9 @@ impl StepCapabilityGate {
         root: &Path,
         eval_events_path: Option<&Path>,
         required_paths: &[String],
+        run_profile: &str,
     ) -> Option<String> {
-        let report = verify_runtime_acceptance(
+        let report = verify_runtime_acceptance_with_browser_source_and_hints(
             root,
             required_paths,
             &[],
@@ -3037,6 +3054,9 @@ impl StepCapabilityGate {
             &self.required_evidence,
             &["implementation".to_string()],
             &[],
+            BrowserEvidenceSource::Dirs(&[]),
+            &[],
+            run_profile,
         );
         eval_events::emit(
             eval_events_path,
@@ -3306,6 +3326,7 @@ fn verify_completion_contract_with_enforcement(
         had_edit,
         setup_authority,
         offline,
+        "",
         options,
         None,
         pre_terminal,

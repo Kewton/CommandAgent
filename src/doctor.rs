@@ -1380,6 +1380,13 @@ fn commandinfer_status_check(
             ),
             Some("start the CommandInfer server and rerun commandagent --doctor".to_string()),
         ),
+        Outcome::ProbeSkippedConfigured => (
+            CheckStatus::Pass,
+            format!(
+                "probe skipped (host={host}; the API key is set, and the models and context budget are configured); model={model}; context_budget={budget} (source={source})"
+            ),
+            None,
+        ),
         Outcome::NotDeclared => (
             CheckStatus::Pass,
             format!("not declared; host={host}; model={model}; context_budget={budget}"),
@@ -1397,6 +1404,7 @@ fn commandinfer_status_check(
             "declared": status.declared,
             "host_kind": status.host_kind.map(|kind| kind.as_str()),
             "negotiated": matches!(&status.outcome, Outcome::Negotiated),
+            "probe_skipped": matches!(&status.outcome, Outcome::ProbeSkippedConfigured),
             "model": model,
             "max_model_len": status.max_model_len,
             "max_model_len_model": status.max_model_len_model,
