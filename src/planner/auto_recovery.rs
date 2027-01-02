@@ -501,6 +501,7 @@ pub fn run_file_with_ui(
     config: &Config,
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
+    crate::minimal_loop::evidence::run_attribution::carry_over(config, path);
     run_with_ui(InitialExecution::File(path), planner, execution, config, ui)
 }
 
