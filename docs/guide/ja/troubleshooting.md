@@ -56,9 +56,13 @@ git status の一覧です。終了済み run のファイルを `COMMANDAGENT_E
 
 `generic` profile の run は、その run が作った・変えた file で判定します。run の前から
 folder にあり、変えていない file は数えません。一致する page が既にあるだけで、何も
-作っていない run が合格になることはありません。以前からの file なら検査を満たす場合は
-`warning: request_already_satisfied` を表示し、run は失敗で終わります。既存の file の
-変更を依頼するか、その file を自分で確認してください。
+作っていない run が合格になることはありません。その run の file（recovery では引き継ぎ元の
+run の file を含む）だけでは検査を満たさず、ほかの file を含む folder 全体なら満たす場合は
+`warning: request_already_satisfied` を表示し、run は失敗で終わります。既存の file の変更を依頼するか、その file を自分で確認してください。
+
+失敗した run が示す recovery plan を実行した場合（`--run-ultra-plan`・`/run-ultra-plan`・
+`/resume`）は、その plan を保存した run が作った・変えた file のうち内容がそのまま残って
+いる物も、最初の run の開始時を基準に数えます。plan を書き換えた場合は数えません。
 
 複数の file に分かれた app は、まとめて判定します。run の前からあった source file を
 run が変えた場合、名前でつながる source file も一緒に数えます。file 名（`app.js`）、

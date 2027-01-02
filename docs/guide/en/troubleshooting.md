@@ -66,9 +66,15 @@ cancelled run directory.
 With the `generic` profile, a run is judged by the files it created or changed.
 Files that were in the folder before the run, and that it did not change, do not
 count, so a run that builds nothing is not reported as passed only because a
-matching page is already there. When those older files would satisfy the checks,
-the run says so with `warning: request_already_satisfied` and still ends as a
+matching page is already there. When the files counted for the run (with those of
+a run it recovers) do not satisfy the checks, but the folder as a whole does, the
+run says so with `warning: request_already_satisfied` and still ends as a
 failure. Ask for a change to the existing file, or check it yourself.
+
+A run of the recovery plan a failed run names (`--run-ultra-plan`,
+`/run-ultra-plan`, `/resume`) also counts what the run that saved the plan had
+created or changed and is still as it left it, measured from the start of the
+first run. An edited plan carries nothing over.
 
 An application split over several files is judged as one. When the run changes a
 source file that was already there, the source files joined to it by name count

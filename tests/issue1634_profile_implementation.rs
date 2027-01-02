@@ -157,8 +157,9 @@ fn assert_rows(implemented: bool, expected: &[(&str, [&str; 5])]) {
 ///
 /// Before Issue #1634 the python-cli, data and ingest rows read
 /// `pass, non-impl-only, NO_IMPLEMENTATION, non-impl-only, non-impl-only`.
-/// The generic rows are unchanged here: which files a generic run created or
-/// changed is not known to acceptance until Issue #1635.
+/// The generic rows are judged here without a run, so every file counts. In a
+/// run, a generic profile counts the files it created or changed
+/// (`tests/issue1635_attribution.rs`).
 #[test]
 fn a_correct_result_keeps_its_grade_beside_app_router_files() {
     assert_rows(
@@ -190,8 +191,8 @@ fn a_correct_result_keeps_its_grade_beside_app_router_files() {
 ///
 /// Before Issue #1634 a page, route or nested app satisfied the python-cli,
 /// data and ingest rows (`non-impl-only` instead of NO_IMPLEMENTATION). The
-/// generic rows are the open wrong pass of Issue #1635. A page or route added
-/// to a Next.js project is that project's own implementation.
+/// generic rows are judged without a run, so every file counts. A page or route
+/// added to a Next.js project is that project's own implementation.
 #[test]
 fn a_missing_implementation_is_reported_beside_app_router_files() {
     let page_counts = [

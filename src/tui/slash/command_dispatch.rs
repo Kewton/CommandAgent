@@ -143,6 +143,7 @@ pub(super) fn run_command(
             let plan_card =
                 crate::tui::presentation::render_ultra_plan_card(&resume.plan, &progress);
             crate::runs::emit_resume_start(config, &resume);
+            crate::minimal_loop::evidence::run_attribution::carry_over(config, &resume.yaml_path);
             let output = crate::planner::auto_recovery::run_plan_with_ui(
                 planner,
                 execution,

@@ -1,6 +1,7 @@
 //! Issue #1635 through the binary: a generic run is judged by the files it
 //! created or changed, whatever the folder already held, against a loopback
-//! fake provider. The REPL rows, the second command of one REPL, resume and
+//! fake provider. A run of the recovery plan a failed run names counts what
+//! that run left. The REPL rows, the second command of one REPL, resume and
 //! the unmeasured cases are in `evidence/run_attribution.rs`.
 
 use std::io::{Read, Write};
@@ -111,6 +112,19 @@ fn read_call(path: &str) -> Value {
 }
 
 fn server(writes: Vec<(String, String)>) -> Server {
+    let mut expected = writes
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    if expected.is_empty() {
+        expected.push("README.md".to_string());
+    }
+    server_expecting(writes, expected)
+}
+
+/// A provider whose step plans ask for `expected` while its model writes
+/// `writes`.
+fn server_expecting(writes: Vec<(String, String)>, expected: Vec<String>) -> Server {
     Server::spawn(move |_index, body| {
         let text = body["messages"].to_string();
         if text.contains("You are CommandAgent's ultra planner") {
@@ -119,13 +133,6 @@ fn server(writes: Vec<(String, String)>) -> Server {
             ));
         }
         if text.contains("You are a deterministic planning component") {
-            let mut paths = writes
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>();
-            if paths.is_empty() {
-                paths.push("README.md".to_string());
-            }
             return text_reply(
                 &json!({
                     "goal": GOAL,
@@ -134,7 +141,7 @@ fn server(writes: Vec<(String, String)>) -> Server {
                         "kind": "implement",
                         "expected_result": "pass",
                         "instruction": "Build the app",
-                        "expected_paths": paths,
+                        "expected_paths": expected,
                         "verify": [],
                     }]
                 })
@@ -184,9 +191,16 @@ struct Run {
     events: Vec<Value>,
 }
 
+const RUN: &str = "issue-1635";
+
 fn run_binary(root: &Path, server: Server, extra: &[&str]) -> Run {
+    run_binary_in(root, RUN, server, extra)
+}
+
+/// One process whose events go to the run record named `record`.
+fn run_binary_in(root: &Path, record: &str, server: Server, extra: &[&str]) -> Run {
     let base_url = format!("http://{}/v1", server.address);
-    let events_path = root.join(".commandagent/runs/issue-1635/events.jsonl");
+    let events_path = root.join(format!(".commandagent/runs/{record}/events.jsonl"));
     let child = Command::new(env!("CARGO_BIN_EXE_commandagent"))
         .current_dir(root)
         .env("HOME", root.join(".commandagent/home"))
@@ -757,4 +771,269 @@ fn a_run_keeps_its_baseline_in_its_record_as_the_corpus_shows() {
     }
     let written = std::fs::read_to_string(record.join("run-attribution-1.writes")).unwrap();
     assert_eq!(written, "\"todo.lua\"\n");
+}
+
+/// A run whose model writes `writes` while its step plans ask for `expected`.
+fn run_expecting(
+    root: &Path,
+    record: &str,
+    expected: &[&str],
+    writes: &[(&str, &str)],
+    args: &[&str],
+) -> Run {
+    let writes = writes
+        .iter()
+        .map(|(path, content)| (path.to_string(), content.to_string()))
+        .collect();
+    let expected = expected.iter().map(|path| path.to_string()).collect();
+    let mut all = vec!["--profile", "generic"];
+    all.extend_from_slice(args);
+    run_binary_in(root, record, server_expecting(writes, expected), &all)
+}
+
+/// The recovery plan the latest failed run names.
+fn recovery_plan(run: &Run) -> String {
+    run.events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            event["recovery_ultra_plan_path"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+        })
+        .unwrap_or_else(|| panic!("no recovery plan\n{}", run.output))
+        .to_string()
+}
+
+/// A run that wrote the page and not the script it loads, and failed.
+fn run_missing_its_script(root: &Path) -> String {
+    let failed = run_expecting(
+        root,
+        RUN,
+        &["index.html", "app.js"],
+        &[("index.html", SPLIT_HTML)],
+        &["--ultra-plan-run", GOAL],
+    );
+    assert_ne!(failed.code, Some(0), "{}", failed.output);
+    recovery_plan(&failed)
+}
+
+#[test]
+fn the_recovery_plan_of_a_failed_run_passes_when_it_adds_the_missing_file() {
+    // The screen application appends to the same record; a new command line
+    // run takes a record of its own.
+    for record in [RUN, "issue-1635-recovery"] {
+        let root = workspace("none");
+        let plan = run_missing_its_script(root.path());
+        let run = run_expecting(
+            root.path(),
+            record,
+            &["app.js"],
+            &[("app.js", SPLIT_SCRIPT)],
+            &["--run-ultra-plan", &plan],
+        );
+        assert_eq!(run.code, Some(0), "{record}\n{}", run.output);
+        assert!(
+            !run.output.contains("request_already_satisfied"),
+            "{record}\n{}",
+            run.output
+        );
+    }
+}
+
+#[test]
+fn a_second_recovery_still_counts_from_the_first_run() {
+    let root = workspace("none");
+    let plan = run_missing_its_script(root.path());
+    let failed = run_expecting(
+        root.path(),
+        "issue-1635-second",
+        &["app.js", "style.css"],
+        &[("app.js", SPLIT_SCRIPT)],
+        &["--run-ultra-plan", &plan],
+    );
+    assert_ne!(failed.code, Some(0), "{}", failed.output);
+    let plan = recovery_plan(&failed);
+    let run = run_expecting(
+        root.path(),
+        "issue-1635-third",
+        &["style.css"],
+        &[("style.css", "ul { list-style: square; }\n")],
+        &["--run-ultra-plan", &plan],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.output);
+}
+
+fn assert_not_accepted(run: &Run, row: &str) {
+    assert_ne!(run.code, Some(0), "{row}\n{}", run.output);
+    assert!(
+        run.events
+            .iter()
+            .all(|event| event["final_acceptance_status"] != "full_success"),
+        "{row}\n{}",
+        run.output
+    );
+}
+
+#[test]
+fn a_recovery_that_builds_nothing_or_follows_another_plan_does_not_pass() {
+    const HAND: &str = "goal: \"Create a todo list app in Lua\"\nprofile: \"generic\"\nstyle: \"default\"\nintent: \"create\"\nphases:\n  - id: \"build\"\n    prompt: \"Build the app\"\n";
+    let script: &[(&str, &str)] = &[("app.js", SPLIT_SCRIPT)];
+    let rows: [(&str, &[(&str, &str)]); 4] = [
+        ("nothing", &[]),
+        (
+            "unrelated",
+            &[("NOTES.md", "# Notes\n"), ("todo.lua", STUB)],
+        ),
+        ("edited plan", script),
+        ("written plan", script),
+    ];
+    for (row, writes) in rows {
+        let root = workspace("none");
+        let mut plan = run_missing_its_script(root.path());
+        if row == "edited plan" {
+            let path = root.path().join(&plan);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{text}\n# edited\n")).unwrap();
+        }
+        if row == "written plan" {
+            plan = ".commandagent/plans/written.yaml".to_string();
+            std::fs::write(root.path().join(&plan), HAND).unwrap();
+        }
+        let mut expected = writes.iter().map(|(path, _)| *path).collect::<Vec<_>>();
+        if expected.is_empty() {
+            expected.push("README.md");
+        }
+        let run = run_expecting(
+            root.path(),
+            "issue-1635-recovery",
+            &expected,
+            writes,
+            &["--run-ultra-plan", &plan],
+        );
+        assert_not_accepted(&run, row);
+    }
+}
+
+#[test]
+fn a_page_from_before_the_failed_run_does_not_pass_its_recovery() {
+    let root = workspace("form");
+    let failed = run_expecting(
+        root.path(),
+        RUN,
+        &["todo.lua", "store.lua"],
+        &[("todo.lua", STUB)],
+        &["--ultra-plan-run", GOAL],
+    );
+    assert_ne!(failed.code, Some(0), "{}", failed.output);
+    let plan = recovery_plan(&failed);
+    let run = run_expecting(
+        root.path(),
+        "issue-1635-recovery",
+        &["README.md"],
+        &[],
+        &["--run-ultra-plan", &plan],
+    );
+    assert_not_accepted(&run, "page from before");
+    // The files of the failed run are counted, so the notice does not call
+    // them earlier files.
+    assert!(
+        run.output
+            .contains("request_already_satisfied: these checks pass on the folder as a whole"),
+        "{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("or of a run it continues"),
+        "{}",
+        run.output
+    );
+}
+
+#[test]
+fn a_new_program_passes_beside_app_router_files() {
+    let files = vec![
+        (
+            "src/app/layout.tsx",
+            "export default function Layout({ children }) {\n  return <html><body>{children}</body></html>;\n}\n"
+                .to_string(),
+        ),
+        ("src/app/page.tsx", FORM.to_string()),
+        (
+            "src/app/api/items/route.ts",
+            "export async function GET() {\n  return Response.json([]);\n}\n".to_string(),
+        ),
+    ];
+    for entrance in [Entrance::UltraPlanRun, Entrance::PlanRun] {
+        let root = workspace_of(&files);
+        let writes = vec![("todo.lua".to_string(), TODO.to_string())];
+        let run = run_in(entrance, &root, GOAL, writes, &["--profile", "generic"]);
+        assert_eq!(run.code, Some(0), "{}", run.output);
+    }
+}
+
+/// Issue #1674: a Bash command over the check's bounds is refused, and the run
+/// goes on to finish.
+#[test]
+fn a_run_goes_on_after_an_over_bound_command_is_refused() {
+    let depth = 200;
+    let mut command = String::new();
+    for level in 0..depth {
+        command.push_str(&format!("t <<E{level}\n"));
+    }
+    command.push_str("ls\n");
+    for level in (0..depth).rev() {
+        command.push_str(&format!("E{level}\n"));
+    }
+    let refused = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&refused);
+    let server = Server::spawn(move |_index, body| {
+        if body["messages"]
+            .to_string()
+            .contains("You are a deterministic planning component")
+        {
+            return text_reply(
+                &json!({
+                    "goal": GOAL,
+                    "steps": [{
+                        "id": "build-app",
+                        "kind": "implement",
+                        "expected_result": "pass",
+                        "instruction": "Build the app",
+                        "expected_paths": ["todo.lua"],
+                        "verify": [],
+                    }]
+                })
+                .to_string(),
+            );
+        }
+        let last = body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .cloned()
+            .unwrap_or_default();
+        if last["role"] != "tool" && !seen.load(Ordering::SeqCst) {
+            return tool_reply(vec![json!({
+                "id": "call-1674-bash",
+                "type": "function",
+                "function": {
+                    "name": "Bash",
+                    "arguments": json!({"command": command}).to_string(),
+                },
+            })]);
+        }
+        if last.to_string().contains("too long or nests too deeply") {
+            seen.store(true, Ordering::SeqCst);
+            return tool_reply(vec![write_call("todo.lua", TODO, "call-1674-write")]);
+        }
+        text_reply("done")
+    });
+    let root = workspace("none");
+    let run = run_binary(
+        root.path(),
+        server,
+        &["--profile", "generic", "--plan-run", GOAL],
+    );
+    assert!(refused.load(Ordering::SeqCst), "{}", run.output);
+    assert_eq!(run.code, Some(0), "{}", run.output);
 }

@@ -475,7 +475,8 @@ fn save_recovery_ultra_plan_rendered(
         "recovery-ultra-plan-{scope}-{}.yaml",
         uuid::Uuid::now_v7()
     ));
-    std::fs::write(&path, rendered)?;
+    std::fs::write(&path, &rendered)?;
+    crate::minimal_loop::evidence::run_attribution::record_handoff(root, rendered.as_bytes());
     record_handoff_candidate(path.clone(), plan.clone(), handoff);
     Ok(path)
 }
