@@ -8,6 +8,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.30] - 2027-01-02
+
+### Changed
+
+- **Options written after the goal are now refused** with exit code 2 instead of being taken silently as goal text, for example `commandagent "<goal>" --offline` or `commandagent --doctor foo --offline`. This includes safety options. Write the options before the goal; text after `--`, quoted text and unknown words that start with a dash stay goal text. (#1633)
+- **`generic` runs are judged by the files they created or changed.** A page that was in the folder before the run no longer lets a run that built nothing end as `full_success` with exit code 0. When only such older files would satisfy the request, the run prints `warning: request_already_satisfied` and ends as failed. A change to one part of an application is judged together with the files it is joined to by name; a file the run creates is not joined to older files. The check of the content itself is unchanged: for languages other than JavaScript, TypeScript and the C family it accepts a changed file on a few words, so read the result yourself (#1689). Running the recovery plan that a failed run names with `--run-ultra-plan` also counts what that run left, as long as the plan and the files are unchanged. The comparison adds about 1 second to a run in a folder of 1,000 files and about 13 seconds at 19,900 files; above 20,000 files or 256 MiB only the files written by the file tools count. (#1635)
+- **Bash: some commands that ran before are now refused.** (1) When the first word is known only at run time (a variable, a default value or a command substitution), the text behind it is now read too, and a static path in it that leaves the workspace is refused. When the command itself writes the name in one of the forms that the CLI reference lists, it is judged as if the name stood there. A value that comes from the environment or is made while the command runs cannot be read. Inside `bash -c` or `eval`, a `-c` value that contains `../` can be refused even for an ordinary program such as Python, when the name of the variable does not say which program it is and its value is not written as plain text. (#1667) (2) A command over a size limit is refused with the reason that it is too long or nested too deeply: 384 KiB outside heredoc bodies, 128 KiB of heredoc bodies given to a program, 128 nested heredocs, or 256 brace groups in one word. With `--workspace-scope container`, so is a command with more than 128 `cd` that can also delete, move or change the rights of files. (#1674) (3) More spellings of a command that lists environment variables are refused, with the same limits as before. (#1662) The limits of the check are in `SECURITY.md` and the CLI reference.
+- `--workspace-scope container`: `rm -rf` of a target that can be read completely and is neither the workspace root nor a protected place now runs, as `rm -fr` already did. Only a plain `rm` call outside quotes, loops and the text of another program is meant; other forms stay refused. (#1676)
+- CommandInfer: with a key, a chosen model and a chosen context budget, the start no longer asks the server for its models, and `--doctor` reports the probe as skipped. With a server that needs no key, the context budget is then not compared with the limit of the server. (#1677)
+
+### Fixed
+
+- Bash: a very long or deeply nested command no longer stops CommandAgent; it is refused and the run goes on. (#1674)
+- Bash: a word such as `local` as a part of a path, `echo` of a simple variable after `do` or `then`, and brackets in the heredoc of a single `python3` command are no longer refused. (#1675)
+- python-cli, data and ingest: Next.js page files in the folder no longer block a correct result, and no longer count as its implementation. (#1634)
+- CommandInfer: a saved plan that needs no model, or whose file has an error, no longer waits for the server. (#1638)
+- REPL: after `/provider` changed only the executor, `/plan-steps` shows, records and sends the same planner model, and shows its source as `default:planner`. (#1639)
+
+### Security
+
+- Linux: when provider keys are in the environment, the command line and the GUI server now take them out at the start and run themselves again without them, as on macOS. The keys are then held only in memory. In that case the start stops with a reason, and runs nothing, when `/proc` is missing, when the started file cannot be confirmed as this program (for example when started through the dynamic loader), or when its path contains a backslash or a newline. A start without keys does not change.
+- The limits of these checks are in `SECURITY.md`.
+
 ## [0.1.29] - 2027-01-01
 
 ### Added

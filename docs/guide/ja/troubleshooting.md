@@ -60,9 +60,11 @@ folder にあり、変えていない file は数えません。一致する pag
 run の file を含む）だけでは検査を満たさず、ほかの file を含む folder 全体なら満たす場合は
 `warning: request_already_satisfied` を表示し、run は失敗で終わります。既存の file の変更を依頼するか、その file を自分で確認してください。
 
-失敗した run が示す recovery plan を実行した場合（`--run-ultra-plan`・`/run-ultra-plan`・
-`/resume`）は、その plan を保存した run が作った・変えた file のうち内容がそのまま残って
-いる物も、最初の run の開始時を基準に数えます。plan を書き換えた場合は数えません。
+失敗した run が示す recovery plan を `--run-ultra-plan` で実行した場合（REPL で失敗した run の
+plan も、この flag で実行します）は、その plan を保存した run が作った・変えた file のうち内容がそのまま残って
+いる物も、最初の run の開始時を基準に数えます。plan を書き換えた場合は数えません。folder が
+20,000 file か 256 MiB を超える場合と、recovery が新しい plan を保存する前に中断した場合も、
+その run の file は引き継ぎません。
 
 複数の file に分かれた app は、まとめて判定します。run の前からあった source file を
 run が変えた場合、名前でつながる source file も一緒に数えます。file 名（`app.js`）、
