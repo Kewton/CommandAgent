@@ -71,10 +71,12 @@ a run it recovers) do not satisfy the checks, but the folder as a whole does, th
 run says so with `warning: request_already_satisfied` and still ends as a
 failure. Ask for a change to the existing file, or check it yourself.
 
-A run of the recovery plan a failed run names (`--run-ultra-plan`,
-`/run-ultra-plan`, `/resume`) also counts what the run that saved the plan had
+A run of the recovery plan a failed run names, started with `--run-ultra-plan`
+(also for a run that failed in the REPL), counts what the run that saved the plan had
 created or changed and is still as it left it, measured from the start of the
-first run. An edited plan carries nothing over.
+first run. An edited plan carries nothing over. Neither does a run in a folder
+with more than 20,000 files or 256 MiB, or a recovery that was interrupted
+before it saved a new plan.
 
 An application split over several files is judged as one. When the run changes a
 source file that was already there, the source files joined to it by name count
